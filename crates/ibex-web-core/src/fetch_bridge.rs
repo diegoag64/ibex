@@ -240,6 +240,7 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let Some(arr_ptr) = arr_v.as_ptr().filter(|_| arr_v.is_object()) else {
                 return Err(vm.make_type_error("encodeMultipart expects entries array"));
             };
+            let streaming = arg(1).as_bool() == Some(true);
             let mut scope = vm.root_scope();
             let h_arr = scope.root(arr_v);
             let n = array_len(scope.vm_ref(), arr_ptr);
@@ -282,8 +283,13 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                 use core::fmt::Write;
                 let _ = write!(&mut boundary, "{b:02x}");
             }
-            let (ct, body) = fd.encode_multipart(&boundary);
-            let res = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+            let mut offsets = Vec::new();
+            let (ct, body) = if streaming {
+                fd.encode_multipart_with_offsets(&boundary, |offset| offsets.push(offset))
+            } else {
+                fd.encode_multipart(&boundary)
+            };
+            let res = alloc_array(scope.vm(), 2 + offsets.len(), ElementsKind::PackedValues)
                 .map_err(|_| scope.vm().make_range_error("out of memory"))?;
             let h_res = scope.root(Value::from_object(res));
             let ct_s = scope
@@ -297,6 +303,10 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             let u8_live = scope.get(h_u8);
             let res_p = scope.get_ptr(h_res);
             let _ = array_push(scope.vm(), res_p, u8_live);
+            for offset in offsets {
+                let res_p = scope.get_ptr(h_res);
+                let _ = array_push(scope.vm(), res_p, Value::from_f64(offset as f64));
+            }
             Ok(scope.get(h_res))
         }
         OP_DECODE_MULTIPART => {
@@ -720,6 +730,24 @@ pub fn extract_fetch_request(
     vm: &mut Vm,
     args: &[Value],
 ) -> Result<(HttpRequest, Option<Value>), Value> {
+    let (request, signal, _) = extract_request(vm, args, false)?;
+    Ok((request, signal))
+}
+
+/// @ref LLP 0019.003#47-node-and-web-streams — standalone may take a
+/// reader alongside the signal. Root both before allocating in the VM.
+pub fn extract_streaming_fetch_request(
+    vm: &mut Vm,
+    args: &[Value],
+) -> Result<(HttpRequest, Option<Value>, Option<Value>), Value> {
+    extract_request(vm, args, true)
+}
+
+fn extract_request(
+    vm: &mut Vm,
+    args: &[Value],
+    allow_upload: bool,
+) -> Result<(HttpRequest, Option<Value>, Option<Value>), Value> {
     let slot = vm.web_slot(WEB_SLOT_FETCH);
     if slot.is_undefined() {
         return Err(vm.make_type_error("web-fetch tier is not installed"));
@@ -728,7 +756,7 @@ pub fn extract_fetch_request(
     let func = get_prop_by_atom(vm, slot, a_fn);
     let a0 = args.first().copied().unwrap_or(Value::UNDEFINED);
     let a1 = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-    let info = vm.call_value(func, Value::UNDEFINED, &[a0, a1])?;
+    let info = vm.call_value(func, Value::UNDEFINED, &[a0, a1, Value::from_bool(allow_upload)])?;
 
     let mut scope = vm.root_scope();
     let h_info = scope.root(info);
@@ -785,10 +813,12 @@ pub fn extract_fetch_request(
         req.body = Some(SharedBytes::from_vec(bytes));
     }
 
+    let a_upload = scope.vm().roots.atoms.intern("upload");
     let info_v = scope.get(h_info);
     let sig_v = get_prop_by_atom(scope.vm(), info_v, a_signal);
+    let upload = get_prop_by_atom(scope.vm(), info_v, a_upload);
     let signal = sig_v.is_object().then_some(sig_v);
-    Ok((req, signal))
+    Ok((req, signal, upload.is_object().then_some(upload)))
 }
 
 /// Construct a zero-copy inbound server `Request` with immutable `Headers`, owned body bytes,

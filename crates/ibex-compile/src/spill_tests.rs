@@ -500,3 +500,63 @@ fn immutable_upvalue_hoist_only_runs_for_unconditional_loops_or_entry_reads() {
     // shortCircuitNoHoist(0,false)=7, shortCircuitNoHoist(1,true)=15, c0=0, c219=219 -> 316
     assert_eq!(run_vm(&bytes), "316");
 }
+
+#[test]
+fn hoisted_read_preserves_the_cell_forwarded_to_a_nested_closure() {
+    let bytes = compile_and_verify(
+        "function outer(n) {
+           { var k = n + 1; }
+           function middle() {
+             const sum = k + k;
+             return () => sum + k;
+           }
+           return middle();
+         }
+         function benchMain() { return outer(4)() + outer(8)(); }",
+    );
+    assert!(fn_opcodes(&bytes, "middle").contains(&Opcode::LoadCell));
+    assert_eq!(run_vm(&bytes), "42");
+}
+
+#[test]
+fn long_member_assignment_captures_receiver_before_rhs() {
+    let mut src = String::from(
+        "function benchMain() {
+            let trace = '';
+            let target = {
+                set first(x) { trace += 'a' + x; },
+                set last(x) { trace += 'b' + x; }
+            };
+            const old = target; ",
+    );
+    // Exercise register pressure while staying below the independent AST depth cap.
+    for i in 0..140 {
+        src.push_str(&format!("let local{i} = {i};"));
+    }
+    src.push_str("const result = target.first = ");
+    for i in 0..140 {
+        src.push_str(&format!("target.key{i} = "));
+    }
+    src.push_str(
+        "target.last = (target = {}, 42);
+         return [trace, result, old.key0, old.key139, Object.keys(target).length].join('/');
+        }",
+    );
+    assert_eq!(run_vm(&compile_and_verify(&src)), "b42a42/42/42/42/0");
+}
+
+#[test]
+fn assignment_does_not_fold_observable_receiver_reads() {
+    let src = "function benchMain() {
+        const refs = [];
+        Object.defineProperty(globalThis, 'receiver', {
+            get() { const obj = {}; refs.push(obj); return obj; }
+        });
+        receiver.a = receiver.b = 17;
+        let target = {};
+        const original = target;
+        target.a = target[(target = {}, 'b')] = target.c = 42;
+        return [refs.length, refs[0].a, refs[1].b, original.a, original.b, target.c].join('/');
+    }";
+    assert_eq!(run_vm(&compile_and_verify(src)), "2/17/17/42/42/42");
+}

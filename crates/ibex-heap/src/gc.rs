@@ -18,7 +18,7 @@ use crate::ept::{EPT_KIND_STRING, ExternalPointerTable};
 pub use crate::external::{ExternalBacking, ExternalPayload};
 pub use crate::gc_telemetry::scan_cell_pointers;
 use crate::gc_telemetry::{
-    HeapStats, PauseTelemetry, resolve_weak_refs_after_major, scan_cell_pointers_with,
+    HeapStats, PauseTelemetry, PromotedCallbacks, resolve_weak_refs_after_major, scan_cell_pointers_with,
 };
 use crate::live_cell_index::LiveCellIndex;
 use core::cell::RefCell;
@@ -534,12 +534,18 @@ impl Heap {
         }
     }
 
+    /// Occupied and reserved bytes of the active old generation. The
+    /// collector's evacuation destination is not a second allocation pool.
+    #[inline]
+    pub fn old_space_usage(&self) -> (usize, usize) {
+        ((self.old_ptr - self.active_old_start()) as usize, self.old_space_size as usize)
+    }
+
     /// Unified realm byte accounting (live cage + external >16 KiB + HostArena + aux tables).
     #[inline]
     pub fn charged_bytes(&self) -> usize {
         let nursery_used = (self.nursery_ptr - self.nursery_start) as usize;
-        let old_start = self.active_old_start();
-        let old_used = (self.old_ptr - old_start) as usize;
+        let (old_used, _) = self.old_space_usage();
         let arena_bytes = self
             .host_arena
             .as_ref()
@@ -886,12 +892,14 @@ impl Heap {
         let scan_start = self.old_ptr;
         let mut status = GC_STATUS_OK;
 
+        roots.begin_minor_gc();
         // 1. Evacuate nursery pointers directly referenced by roots.
         {
             let mut evac = MinorEvac::new(self, &mut status);
             roots.visit_roots(&mut evac);
         }
 
+        let mut promoted = PromotedCallbacks { roots, owners: Vec::new() };
         // 2. Evacuate nursery pointers referenced by remembered old-gen containers.
         let mut weak_cells: Vec<u32> = Vec::new();
         let remembered = core::mem::take(&mut self.remembered);
@@ -902,13 +910,13 @@ impl Heap {
                 *p
             };
             if status == GC_STATUS_OK {
-                self.scan_minor_cell(old_off, hdr, &mut weak_cells, &mut status);
+                self.scan_minor_cell(old_off, hdr, &mut weak_cells, &mut status, None);
             }
         }
 
         // 3. Cheney scan promoted cells, tracking weak collections for the ephemeron pass.
         let mut scan = scan_start;
-        self.scan_cheney::<false>(&mut scan, &mut weak_cells, None, &mut status);
+        self.scan_cheney::<false>(&mut scan, &mut weak_cells, None, Some(&mut promoted), &mut status);
 
         // Ephemeron pass for minor GC on any promoted WeakMap/WeakSet:
         // update forwarded nursery keys & evacuate their values; tombstone dead nursery keys!
@@ -993,7 +1001,7 @@ impl Heap {
                         break;
                     }
                 }
-                if self.scan_cheney::<false>(&mut scan, &mut weak_cells, None, &mut status) {
+                if self.scan_cheney::<false>(&mut scan, &mut weak_cells, None, Some(&mut promoted), &mut status) {
                     changed = true;
                 }
                 if changed && status == GC_STATUS_OK {
@@ -1022,6 +1030,7 @@ impl Heap {
             return self.collect_major_inner(roots, false, t0).map(|_| ());
         }
 
+        promoted.finish(self.cage.base_ptr());
         // Sweep unpromoted young external payloads in O(young_externals) reusing the swap buffer
         // (`LLP 0028.001` §2.1): promoted nursery cells had `slot.marked = true` set in
         // `evacuate_cell`; unmarked young slots belong to dead nursery cells.
@@ -1080,39 +1089,6 @@ impl Heap {
             self.verify_post_minor_promoted(scan_start);
         }
         Ok(())
-    }
-
-    fn scan_minor_cell(
-        &mut self,
-        off: u32,
-        hdr: CellHeader,
-        weak_cells: &mut Vec<u32>,
-        status: &mut u8,
-    ) -> bool {
-        let base = self.cage.base_ptr();
-        if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
-            if weak_cells.try_reserve(1).is_err() {
-                *status = GC_STATUS_OOM;
-                return false;
-            }
-            weak_cells.push(off);
-            let p = unsafe { base.add(off as usize) };
-            let mut evac = MinorEvac::new(self, status);
-            unsafe {
-                let c = &mut *(p as *mut CollectionCell);
-                evac.visit_ptr(&mut c.proto); evac.visit_ptr(&mut c.props); evac.visit_ptr(&mut c.hash_table);
-                if !c.entries.is_null() {
-                    let ep = base.add(c.entries.raw() as usize) as *mut CellHeader;
-                    (*ep).meta |= FLAG_WEAK_ENTRIES;
-                    evac.visit_ptr(&mut c.entries);
-                }
-            }
-            true
-        } else {
-            let mut evac = MinorEvac::new(self, status);
-            unsafe { scan_cell_pointers_with(base, HeapPtr32::new(off), &mut evac) };
-            false
-        }
     }
 
     /// Stop-the-world compacting major GC: evacuates all reachable cells (nursery + from-space old)
@@ -1217,6 +1193,7 @@ impl Heap {
                 roots,
                 weak_refs: if clear_weak_refs { Some(&mut weak_refs) } else { None },
             }),
+            None,
             &mut status,
         );
 
@@ -1328,6 +1305,7 @@ impl Heap {
                         roots,
                         weak_refs: if clear_weak_refs { Some(&mut weak_refs) } else { None },
                     }),
+            None,
                     &mut status,
                 ) {
                     changed = true;

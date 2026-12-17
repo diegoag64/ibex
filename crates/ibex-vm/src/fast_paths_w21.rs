@@ -629,6 +629,12 @@ pub(crate) fn build_regexp_fast_entry_w21(
 pub unsafe extern "C" fn ibex_slow_throw_proxy_set_falsy(state: *mut VmState) {
     let mut vm_guard = unsafe { crate::slow::vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
+    // @ref LLP 0019.003#6-source-loader — the trap has run once. Only
+    // the restored caller determines whether a false result throws.
+    #[cfg(feature = "host-source-text")]
+    if crate::slow::non_strict_source(vm) {
+        return;
+    }
     let err = vm.make_type_error("'set' on proxy: trap returned falsish");
     vm.record_throw(err);
 }

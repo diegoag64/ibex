@@ -17,17 +17,18 @@ mod class_scope;
 mod const_prop;
 mod debug_info;
 pub mod dts;
+mod eval;
 mod expr;
 mod facts;
 mod inline;
 mod ir;
 mod jsx_auto;
 pub mod limits;
+pub mod repl;
 mod loops;
 mod lower;
 mod modules;
 mod modules_bundle;
-pub use modules_bundle::path_to_file_url;
 mod object_rest;
 mod opt;
 pub mod package_policy_core;
@@ -66,15 +67,17 @@ pub use boundary_check::{
     UncheckedBoundaryDiagnostic,
 };
 pub use cap_manifest::PackagePolicy;
+pub use eval::compile_direct_eval;
 pub use dts::{
     ExtractedModuleDts, extract_module_dts, extract_module_dts_with_ts,
     parse_dts_ibc_sha256_header,
 };
 pub use limits::CompileLimits;
+pub use modules_bundle::path_to_file_url;
 pub use modules::{compile_file, compile_file_with_boundary_report};
 pub use resolver::{
     ImportKind, ModuleFormat, ModuleResolver, ResolveError, ResolveRequest, ResolvedModule,
-    compile_with_resolver,
+    compile_module, compile_with_resolver, static_module_requests,
 };
 
 /// JSX lowering mode (`LLP 0006.003`).
@@ -258,7 +261,7 @@ pub fn compile_source(
     opts: &CompileOptions,
 ) -> std::result::Result<Vec<u8>, CompileError> {
     if opts.return_module_namespace {
-        return resolver::compile_single_module_with_exports(source, opts);
+        return compile_module(source, opts);
     }
     compile(source, opts).map_err(|mut error| {
         error.message = format!("{}: {}", opts.filename, error.message);
@@ -272,7 +275,9 @@ pub fn compile_module_with_exports(
     source: &str,
     opts: &CompileOptions,
 ) -> std::result::Result<Vec<u8>, CompileError> {
-    resolver::compile_single_module_with_exports(source, opts)
+    let mut cloned = opts.clone();
+    cloned.return_module_namespace = true;
+    compile_module(source, &cloned)
 }
 
 /// Compile a file (and its relative module graph) whose entry function directly returns its
@@ -297,13 +302,112 @@ pub fn compile_source_with_boundary_report(
     let mut cloned = opts.clone();
     cloned.check_boundaries = true;
     if cloned.return_module_namespace {
-        return resolver::compile_single_module_with_exports_and_report(source, &cloned);
+        return resolver::compile_module_with_report(source, &cloned);
     }
-    compile_with_report(source, &cloned)
+    compile_with_report(source, &cloned, None, None)
 }
 
 fn compile(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
-    compile_with_report(source, opts).map(|(bytes, _)| bytes)
+    compile_with_report(source, opts, None, None).map(|(bytes, _)| bytes)
+}
+
+/// @ref LLP 0019.003#63-script-contexts — caller-supplied offsets for
+/// generated code. Record the map directive during the same parse, without
+/// applying it to the line table seen by a user stack formatter.
+#[derive(Default)]
+pub struct ScriptOrigin {
+    /// @ref LLP 0019.003#63-script-contexts — request a private import
+    /// function as the entry argument. Cleared if the source needs none.
+    pub import_parameter: bool,
+    pub line_offset: i32,
+    pub column_offset: i32,
+    pub source_url: Option<String>,
+    pub source_map_url: Option<String>,
+}
+
+/// @ref LLP 0019.003#63-script-contexts — parse as a script before
+/// capturing its completion. Never wrap it in a function or accept a
+/// top-level return in the supplied text.
+pub fn compile_vm_script(source: &str, filename: &str, origin: &mut ScriptOrigin) -> Result<Vec<u8>> {
+    let opts = CompileOptions {
+        is_script: true,
+        filename: filename.to_owned(),
+        ..CompileOptions::default()
+    };
+    compile_with_report(source, &opts, None, Some(origin)).map(|(bytes, _)| bytes)
+}
+
+/// Compile a Node vm function. Locations refer to the supplied body.
+pub fn compile_vm_function(
+    params: &str,
+    body: &str,
+    loader: (&str, &'static str),
+    origin: &mut ScriptOrigin,
+) -> Result<Vec<u8>> {
+    compile_function(params, body, false, false, Some(loader), Some(origin))
+}
+
+/// @ref LLP 0019.003#6-source-loader — compile a closure in a fresh script scope.
+/// The optional (referrer, loader) pair enables import() in trusted file hosts.
+pub fn compile_dynamic_function(
+    params: &str,
+    body: &str,
+    is_async: bool,
+    generator: bool,
+    loader: Option<(&str, &'static str)>,
+) -> Result<Vec<u8>> {
+    compile_function(params, body, is_async, generator, loader, None)
+}
+
+fn compile_function(
+    params: &str,
+    body: &str,
+    is_async: bool,
+    generator: bool,
+    loader: Option<(&str, &'static str)>,
+    origin: Option<&mut ScriptOrigin>,
+) -> Result<Vec<u8>> {
+    let prefix = match (is_async, generator) {
+        (false, false) => "return function(",
+        (false, true) => "return function*(",
+        (true, false) => "return async function(",
+        (true, true) => "return async function*(",
+    };
+    let source = format!("{prefix}{params}\n){{\n{body}\n}}");
+    let opts = CompileOptions {
+        filename: loader.map_or("<Function>", |(file, _)| file).to_owned(),
+        is_script: true,
+        ..CompileOptions::default()
+    };
+    let function = DynamicFunction {
+        body_start: prefix.len() + params.len() + 2,
+        loader: loader.map(|(_, name)| name),
+    };
+    compile_with_report(&source, &opts, Some(function), origin).map(|(bytes, _)| bytes)
+}
+
+#[derive(Clone, Copy)]
+struct DynamicFunction {
+    body_start: usize,
+    loader: Option<&'static str>,
+}
+
+impl DynamicFunction {
+    // Enforce both grammar boundaries on the parsed tree. Comments may not
+    // straddle the separator, and construction must never run the supplied JS.
+    fn validate(&self, program: &Program<'_>, len: usize) -> Result<()> {
+        use oxc_ast::ast::{Expression, Statement};
+        if let [Statement::ReturnStatement(ret)] = program.body.as_slice()
+            && let Some(Expression::FunctionExpression(f)) = &ret.argument
+            && f.params.span.end as usize == self.body_start
+            && let Some(body) = &f.body
+            && body.span.start as usize == self.body_start
+            && body.span.end as usize == len
+        {
+            return Ok(());
+        }
+        Err(CompileError::new("Invalid Function parameters or body"))
+    }
 }
 
 fn strip_shebang(source: &str) -> std::borrow::Cow<'_, str> {
@@ -319,7 +423,12 @@ fn strip_shebang(source: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn compile_with_report(source: &str, opts: &CompileOptions) -> Result<(Vec<u8>, BoundaryReport)> {
+fn compile_with_report(
+    source: &str,
+    opts: &CompileOptions,
+    function: Option<DynamicFunction>,
+    origin: Option<&mut ScriptOrigin>,
+) -> Result<(Vec<u8>, BoundaryReport)> {
     // @ref LLP 0022#22-in-process-ibex-run-fixed-stub-lookup-and-shared-aot-linker — uniform shebang stripping
     let stripped = strip_shebang(source);
     let source = stripped.as_ref();
@@ -346,7 +455,12 @@ fn compile_with_report(source: &str, opts: &CompileOptions) -> Result<(Vec<u8>, 
         source_type = source_type.with_typescript(true);
     }
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, source_type).parse();
+    let parsed = Parser::new(&allocator, source, source_type)
+        .with_options(oxc_parser::ParseOptions {
+            allow_return_outside_function: function.is_some(),
+            ..Default::default()
+        })
+        .parse();
     if !parsed.diagnostics.is_empty() {
         let diags = limits::oxc_diagnostics_to_structured_with_offset(
             source,
@@ -364,7 +478,29 @@ fn compile_with_report(source: &str, opts: &CompileOptions) -> Result<(Vec<u8>, 
             .join("\n");
         return Err(CompileError::with_diagnostics(msg, diags));
     }
-    let program = parsed.program;
+    let mut program = parsed.program;
+    if origin.is_some() && function.is_none() {
+        use oxc_allocator::{ArenaBox, TakeIn};
+        use oxc_ast::{ast::{Expression, Statement}, builder::AstBuilder};
+        let builder = AstBuilder::new(&allocator);
+        let result = |span, value| Statement::new_return_statement(span, Some(value), &builder);
+        // Empty statements carry forward the preceding completion. Preserve
+        // token spans, including parenthesized object literals and comments.
+        while matches!(program.body.last(), Some(Statement::EmptyStatement(_))) {
+            program.body.pop();
+        }
+        if let Some(Statement::ExpressionStatement(expr)) = program.body.last_mut() {
+            let ret = result(expr.span, expr.expression.take_in(&builder));
+            *program.body.last_mut().unwrap() = ret;
+        } else if program.body.is_empty() && let Some(d) = program.directives.last() {
+            use oxc_allocator::CloneIn;
+            let string = Expression::StringLiteral(ArenaBox::new_in(d.expression.clone_in(&allocator), &builder));
+            program.body.push(result(d.span, string));
+        }
+    }
+    if let Some(f) = &function {
+        f.validate(&program, source.len())?;
+    }
     let semantic = SemanticBuilder::new()
         .with_build_nodes(true)
         .with_check_syntax_error(true)
@@ -414,21 +550,58 @@ fn compile_with_report(source: &str, opts: &CompileOptions) -> Result<(Vec<u8>, 
         .or_else(|| {
             // Do not allow untrusted wrapped host snippets (`line_offset != 0`) to forge
             // stack-frame file/line numbers via inline `//# sourceMappingURL=data:...`!
-            if opts.line_offset == 0 {
+            if opts.line_offset == 0 && origin.is_none() {
                 sourcemap::SourceMapV3::from_source_inline(source)
             } else {
                 None
             }
         });
-    compile_parsed_with_report(
-        source,
+    let mut analysis = scope::Analysis::new_with_imports(
+        origin.as_ref().is_some_and(|o| o.import_parameter),
         &program,
         semantic.semantic,
-        &opts.filename,
+        None,
         modules_bundle::filename_to_url(&opts.filename),
-        source_map,
-        opts,
-    )
+        function.is_some(),
+    )?;
+    if let Some(f) = function {
+        // Only the Function constructor invents an anonymous display name.
+        if origin.is_none() {
+            analysis.fn_names.insert(1, "anonymous".into());
+        }
+        analysis.source_loader = f.loader.filter(|_| !analysis.has_import_parameter());
+        if let Some(hook) = analysis.source_loader {
+            analysis.add_atoms([hook, "importFile"]);
+        }
+    }
+    if let Some(origin) = origin {
+        origin.import_parameter = analysis.has_import_parameter();
+        let directive = |key: &str| {
+            program.comments.iter().rev().find_map(|comment| {
+                let span = comment.span;
+                let text = source.get(span.start as usize..span.end as usize)?;
+                let rest = text.strip_prefix("//#").or_else(|| text.strip_prefix("//@"))?;
+                let url = rest.strip_prefix([' ', '\t'])?.trim_start().strip_prefix(key)?.trim();
+                (!url.is_empty() && !url.contains(char::is_whitespace)).then(|| url.to_owned())
+            })
+        };
+        origin.source_url = directive("sourceURL=");
+        origin.source_map_url = directive("sourceMappingURL=");
+        let header = function.as_ref().map_or(0, |f| {
+            // body_start points at the opening brace. The body follows
+            // the newline after that brace, even with multiline parameters.
+            source[..f.body_start + 2].bytes().filter(|&b| b == b'\n').count() as u32
+        });
+        let (line, column) = if origin.source_url.is_some() {
+            (0, 0)
+        } else {
+            (origin.line_offset, origin.column_offset)
+        };
+        analysis.script_offsets = Some(debug_info::ScriptOffsets { header, line, column });
+        let file = origin.source_url.as_deref().unwrap_or(&opts.filename);
+        return compile_parsed_with_report(source, &program, analysis, file, None, opts);
+    }
+    compile_parsed_with_report(source, &program, analysis, &opts.filename, source_map, opts)
 }
 
 pub(crate) fn compile_parsed_with_url_and_report<'a>(
@@ -444,17 +617,15 @@ pub(crate) fn compile_parsed_with_url_and_report<'a>(
         required_profiles: 0,
         ..opts.clone()
     };
-    compile_parsed_with_report(
-        source, program, semantic, filename, module_url, source_map, &opts,
-    )
+    let analysis = scope::Analysis::new_with_module(program, semantic, None, module_url, false)?;
+    compile_parsed_with_report(source, program, analysis, filename, source_map, &opts)
 }
 
 fn compile_parsed_with_report<'a>(
     source: &str,
     program: &'a Program<'a>,
-    semantic: Semantic<'a>,
+    analysis: scope::Analysis<'a>,
     filename: &str,
-    module_url: String,
     source_map: Option<sourcemap::SourceMapV3>,
     opts: &CompileOptions,
 ) -> Result<(Vec<u8>, BoundaryReport)> {
@@ -469,7 +640,6 @@ fn compile_parsed_with_report<'a>(
             opts.boundary_cast_scope,
         )
     });
-    let analysis = scope::Analysis::new_single(program, semantic, module_url)?;
     limits::check_function_count(filename, analysis.functions.len(), &opts.limits)?;
     let mut module = ModuleBuilder::new();
     let mut pools = pool::Pools::default();
@@ -488,7 +658,10 @@ fn compile_parsed_with_report<'a>(
         opts.check_cancelled(CancelPoint::Lower)?;
         let mut lower = lower::Lower::new(&mut module, &mut pools, &analysis, id as u16)?;
         lower.boundary = boundary_ctx.as_ref();
-        let (function, lines) = lower.compile(*unit, &line_index)?;
+        let (function, mut lines) = lower.compile(*unit, &line_index)?;
+        if let Some(offsets) = analysis.script_offsets {
+            offsets.apply(&mut lines);
+        }
         let actual_id = module.add_function(function);
         debug_assert_eq!(actual_id as usize, id);
         if !opts.strip_debug_info {

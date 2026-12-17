@@ -365,21 +365,8 @@ int ibex_try_array_slice_fast(
         end = clamp_slice_rel(u64_to_f64(slow_args[1]), alen);
     }
     uint32_t count = (end > start) ? (end - start) : 0u;
-    if (count == 0u) {
-        uint32_t np = vm->nursery_ptr;
-        if (__builtin_expect(np + 24u > vm->nursery_end, 0)) return 0;
-        vm->nursery_ptr = np + 24u;
-        uint8_t *na = cage + np;
-        uint64_t nw0 = (uint64_t)CELL_ARRAY | ((uint64_t)1u << 16);
-        uint32_t zero = 0u;
-        memcpy(na, &nw0, 8);
-        memcpy(na + 8, &aproto, 4);
-        memcpy(na + 12, &zero, 4);
-        memcpy(na + 16, &zero, 4);
-        memcpy(na + 20, &zero, 4);
-        *out_res = PTAG_OBJECT | (uint64_t)np;
-        return 1;
-    }
+    /* @ref LLP 0003#5-relocatable-offset32-snapshots-cratesibex-vmsrcsnapshotrs — even empty arrays need storage in IBS0. */
+    if (count == 0u) return inline_try_array_ctor_fast(vm, cage, NULL, 0u, out_res);
     if (count > 64u || st_off == 0u) return 0;
     uint32_t ek = ameta >> 16;
     const uint8_t *st = cage + st_off;

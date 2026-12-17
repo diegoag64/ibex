@@ -110,9 +110,12 @@ pub fn proxy_own_keys_within(
             let non_config =
                 td.is_object() && !desc_prop_bool(iter_scope.vm(), td, "configurable");
             if (non_config || !extensible) && !seen_atoms.contains(&atom) {
-                return Err(iter_scope.vm().make_type_error(
-                    "'ownKeys' on proxy: trap result did not include required target property",
-                ));
+                // The descriptor trap can collect. Reload the rooted key for the diagnostic.
+                let key = iter_scope.get_local(h_kv).value();
+                let name = iter_scope.vm().format_value_inert(key);
+                return Err(iter_scope.vm().make_type_error(&format!(
+                    "'ownKeys' on proxy: trap result did not include '{name}'"
+                )));
             }
         }
         if !extensible {
@@ -434,6 +437,7 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
             let h_k = scope.root(kv);
             let h_cur = scope.root(scope.get(h_t));
             let mut found_desc = Value::UNDEFINED;
+            let mut allow_shadow = false;
             for _ in 0..64 {
                 let cur = scope.get(h_cur);
                 if !cur.is_object() {
@@ -469,6 +473,15 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 let d =
                     crate::descriptor::builtin_get_own_property_descriptor(scope.vm(), cur, k2)?;
                 if !d.is_undefined() {
+                    // @ref LLP 0001#5-capability-security-invariants-phase-1 — match
+                    // check_inherited_put for sloppy assignments via Reflect.set.
+                    // Only shadow a hardened intrinsic on a distinct receiver.
+                    let holder = scope.get(h_cur);
+                    allow_shadow = holder != scope.get(h_t)
+                        && holder != scope.get(h_r)
+                        && cur_hdr.kind() == Some(CellKind::Object)
+                        && cur_hdr.has_immutable_proto()
+                        && scope.vm_ref().shapes.is_immutable_proto(cur_hdr.extra);
                     found_desc = d;
                     break;
                 }
@@ -499,7 +512,7 @@ pub fn builtin_reflect(vm: &mut Vm, op: u8, args: &[Value]) -> Result<Value, Val
                 }
                 let fd = scope.get(h_fd);
                 let w = get_prop_result(scope.vm(), fd, a_writ, None)?;
-                if !unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), w) } {
+                if !allow_shadow && !unsafe { value_to_bool(scope.vm_ref().heap.cage_base(), w) } {
                     return Ok(Value::FALSE);
                 }
             }

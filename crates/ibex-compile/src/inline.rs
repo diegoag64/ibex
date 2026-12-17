@@ -17,6 +17,9 @@ pub(crate) struct InlineLeaf<'a> {
     pub expr: &'a Expression<'a>,
 }
 
+/// The value is true when a direct child captures the original cell.
+pub(crate) type ImmutableUpvalues = FxHashMap<(u16, SymbolId), bool>;
+
 /// Collect pure, single-expression, never-reassigned, hoisted `FunctionDeclaration`s at the top
 /// level of a function body or module that can be soundly inlined at direct `Identifier(...)`
 /// call sites without changing ES2024 semantics. Also returns `immutable_upvalues`: `(fn_id, sym)`
@@ -28,19 +31,19 @@ pub(crate) struct InlineLeaf<'a> {
 pub(crate) fn collect_inline_leaves<'a>(
     analysis: &crate::scope::Analysis<'a>,
     nodes: &AstNodes<'a>,
-) -> (FxHashMap<SymbolId, InlineLeaf<'a>>, FxHashSet<(u16, SymbolId)>) {
+) -> (FxHashMap<SymbolId, InlineLeaf<'a>>, ImmutableUpvalues) {
     let scoping = &analysis.scoping;
     // Bail out conservatively if the file contains direct `eval(...)` or `with`, which could
     // dynamically shadow or rebind lexical function declarations or captured bindings.
     for node in nodes.iter() {
         match node.kind() {
-            AstKind::WithStatement(_) => return (FxHashMap::default(), FxHashSet::default()),
+            AstKind::WithStatement(_) => return (FxHashMap::default(), ImmutableUpvalues::default()),
             AstKind::CallExpression(call) => {
                 if let Expression::Identifier(id) = &call.callee
                     && id.name == "eval"
                     && scoping.get_reference(id.reference_id()).symbol_id().is_none()
                 {
-                    return (FxHashMap::default(), FxHashSet::default());
+                    return (FxHashMap::default(), ImmutableUpvalues::default());
                 }
             }
             _ => {}
@@ -65,8 +68,7 @@ pub(crate) fn collect_inline_leaves<'a>(
         }
     }
 
-    // @ref LLP 0001#3.5 — a private one-element spill box obeys the same binding rules as a cell.
-    let mut imm_upvals: FxHashSet<(u16, SymbolId)> = FxHashSet::default();
+    let mut imm_upvals = ImmutableUpvalues::default();
     for &sym in &analysis.captured {
         let Some(&owner) = analysis.owners.get(&sym) else {
             continue;
@@ -210,7 +212,27 @@ pub(crate) fn collect_inline_leaves<'a>(
         }
         for (fid, (uncond_count, hoist_loop)) in fn_uses {
             if uncond_count >= 2 || hoist_loop {
-                imm_upvals.insert((fid, sym));
+                imm_upvals.insert((fid, sym), false);
+            }
+        }
+    }
+
+    // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — a
+    // hoisted read can reuse the cell register only if no child needs the cell.
+    // Visit each capture edge once instead of searching all functions per read.
+    if !imm_upvals.is_empty() {
+        for (child, captures) in analysis.upvalues.iter().enumerate() {
+            if captures.is_empty() {
+                continue;
+            }
+            let Some(parent) = analysis.parent_function(child as u16) else { continue };
+            if usize::from(parent) == child {
+                continue;
+            }
+            for &sym in captures {
+                if let Some(forwarded) = imm_upvals.get_mut(&(parent, sym)) {
+                    *forwarded = true;
+                }
             }
         }
     }
@@ -502,7 +524,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             return Ok(false);
         };
         if self.bindings.contains_key(&sym)
-            && !self.analysis.immutable_upvalues.contains(&(self.id, sym))
+            && !self.analysis.immutable_upvalues.contains_key(&(self.id, sym))
         {
             return Ok(false);
         }

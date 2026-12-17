@@ -578,7 +578,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if m.optional {
                     self.branch_nullish(recv_reg, skip)?;
                 }
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(fn_reg, recv_reg, class_id, priv_idx)?;
             }
             ChainElement::TSNonNullExpression(e) => {
@@ -607,7 +607,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         if m.optional {
                             self.branch_nullish(recv_reg, skip)?;
                         }
-                        let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                        let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                         self.emit_private_get(fn_reg, recv_reg, class_id, priv_idx)?;
                         self.emit_outer_ts_wrappers(&e.expression, fn_reg)?;
                     }
@@ -645,7 +645,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 let [a, b] = self.atom(m.property.name.as_str())?.to_le_bytes();
                 self.emit(Opcode::DeleteById, &[dst, obj, a, b]);
-                self.check_strict_delete(dst)?;
+                self.check_strict_delete(dst, obj, |s, key| s.string(key, m.property.name.as_str()))?;
             }
             ChainElement::ComputedMemberExpression(m) => {
                 let obj = self.alloc()?;
@@ -661,11 +661,12 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.load_spill(obj2, obj_slot)?;
                     self.emit(Opcode::DeleteByVal, &[dst, obj2, key]);
                     self.release_spill(sm);
+                    self.check_strict_delete(dst, obj2, |s, out| s.mov(out, key))?;
                 } else {
                     let key = self.expr(&m.expression)?;
                     self.emit(Opcode::DeleteByVal, &[dst, obj, key]);
+                    self.check_strict_delete(dst, obj, |s, out| s.mov(out, key))?;
                 }
-                self.check_strict_delete(dst)?;
             }
             _ => {
                 self.chain_element(element, dst, skip)?;
@@ -724,7 +725,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if m.optional {
                     self.branch_nullish(obj, skip)?;
                 }
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(dst, obj, class_id, priv_idx)?;
                 self.release(mark);
                 Ok(())
@@ -803,7 +804,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if m.optional {
                     self.branch_nullish(obj, skip)?;
                 }
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(dst, obj, class_id, priv_idx)?;
                 self.release(mark);
                 self.emit_outer_ts_wrappers(orig_expr, dst)
@@ -820,10 +821,21 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     fn chain_call(&mut self, c: &CallExpression<'a>, dst: u8, skip: Label) -> Result<()> {
+        if self.analysis.source_loader.is_none() {
+            return self.chain_call_inner(c, dst, skip);
+        }
+        let offset = crate::debug_info::source_call_offset(self.analysis, c);
+        let previous = self.ir.set_span(Some(offset));
+        let result = self.chain_call_inner(c, dst, skip);
+        self.ir.set_span(previous);
+        result
+    }
+
+    fn chain_call_inner(&mut self, c: &CallExpression<'a>, dst: u8, skip: Label) -> Result<()> {
         if !c.optional && matches!(unwrap_parens_and_ts(&c.callee), Expression::Super(_)) {
             return self.emit_super_call(&c.arguments, dst);
         }
-        let has_spread = c.arguments.iter().any(|a| a.as_expression().is_none());
+        let use_array = self.needs_argument_array(&c.arguments);
         if self.is_resumable() && (expr_suspends(&c.callee) || args_suspend(&c.arguments)) {
             let sm = self.spill_mark();
             let mark = self.mark();
@@ -865,7 +877,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     }
                     recv_slot = self.spill(obj)?;
                     let fn_reg = self.alloc()?;
-                    let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                    let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                     self.emit_private_get(fn_reg, obj, class_id, priv_idx)?;
                     self.emit_outer_ts_wrappers_parens(&c.callee, fn_reg)?;
                     callee_slot = self.spill(fn_reg)?;
@@ -893,7 +905,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.branch_nullish(fn_reg, skip)?;
                 self.release(mark);
             }
-            self.resumable_finish_call(callee_slot, recv_slot, &c.arguments, dst, false, has_spread)?;
+            self.resumable_finish_call(callee_slot, recv_slot, &c.arguments, dst, false, use_array)?;
             self.release_spill(sm);
             return Ok(());
         }
@@ -901,7 +913,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — a bare optional call passes undefined as its receiver.
         if c.optional
-            && !has_spread
+            && !use_array
             && c.arguments.len() <= 3
             && matches!(unwrap_parens_and_ts(&c.callee), Expression::Identifier(_))
         {
@@ -915,7 +927,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.release(mark);
             return Ok(());
         }
-        let base = if has_spread {
+        let base = if use_array {
             self.alloc_n(2)?
         } else {
             self.alloc_n(c.arguments.len() + 2)?
@@ -965,7 +977,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if m.optional {
                     self.branch_nullish(base + 1, skip)?;
                 }
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(base, base + 1, class_id, priv_idx)?;
             }
             Expression::ChainExpression(ch) => {
@@ -982,24 +994,9 @@ impl<'a> Lower<'_, '_, 'a> {
         if c.optional {
             self.branch_nullish(base, skip)?;
         }
-        if has_spread {
-            let arr = self.alloc()?;
-            self.emit_u16(Opcode::NewArray, arr, 0);
-            for arg in &c.arguments {
-                match arg {
-                    Argument::SpreadElement(s) => {
-                        let v = self.expr(&s.argument)?;
-                        self.append_iterable(arr, v)?;
-                    }
-                    other => {
-                        let v = self.expr(other.to_expression())?;
-                        self.emit(Opcode::ArrayPush, &[arr, v]);
-                    }
-                }
-            }
-            let apply = self.alloc()?;
-            self.get_id(apply, base, "apply")?;
-            self.call_registers(dst, apply, Some(base), &[base + 1, arr])?;
+        if use_array {
+            let arr = self.argument_array(&c.arguments)?;
+            self.call_with_array(dst, base, base + 1, arr, false)?;
         } else {
             for (index, argument) in c.arguments.iter().enumerate() {
                 self.expr_into(argument.to_expression(), base + 2 + index as u8)?;
@@ -1187,8 +1184,8 @@ impl<'a> Lower<'_, '_, 'a> {
         children: &[JSXChild<'a>],
         dst: u8,
     ) -> Result<()> {
-        let has_spread = children.iter().any(|c| matches!(c, JSXChild::Spread(_)));
-        if has_spread {
+        let use_array = children.iter().any(|c| matches!(c, JSXChild::Spread(_)));
+        if use_array {
             let arr = self.alloc()?;
             self.emit_u16(Opcode::NewArray, arr, 0);
             self.emit(Opcode::ArrayPush, &[arr, tag]);

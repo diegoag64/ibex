@@ -1131,3 +1131,21 @@ fn inline_alias_after_initialization_preserves_early_reads_and_arguments() {
     );
     crate::es2024_tests::check_bytes(&bytes, "13");
 }
+
+#[test]
+fn array_proofs_check_each_direct_return_and_ignore_nested_functions() {
+    for (branch, fused) in [
+        ("function inner() { return 7; } if (flag) return a;", true),
+        ("if (flag) return;", false),
+        ("if (flag) return {length: 1};", false),
+        ("if (flag) return other;", false),
+    ] {
+        let bytes = compile(&format!(
+            "function make(flag,other){{const a=[1,2,3];{branch}return a;}}
+             function benchMain(){{const xs=make(false, null);let s=0;
+                 for(let i=0;i<xs.length;i++)s+=xs[i];return s;}}"
+        ));
+        assert_eq!(count(&code(&bytes, "benchMain"), Opcode::IncAndJLessN) != 0, fused, "{branch}");
+        assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 6.0);
+    }
+}

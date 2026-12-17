@@ -11,17 +11,18 @@ use crate::{def_accessor, def_method, def_val};
 use ibex_heap::{CellHeader, CellKind, ElementsKind};
 use ibex_value::Value;
 use ibex_vm::array::{alloc_array, array_push};
-use ibex_vm::collections::{
-    SYM_ITERATOR, SYM_TO_STRING_TAG, collect_iterable,
-};
-use ibex_vm::descriptor::{order_own_prop_keys, read_own_prop_value};
+use ibex_vm::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG};
 use ibex_vm::object::{
-    alloc_object_with_proto, get_prop_by_atom, get_prop_result, mark_as_prototype_chain,
+    alloc_object_with_proto, get_prop_by_atom, mark_as_prototype_chain,
     put_own_prop_unchecked, read_own_slot,
 };
-use ibex_vm::shape::PROP_ENUMERABLE;
+use ibex_vm::shape::{PROP_CONFIGURABLE, PROP_WRITABLE};
 use ibex_vm::string::{heap_string_to_rust, string_parts};
 use ibex_vm::{Vm, VmError, alloc_external_native_fn};
+
+mod params;
+pub use params::copy_query_iterator;
+use params::{make_usp_iterator, require_params};
 
 pub const OP_URL_CTOR: u16 = 40;
 pub const OP_URL_GET_HREF: u16 = 41;
@@ -69,9 +70,6 @@ const URL_HREF_KEY: &str = "\0#url_href";
 const URL_PARAMS_KEY: &str = "\0#url_params";
 const USP_DATA_KEY: &str = "\0#usp_data";
 const USP_OWNER_KEY: &str = "\0#usp_owner";
-const ITER_LIST_KEY: &str = "\0#usp_it_list";
-const ITER_IDX_KEY: &str = "\0#usp_it_idx";
-const ITER_KIND_KEY: &str = "\0#usp_it_kind";
 
 pub fn install_url_api(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     let op = vm.roots.intrinsics.object_proto;
@@ -97,10 +95,12 @@ pub fn install_url_api(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
         def_method(vm, vm.root_at(r_uspp).as_ptr().unwrap(), name, mod_id, op_id)?;
     }
     let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
-    let fn_ptr = ibex_vm::alloc_external_native_fn(vm, "[Symbol.iterator]", mod_id, OP_USP_ENTRIES)
-        .map_err(|_| VmError::OutOfMemory)?;
-    put_own_prop_unchecked(vm, vm.root_at(r_uspp).as_ptr().unwrap(), a_iter, Value::from_object(fn_ptr))
-        .map_err(|_| VmError::OutOfMemory)?;
+    let a_entries = vm.roots.atoms.intern("entries");
+    let entries = get_prop_by_atom(vm, vm.root_at(r_uspp), a_entries);
+    ibex_vm::object::put_own_prop_with_attrs(
+        vm, vm.root_at(r_uspp).as_ptr().unwrap(), a_iter, entries, PROP_WRITABLE | PROP_CONFIGURABLE,
+    ).map_err(|_| VmError::OutOfMemory)?;
+    params::install_iterator(vm, r_uspp, mod_id)?;
     def_accessor(vm, vm.root_at(r_uspp).as_ptr().unwrap(), "size", mod_id, Some(OP_USP_SIZE), None)?;
     let usp_tag = vm.alloc_ascii(b"URLSearchParams").map_err(|_| VmError::OutOfMemory)?;
     put_own_prop_unchecked(vm, vm.root_at(r_uspp).as_ptr().unwrap(), a_tag, Value::from_string(usp_tag))
@@ -210,11 +210,17 @@ fn alloc_str_fast(vm: &mut Vm, s: &str) -> Result<Value, Value> {
 /// @ref LLP 0007.012#21-zero-re-parse-canonical-url-getters--zero-alloc-urlsearchparams-url_parserrs-url_apirs — zero-re-parse URL getters
 fn get_url_component(
     vm: &mut Vm,
+    op: u16,
     this_val: Value,
     pick: for<'a> fn(&'a CanonicalHrefSlices<'a>) -> &'a str,
 ) -> Result<Value, Value> {
-    let href_v = read_hidden_str_val(vm, this_val, URL_HREF_KEY)
-        .ok_or_else(|| vm.make_type_error("URL method called on incompatible receiver"))?;
+    let href_v = read_hidden_str_val(vm, this_val, URL_HREF_KEY).ok_or_else(|| {
+        if op == OP_URL_GET_SEARCH {
+            vm.make_type_error("Receiver must be an instance of class URL")
+        } else {
+            url_receiver_error(vm)
+        }
+    })?;
     let href_ptr = href_v.as_ptr().unwrap();
     let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, href_ptr) };
     if !is_tb && raw.is_ascii() {
@@ -242,7 +248,7 @@ fn get_url_component(
     }
     let href = unsafe { heap_string_to_rust(&vm.heap, href_ptr) };
     let parts = slice_canonical_href(&href)
-        .ok_or_else(|| vm.make_type_error("URL method called on incompatible receiver"))?;
+        .ok_or_else(|| url_receiver_error(vm))?;
     alloc_str_fast(vm, pick(&parts))
 }
 
@@ -259,10 +265,24 @@ fn write_hidden_str(vm: &mut Vm, r_obj: usize, key: &str, s: &str) -> Result<(),
         .map_err(|_| vm.make_range_error("Out of memory"))
 }
 
+fn url_receiver_error(vm: &mut Vm) -> Value {
+    vm.make_type_error("Cannot read private member #context from an object whose class did not declare it")
+}
+
 fn require_url(vm: &mut Vm, this_val: Value) -> Result<ParsedUrl, Value> {
     let href = read_hidden_str(vm, this_val, URL_HREF_KEY)
-        .ok_or_else(|| vm.make_type_error("URL method called on incompatible receiver"))?;
+        .ok_or_else(|| url_receiver_error(vm))?;
     ParsedUrl::parse(&href, None).map_err(|e| vm.make_type_error(e))
+}
+
+// Form parsers accept a leading delimiter. URL parsing already consumed
+// it, so a second question mark is part of the first key.
+fn params_query(parsed: &ParsedUrl) -> std::borrow::Cow<'_, str> {
+    let raw = parsed.query.as_deref().unwrap_or("");
+    match raw.strip_prefix('?') {
+        Some(rest) => format!("%3F{rest}").into(),
+        None => raw.into(),
+    }
 }
 
 fn sync_url_to_params(vm: &mut Vm, r_url: usize, parsed: &ParsedUrl) -> Result<(), Value> {
@@ -270,8 +290,12 @@ fn sync_url_to_params(vm: &mut Vm, r_url: usize, parsed: &ParsedUrl) -> Result<(
     if let Some(params_v) = read_hidden_val(vm, vm.root_at(r_url), URL_PARAMS_KEY)
         && params_v.is_object()
     {
+        let q = &params_query(parsed);
+        let list = params::current_list(vm, params_v);
+        if list != params_v && read_hidden_str(vm, list, USP_DATA_KEY).as_deref() == Some(q) {
+            return Ok(());
+        }
         let r_p = vm.push_root(params_v);
-        let q = parsed.query.as_deref().unwrap_or("");
         let res = write_hidden_str(vm, r_p, USP_DATA_KEY, q);
         vm.pop_roots(r_p);
         res?;
@@ -281,16 +305,7 @@ fn sync_url_to_params(vm: &mut Vm, r_url: usize, parsed: &ParsedUrl) -> Result<(
 
 fn alloc_usp_obj(vm: &mut Vm, serialized: &str, owner: Value) -> Result<Value, Value> {
     let saved = vm.push_root(owner);
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let a_usp = vm.roots.atoms.intern("URLSearchParams");
-    let ctor = get_prop_by_atom(vm, g, a_usp);
-    let proto = if ctor.is_object() {
-        get_prop_by_atom(vm, ctor, vm.wk.prototype)
-            .as_ptr()
-            .unwrap_or(vm.roots.intrinsics.object_proto)
-    } else {
-        vm.roots.intrinsics.object_proto
-    };
+    let proto = crate::core_prototype(vm, "URLSearchParams", vm.roots.intrinsics.object_proto);
     let obj = alloc_object_with_proto(vm, proto, 4).map_err(|_| {
         vm.pop_roots(saved);
         vm.make_range_error("Out of memory")
@@ -311,22 +326,13 @@ fn alloc_usp_obj(vm: &mut Vm, serialized: &str, owner: Value) -> Result<Value, V
 }
 
 fn alloc_url_obj(vm: &mut Vm, parsed: &ParsedUrl) -> Result<Value, Value> {
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let a_url = vm.roots.atoms.intern("URL");
-    let ctor = get_prop_by_atom(vm, g, a_url);
-    let proto = if ctor.is_object() {
-        get_prop_by_atom(vm, ctor, vm.wk.prototype)
-            .as_ptr()
-            .unwrap_or(vm.roots.intrinsics.object_proto)
-    } else {
-        vm.roots.intrinsics.object_proto
-    };
+    let proto = crate::core_prototype(vm, "URL", vm.roots.intrinsics.object_proto);
     let obj = alloc_object_with_proto(vm, proto, 4)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     let r_obj = vm.push_root(Value::from_object(obj));
     write_hidden_str(vm, r_obj, URL_HREF_KEY, &parsed.href())
         .inspect_err(|_| vm.pop_roots(r_obj))?;
-    let q = parsed.query.as_deref().unwrap_or("");
+    let q = &params_query(parsed);
     let params = alloc_usp_obj(vm, q, vm.root_at(r_obj)).inspect_err(|_| vm.pop_roots(r_obj))?;
     let a_params = vm.roots.atoms.intern_internal(URL_PARAMS_KEY);
     put_own_prop_unchecked(vm, vm.root_at(r_obj).as_ptr().unwrap(), a_params, params).map_err(
@@ -365,14 +371,21 @@ fn parse_url_args(vm: &mut Vm, args: &[Value]) -> Result<ParsedUrl, Value> {
 }
 
 fn read_usp_pairs(vm: &mut Vm, this_val: Value) -> Result<Vec<(String, String)>, Value> {
-    let raw = read_hidden_str(vm, this_val, USP_DATA_KEY)
-        .ok_or_else(|| vm.make_type_error("URLSearchParams method called on incompatible receiver"))?;
+    let data = require_params(vm, this_val)?;
+    let raw = unsafe { heap_string_to_rust(&vm.heap, data.as_ptr().unwrap()) };
     Ok(parse_urlencoded(&raw))
 }
 
 fn write_usp_pairs(vm: &mut Vm, r_this: usize, pairs: &[(String, String)]) -> Result<(), Value> {
-    let serialized = serialize_urlencoded(pairs);
-    write_hidden_str(vm, r_this, USP_DATA_KEY, &serialized)?;
+    write_usp_query(vm, r_this, serialize_urlencoded(pairs))
+}
+
+fn write_usp_query(vm: &mut Vm, r_this: usize, serialized: String) -> Result<(), Value> {
+    let list = params::current_list(vm, vm.root_at(r_this));
+    let r_list = vm.push_root(list);
+    let result = write_hidden_str(vm, r_list, USP_DATA_KEY, &serialized);
+    vm.pop_roots(r_list);
+    result?;
     if let Some(owner) = read_hidden_val(vm, vm.root_at(r_this), USP_OWNER_KEY)
         && owner.is_object()
     {
@@ -394,60 +407,28 @@ fn write_usp_pairs(vm: &mut Vm, r_this: usize, pairs: &[(String, String)]) -> Re
     Ok(())
 }
 
-fn make_usp_iterator(vm: &mut Vm, this_val: Value, kind: u8, mod_id: u16) -> Result<Value, Value> {
-    if read_hidden_str_val(vm, this_val, USP_DATA_KEY).is_none() {
-        return Err(vm.make_type_error("URLSearchParams method called on incompatible receiver"));
+// Unlike query methods, URL setters start with the href at entry.
+fn set_component(vm: &mut Vm, root: usize, op: u16, arg: Value) -> Result<Value, Value> {
+    let mut parsed = require_url(vm, vm.root_at(root))?;
+    let value = ibex_vm::coerce::to_string_val(vm, arg)?;
+    match op {
+        OP_URL_SET_PROTOCOL => parsed.set_protocol(&value),
+        OP_URL_SET_USERNAME => parsed.set_username(&value),
+        OP_URL_SET_PASSWORD => parsed.set_password(&value),
+        OP_URL_SET_HOST => parsed.set_host(&value),
+        OP_URL_SET_HOSTNAME => parsed.set_hostname(&value),
+        OP_URL_SET_PORT => parsed.set_port(&value),
+        OP_URL_SET_PATHNAME => parsed.set_pathname(&value),
+        OP_URL_SET_HASH => parsed.set_hash(&value),
+        OP_URL_SET_SEARCH => {
+            parsed.set_search(&value);
+            sync_url_to_params(vm, root, &parsed)?;
+            return Ok(Value::UNDEFINED);
+        }
+        _ => unreachable!(),
     }
-    let r_target = vm.push_root(this_val);
-    let op = vm.roots.intrinsics.object_proto;
-    let it = alloc_object_with_proto(vm, op, 6).map_err(|_| {
-        vm.pop_roots(r_target);
-        vm.make_range_error("Out of memory")
-    })?;
-    let r_it = vm.push_root(Value::from_object(it));
-    let a_list = vm.roots.atoms.intern_internal(ITER_LIST_KEY);
-    let a_idx = vm.roots.atoms.intern_internal(ITER_IDX_KEY);
-    let a_kind = vm.roots.atoms.intern_internal(ITER_KIND_KEY);
-    let target_v = vm.root_at(r_target);
-    let _ = put_own_prop_unchecked(vm, vm.root_at(r_it).as_ptr().unwrap(), a_list, target_v);
-    let _ = put_own_prop_unchecked(vm, vm.root_at(r_it).as_ptr().unwrap(), a_idx, Value::from_f64(0.0));
-    let _ = put_own_prop_unchecked(
-        vm,
-        vm.root_at(r_it).as_ptr().unwrap(),
-        a_kind,
-        Value::from_f64(kind as f64),
-    );
-    let next_fn = alloc_external_native_fn(vm, "next", mod_id, OP_USP_ITER_NEXT).map_err(|_| {
-        vm.pop_roots(r_target);
-        vm.make_range_error("Out of memory")
-    })?;
-    let a_next = vm.roots.atoms.intern("next");
-    let _ = put_own_prop_unchecked(
-        vm,
-        vm.root_at(r_it).as_ptr().unwrap(),
-        a_next,
-        Value::from_object(next_fn),
-    );
-    let self_iter = ibex_vm::object::alloc_native_fn(
-        vm,
-        ibex_vm::builtin_ids::BuiltinId::ReturnThis as u32,
-        "[Symbol.iterator]",
-        0,
-    )
-    .map_err(|_| {
-        vm.pop_roots(r_target);
-        vm.make_range_error("Out of memory")
-    })?;
-    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
-    let _ = put_own_prop_unchecked(
-        vm,
-        vm.root_at(r_it).as_ptr().unwrap(),
-        a_iter,
-        Value::from_object(self_iter),
-    );
-    let out = vm.root_at(r_it);
-    vm.pop_roots(r_target);
-    Ok(out)
+    write_hidden_str(vm, root, URL_HREF_KEY, &parsed.href())?;
+    Ok(Value::UNDEFINED)
 }
 
 pub fn dispatch(
@@ -455,7 +436,7 @@ pub fn dispatch(
     this_val: Value,
     args: &[Value],
     op: u16,
-    mod_id: u16,
+    _mod_id: u16,
 ) -> Result<Value, Value> {
     match op {
         OP_URL_CTOR => {
@@ -468,7 +449,7 @@ pub fn dispatch(
             Err(_) => Ok(Value::NULL),
         },
         OP_URL_GET_HREF => read_hidden_str_val(vm, this_val, URL_HREF_KEY)
-            .ok_or_else(|| vm.make_type_error("URL method called on incompatible receiver")),
+            .ok_or_else(|| vm.make_type_error("Receiver must be an instance of class URL")),
         OP_URL_SET_HREF => {
             let _ = require_url(vm, this_val)?;
             let r_this = vm.push_root(this_val);
@@ -488,7 +469,7 @@ pub fn dispatch(
         }
         OP_URL_GET_ORIGIN => {
             let href = read_hidden_str(vm, this_val, URL_HREF_KEY)
-                .ok_or_else(|| vm.make_type_error("URL method called on incompatible receiver"))?;
+                .ok_or_else(|| url_receiver_error(vm))?;
             if let Some(parts) = slice_canonical_href(&href) {
                 if matches!(parts.scheme, "http" | "https" | "ws" | "wss" | "ftp") {
                     let origin = format!("{}://{}", parts.scheme, parts.host);
@@ -501,285 +482,53 @@ pub fn dispatch(
             let parsed = ParsedUrl::parse(&href, None).map_err(|e| vm.make_type_error(e))?;
             alloc_str_fast(vm, &parsed.origin())
         }
-        OP_URL_GET_PROTOCOL => get_url_component(vm, this_val, |p| p.protocol),
-        OP_URL_SET_PROTOCOL => {
-            let mut parsed = require_url(vm, this_val)?;
+        OP_URL_SET_PROTOCOL | OP_URL_SET_USERNAME | OP_URL_SET_PASSWORD | OP_URL_SET_HOST
+        | OP_URL_SET_HOSTNAME | OP_URL_SET_PORT | OP_URL_SET_PATHNAME | OP_URL_SET_SEARCH
+        | OP_URL_SET_HASH => {
             let r_this = vm.push_root(this_val);
-            let s = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            parsed.set_protocol(&s);
-            let res = write_hidden_str(vm, r_this, URL_HREF_KEY, &parsed.href());
+            let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let result = set_component(vm, r_this, op, arg);
             vm.pop_roots(r_this);
-            res?;
-            Ok(Value::UNDEFINED)
+            result
         }
-        OP_URL_GET_USERNAME => get_url_component(vm, this_val, |p| p.username),
-        OP_URL_SET_USERNAME => {
-            let mut parsed = require_url(vm, this_val)?;
-            let r_this = vm.push_root(this_val);
-            let s = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            parsed.set_username(&s);
-            let res = write_hidden_str(vm, r_this, URL_HREF_KEY, &parsed.href());
-            vm.pop_roots(r_this);
-            res?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_URL_GET_PASSWORD => get_url_component(vm, this_val, |p| p.password),
-        OP_URL_SET_PASSWORD => {
-            let mut parsed = require_url(vm, this_val)?;
-            let r_this = vm.push_root(this_val);
-            let s = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            parsed.set_password(&s);
-            let res = write_hidden_str(vm, r_this, URL_HREF_KEY, &parsed.href());
-            vm.pop_roots(r_this);
-            res?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_URL_GET_HOST => get_url_component(vm, this_val, |p| p.host),
-        OP_URL_SET_HOST => {
-            let mut parsed = require_url(vm, this_val)?;
-            let r_this = vm.push_root(this_val);
-            let s = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            parsed.set_host(&s);
-            let res = write_hidden_str(vm, r_this, URL_HREF_KEY, &parsed.href());
-            vm.pop_roots(r_this);
-            res?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_URL_GET_HOSTNAME => get_url_component(vm, this_val, |p| p.hostname),
-        OP_URL_SET_HOSTNAME => {
-            let mut parsed = require_url(vm, this_val)?;
-            let r_this = vm.push_root(this_val);
-            let s = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            parsed.set_hostname(&s);
-            let res = write_hidden_str(vm, r_this, URL_HREF_KEY, &parsed.href());
-            vm.pop_roots(r_this);
-            res?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_URL_GET_PORT => get_url_component(vm, this_val, |p| p.port),
-        OP_URL_SET_PORT => {
-            let mut parsed = require_url(vm, this_val)?;
-            let r_this = vm.push_root(this_val);
-            let s = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            parsed.set_port(&s);
-            let res = write_hidden_str(vm, r_this, URL_HREF_KEY, &parsed.href());
-            vm.pop_roots(r_this);
-            res?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_URL_GET_PATHNAME => get_url_component(vm, this_val, |p| p.pathname),
-        OP_URL_SET_PATHNAME => {
-            let mut parsed = require_url(vm, this_val)?;
-            let r_this = vm.push_root(this_val);
-            let s = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            parsed.set_pathname(&s);
-            let res = write_hidden_str(vm, r_this, URL_HREF_KEY, &parsed.href());
-            vm.pop_roots(r_this);
-            res?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_URL_GET_SEARCH => get_url_component(vm, this_val, |p| p.search),
-        OP_URL_SET_SEARCH => {
-            let mut parsed = require_url(vm, this_val)?;
-            let r_this = vm.push_root(this_val);
-            let s = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            parsed.set_search(&s);
-            let res = sync_url_to_params(vm, r_this, &parsed);
-            vm.pop_roots(r_this);
-            res?;
-            Ok(Value::UNDEFINED)
-        }
+        OP_URL_GET_PROTOCOL => get_url_component(vm, op, this_val, |p| p.protocol),
+        OP_URL_GET_USERNAME => get_url_component(vm, op, this_val, |p| p.username),
+        OP_URL_GET_PASSWORD => get_url_component(vm, op, this_val, |p| p.password),
+        OP_URL_GET_HOST => get_url_component(vm, op, this_val, |p| p.host),
+        OP_URL_GET_HOSTNAME => get_url_component(vm, op, this_val, |p| p.hostname),
+        OP_URL_GET_PORT => get_url_component(vm, op, this_val, |p| p.port),
+        OP_URL_GET_PATHNAME => get_url_component(vm, op, this_val, |p| p.pathname),
+        OP_URL_GET_SEARCH => get_url_component(vm, op, this_val, |p| p.search),
         OP_URL_GET_SEARCH_PARAMS => {
             if read_hidden_str_val(vm, this_val, URL_HREF_KEY).is_none() {
-                return Err(vm.make_type_error("URL method called on incompatible receiver"));
+                return Err(url_receiver_error(vm));
             }
             read_hidden_val(vm, this_val, URL_PARAMS_KEY)
                 .ok_or_else(|| vm.make_type_error("URL.searchParams unavailable"))
         }
-        OP_URL_GET_HASH => get_url_component(vm, this_val, |p| p.hash),
-        OP_URL_SET_HASH => {
-            let mut parsed = require_url(vm, this_val)?;
-            let r_this = vm.push_root(this_val);
-            let s = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            parsed.set_hash(&s);
-            let res = write_hidden_str(vm, r_this, URL_HREF_KEY, &parsed.href());
-            vm.pop_roots(r_this);
-            res?;
-            Ok(Value::UNDEFINED)
-        }
+        OP_URL_GET_HASH => get_url_component(vm, op, this_val, |p| p.hash),
 
         // URLSearchParams
         OP_USP_CTOR => {
             let init = args.first().copied().unwrap_or(Value::UNDEFINED);
-            if init.is_undefined() {
+            let pairs = if init.is_undefined() {
                 return alloc_usp_obj(vm, "", Value::UNDEFINED);
-            }
-            let pairs = if init.is_string() {
-                let s = unsafe { heap_string_to_rust(&vm.heap, init.as_ptr().unwrap()) };
-                parse_urlencoded(&s)
             } else if init.is_object() {
-                if let Some(raw) = read_hidden_str(vm, init, USP_DATA_KEY) {
-                    parse_urlencoded(&raw)
-                } else {
-                    let r_init = vm.push_root(init);
-                    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
-                    let iter_fn = get_prop_result(vm, init, a_iter, None)
-                        .inspect_err(|_| vm.pop_roots(r_init))?;
-                    let res = if !iter_fn.is_undefined() && !iter_fn.is_null() {
-                        let items = collect_iterable(vm, vm.root_at(r_init))
-                            .inspect_err(|_| vm.pop_roots(r_init))?;
-                        let base_r = vm.roots.handles.len();
-                        for &it in &items {
-                            vm.push_root(it);
-                        }
-                        let mut ps = Vec::with_capacity(items.len());
-                        for i in 0..items.len() {
-                            let pair_v = vm.root_at(base_r + i);
-                            let pair_items = collect_iterable(vm, pair_v)
-                                .inspect_err(|_| vm.pop_roots(r_init))?;
-                            if pair_items.len() != 2 {
-                                vm.pop_roots(r_init);
-                                return Err(vm.make_type_error(
-                                    "URLSearchParams sequence item must have exactly 2 elements",
-                                ));
-                            }
-                            let r_p1 = vm.push_root(pair_items[1]);
-                            let k = ibex_vm::coerce::to_string_val(vm, pair_items[0])
-                                .inspect_err(|_| vm.pop_roots(r_init))?;
-                            let v = ibex_vm::coerce::to_string_val(vm, vm.root_at(r_p1))
-                                .inspect_err(|_| vm.pop_roots(r_init))?;
-                            vm.pop_roots(r_p1);
-                            ps.push((k, v));
-                        }
-                        ps
-                    } else {
-                        let ptr = vm.root_at(r_init).as_ptr().unwrap();
-                        let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-                        let mut ps = Vec::new();
-                        if hdr.kind() == Some(CellKind::Object) {
-                            let keys: Vec<(u32, ibex_vm::shape::PropDesc, String)> =
-                                order_own_prop_keys(
-                                    &vm.roots.atoms,
-                                    vm.shapes.own_keys_in_order(hdr.extra),
-                                )
-                                .into_iter()
-                                .filter(|&(a, d)| {
-                                    (d.attrs & PROP_ENUMERABLE) != 0
-                                        && !vm.roots.atoms.is_hidden_atom(a)
-                                })
-                                .map(|(a, d)| (a, d, vm.roots.atoms.get_str(a).to_owned()))
-                                .collect();
-                            for (_, desc, ks) in keys {
-                                let obj_v = vm.root_at(r_init);
-                                let vv = read_own_prop_value(vm, obj_v, obj_v.as_ptr().unwrap(), desc)
-                                    .inspect_err(|_| vm.pop_roots(r_init))?;
-                                let vs = ibex_vm::coerce::to_string_val(vm, vv)
-                                    .inspect_err(|_| vm.pop_roots(r_init))?;
-                                ps.push((ks, vs));
-                            }
-                        }
-                        ps
-                    };
-                    vm.pop_roots(r_init);
-                    res
-                }
+                params::query_pairs(vm, init)?
             } else {
-                let s = ibex_vm::coerce::to_string_val(vm, init)?;
-                parse_urlencoded(&s)
+                parse_urlencoded(&ibex_vm::coerce::to_string_val(vm, init)?)
             };
-            let ser = serialize_urlencoded(&pairs);
-            alloc_usp_obj(vm, &ser, Value::UNDEFINED)
+            alloc_usp_obj(vm, &serialize_urlencoded(&pairs), Value::UNDEFINED)
         }
-        OP_USP_APPEND => {
-            let mut pairs = read_usp_pairs(vm, this_val)?;
+        OP_USP_APPEND | OP_USP_DELETE | OP_USP_SET | OP_USP_HAS | OP_USP_GET_ALL => {
             let r_this = vm.push_root(this_val);
-            let r_v = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-            let k = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            let v = ibex_vm::coerce::to_string_val(vm, vm.root_at(r_v))
-                .inspect_err(|_| vm.pop_roots(r_this))?;
-            pairs.push((k, v));
-            let res = write_usp_pairs(vm, r_this, &pairs);
+            let result = params::named(vm, r_this, args, op);
             vm.pop_roots(r_this);
-            res?;
-            Ok(Value::UNDEFINED)
-        }
-        OP_USP_DELETE => {
-            let mut pairs = read_usp_pairs(vm, this_val)?;
-            let r_this = vm.push_root(this_val);
-            let val_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let r_v = vm.push_root(val_arg);
-            let k = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            let v_opt = if vm.root_at(r_v).is_undefined() {
-                None
-            } else {
-                Some(
-                    ibex_vm::coerce::to_string_val(vm, vm.root_at(r_v))
-                        .inspect_err(|_| vm.pop_roots(r_this))?,
-                )
-            };
-            pairs.retain(|(ek, ev)| {
-                if ek != &k {
-                    true
-                } else if let Some(ref target_v) = v_opt {
-                    ev != target_v
-                } else {
-                    false
-                }
-            });
-            let res = write_usp_pairs(vm, r_this, &pairs);
-            vm.pop_roots(r_this);
-            res?;
-            Ok(Value::UNDEFINED)
+            result
         }
         OP_USP_GET => {
-            let data_v = read_hidden_str_val(vm, this_val, USP_DATA_KEY).ok_or_else(|| {
-                vm.make_type_error("URLSearchParams method called on incompatible receiver")
-            })?;
-            let key_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
+            let data_v = require_params(vm, this_val)?;
+            let key_arg = params::name_arg(vm, args)?;
             if key_arg.is_string() {
                 let d_ptr = data_v.as_ptr().unwrap();
                 let k_ptr = key_arg.as_ptr().unwrap();
@@ -806,109 +555,23 @@ pub fn dispatch(
                     };
                 }
             }
-            let r_data = vm.push_root(data_v);
-            let k = ibex_vm::coerce::to_string_val(vm, key_arg)
-                .inspect_err(|_| vm.pop_roots(r_data))?;
-            let raw = unsafe { heap_string_to_rust(&vm.heap, vm.root_at(r_data).as_ptr().unwrap()) };
-            vm.pop_roots(r_data);
-            match urlencoded_get(&raw, &k) {
-                Some(v) => alloc_str_fast(vm, &v),
+            let mut scope = vm.root_scope();
+            let input = scope.root(key_arg);
+            let list = if key_arg.is_object() {
+                params::capture_list(scope.vm(), this_val)?
+            } else {
+                this_val
+            };
+            let target = scope.root(list);
+            let key_arg = scope.get(input);
+            let key = ibex_vm::coerce::to_string_val(scope.vm(), key_arg)?;
+            let receiver = scope.get(target);
+            let data = require_params(scope.vm(), receiver)?;
+            let raw = unsafe { heap_string_to_rust(&scope.vm().heap, data.as_ptr().unwrap()) };
+            match urlencoded_get(&raw, &key) {
+                Some(v) => alloc_str_fast(scope.vm(), &v),
                 None => Ok(Value::NULL),
             }
-        }
-        OP_USP_GET_ALL => {
-            let pairs = read_usp_pairs(vm, this_val)?;
-            let k = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )?;
-            let vals: Vec<String> = pairs
-                .into_iter()
-                .filter_map(|(ek, ev)| if ek == k { Some(ev) } else { None })
-                .collect();
-            let arr = alloc_array(vm, vals.len().max(4), ElementsKind::PackedValues)
-                .map_err(|_| vm.make_range_error("Out of memory"))?;
-            let r_arr = vm.push_root(Value::from_object(arr));
-            for v in vals {
-                let sp = vm.alloc_str(&v).map_err(|_| {
-                    vm.pop_roots(r_arr);
-                    vm.make_range_error("Out of memory")
-                })?;
-                let _ = array_push(vm, vm.root_at(r_arr).as_ptr().unwrap(), Value::from_string(sp));
-            }
-            let out = vm.root_at(r_arr);
-            vm.pop_roots(r_arr);
-            Ok(out)
-        }
-        OP_USP_HAS => {
-            let data_v = read_hidden_str_val(vm, this_val, USP_DATA_KEY).ok_or_else(|| {
-                vm.make_type_error("URLSearchParams method called on incompatible receiver")
-            })?;
-            let r_data = vm.push_root(data_v);
-            let r_v = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-            let k = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_data))?;
-            let v_opt = if vm.root_at(r_v).is_undefined() {
-                None
-            } else {
-                Some(
-                    ibex_vm::coerce::to_string_val(vm, vm.root_at(r_v))
-                        .inspect_err(|_| vm.pop_roots(r_data))?,
-                )
-            };
-            let raw = unsafe { heap_string_to_rust(&vm.heap, vm.root_at(r_data).as_ptr().unwrap()) };
-            vm.pop_roots(r_data);
-            Ok(Value::from_bool(urlencoded_has(&raw, &k, v_opt.as_deref())))
-        }
-        OP_USP_SET => {
-            let data_v = read_hidden_str_val(vm, this_val, USP_DATA_KEY).ok_or_else(|| {
-                vm.make_type_error("URLSearchParams method called on incompatible receiver")
-            })?;
-            let r_this = vm.push_root(this_val);
-            let r_data = vm.push_root(data_v);
-            let r_v = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
-            let k = ibex_vm::coerce::to_string_val(
-                vm,
-                args.first().copied().unwrap_or(Value::UNDEFINED),
-            )
-            .inspect_err(|_| vm.pop_roots(r_this))?;
-            let v = ibex_vm::coerce::to_string_val(vm, vm.root_at(r_v))
-                .inspect_err(|_| vm.pop_roots(r_this))?;
-            let serialized = {
-                let d_ptr = vm.root_at(r_data).as_ptr().unwrap();
-                let (d_raw, d_tb, _, _) = unsafe { string_parts(&vm.heap, d_ptr) };
-                if !d_tb && d_raw.is_ascii() {
-                    let d_s = unsafe { core::str::from_utf8_unchecked(d_raw) };
-                    urlencoded_set(d_s, &k, &v)
-                } else {
-                    let raw = unsafe { heap_string_to_rust(&vm.heap, d_ptr) };
-                    urlencoded_set(&raw, &k, &v)
-                }
-            };
-            write_hidden_str(vm, r_this, USP_DATA_KEY, &serialized)
-                .inspect_err(|_| vm.pop_roots(r_this))?;
-            if let Some(owner) = read_hidden_val(vm, vm.root_at(r_this), USP_OWNER_KEY)
-                && owner.is_object()
-            {
-                let r_owner = vm.push_root(owner);
-                if let Some(href) = read_hidden_str(vm, vm.root_at(r_owner), URL_HREF_KEY)
-                    && let Ok(mut parsed) = ParsedUrl::parse(&href, None)
-                {
-                    parsed.query = if serialized.is_empty() {
-                        None
-                    } else {
-                        Some(serialized)
-                    };
-                    let res = write_hidden_str(vm, r_owner, URL_HREF_KEY, &parsed.href());
-                    vm.pop_roots(r_this);
-                    return res.map(|()| Value::UNDEFINED);
-                }
-            }
-            vm.pop_roots(r_this);
-            Ok(Value::UNDEFINED)
         }
         OP_USP_SORT => {
             let mut pairs = read_usp_pairs(vm, this_val)?;
@@ -921,9 +584,7 @@ pub fn dispatch(
             Ok(Value::UNDEFINED)
         }
         OP_USP_TO_STRING => {
-            let data_v = read_hidden_str_val(vm, this_val, USP_DATA_KEY).ok_or_else(|| {
-                vm.make_type_error("URLSearchParams method called on incompatible receiver")
-            })?;
+            let data_v = require_params(vm, this_val)?;
             let d_ptr = data_v.as_ptr().unwrap();
             let (d_raw, d_tb, _, _) = unsafe { string_parts(&vm.heap, d_ptr) };
             if !d_tb && d_raw.is_ascii() {
@@ -938,9 +599,7 @@ pub fn dispatch(
             alloc_str_fast(vm, &ser)
         }
         OP_USP_SIZE => {
-            let data_v = read_hidden_str_val(vm, this_val, USP_DATA_KEY).ok_or_else(|| {
-                vm.make_type_error("URLSearchParams method called on incompatible receiver")
-            })?;
+            let data_v = require_params(vm, this_val)?;
             let d_ptr = data_v.as_ptr().unwrap();
             let (d_raw, d_tb, _, _) = unsafe { string_parts(&vm.heap, d_ptr) };
             let n = if !d_tb && d_raw.is_ascii() {
@@ -951,134 +610,12 @@ pub fn dispatch(
             };
             Ok(Value::from_f64(n as f64))
         }
-        OP_USP_ENTRIES => make_usp_iterator(vm, this_val, 0, mod_id),
-        OP_USP_KEYS => make_usp_iterator(vm, this_val, 1, mod_id),
-        OP_USP_VALUES => make_usp_iterator(vm, this_val, 2, mod_id),
-        OP_USP_FOR_EACH => {
-            let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
-            if !ibex_vm::proxy::is_callable(vm, cb) {
-                return Err(vm.make_type_error("URLSearchParams.forEach callback is not a function"));
-            }
-            if read_hidden_str_val(vm, this_val, USP_DATA_KEY).is_none() {
-                return Err(vm.make_type_error("URLSearchParams method called on incompatible receiver"));
-            }
-            let this_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            let saved = vm.push_root(this_val);
-            let r_cb = vm.push_root(cb);
-            let r_ta = vm.push_root(this_arg);
-            let mut idx = 0usize;
-            loop {
-                let pairs = read_usp_pairs(vm, vm.root_at(saved))
-                    .inspect_err(|_| vm.pop_roots(saved))?;
-                if idx >= pairs.len() {
-                    break;
-                }
-                let (k, v) = pairs.into_iter().nth(idx).unwrap();
-                idx += 1;
-                let vs = vm.alloc_str(&v).map_err(|_| {
-                    vm.pop_roots(saved);
-                    vm.make_range_error("Out of memory")
-                })?;
-                let r_vs = vm.push_root(Value::from_string(vs));
-                let ks = vm.alloc_str(&k).map_err(|_| {
-                    vm.pop_roots(saved);
-                    vm.make_range_error("Out of memory")
-                })?;
-                let vv = vm.root_at(r_vs);
-                let cb_live = vm.root_at(r_cb);
-                let ta_live = vm.root_at(r_ta);
-                let self_live = vm.root_at(saved);
-                vm.pop_roots(r_vs);
-                vm.call_value(cb_live, ta_live, &[vv, Value::from_string(ks), self_live])
-                    .inspect_err(|_| vm.pop_roots(saved))?;
-            }
-            vm.pop_roots(saved);
-            Ok(Value::UNDEFINED)
+        OP_USP_ENTRIES | OP_USP_KEYS | OP_USP_VALUES => {
+            require_params(vm, this_val)?;
+            make_usp_iterator(vm, this_val, (op - OP_USP_ENTRIES) as u8, 0)
         }
-        OP_USP_ITER_NEXT => {
-            let r_this = vm.push_root(this_val);
-            let target_v = read_hidden_val(vm, this_val, ITER_LIST_KEY).unwrap_or(Value::UNDEFINED);
-            let idx = read_hidden_val(vm, this_val, ITER_IDX_KEY)
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0) as usize;
-            let kind = read_hidden_val(vm, this_val, ITER_KIND_KEY)
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0) as u8;
-            let (val, done) = if target_v.is_object() {
-                let pairs = read_usp_pairs(vm, target_v).inspect_err(|_| vm.pop_roots(r_this))?;
-                if idx < pairs.len() {
-                    let (k, v) = pairs.into_iter().nth(idx).unwrap();
-                    let a_idx = vm.roots.atoms.intern_internal(ITER_IDX_KEY);
-                    let _ = put_own_prop_unchecked(
-                        vm,
-                        vm.root_at(r_this).as_ptr().unwrap(),
-                        a_idx,
-                        Value::from_f64((idx + 1) as f64),
-                    );
-                    let elem = match kind {
-                        0 => {
-                            let pair_arr = alloc_array(vm, 2, ElementsKind::PackedValues).map_err(|_| {
-                                vm.pop_roots(r_this);
-                                vm.make_range_error("Out of memory")
-                            })?;
-                            let r_p = vm.push_root(Value::from_object(pair_arr));
-                            let ks = vm.alloc_str(&k).map_err(|_| {
-                                vm.pop_roots(r_this);
-                                vm.make_range_error("Out of memory")
-                            })?;
-                            let _ = array_push(vm, vm.root_at(r_p).as_ptr().unwrap(), Value::from_string(ks));
-                            let vs = vm.alloc_str(&v).map_err(|_| {
-                                vm.pop_roots(r_this);
-                                vm.make_range_error("Out of memory")
-                            })?;
-                            let _ = array_push(vm, vm.root_at(r_p).as_ptr().unwrap(), Value::from_string(vs));
-                            let pv = vm.root_at(r_p);
-                            vm.pop_roots(r_p);
-                            pv
-                        }
-                        1 => {
-                            let ks = vm.alloc_str(&k).map_err(|_| {
-                                vm.pop_roots(r_this);
-                                vm.make_range_error("Out of memory")
-                            })?;
-                            Value::from_string(ks)
-                        }
-                        _ => {
-                            let vs = vm.alloc_str(&v).map_err(|_| {
-                                vm.pop_roots(r_this);
-                                vm.make_range_error("Out of memory")
-                            })?;
-                            Value::from_string(vs)
-                        }
-                    };
-                    (elem, false)
-                } else {
-                    (Value::UNDEFINED, true)
-                }
-            } else {
-                (Value::UNDEFINED, true)
-            };
-            let r_val = vm.push_root(val);
-            let op = vm.roots.intrinsics.object_proto;
-            let res = alloc_object_with_proto(vm, op, 4).map_err(|_| {
-                vm.pop_roots(r_this);
-                vm.make_range_error("Out of memory")
-            })?;
-            let r_res = vm.push_root(Value::from_object(res));
-            let a_val = vm.roots.atoms.intern("value");
-            let a_done = vm.roots.atoms.intern("done");
-            let v_live = vm.root_at(r_val);
-            let _ = put_own_prop_unchecked(vm, vm.root_at(r_res).as_ptr().unwrap(), a_val, v_live);
-            let _ = put_own_prop_unchecked(
-                vm,
-                vm.root_at(r_res).as_ptr().unwrap(),
-                a_done,
-                Value::from_bool(done),
-            );
-            let out = vm.root_at(r_res);
-            vm.pop_roots(r_this);
-            Ok(out)
-        }
+        OP_USP_FOR_EACH => params::for_each(vm, this_val, args),
+        OP_USP_ITER_NEXT => params::next(vm, this_val),
         _ => Ok(Value::UNDEFINED),
     }
 }

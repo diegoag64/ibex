@@ -30,6 +30,14 @@ To keep `dispatch.c`'s hot paths untouched and zero-overhead, new runtime types 
 | `RegExp` (`20`) | `source: HeapPtr32`, `flags: u32`, `last_index: SmallValue` (ES2024 writable property via `ToLength`/`Set`, never raw `u32`), `compiled_id: u32` (deduplicated per realm). |
 | `Proxy` (`21`) | `target: HeapPtr32`, `handler: HeapPtr32`, `revoked: u32`. Checked ONLY on `ibex_slow_*` paths — normal `CELL_OBJECT` PICs never see a `Proxy` (**0.0% overhead**); installing a `Proxy` as a prototype bumps `proto_epoch` so `PIC_PROTO_INLINE` cannot bypass traps; enforces `immutable_prototype` / `frozen` invariants. |
 
+`Float16Array` uses the existing typed array cell with element tag 11.
+Keep tags 0 through 10 stable. Each element occupies two native-endian bytes.
+Use relaxed 16-bit accesses on shared backing stores. Indexed operations,
+`Math.f16round` and both byte orders of the DataView methods share one
+[binary16 conversion](../crates/ibex-vm/src/typed_array/half.rs).
+Round directly from binary64 to nearest with ties to even. Rounding through
+binary32 loses the distinction between a midpoint and its neighbors.
+
 ### Key design decision: `Map`/`Set` index storage
 - **Option A:** Pure in-cage hash table (`SmallValueArray` entries + `u32` bucket/next chains in a `DoubleArray`/bytes cell) — 100% snapshot-serializable and GC-compactable with zero auxiliary Rust maps.
 - **Option B:** In-cage `SmallValueArray` entries + Rust-side `HashMap` rebuilt on GC.
@@ -128,6 +136,11 @@ The async function runner calls the driver synchronously. At the first suspensio
   - Indirect `eval` and `new Function` compile with `globalThis` ONLY (empty lexical scope — matching our machine-checked Lean 4 theorem `indirect_eval_cannot_escalate` in `formal/IbexFormal/CapSec.lean`!). In `lockdown` mode, direct `eval` and `(() => {}).constructor` cannot escalate authority or capture `HostCap` bindings.
 
 ## 5. Relocatable `offset32` Snapshots (`crates/ibex-vm/src/snapshot.rs`)
+
+`IBS0` version 13 stores 88 intrinsic roots, including the prototype and
+constructor for `Float16Array`. Rebuild earlier images. Save, restore and
+validation derive the table boundaries from the same counts. Validate the
+geometry of restored views against the VM's element width table.
 
 Because `ibex-heap` stores every in-cage pointer as a relocatable 32-bit byte offset (`HeapPtr32`) from `cage_base`:
 - **Saving a turn-boundary snapshot** (when call stack is empty and microtask queue is drained):

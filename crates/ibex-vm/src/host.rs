@@ -278,6 +278,39 @@ fn os_csprng_fill(dest: &mut [u8]) -> Result<(), String> {
     }
 }
 
+/// @ref LLP 0019.003#3-built-in-identity-and-discovery — only the standalone
+/// host supplies transition rules. Instants and local times use different
+/// offsets during skipped or repeated wall-clock hours.
+#[cfg(feature = "host-time-zone")]
+pub trait TimeZone: core::fmt::Debug + Send + Sync {
+    fn name(&self) -> &str;
+    fn offset_seconds(&self, utc_ms: i64) -> i32;
+    fn local_offset_seconds(&self, wall_ms: i64) -> i32;
+    fn display_name(&self, utc_ms: i64) -> String;
+    fn lookup(&self, name: &str) -> Option<Arc<dyn TimeZone>>;
+}
+
+/// Script realms and workers share the main thread's zone. Release the lock
+/// before consulting a rule, allocating in the VM or calling user code.
+#[cfg(feature = "host-time-zone")]
+#[derive(Clone, Debug)]
+pub struct HostTimeZone(Arc<std::sync::RwLock<Arc<dyn TimeZone>>>);
+
+#[cfg(feature = "host-time-zone")]
+impl HostTimeZone {
+    pub fn new(zone: Arc<dyn TimeZone>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(zone)))
+    }
+
+    pub fn replace(&self, zone: Arc<dyn TimeZone>) {
+        *self.0.write().unwrap() = zone;
+    }
+
+    pub(crate) fn current(&self) -> Arc<dyn TimeZone> {
+        self.0.read().unwrap().clone()
+    }
+}
+
 /// Deterministic realm host environment inputs (clock, RNG, structured console sink, default
 /// BCP 47 locale, and time zone offset) living strictly outside the GC heap (snapshot-safe).
 ///
@@ -293,6 +326,9 @@ pub struct HostEnv {
     /// Local time zone offset in minutes east of UTC (e.g. `0` for UTC, `-480` for UTC-8,
     /// `+540` for UTC+9). JS `Date.prototype.getTimezoneOffset()` returns `-tz_offset_minutes`.
     pub tz_offset_minutes: i32,
+    /// When supplied by a standalone host, takes precedence over the fixed offset.
+    #[cfg(feature = "host-time-zone")]
+    pub time_zone: Option<HostTimeZone>,
     /// Optional pluggable RNG backing `Math.random()` and `Vm::host_random_bytes`.
     pub rng: Option<HostRng>,
     /// Dedicated cryptographic RNG backing Web Crypto and `node:crypto` (`Vm::host_crypto_random_bytes`).
@@ -317,6 +353,8 @@ impl HostEnv {
             time_origin_ms: Some(fixed_epoch_ms as f64),
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
+            #[cfg(feature = "host-time-zone")]
+            time_zone: None,
             rng: None,
             crypto_rng: HostCryptoRng::Disabled,
             console: Some(HostConsole::silent()),
@@ -338,6 +376,8 @@ impl Default for HostEnv {
             time_origin_ms: None,
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
+            #[cfg(feature = "host-time-zone")]
+            time_zone: None,
             rng: None,
             crypto_rng: HostCryptoRng::OsCsprng,
             console: None,

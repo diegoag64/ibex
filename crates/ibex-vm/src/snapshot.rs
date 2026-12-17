@@ -32,15 +32,15 @@ use ibex_value::{
 use std::collections::{HashMap, HashSet};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IBS0";
-/// @ref LLP 0007.011#22-4-way-word-parallel-ibs0-checksum-snapshotrs-snapshot_restorers — IBS0 4-way parallel checksum
-pub const SNAPSHOT_VERSION: u32 = 12;
+/// @ref LLP 0003#5-relocatable-offset32-snapshots-cratesibex-vmsrcsnapshotrs — include the two Float16Array roots.
+pub const SNAPSHOT_VERSION: u32 = 13;
 const HEADER_LEN: usize = 16; // 4-byte magic + 4-byte version + 8-byte checksum
 
-/// Fast deterministic 64-bit 4-way word-parallel integrity checksum for IBS0 v11 snapshots.
+/// Fast deterministic 64-bit 4-way word-parallel integrity checksum for IBS0 snapshots.
 /// Processes 32 bytes/iter across 4 independent `u64` lanes using explicit little-endian loads
 /// so output is bit-identical across architectures and endianness with zero external dependencies.
 ///
-/// @ref LLP 0007.011#22-4-way-word-parallel-ibs0-checksum-snapshotrs-snapshot_restorers — 4-way parallel IBS0 v11 checksum
+/// @ref LLP 0007.011#22-4-way-word-parallel-ibs0-checksum-snapshotrs-snapshot_restorers — 4-way parallel IBS0 checksum
 pub fn snapshot_checksum(bytes: &[u8]) -> u64 {
     const P1: u64 = 0x9e37_79b1_85eb_ca87;
     const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
@@ -278,10 +278,11 @@ fn iter_kind_from_u8(b: u8) -> Result<IterKind, VmError> {
 /// Exhaustive layout walk over every persisted value-bearing slot of a live cell.
 /// Rejects snapshots if any cell holds a `HostCap` (including objects, arrays/collections,
 /// closures, upvalue cells, promises, regexps, and host-cap native functions), and collects
-/// live `RegExpCell` offsets in the same pass.
+/// live regexp and weak collection offsets in the same pass.
 fn scan_live_cells_for_snapshot(
     vm: &Vm,
     allowed_prelude_caps: &[CapSlot],
+    weak_collections: &mut Vec<HeapPtr32>,
 ) -> Result<Vec<HeapPtr32>, VmError> {
     if !allowed_prelude_caps.is_empty() {
         let mut seen_slots = HashSet::with_capacity(allowed_prelude_caps.len());
@@ -403,9 +404,8 @@ fn scan_live_cells_for_snapshot(
             | CellKind::BigInt
             | CellKind::Map
             | CellKind::Set
-            | CellKind::WeakMap
-            | CellKind::WeakSet
             | CellKind::Proxy => {}
+            CellKind::WeakMap | CellKind::WeakSet => weak_collections.push(ptr),
             CellKind::WeakRef => {
                 let wr = unsafe { &*(p as *const WeakRefCell) };
                 check_sv(wr.target);
@@ -518,7 +518,8 @@ pub fn save_snapshot_with_prelude_caps(
     vm.sync_state_from_heap();
     #[cfg(feature = "jit")]
     crate::array::shared::prepare_snapshot(vm)?;
-    let regexp_ptrs = scan_live_cells_for_snapshot(vm, prelude_caps)?;
+    let mut weak_collections = Vec::new();
+    let regexp_ptrs = scan_live_cells_for_snapshot(vm, prelude_caps, &mut weak_collections)?;
 
     let mut w = Writer::new();
     w.0.extend_from_slice(SNAPSHOT_MAGIC);
@@ -530,7 +531,7 @@ pub fn save_snapshot_with_prelude_caps(
 
     // 1. Intrinsics table + host_slots (v9)
     let intr = vm.roots.intrinsics.to_u32_vec();
-    assert_eq!(intr.len(), 86, "IBS0 intrinsics table count invariant violated");
+    assert_eq!(intr.len(), Intrinsics::SNAPSHOT_LEN, "IBS0 intrinsics table count invariant violated");
     w.u32(intr.len() as u32);
     for p in intr {
         w.u32(p);
@@ -625,9 +626,25 @@ pub fn save_snapshot_with_prelude_caps(
         "IBS0 serialize-side region invariants violated"
     );
     w.bytes(tpl_snap);
+    let template_base = w.0.len() - tpl_snap.len();
     w.u32(old_start);
     w.u8(if old_in_b { 1 } else { 0 });
     w.bytes(old_bytes);
+    let old_base = w.0.len() - old_bytes.len();
+
+    // @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — IBS0 stores weak entries without a process-local hash index.
+    // A major collection can leave the index attached if all keys survived.
+    // Clear its pointer and epoch in the copy only, before checksumming.
+    for ptr in weak_collections {
+        let cell = if ptr.raw() < TEMPLATE_END {
+            template_base + ptr.raw() as usize
+        } else {
+            old_base + (ptr.raw() - old_start) as usize
+        };
+        let index = cell + core::mem::offset_of!(CollectionCell, hash_table);
+        let epoch = cell + core::mem::offset_of!(CollectionCell, pad);
+        w.0[index..epoch + size_of::<u32>()].fill(0);
+    }
 
     let exts = vm.heap.externals_ref();
     w.u32(exts.len() as u32);

@@ -6,7 +6,8 @@ This is the most valuable file in the repository. It should stay longer than the
 
 Exact3 runs real JavaScript and TypeScript data modules from AOT bytecode at **≤ 1.0× Hermes
 boot time and execution time**, sharing records, strings, and buffers with Contract and Rust
-without JSON serialization. Everything not required by that does not exist.
+without JSON serialization. Keep everything else out of the embedded VM. The separate
+standalone host has the explicit scope trade below.
 
 ## Not building
 
@@ -16,23 +17,31 @@ without JSON serialization. Everything not required by that does not exist.
   We defer replacing C11 with the SSA object emitter and retain both build-time options.
 - **Exact2 or legacy Ibex compatibility.** Clean break for Exact3 (`expo/exact3`) only; no
   Hermes/JSI shims or legacy Ibex runtime APIs.
-- **A full Node or Bun server runtime, package manager, or N-API host.** ibex3 is an embeddable
-  VM for Exact3, not a drop-in Express/Next.js server runtime, bundler, or package manager.
-  *(Scope trade, 2026-12-06, LLP 0019: carved out an opt-in leaf crate `crates/ibex-standalone`
-  for prebuilt `.ibc` single-file TypeScript CLI packaging over a minimal Tier 1 CLI subset,
-  linking 0 bytes into `ibex-vm`/`ibex-cli`; in exchange, Tier 2 server networking
-  `node:http`/`https`/`net`/`tls`/`dns`/`AsyncLocalStorage`, N-API addons, and default per-app
-  Clang AOT CLI packaging are explicitly kept off the doing-list. Narrow follow-up trade,
-  2026-12-09, LLP 0019.002: added a loopback-default Web Fetch HTTP/1.1 listener `Ibex.serve`
-  inside `crates/ibex-standalone`'s opt-in `+net` feature to unblock OAuth PKCE callbacks,
-  Web-standard Streamable HTTP/SSE MCP endpoints, and in-process HTTP tests; in exchange,
-  any `node:http` server compatibility layer and the conditional `edge-api-hono` throughput
-  server revisit from LLP 0019 §4 are taken permanently off the pre-1.0 doing-list.)*
+- **Node runtime authority in embedded Exact3, a Bun runtime, package management,
+  or V8 binary compatibility.** Standalone remains a separate trusted leaf. LLP 0019
+  opened it for prebuilt CLIs and LLP 0019.002 added a bounded Web listener.
+  **Scope trade (2026-12-13, LLP 0019.003).** To run unmodified Node applications
+  and their installed dependencies, open standalone server APIs (including pre-1.0
+  `node:http`) and optional trusted Node-API addons, retiring the single-file
+  `bundle_entry` source rewriter and independently maintained Bun built-in adapters.
+  This supersedes the earlier server and addon exclusions only in standalone.
+  Keep the throughput-server benchmark and default per-app Clang builds out.
 - **A bespoke JS/TS parser from scratch.** Reuse an ultra-fast Rust frontend (e.g., Oxc) for
   parsing and TypeScript stripping unless measurements force a custom parser.
 - **Runtime `eval` before the AOT VM meets the Hermes bar.** Keep scoping and bytecode
   compatible so runtime `eval` can be added later (and linked only when used), without
-  blocking the core engine.
+  blocking the core engine. **Scope trade (2026-12-13, LLP 0019.003).** Allow the
+  global-scope `Function` constructor for trusted standalone source files to run
+  generated validators and plugin importers. Retire the VM's eval-based constructor
+  and its mutable global scratch slot in every host. **Scope trade (2026-12-13,
+  LLP 0019.003).** To serve development imports, let trusted source files
+  decode one quoted string through `eval`. Retire standalone's eager stdin
+  delivery and separate chunk decoder. Dev servers use ordinary Readable
+  demand instead. **Scope trade (2026-12-14, LLP 0019.003).** To run Next.js
+  edge modules and libraries that generate closures, allow executable
+  `eval` in trusted standalone source files. Retire the quoted-token
+  decoder and the special compiler rewrite for generated parameter lists.
+  Keep runtime compilation out of embedded hosts and packaged stubs.
 - **A Contract interpreter.** Open as a future question with low confidence; do not design
   or complicate the JS VM for Contract execution unless proven worthwhile.
 - **Lazy `RecordView` proxy objects for Contract rows.** Eagerly materialize small flat rows

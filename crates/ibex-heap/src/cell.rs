@@ -165,6 +165,7 @@ pub enum TypedArrayKind {
     Float64 = 8,
     BigInt64 = 9,
     BigUint64 = 10,
+    Float16 = 11,
 }
 
 #[repr(C)]
@@ -404,7 +405,7 @@ pub struct ProxyCell {
 }
 
 /// ES2024 deterministic `WeakRef` cell (traced strongly on allocation-triggered GC;
-/// cleared weakly ONLY during explicit between-turn `clear_weak_refs()` checkpoints).
+/// cleared weakly during explicit host checkpoints).
 ///
 /// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — WeakRef cell layout
 #[repr(C)]
@@ -413,6 +414,7 @@ pub struct WeakRefCell {
     pub proto: HeapPtr32,
     pub target: SmallValue,
     pub props: HeapPtr32,
+    /// Optional index hint into the host's kept objects. Always verify the target.
     pub pad: u32,
 }
 

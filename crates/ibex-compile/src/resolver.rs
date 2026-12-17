@@ -6,19 +6,16 @@
 //! @ref LLP 0006.004#1-npm--packagejson-resolution-oxc_resolver--moduleresolver — host-supplied resolver boundary
 //! @ref LLP 0006.004#5-scaling-past-the-65k-ibc-index-ceiling--whole-module-pruning — sideEffects:false whole-module pruning
 //! @ref LLP 0006.005#2-compile-time-lexical-capability-binding--package-import-policy — per-package VirtualCap & lexical inject_globals
-
 use std::{
     collections::{HashMap, HashSet},
     fmt,
 };
-
 use ibex_bc::{ModuleBuilder, verify_function, verify_module_header};
 use oxc_allocator::Allocator;
 use oxc_ast::{AstKind, ast::*};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::{Semantic, SemanticBuilder};
-use oxc_span::SourceType;
-
+use oxc_span::{SourceType, Span};
 use crate::{
     CancelPoint, CompileError, CompileOptions, JsxRuntime, Result,
     admit::{ModuleOrigin, check_program},
@@ -39,7 +36,6 @@ use crate::{
     },
     scope::Analysis,
 };
-
 /// Kind of import edge passed to [`ModuleResolver::resolve`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ImportKind {
@@ -67,6 +63,8 @@ pub struct ResolveRequest<'a> {
 /// Content format of a [`ResolvedModule`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ModuleFormat {
+    /// Host opts into syntax detection for untyped JS. Resolve before building the graph.
+    Unambiguous,
     Esm,
     Cjs,
     Json,
@@ -90,12 +88,23 @@ pub struct ResolvedModule {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolveError {
     pub message: String,
+    defer_loading: bool,
 }
 
 impl ResolveError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            defer_loading: false,
+        }
+    }
+
+    /// A file host may retry a missing require or lazy import when it executes.
+    /// Never defer static ESM links or errors in a closed graph.
+    pub fn deferred_load(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            defer_loading: true,
         }
     }
 }
@@ -110,10 +119,184 @@ impl std::error::Error for ResolveError {}
 
 /// Host-supplied module resolver decoupling `ibex-compile` from filesystem & NPM policy.
 pub trait ModuleResolver {
+    /// Optional source host hook (paths, initializers, module table, async flags) -> runDependency.
+    /// ESM files are identified by URL, CommonJS and JSON by filename. The host
+    /// binds require and provides deferImport and importFile for import expressions.
+    /// Source CommonJS also uses the hook's arityWrapper
+    /// method. The default graph stays closed.
+    fn source_loader(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// @ref LLP 0019.003#6-source-loader — a loader can return JavaScript for
+    /// a .ts URL or TypeScript for a .js URL. None keeps filename inference.
+    fn typescript_syntax(&self, _id: &str) -> Option<bool> {
+        None
+    }
+
+    /// @ref LLP 0019.003#6-source-loader — command text has no wrapper parameters.
+    fn commonjs_wrapper(&self, _id: &str) -> bool { false }
+
+    /// Optional hook for relocatable closed graphs. It takes an entry-relative
+    /// path (empty for the entry) and either fills a CommonJS record supplied
+    /// as a second argument or returns an import.meta object. No loader access.
+    fn packaged_location(&self, _id: &str) -> Option<(&'static str, String)> {
+        None
+    }
+
+    /// A host can identify a file by URL until syntax detection selects
+    /// CommonJS. Its require cache then uses the physical filename.
+    fn commonjs_filename<'a>(&'a self, id: &'a str) -> &'a str {
+        id
+    }
+
+    /// Loader hooks can consume or replace attributes before compilation.
+    fn check_node_attributes(&self) -> bool {
+        false
+    }
+
+    /// @ref LLP 0019.003#6-source-loader — source hosts may retain the parsed file
+    /// and byte ranges indexed by local function ID. Never serialized in IBC.
+    fn record_function_sources(
+        &mut self,
+        _base: u16,
+        _text: &str,
+        _ranges: Vec<std::ops::Range<u32>>,
+        _source_map: Option<std::ops::Range<u32>>,
+        _sloppy: Vec<bool>,
+    ) {}
+
+    /// Allow a closed graph to read the CommonJS entry's module record.
+    /// Does not provide a runtime resolver or a callable require binding.
+    fn allow_require_main(&self) -> bool {
+        false
+    }
+
+    /// Optional host-provided CommonJS entry record. A dependency always
+    /// receives its own module object, even when the entry shares a global.
+    fn cjs_entry_global(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Optional host global to invoke once after a synchronous CommonJS entry returns,
+    /// before the VM drains jobs. Imported dependencies never end the host turn.
+    fn cjs_entry_checkpoint(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Resolve a literal CommonJS call within a try block with a catch clause.
+    /// A closed graph still needs a concrete module for every such call.
+    fn resolve_guarded_require(
+        &mut self,
+        req: ResolveRequest<'_>,
+    ) -> std::result::Result<ResolvedModule, ResolveError> {
+        self.resolve(req)
+    }
+
+    /// @ref LLP 0019.003#6-source-loader — a hook may resolve two requests
+    /// with the same name but different import attributes to different modules.
+    fn resolve_static(
+        &mut self,
+        req: ResolveRequest<'_>,
+        _specifier_offset: u32,
+    ) -> std::result::Result<ResolvedModule, ResolveError> {
+        self.resolve(req)
+    }
+
     fn resolve(
         &mut self,
         req: ResolveRequest<'_>,
     ) -> std::result::Result<ResolvedModule, ResolveError>;
+}
+
+pub(crate) fn static_import<'a, 'b>(stmt: &'b Statement<'a>) -> Option<(&'b StringLiteral<'a>, ImportKind)> {
+    match stmt {
+        Statement::ImportDeclaration(d) if !d.import_kind.is_type() => {
+            let kind = if matches!(extract_with_type(d.with_clause.as_deref()).as_deref(), Some("json" | "text" | "bytes")) {
+                ImportKind::Asset
+            } else {
+                ImportKind::Esm
+            };
+            Some((&d.source, kind))
+        }
+        Statement::ExportFromDeclaration(d) if !d.export_kind.is_type() => {
+            Some((&d.source, ImportKind::Esm))
+        }
+        Statement::ExportAllDeclaration(d) if !d.export_kind.is_type() => {
+            Some((&d.source, ImportKind::Esm))
+        }
+        _ => None,
+    }
+}
+
+fn import_clause<'a, 'b>(stmt: &'b Statement<'a>) -> Option<&'b WithClause<'a>> {
+    match stmt {
+        Statement::ImportDeclaration(d) => d.with_clause.as_deref(),
+        Statement::ExportFromDeclaration(d) => d.with_clause.as_deref(),
+        Statement::ExportAllDeclaration(d) => d.with_clause.as_deref(),
+        _ => None,
+    }
+}
+
+fn attribute_error(stmt: &Statement<'_>, format: ModuleFormat) -> Option<&'static str> {
+    let mut json = false;
+    if let Some(clause) = import_clause(stmt) {
+        for attr in &clause.with_entries {
+            let key = match &attr.key {
+                ImportAttributeKey::Identifier(i) => Some(i.name.as_str()),
+                ImportAttributeKey::StringLiteral(s) => s.value.as_str(),
+            };
+            if key != Some("type") || attr.value.value.as_str() != Some("json") {
+                return Some("ERR_IMPORT_ATTRIBUTE_UNSUPPORTED");
+            }
+            json = true;
+        }
+    }
+    match (json, format == ModuleFormat::Json) {
+        (false, true) => Some("ERR_IMPORT_ATTRIBUTE_MISSING"),
+        (true, false) => Some("ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE"),
+        _ => None,
+    }
+}
+
+pub(crate) fn import_syntax_error(file: &str, source: &str, start: u32, message: String) -> CompileError {
+    let (line, col) = LineIndex::new(source).line_col(start);
+    CompileError::with_diagnostics(
+        format!("{file}:{line}:{col}: SyntaxError: {message}"),
+        vec![crate::CompileDiagnostic {
+            file: file.to_owned(), line, col, end_line: None, end_col: None,
+            code: "E_SYNTAX".into(), message,
+            source_line: crate::limits::extract_source_line(source, line),
+        }],
+    )
+}
+
+/// @ref LLP 0019.003#6-source-loader — a host may need to await asynchronous
+/// resolve and load hooks before it can supply a synchronous ModuleResolver.
+/// Discover the same static edges the compiler will visit in the returned text.
+pub fn static_module_requests(filename: &str, source: &str) -> Vec<String> {
+    let arena = Allocator::default();
+    let ty = SourceType::from_path(filename).unwrap_or_default()
+        .with_module(true).with_typescript(true);
+    let parsed = Parser::new(&arena, source, ty).parse();
+    let mut requests = Vec::new();
+    for stmt in &parsed.program.body {
+        let Some((literal, _)) = static_import(stmt) else { continue };
+        requests.push(literal.span.start.to_string());
+        requests.push(literal.value.display().to_string());
+        let clause = import_clause(stmt);
+        requests.push(clause.map_or(0, |c| c.with_entries.len()).to_string());
+        if let Some(clause) = clause {
+            for entry in &clause.with_entries {
+                requests.push(match &entry.key {
+                    ImportAttributeKey::Identifier(i) => i.name.to_string(),
+                    ImportAttributeKey::StringLiteral(s) => s.value.display().to_string(),
+                });
+                requests.push(entry.value.value.display().to_string());
+            }
+        }
+    }
+    requests
 }
 
 /// Compile an entry module and its transitive dependency graph using a host [`ModuleResolver`].
@@ -126,19 +309,23 @@ pub fn compile_with_resolver(
     let allocator = Allocator::default();
     let mut graph = ResolverGraph::new(&allocator, opts);
     let entry_idx = graph.load_entry(entry_specifier, resolver)?;
-    graph.compile(entry_idx)
+    let checkpoint = if graph.nodes[entry_idx].format == ModuleFormat::Cjs {
+        resolver.cjs_entry_checkpoint()
+    } else {
+        None
+    };
+    graph
+        .compile_with_report(entry_idx, checkpoint, Some(resolver))
+        .map(|(b, _)| b)
 }
 
-/// Compile a single in-memory ES/TS module returning its exports namespace object directly
-/// (with live-binding getters and zero `globalThis` pollution).
-pub(crate) fn compile_single_module_with_exports(
-    source: &str,
-    opts: &CompileOptions,
-) -> Result<Vec<u8>> {
-    compile_single_module_with_exports_and_report(source, opts).map(|(b, _)| b)
+/// Compile an in-memory ES/TS module with module-scoped bindings, even when
+/// the caller does not need its exports. Imports must already be bundled.
+pub fn compile_module(source: &str, opts: &CompileOptions) -> Result<Vec<u8>> {
+    compile_module_with_report(source, opts).map(|(b, _)| b)
 }
 
-pub(crate) fn compile_single_module_with_exports_and_report(
+pub(crate) fn compile_module_with_report(
     source: &str,
     opts: &CompileOptions,
 ) -> Result<(Vec<u8>, crate::BoundaryReport)> {
@@ -172,13 +359,11 @@ pub(crate) fn compile_single_module_with_exports_and_report(
         id: opts.filename.clone(),
         source: source.to_string(),
     };
-    let mut cloned = opts.clone();
-    cloned.return_module_namespace = true;
-    cloned.check_cancelled(CancelPoint::Entry)?;
+    opts.check_cancelled(CancelPoint::Entry)?;
     let allocator = Allocator::default();
-    let mut graph = ResolverGraph::new(&allocator, &cloned);
+    let mut graph = ResolverGraph::new(&allocator, opts);
     let entry_idx = graph.load_entry(&opts.filename, &mut r)?;
-    graph.compile_with_report(entry_idx)
+    graph.compile_with_report(entry_idx, None, None)
 }
 
 pub(crate) struct Node<'a> {
@@ -187,12 +372,13 @@ pub(crate) struct Node<'a> {
     pub(crate) format: ModuleFormat,
     pub(crate) side_effects: bool,
     pub(crate) source: &'a str,
+    original: Option<crate::eval::Original<'a>>,
     pub(crate) program: Option<&'a Program<'a>>,
     pub(crate) semantic: Option<Semantic<'a>>,
-    pub(crate) dependencies: HashMap<(String, Option<String>), usize>,
+    pub(crate) dependencies: HashMap<u32, usize>,
     pub(crate) static_dep_order: Vec<usize>,
     pub(crate) dynamic_imports: HashMap<u32, usize>,
-    pub(crate) cjs_requires: HashMap<u32, usize>,
+    pub(crate) cjs_requires: HashMap<Span, usize>,
     pub(crate) jsx_runtime_mod: Option<usize>,
     pub(crate) injected_globals: HashMap<String, (usize, String)>,
     pub(crate) has_own_tla: bool,
@@ -258,30 +444,33 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             } else {
                 self.nodes[from_id].source
             };
-            let target = resolver
-                .resolve(ResolveRequest {
-                    specifier: &spec,
-                    importer_id: Some(&importer_id),
-                    importer_package: Some(&importer_pkg),
-                    import_kind: ImportKind::DynamicImport,
-                    import_type: None,
-                })
-                .map_err(|e| {
-                    let msg = e.to_string();
-                    CompileError::with_diagnostics(
-                        format!("{importer_id}:{line}:{col}: {msg}"),
-                        vec![crate::CompileDiagnostic {
-                            file: importer_id.clone(),
-                            line,
-                            col,
-                            end_line: None,
-                            end_col: None,
-                            code: "E_RESOLVE".to_owned(),
-                            message: msg,
-                            source_line: crate::limits::extract_source_line(raw_src, line),
-                        }],
-                    )
-                })?;
+            let target = resolver.resolve(ResolveRequest {
+                specifier: &spec,
+                importer_id: Some(&importer_id),
+                importer_package: Some(&importer_pkg),
+                import_kind: ImportKind::DynamicImport,
+                import_type: None,
+            });
+            if resolver.source_loader().is_some() && target.as_ref().is_err_and(|e| e.defer_loading)
+            {
+                continue;
+            }
+            let target = target.map_err(|e| {
+                let msg = e.to_string();
+                CompileError::with_diagnostics(
+                    format!("{importer_id}:{line}:{col}: {msg}"),
+                    vec![crate::CompileDiagnostic {
+                        file: importer_id.clone(),
+                        line,
+                        col,
+                        end_line: None,
+                        end_col: None,
+                        code: "E_RESOLVE".to_owned(),
+                        message: msg,
+                        source_line: crate::limits::extract_source_line(raw_src, line),
+                    }],
+                )
+            })?;
             let target_id = self.load_resolved(
                 target,
                 Some((&importer_id, &importer_pkg, &spec)),
@@ -319,6 +508,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             format: ModuleFormat::VirtualCap,
             side_effects: true,
             source: "",
+            original: None,
             program: None,
             semantic: None,
             dependencies: HashMap::new(),
@@ -397,6 +587,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     format: resolved.format,
                     side_effects: resolved.side_effects,
                     source,
+                    original: None,
                     program: None,
                     semantic: None,
                     dependencies: HashMap::new(),
@@ -411,10 +602,12 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 return Ok(id);
             }
             ModuleFormat::VirtualCap => unreachable!(),
-            ModuleFormat::Esm | ModuleFormat::Cjs => {}
+            ModuleFormat::Esm | ModuleFormat::Cjs | ModuleFormat::Unambiguous => {}
         }
 
+        let detect = resolved.format == ModuleFormat::Unambiguous;
         let is_cjs = resolved.format == ModuleFormat::Cjs;
+        let wrapped = (is_cjs || detect) && resolver.commonjs_wrapper(&resolved.id);
         let ty = if is_cjs {
             let base = SourceType::from_path(&resolved.id).unwrap_or_else(|_| SourceType::cjs());
             let base = base.with_script(true);
@@ -444,6 +637,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             base
         };
 
+        let ty = match resolver.typescript_syntax(&resolved.id) {
+            Some(true) => ty.with_typescript(true),
+            Some(false) => ty.with_javascript(true),
+            None => ty,
+        };
         let is_entry = importer.is_none();
         let entry_line_offset = if is_entry { self.opts.line_offset } else { 0 };
         let entry_raw_source = if is_entry {
@@ -458,9 +656,22 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             entry_line_offset,
             entry_raw_source,
         )?;
-        let parsed = Parser::new(self.allocator, source, ty)
+        // @ref LLP 0019.003#6-source-loader — only a trusted file host
+        // can compile direct eval against the caller's live bindings.
+        let (source, original) = if let Some(loader) = resolver.source_loader()
+            && self.opts.admit_policy.is_none()
+            && self.opts.package_policy.is_none()
+            && let Some((rewritten, input)) = crate::eval::lift(
+                source, loader, ty.with_unambiguous(detect), &self.opts.limits, wrapped,
+            )
+        {
+            (self.allocator.alloc_str(&rewritten) as &str, Some(input))
+        } else {
+            (source, None)
+        };
+        let parsed = Parser::new(self.allocator, source, ty.with_unambiguous(detect))
             .with_options(ParseOptions {
-                allow_return_outside_function: is_cjs,
+                allow_return_outside_function: is_cjs || detect,
                 ..ParseOptions::default()
             })
             .parse();
@@ -543,7 +754,10 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             }
         }
 
-        let own_tla = !is_cjs && has_top_level_await(&built.semantic);
+        let own_tla = !is_cjs && crate::modules::has_top_level_await(&built.semantic);
+        let is_cjs = crate::cjs::classify(
+            &built.semantic, &resolved, source, wrapped, parsed.module_record.has_module_syntax || own_tla,
+        )?;
 
         // Pre-allocate node slot BEFORE recursing so CJS circular `require()` resolves to our id!
         let my_id = self.nodes.len();
@@ -551,9 +765,14 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         self.nodes.push(Node {
             id: resolved.id.clone(),
             package_id: resolved.package_id.clone(),
-            format: resolved.format,
+            format: if is_cjs {
+                ModuleFormat::Cjs
+            } else {
+                ModuleFormat::Esm
+            },
             side_effects: resolved.side_effects,
             source,
+            original,
             program: Some(program),
             semantic: None,
             dependencies: HashMap::new(),
@@ -616,36 +835,55 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         }
 
         if is_cjs {
-            let reqs = collect_cjs_requires(&built.semantic, &line_index, &resolved.id)?;
-            for (span_start, spec) in reqs {
-                let (l, c) = line_index.line_col(span_start);
-                let target = resolver
-                    .resolve(ResolveRequest {
-                        specifier: &spec,
-                        importer_id: Some(&resolved.id),
-                        importer_package: Some(&resolved.package_id),
-                        import_kind: ImportKind::CjsRequire,
-                        import_type: None,
-                    })
-                    .map_err(|e| {
-                        let msg = e.to_string();
-                        CompileError::with_diagnostics(
-                            format!("{}:{l}:{c}: {msg}", resolved.id),
-                            vec![crate::CompileDiagnostic {
-                                file: resolved.id.clone(),
-                                line: l,
-                                col: c,
-                                end_line: None,
-                                end_col: None,
-                                code: "E_RESOLVE".to_owned(),
-                                message: msg,
-                                source_line: crate::limits::extract_source_line(
-                                    entry_raw_source.unwrap_or(source),
-                                    l,
-                                ),
-                            }],
-                        )
-                    })?;
+            let reqs = collect_cjs_requires(
+                &built.semantic,
+                &line_index,
+                &resolved.id,
+                resolver.source_loader().is_some(),
+                resolver.allow_require_main(),
+            )?;
+            for site in reqs {
+                let span = site.span;
+                let spec = site.specifier;
+                let (l, c) = line_index.line_col(span.start);
+                let request = ResolveRequest {
+                    specifier: &spec,
+                    importer_id: Some(&resolved.id),
+                    importer_package: Some(&resolved.package_id),
+                    import_kind: ImportKind::CjsRequire,
+                    import_type: None,
+                };
+                let target = if site.guarded {
+                    resolver.resolve_guarded_require(request)
+                } else {
+                    resolver.resolve(request)
+                };
+                // @ref LLP 0019.003#6-source-loader — preserve the original call so
+                // a try block can catch the miss and an unused branch stays inert.
+                if resolver.source_loader().is_some()
+                    && target.as_ref().is_err_and(|e| e.defer_loading)
+                {
+                    continue;
+                }
+                let target = target.map_err(|e| {
+                    let msg = e.to_string();
+                    CompileError::with_diagnostics(
+                        format!("{}:{l}:{c}: {msg}", resolved.id),
+                        vec![crate::CompileDiagnostic {
+                            file: resolved.id.clone(),
+                            line: l,
+                            col: c,
+                            end_line: None,
+                            end_col: None,
+                            code: "E_RESOLVE".to_owned(),
+                            message: msg,
+                            source_line: crate::limits::extract_source_line(
+                                entry_raw_source.unwrap_or(source),
+                                l,
+                            ),
+                        }],
+                    )
+                })?;
                 let dep_id = self.load_resolved(
                     target,
                     Some((&resolved.id, &resolved.package_id, &spec)),
@@ -653,52 +891,40 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     c,
                     resolver,
                 )?;
-                cjs_requires.insert(span_start, dep_id);
+                cjs_requires.insert(span, dep_id);
             }
         } else {
             self.visiting_esm.insert(resolved.id.clone());
             self.visiting_tla.push((resolved.id.clone(), own_tla));
             for stmt in &program.body {
-                let (spec_lit, kind, import_type) = match stmt {
-                    Statement::ImportDeclaration(d) if !d.import_kind.is_type() => {
-                        let attr_ty = extract_with_type(d.with_clause.as_deref());
-                        let k = if matches!(attr_ty.as_deref(), Some("json" | "text" | "bytes")) {
-                            ImportKind::Asset
-                        } else {
-                            ImportKind::Esm
-                        };
-                        (Some(&d.source), k, attr_ty)
+                if let Some((lit, kind)) = static_import(stmt) {
+                    // @ref LLP 0019.003#6-source-loader — Oxc parses both
+                    // spellings. Trusted Node source only accepts "with".
+                    if resolver.source_loader().is_some()
+                        && let Some(clause) = import_clause(stmt)
+                        && clause.keyword == WithClauseKeyword::Assert
+                    {
+                        return Err(import_syntax_error(
+                            &resolved.id, source, clause.span.start, "Unexpected identifier 'assert'".into(),
+                        ));
                     }
-                    Statement::ExportFromDeclaration(d) if !d.export_kind.is_type() => {
-                        let attr_ty = extract_with_type(d.with_clause.as_deref());
-                        let k = if matches!(attr_ty.as_deref(), Some("json" | "text" | "bytes")) {
-                            ImportKind::Asset
-                        } else {
-                            ImportKind::Esm
-                        };
-                        (Some(&d.source), k, attr_ty)
-                    }
-                    Statement::ExportAllDeclaration(d) if !d.export_kind.is_type() => {
-                        let attr_ty = extract_with_type(d.with_clause.as_deref());
-                        let k = if matches!(attr_ty.as_deref(), Some("json" | "text" | "bytes")) {
-                            ImportKind::Asset
-                        } else {
-                            ImportKind::Esm
-                        };
-                        (Some(&d.source), k, attr_ty)
-                    }
-                    _ => (None, ImportKind::Esm, None),
-                };
-                if let Some(lit) = spec_lit {
                     let spec = lit.value.display().to_string();
+                    let import_type = match stmt {
+                        Statement::ImportDeclaration(d) => extract_with_type(d.with_clause.as_deref()),
+                        Statement::ExportFromDeclaration(d) => extract_with_type(d.with_clause.as_deref()),
+                        Statement::ExportAllDeclaration(d) => extract_with_type(d.with_clause.as_deref()),
+                        _ => None,
+                    };
+                    let kind = if matches!(import_type.as_deref(), Some("json"|"text"|"bytes")) { ImportKind::Asset } else { kind };
                     let (l, c) = line_index.line_col(lit.span.start);
-                    let target = match resolver.resolve(ResolveRequest {
+                    let request = ResolveRequest {
                         specifier: &spec,
                         importer_id: Some(&resolved.id),
                         importer_package: Some(&resolved.package_id),
                         import_kind: kind,
                         import_type: import_type.as_deref(),
-                    }) {
+                    };
+                    let target = match resolver.resolve_static(request, lit.span.start) {
                         Ok(t) => t,
                         Err(e) => {
                             self.visiting_esm.remove(&resolved.id);
@@ -723,6 +949,19 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                             ));
                         }
                     };
+                    if resolver.check_node_attributes()
+                        && let Some(code) = attribute_error(stmt, target.format)
+                    {
+                        let message = format!("Invalid import attributes for '{spec}'");
+                        return Err(CompileError::with_diagnostics(
+                            format!("{}:{l}:{c}: TypeError [{code}]: {message}", resolved.id),
+                            vec![crate::CompileDiagnostic {
+                                file: resolved.id.clone(), line: l, col: c, end_line: None, end_col: None,
+                                code: code.into(), message,
+                                source_line: crate::limits::extract_source_line(source, l),
+                            }],
+                        ));
+                    }
                     let dep_id = match self.load_resolved(
                         target,
                         Some((&resolved.id, &resolved.package_id, &spec)),
@@ -737,7 +976,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                             return Err(e);
                         }
                     };
-                    dependencies.insert((spec, import_type), dep_id);
+                    dependencies.insert(lit.span.start, dep_id);
                     if !static_dep_order.contains(&dep_id) {
                         static_dep_order.push(dep_id);
                     }
@@ -745,10 +984,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             }
             self.visiting_esm.remove(&resolved.id);
             self.visiting_tla.pop();
-
-            for (span_start, spec) in collect_literal_dynamic_imports(&built.semantic) {
-                self.pending_dynamic.push((my_id, span_start, spec));
-            }
+        }
+        // @ref LLP 0005.005#1-static-bundle-lazy-import-acyclic-top-level-await-and-importmeta
+        // A CommonJS caller can import ESM with the same deferred evaluation.
+        for (span_start, spec) in collect_literal_dynamic_imports(&built.semantic) {
+            self.pending_dynamic.push((my_id, span_start, spec));
         }
 
         let node = &mut self.nodes[my_id];
@@ -761,11 +1001,14 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         Ok(my_id)
     }
 
-    fn compile(self, entry_idx: usize) -> Result<Vec<u8>> {
-        self.compile_with_report(entry_idx).map(|(b, _)| b)
-    }
-
-    fn compile_with_report(self, entry_idx: usize) -> Result<(Vec<u8>, crate::BoundaryReport)> {
+    fn compile_with_report(
+        self,
+        entry_idx: usize,
+        checkpoint: Option<&str>,
+        mut resolver: Option<&mut dyn ModuleResolver>,
+    ) -> Result<(Vec<u8>, crate::BoundaryReport)> {
+        let registration = resolver.as_deref().and_then(ModuleResolver::source_loader);
+        let entry_global = resolver.as_deref().and_then(ModuleResolver::cjs_entry_global);
         // 1. Analyze ESM export tables across all modules.
         let meta: Vec<ModMeta> = self
             .nodes
@@ -834,6 +1077,14 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
 
         let num_mods = live_nodes.len();
         let has_cjs = live_nodes.iter().any(|n| n.format == ModuleFormat::Cjs);
+        // Collect names while the semantic trees are still available.
+        // No second parse and no metadata in closed graphs.
+        let resolutions = registration.map(|_| crate::modules_bundle::import_resolutions(&live_nodes));
+        let hints = if registration.is_some() && has_cjs {
+            live_nodes.iter().map(crate::cjs::export_hints).collect()
+        } else {
+            Vec::new()
+        };
 
         let mut is_async: Vec<bool> = live_nodes.iter().map(|n| n.has_own_tla).collect();
         let mut changed = true;
@@ -863,6 +1114,12 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     &is_async,
                     &live_exports,
                 )?;
+                plan.source_loader = registration;
+                plan.cjs_wrapper = plan.is_cjs && registration.is_some()
+                    && resolver.as_deref().unwrap().commonjs_wrapper(&live_nodes[id].id);
+                plan.packaged_location = resolver
+                    .as_deref()
+                    .and_then(|r| r.packaged_location(&live_nodes[id].id));
                 plan.freeze_cjs_exports = self
                     .opts
                     .package_policy
@@ -870,12 +1127,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     .is_some_and(|p| p.freeze_cjs_exports);
                 let prog = live_nodes[id].program.unwrap();
                 let sem = live_nodes[id].semantic.take().unwrap();
-                analyses.push(Some(Analysis::new_with_module(
-                    prog,
-                    sem,
-                    Some(plan),
-                    String::new(),
-                )?));
+                let mut analysis = Analysis::new_with_module(prog, sem, Some(plan), String::new(), false)?;
+                if formats[new_entry] == ModuleFormat::Cjs {
+                    analysis.cjs_main = Some(new_entry);
+                }
+                analyses.push(Some(analysis));
             } else {
                 analyses.push(None);
             }
@@ -952,6 +1208,21 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         crate::limits::check_function_count(&entry_label, cursor, &self.opts.limits)?;
 
         // 7. Emit fn#0 (bundle bootstrap) and helpers.
+        // @ref LLP 0019.003#6-source-loader — bind precompiled initializers by
+        // filename before any module can require a sibling via a computed path.
+        let host_files = registration.map(|hook| {
+            let paths = live_nodes
+                .iter()
+                .map(|node| match node.format {
+                    ModuleFormat::Cjs => Some(resolver.as_deref().unwrap().commonjs_filename(&node.id).to_owned()),
+                    ModuleFormat::Json => Some(node.id.clone()),
+                    ModuleFormat::Esm => Some(crate::modules_bundle::filename_to_url(&node.id)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let own_tla = live_nodes.iter().map(|n| n.has_own_tla).collect();
+            crate::modules_bundle::SourceFiles { hook, paths, own_tla, hints, resolutions: resolutions.unwrap() }
+        });
         let bootstrap = build_bundle_entry(
             &mut module,
             &mut pools,
@@ -961,6 +1232,9 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             helpers,
             has_cjs,
             self.opts.return_module_namespace,
+            checkpoint,
+            entry_global,
+            host_files,
         )?;
         let boot_id = module.add_function(bootstrap);
         debug_assert_eq!(boot_id, 0);
@@ -999,13 +1273,18 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 (!self.opts.strip_debug_info).then(|| module.intern_string(&node.package_id));
             let fn_base = fn_bases[mod_idx];
             match node.format {
+                ModuleFormat::Unambiguous => unreachable!("syntax determined during load"),
                 ModuleFormat::Esm | ModuleFormat::Cjs => {
                     let sm = (mod_idx == new_entry)
                         .then_some(self.opts.source_map.as_deref())
                         .flatten()
                         .and_then(crate::sourcemap::SourceMapV3::parse)
                         .or_else(|| {
-                            if mod_idx == new_entry && self.opts.line_offset != 0 {
+                            // @ref LLP 0019.003#6-source-loader — runtime source maps
+                            // need generated positions even when a map is inline.
+                            if registration.is_some()
+                                || (mod_idx == new_entry && self.opts.line_offset != 0)
+                            {
                                 None
                             } else {
                                 crate::sourcemap::SourceMapV3::from_source_inline(node.source)
@@ -1016,9 +1295,52 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     } else {
                         0
                     };
-                    let line_index =
-                        LineIndex::with_source_map_and_offset(node.source, sm, line_offset);
+                    let text = node.original.as_ref().map_or(node.source, |s| s.text);
+                    let mut line_index = LineIndex::with_source_map_and_offset(text, sm, line_offset);
+                    line_index.original = node.original.as_ref();
                     let analysis = analyses[mod_idx].as_ref().unwrap();
+                    if registration.is_some()
+                        && let Some(host) = resolver.as_deref_mut()
+                    {
+                        let mut ranges = crate::debug_info::function_ranges(analysis, node.source);
+                        // Only actual comments can direct the loader to a map.
+                        // Keep a byte range into the already retained source.
+                        let comments = &node.program.unwrap().comments;
+                        let mut directive = comments.iter().rev().find_map(|comment| {
+                            let span = comment.span;
+                            let text = node.source.get(span.start as usize..span.end as usize)?;
+                            if !matches!(text.as_bytes().get(2), Some(b'#' | b'@')) {
+                                return None;
+                            }
+                            let url = crate::sourcemap::SourceMapV3::external_url(text)?;
+                            let start = span.start + text.find(url)? as u32;
+                            Some(start..start + url.len() as u32)
+                        });
+                        if let Some(original) = &node.original {
+                            for range in ranges.iter_mut().chain(&mut directive) {
+                                original.restore(range);
+                            }
+                        }
+                        let sloppy = if analysis.is_cjs && !analysis.strict_function(0) {
+                            (0..ranges.len())
+                                .map(|id| !analysis.strict_function(id as u16))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        if !sloppy.is_empty()
+                            || directive.is_some()
+                            || ranges.iter().any(|r| !r.is_empty())
+                        {
+                            host.record_function_sources(
+                                fn_base,
+                                text,
+                                ranges,
+                                directive,
+                                sloppy,
+                            );
+                        }
+                    }
                     let boundary_ctx = if self.opts.check_boundaries {
                         node.program.map(|prog| {
                             crate::boundary_check::BoundaryCtx::from_program(
@@ -1159,17 +1481,6 @@ pub(crate) fn extract_with_type(clause: Option<&WithClause<'_>>) -> Option<Strin
             ImportAttributeKey::StringLiteral(s) => s.value.as_str(),
         };
         (key == Some("type")).then(|| entry.value.value.display().to_string())
-    })
-}
-
-fn has_top_level_await(semantic: &Semantic<'_>) -> bool {
-    let scoping = semantic.scoping();
-    semantic.nodes().iter().any(|n| {
-        matches!(n.kind(), AstKind::AwaitExpression(_))
-            && !scoping.scope_ancestors(n.scope_id()).any(|s| {
-                let flags = scoping.scope_flags(s);
-                flags.is_function() || flags.is_class_static_block()
-            })
     })
 }
 

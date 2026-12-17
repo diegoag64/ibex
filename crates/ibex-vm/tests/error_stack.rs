@@ -645,6 +645,32 @@ try {
 }
 
 #[test]
+fn nested_private_members_with_the_same_start_keep_their_own_keys() {
+    let src = r#"
+class Node {
+  #child;
+  #value = 2;
+  #sum(...values) { return this.#value + values[0]; }
+  connect(other) {
+    this.#child = other;
+    this.#child.#value = 5;
+    this.#child.#value++;
+    return [this.#child === other, this.#value, this.#child.#value,
+            this.#child.#sum(...[4])].join(",");
+  }
+  async update() {
+    this.#child.#value += await Promise.resolve(1);
+    console.log(this.#child.#value);
+  }
+}
+const root = new Node();
+console.log(root.connect(new Node()));
+root.update();
+"#;
+    assert_eq!(run_capture(&compile_named("nested.js", src)), "true,2,6,10\n7");
+}
+
+#[test]
 fn private_fields_and_methods_are_non_reflectable() {
     let src = "\
 class Base {

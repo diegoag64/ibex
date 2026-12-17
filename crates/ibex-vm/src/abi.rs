@@ -1077,6 +1077,8 @@ pub struct VmState {
     /// @ref LLP 0032.002#2.4 — width key and three weak ordinary object offsets.
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub factory_owners: [[u32; 4]; 4],
+    #[cfg(feature = "host-async-context")]
+    pub async_context_atom: u32,
 }
 
 impl VmState {

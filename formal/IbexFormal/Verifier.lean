@@ -631,7 +631,7 @@ def checkRegsAt (code : Array UInt8) (numRegs : Nat) (pc : Nat) : Bool :=
     | some op => checkInstRegs code pc op numRegs
   else false
 
-/-- Exact 35-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist matching
+/-- Exact 38-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist matching
     `crates/ibex-bc/src/verify.rs::is_allowed_call_builtin` and `formal/verus/verifier_proofs.rs`.
     Excludes all privileged host/ambient builtins (`InvokeHostCap=7`, `InvokeExternalNative=459`,
     `BoundCallback=160`, `Print=1`, `NowMs=2`, `Eval=333`, `PromiseCapExecutor=555`, `WebApi=566`). -/
@@ -642,12 +642,13 @@ def isAllowedCallBuiltin (bid argc : Nat) : Bool :=
   | 98 => argc == 2
   | 170 => argc ≤ 2
   | 180 => argc == 1
+  | 254 => argc == 3
   | 256 => argc == 1
   | 261 => argc == 2
   | 262 => argc == 3
   | 400 => argc == 0
   | 401 | 402 | 403 => argc == 2
-  | 404 => argc == 1
+  | 404 => argc == 1 || argc == 2
   | 405 => argc == 2
   | 406 => argc == 1
   | 407 => argc ≥ 1
@@ -659,6 +660,7 @@ def isAllowedCallBuiltin (bid argc : Nat) : Bool :=
   | 414 => argc == 0
   | 415 => argc == 2
   | 462 => argc == 0
+  | 500 => argc == 2
   | 502 | 503 | 549 => argc == 1
   | 550 => argc == 2
   | 563 => argc == 3

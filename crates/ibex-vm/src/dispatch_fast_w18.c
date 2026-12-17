@@ -235,6 +235,10 @@ int ibex_try_await_promise_pending_fast(
     uint32_t argc,
     uint64_t *out_val
 ) {
+#ifdef IBEX_HOST_ASYNC_CONTEXT
+    /* @ref LLP 0019.003#43-async-context — bind both continuations at registration in Rust. */
+    if (__builtin_expect(vm->async_context_atom != 0, 0)) return 0;
+#endif
     if (__builtin_expect(argc != 3u, 0)) return 0;
     if ((args[0] & PTAG_MASK) != PTAG_OBJECT || ibex_is_cached_non_thenable_obj(vm, cage, (uint32_t)args[0])) {
         if (__builtin_expect(vm->c_microtasks_len >= vm->c_microtasks_cap, 0)) return 0;

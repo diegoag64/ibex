@@ -23,6 +23,7 @@ pub(crate) const TURN_IDLE: u32 = 0;
 pub(crate) const TURN_PAUSED_MODULE: u32 = 1;
 pub(crate) const TURN_PAUSED_DRAIN_QUEUE: u32 = 2;
 pub(crate) const TURN_PAUSED_DRAIN_FRAME: u32 = 3;
+pub(crate) const TURN_DRAINING_SYNC: u32 = 4;
 
 impl Vm {
     /// Exact deterministic fuel units spent in this VM so far (identical across x86_64 and arm64).
@@ -512,13 +513,33 @@ impl Vm {
         }
     }
 
+    // @ref LLP 0019.003#4-scheduling — a native promise reaction can
+    // reenter through eval or Function with no JS frame. The outer drain
+    // still owns its result handles, queued jobs and pause state.
+    fn inside_turn(&self) -> bool {
+        self.roots.active_frames > 0
+            || self.nested_rust_depth > 0
+            || self.state.pad0 == TURN_DRAINING_SYNC
+    }
+
     /// Load and execute an `.ibc` module with resumable fuel stepping.
     /// Returns `Ok(RunOutcome::OutOfFuel)` if budget expires mid-execution or while draining
     /// microtasks; call `resume_with_fuel(extra)` to continue cleanly until `Completed`.
     pub fn run_module_stepped(&mut self, ibc_bytes: Vec<u8>) -> Result<RunOutcome, VmError> {
+        self.run_module_stepped_with(ibc_bytes, true, None, |_| {})
+    }
+
+    pub(crate) fn run_module_stepped_with(
+        &mut self,
+        ibc_bytes: Vec<u8>,
+        checkpoint: bool,
+        entry_argument: Option<usize>,
+        init: impl FnOnce(&mut crate::modules_rt::LoadedModule),
+    ) -> Result<RunOutcome, VmError> {
         let (reentrant, prev_mod) = self.prepare_run_module();
         let mod_id = self.load_module_id(ibc_bytes)?;
-        self.exec_loaded_module_stepped(mod_id, prev_mod, reentrant)
+        init(&mut self.modules[mod_id as usize]);
+        self.exec_loaded_module_stepped(mod_id,prev_mod,reentrant,checkpoint,entry_argument)
     }
 
     /// Load and execute a pre-verified [`crate::VerifiedModule`] with resumable fuel stepping,
@@ -529,12 +550,12 @@ impl Vm {
     ) -> Result<RunOutcome, VmError> {
         let (reentrant, prev_mod) = self.prepare_run_module();
         let mod_id = self.load_verified_module_id(module)?;
-        self.exec_loaded_module_stepped(mod_id, prev_mod, reentrant)
+        self.exec_loaded_module_stepped(mod_id, prev_mod, reentrant, true, None)
     }
 
     fn prepare_run_module(&mut self) -> (bool, u32) {
         self.sync_heap_from_state();
-        let reentrant = self.roots.active_frames > 0;
+        let reentrant = self.inside_turn();
         if !reentrant {
             self.clear_paused_turn();
             self.clear_overdraw_state();
@@ -549,6 +570,8 @@ impl Vm {
         mod_id: u32,
         prev_mod: u32,
         reentrant: bool,
+        checkpoint: bool,
+        entry_argument: Option<usize>,
     ) -> Result<RunOutcome, VmError> {
         let entry_fn = self.modules[mod_id as usize].entry_func;
         let code_ptr = match self.ensure_verified_in(mod_id, entry_fn) {
@@ -580,6 +603,7 @@ impl Vm {
         }
         let closure_val = Value::from_object(cl_ptr);
         let this_val = Value::from_object(self.roots.intrinsics.global_obj);
+        let argument = entry_argument.map(|root| self.root_at(root));
         let outcome = self
             .enter_closure_inner(
                 mod_id,
@@ -587,7 +611,7 @@ impl Vm {
                 code_ptr,
                 closure_val,
                 this_val,
-                &[],
+                argument.as_slice(),
                 !reentrant,
             )
             .map_err(|e| self.report_thrown(e));
@@ -599,6 +623,12 @@ impl Vm {
             Ok(RunOutcome::OutOfFuel) => {
                 self.state.pad0 = TURN_PAUSED_MODULE;
                 Ok(RunOutcome::OutOfFuel)
+            }
+            // @ref LLP 0019.003#63-script-contexts — the surrounding
+            // application turn owns the default context's job checkpoint.
+            Ok(RunOutcome::Completed(res)) if !checkpoint && !self.pause_pending => {
+                self.state.pad0 = TURN_IDLE;
+                Ok(RunOutcome::Completed(res))
             }
             Ok(RunOutcome::Completed(res)) => self.begin_drain_phase(res),
             Err(VmError::BudgetExceeded) => {
@@ -612,7 +642,7 @@ impl Vm {
 
     /// Invoke any callable JS `Value` with resumable fuel stepping and optional wall-clock
     /// deadline preemption, sharing `run_module_stepped`'s pause/resume and microtask drain state
-    /// machine (`allow_pause = true` at top-level `active_frames == 0`).
+    /// machine. Only the outermost call can pause.
     ///
     /// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — Vm::call_value_stepped
     pub fn call_value_stepped(
@@ -625,7 +655,7 @@ impl Vm {
             return Err(VmError::OutOfMemory);
         }
         self.sync_heap_from_state();
-        let reentrant = self.roots.active_frames > 0;
+        let reentrant = self.inside_turn();
         if !reentrant {
             self.clear_paused_turn();
             self.clear_overdraw_state();

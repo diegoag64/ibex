@@ -7,7 +7,8 @@
 use ibex_bc::{FuncBuild, LiteralConst, ModuleBuilder, Opcode};
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::Semantic;
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, Span};
+use std::borrow::Cow;
 
 use crate::{
     CompileError, Result,
@@ -19,13 +20,148 @@ use crate::{
     scope::{CjsDepKind, SynthId},
 };
 
+// @ref LLP 0019.003#6-source-loader — the CommonJS wrapper binds five
+// parameters. Only a lexical declaration in the file scope conflicts.
+// var, functions, nested bindings and erased TypeScript names are legal.
+pub(crate) fn wrapper_conflict(semantic: &Semantic<'_>) -> Option<(&'static str, u32)> {
+    let scope = semantic.scoping();
+    ["exports", "require", "module", "__filename", "__dirname"]
+        .into_iter()
+        .filter_map(|name| {
+            let id = scope.get_root_binding(name.into())?;
+            let flags = scope.symbol_flags(id);
+            (flags.is_block_scoped() && !flags.is_ambient()).then(|| (name, scope.symbol_span(id).start))
+        })
+        .min_by_key(|&(_, start)| start)
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — reuse the original
+// parse. A dynamic import on its own does not select an ES module.
+pub(crate) fn classify(
+    semantic: &Semantic<'_>,
+    resolved: &crate::ResolvedModule,
+    source: &str,
+    wrapped: bool,
+    module_syntax: bool,
+) -> Result<bool> {
+    let conflict = wrapped.then(|| wrapper_conflict(semantic)).flatten();
+    match resolved.format {
+        crate::ModuleFormat::Cjs => {
+            if let Some((name, pos)) = conflict {
+                return Err(crate::resolver::import_syntax_error(
+                    &resolved.id, source, pos, format!("Identifier '{name}' has already been declared"),
+                ));
+            }
+            Ok(true)
+        }
+        crate::ModuleFormat::Unambiguous if !module_syntax && conflict.is_none() => Ok(true),
+        crate::ModuleFormat::Unambiguous => {
+            let scopes = semantic.scoping();
+            if let Some(node) = semantic.nodes().iter().find(|node| {
+                matches!(node.kind(), AstKind::ReturnStatement(_))
+                    && !scopes.scope_ancestors(node.scope_id()).any(|s| scopes.scope_flags(s).is_function())
+            }) {
+                return Err(crate::resolver::import_syntax_error(
+                    &resolved.id, source, node.kind().span().start, "Illegal return statement".into(),
+                ));
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+pub(crate) struct RequireSite {
+    pub span: Span,
+    pub specifier: String,
+    pub guarded: bool,
+}
+
+// @ref LLP 0019.003#6-source-loader — an import can observe names from
+// a conditional CommonJS re-export without executing the target. Leave
+// the graph as edges so cycles and shared subtrees cost linear space.
+pub(crate) enum ExportHint {
+    Name(String),
+    Reexport(usize),
+}
+
+pub(crate) fn export_hints(module: &crate::resolver::Node<'_>) -> Vec<ExportHint> {
+    let mut hints = Vec::new();
+    let Some(semantic) = &module.semantic else {
+        return hints;
+    };
+    if module.format != crate::ModuleFormat::Cjs || !module.source.contains("exports") {
+        return hints;
+    }
+    let global = |expr: &Expression<'_>, name: &str| {
+        expr.get_identifier_reference().is_some_and(|id| {
+            id.name == name
+                && id
+                    .reference_id
+                    .get()
+                    .is_some_and(|r| semantic.scoping().get_reference(r).symbol_id().is_none())
+        })
+    };
+    let exports = |expr: &Expression<'_>| {
+        global(expr, "exports")
+            || expr.as_member_expression().is_some_and(|member| {
+                member
+                    .static_property_name()
+                    .is_some_and(|name| name == "exports")
+                    && global(member.object(), "module")
+            })
+    };
+    for node in semantic.nodes().iter() {
+        let name = match node.kind() {
+            AstKind::AssignmentExpression(assign) => {
+                let Some(member) = assign.left.as_member_expression() else {
+                    continue;
+                };
+                if global(member.object(), "module")
+                    && member
+                        .static_property_name()
+                        .is_some_and(|name| name == "exports")
+                    && let Some(&dep) = module
+                        .cjs_requires
+                        .get(&assign.right.without_parentheses().span())
+                {
+                    hints.push(ExportHint::Reexport(dep));
+                }
+                if !exports(member.object()) {
+                    continue;
+                }
+                member.static_property_name()
+            }
+            AstKind::CallExpression(call)
+                if call.arguments.len() == 3
+                    && call
+                        .callee
+                        .is_specific_member_access("Object", "defineProperty")
+                    && call.arguments[0].as_expression().is_some_and(exports) =>
+            {
+                let Some(Expression::StringLiteral(lit)) = call.arguments[1].as_expression() else {
+                    continue;
+                };
+                Some(lit.value)
+            }
+            _ => continue,
+        };
+        if let Some(name) = name.and_then(|s| s.as_str()) {
+            hints.push(ExportHint::Name(name.to_owned()));
+        }
+    }
+    hints
+}
+
 /// Collect all static string-literal `require("spec")` calls in a CJS module, rejecting
-/// any dynamic `require(expr)` or escaping `require` reference with exact `file:line:col`.
+/// non-static uses unless the host explicitly binds a loader in this graph.
 pub(crate) fn collect_cjs_requires(
     semantic: &Semantic<'_>,
     line_index: &LineIndex<'_>,
     file_label: &str,
-) -> Result<Vec<(u32, String)>> {
+    host_require: bool,
+    allow_main: bool,
+) -> Result<Vec<RequireSite>> {
     let scoping = semantic.scoping();
     let nodes = semantic.nodes();
     let mut out = Vec::new();
@@ -48,19 +184,48 @@ pub(crate) fn collect_cjs_requires(
         let parent = nodes.parent_node(node.id());
         if let AstKind::CallExpression(call) = parent.kind()
             && call.callee.without_parentheses().span() == id.span
+            && call.arguments.len() == 1
+            && let Some(Expression::StringLiteral(lit)) = call.arguments[0]
+                .as_expression()
+                .map(|e| e.without_parentheses())
         {
-            if call.arguments.len() == 1
-                && let Some(Expression::StringLiteral(lit)) = call.arguments[0]
-                    .as_expression()
-                    .map(|e| e.without_parentheses())
-            {
-                out.push((call.span.start, lit.value.display().to_string()));
-                continue;
-            }
-            let (line, col) = line_index.line_col(call.span.start);
-            return Err(CompileError::new(format!(
-                "{file_label}:{line}:{col}: dynamic require() is disabled in capability-safe mode"
-            )));
+            // @ref LLP 0019.003#3-built-in-identity-and-discovery — require("x") and
+            // require("x").method() start at the same offset. Only lower the inner call.
+            // @ref LLP 0019.003#6-source-loader — a catch can handle exceptions from its
+            // try block, but a function or class defined there can run much later.
+            let guarded = !host_require
+                && nodes
+                    .ancestors(parent.id())
+                    .take_while(|n| {
+                        !matches!(
+                            n.kind(),
+                            AstKind::Function(_)
+                                | AstKind::ArrowFunctionExpression(_)
+                                | AstKind::Class(_)
+                        )
+                    })
+                    .any(|n| {
+                        matches!(n.kind(), AstKind::TryStatement(stmt)
+                        if stmt.handler.is_some() && stmt.block.span.contains_inclusive(call.span))
+                    });
+            out.push(RequireSite {
+                span: call.span,
+                specifier: lit.value.display().to_string(),
+                guarded,
+            });
+            continue;
+        }
+        if host_require {
+            continue;
+        }
+        // @ref LLP 0019.003#6-source-loader — reading the entry record needs
+        // no runtime resolver. Other uses of the binding stay closed.
+        if allow_main
+            && let AstKind::StaticMemberExpression(member) = parent.kind()
+            && member.object.span() == id.span && member.property.name == "main"
+            && !member.optional
+        {
+            continue;
         }
         let (line, col) = line_index.line_col(id.span.start);
         return Err(CompileError::new(format!(
@@ -71,6 +236,44 @@ pub(crate) fn collect_cjs_requires(
 }
 
 impl<'a> Lower<'_, '_, 'a> {
+    /// Require the same module object even during partial CJS initialization.
+    /// An ESM process entry has no CommonJS main.
+    pub(crate) fn emit_cjs_main(&mut self, dst: u8) -> Result<()> {
+        let Some(entry) = self.analysis.cjs_main else {
+            self.emit(Opcode::LoadUndef, &[dst]);
+            return Ok(());
+        };
+        let mark = self.mark();
+        let mods = self.synth_reg(SynthId::ModulesArray)?;
+        let index = self.alloc()?;
+        self.number(index, (self.analysis.num_modules + 2) as f64)?;
+        let records = self.alloc()?;
+        self.emit(Opcode::GetByVal, &[records, mods, index]);
+        self.number(index, entry as f64)?;
+        self.emit(Opcode::GetByVal, &[dst, records, index]);
+        self.release(mark);
+        Ok(())
+    }
+
+    // @ref LLP 0019.003#6-source-loader — closed graphs bind paths at launch.
+    pub(crate) fn emit_packaged_location(&mut self, dst: u8, record: Option<u8>) -> Result<()> {
+        let Some((hook, relative)) = &self.analysis.packaged_location else {
+            return Ok(());
+        };
+        let mark = self.mark();
+        let create = self.alloc()?;
+        self.get_global(create, hook)?;
+        let path = self.alloc()?;
+        self.string(path, relative);
+        if let Some(module) = record {
+            self.emit(Opcode::Call2, &[dst, create, path, module]);
+        } else {
+            self.emit(Opcode::Call1, &[dst, create, path]);
+        }
+        self.release(mark);
+        Ok(())
+    }
+
     /// Initialize CJS `module` and `exports` synthetic bindings at the entry of a CJS module.
     pub(crate) fn init_cjs_bindings(&mut self) -> Result<()> {
         let mark = self.mark();
@@ -85,8 +288,26 @@ impl<'a> Lower<'_, '_, 'a> {
         self.emit(Opcode::GetByVal, &[mod_obj, cjs_arr, mod_idx]);
         self.store_synth(SynthId::CjsModule, mod_obj)?;
         let exp_obj = self.alloc()?;
+        self.emit_packaged_location(exp_obj, Some(mod_obj))?;
         self.get_id(exp_obj, mod_obj, "exports")?;
         self.store_synth(SynthId::CjsExports, exp_obj)?;
+        // @ref LLP 0019.003#6-source-loader — the implementation receives
+        // a private graph table. Only expose the five wrapper parameters.
+        if self.analysis.fns_using_arguments.contains(&self.id) {
+            let args = self.alloc()?;
+            let value = self.alloc()?;
+            self.emit(Opcode::NewArray, &[args, 5, 0]);
+            self.emit(Opcode::ArrayPush, &[args, exp_obj]);
+            self.get_id(value, mod_obj, "require")?;
+            self.emit(Opcode::ArrayPush, &[args, value]);
+            self.emit(Opcode::ArrayPush, &[args, mod_obj]);
+            for name in ["filename", "path"] {
+                self.get_id(value, mod_obj, name)?;
+                self.emit(Opcode::ArrayPush, &[args, value]);
+            }
+            self.call_builtin(args, 502, &[args])?;
+            self.store_synth(SynthId::FnArguments(self.id), args)?;
+        }
         self.release(mark);
         Ok(())
     }
@@ -95,6 +316,11 @@ impl<'a> Lower<'_, '_, 'a> {
     /// `cjs_mods[mod_id].exports` so `import * as ns from "cjs"` and `return_module_namespace`
     /// observe all own enumerable properties of `module.exports` plus `default`.
     pub(crate) fn emit_cjs_export_bridge(&mut self) -> Result<()> {
+        // A source host constructs a facade only for an actual ESM import.
+        // Enumerating exports here would invoke getters on ordinary require().
+        if self.analysis.source_loader.is_some() && !self.analysis.freeze_cjs_exports {
+            return Ok(());
+        }
         let mark = self.mark();
         let mods = self.synth_reg(SynthId::ModulesArray)?;
         let mod_idx = self.alloc()?;
@@ -105,6 +331,10 @@ impl<'a> Lower<'_, '_, 'a> {
         let mod_obj = self.alloc()?;
         self.load_synth(mod_obj, SynthId::CjsModule)?;
         let exp = self.alloc()?;
+        if self.analysis.packaged_location.is_some() {
+            self.emit(Opcode::LoadTrue, &[exp]);
+            self.put_id(mod_obj, "loaded", exp)?;
+        }
         self.get_id(exp, mod_obj, "exports")?;
 
         // If `exp` is an object or function, copy its own enumerable properties into `ns`.
@@ -136,6 +366,7 @@ impl<'a> Lower<'_, '_, 'a> {
         dst: u8,
         dep_mod: usize,
         dep_kind: CjsDepKind,
+        call: &CallExpression<'_>,
     ) -> Result<()> {
         let mark = self.mark();
         let mods = self.synth_reg(SynthId::ModulesArray)?;
@@ -145,6 +376,25 @@ impl<'a> Lower<'_, '_, 'a> {
         self.emit(Opcode::GetByVal, &[run_dep, mods, run_idx]);
         let id_reg = self.alloc()?;
         self.number(id_reg, dep_mod as f64)?;
+        // @ref LLP 0019.003#6-source-loader — distinguish require(ESM)
+        // from a static import of the same module, including transitive TLA.
+        if self.analysis.source_loader.is_some() {
+            let parent = self.alloc()?;
+            self.load_synth(parent, SynthId::CjsModule)?;
+            // @ref LLP 0019.003#6-source-loader — a synchronous hook installed
+            // after compilation must receive the caller's original specifier.
+            let Some(Expression::StringLiteral(lit)) = call.arguments[0]
+                .as_expression()
+                .map(|arg| arg.without_parentheses())
+            else {
+                unreachable!("collect_cjs_requires only records literal calls")
+            };
+            let spec = self.alloc()?;
+            self.string(spec, &lit.value.display().to_string());
+            self.emit(Opcode::Call3, &[dst, run_dep, id_reg, parent, spec]);
+            self.release(mark);
+            return Ok(());
+        }
         let ign = self.alloc()?;
         self.emit(Opcode::Call1, &[ign, run_dep, id_reg]);
 
@@ -177,13 +427,13 @@ impl<'a> Lower<'_, '_, 'a> {
 // =============================================================================
 
 #[derive(Clone, Debug)]
-enum JsonVal {
+enum JsonVal<'a> {
     Null,
     Bool(bool),
     Num(f64),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(Vec<(String, JsonVal)>),
+    Str(Cow<'a, [u8]>),
+    Arr(Vec<JsonVal<'a>>),
+    Obj(Vec<(Cow<'a, [u8]>, JsonVal<'a>)>),
 }
 
 /// Compile a `ModuleFormat::Json` asset directly into `.ibc` constant/template initializers
@@ -400,7 +650,7 @@ fn json_to_literal_const(v: &JsonVal, module: &mut ModuleBuilder) -> Option<Lite
         JsonVal::Null => Some(LiteralConst::Null),
         JsonVal::Bool(b) => Some(LiteralConst::Bool(*b)),
         JsonVal::Num(n) => Some(LiteralConst::F64(*n)),
-        JsonVal::Str(s) => Some(LiteralConst::Str(module.intern_string(s))),
+        JsonVal::Str(s) => Some(LiteralConst::Str(module.intern_wtf8_bytes(s))),
         JsonVal::Arr(_) | JsonVal::Obj(_) => None,
     }
 }
@@ -432,7 +682,7 @@ fn emit_json_val(
             }
         }
         JsonVal::Str(s) => {
-            let [a, b, c, d] = module.intern_string(s).to_le_bytes();
+            let [a, b, c, d] = module.intern_wtf8_bytes(s).to_le_bytes();
             ir.emit(Opcode::LoadStr, &[dst, a, b, c, d]);
         }
         JsonVal::Arr(items) => {
@@ -465,14 +715,14 @@ fn emit_json_val(
             let can_tmpl = !entries.is_empty()
                 && entries.len() <= 64
                 && entries.iter().all(|(k, v)| {
-                    k != "__proto__"
-                        && seen.insert(k.as_str())
+                    k.as_ref() != b"__proto__"
+                        && seen.insert(module.intern_wtf8_bytes(k))
                         && !matches!(v, JsonVal::Arr(_) | JsonVal::Obj(_))
                 });
             if can_tmpl {
                 let mut tmpl = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
-                    let kid = module.intern_string(k);
+                    let kid = module.intern_wtf8_bytes(k);
                     let lit = json_to_literal_const(v, module).unwrap();
                     tmpl.push((kid, lit));
                 }
@@ -486,9 +736,12 @@ fn emit_json_val(
                 let val_reg = alloc_r(next_reg, max_regs)?;
                 for (k, v) in entries {
                     emit_json_val(v, val_reg, ir, module, pools, next_reg, max_regs)?;
-                    let [a, b, c, d] = module.intern_string(k).to_le_bytes();
+                    let [a, b, c, d] = module.intern_wtf8_bytes(k).to_le_bytes();
                     ir.emit(Opcode::LoadStr, &[key_reg, a, b, c, d]);
-                    ir.emit(Opcode::PutByVal, &[dst, key_reg, val_reg]);
+                    // JSON keys are own data properties, including "__proto__".
+                    use ibex_bc::spec::{DEFINE_ENUMERABLE, DEFINE_HAS_WRITABLE, DEFINE_WRITABLE};
+                    let flags = DEFINE_ENUMERABLE | DEFINE_HAS_WRITABLE | DEFINE_WRITABLE;
+                    ir.emit(Opcode::DefineOwn, &[dst, key_reg, val_reg, flags]);
                 }
                 *next_reg = saved;
             }
@@ -499,15 +752,13 @@ fn emit_json_val(
 
 // Strict RFC 8259 JSON parser (zero external dependencies).
 struct JsonParser<'a> {
-    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
 
-fn parse_json(src: &str) -> std::result::Result<JsonVal, String> {
+fn parse_json(src: &str) -> std::result::Result<JsonVal<'_>, String> {
     let mut p = JsonParser {
-        src,
-        bytes: src.as_bytes(),
+        bytes: src.strip_prefix('\u{FEFF}').unwrap_or(src).as_bytes(),
         pos: 0,
     };
     p.skip_ws();
@@ -532,7 +783,7 @@ impl<'a> JsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_val(&mut self, depth: usize) -> std::result::Result<JsonVal, String> {
+    fn parse_val(&mut self, depth: usize) -> std::result::Result<JsonVal<'a>, String> {
         if depth > 256 {
             return Err("invalid JSON: nesting depth exceeded".into());
         }
@@ -655,71 +906,60 @@ impl<'a> JsonParser<'a> {
             .map_err(|_| format!("invalid JSON number {s:?}"))
     }
 
-    fn parse_string(&mut self) -> std::result::Result<String, String> {
+    // @ref LLP 0006.004#3-json-text--binary-asset-imports — the input is
+    // already UTF-8. Scan each span once and borrow unescaped strings.
+    fn parse_string(&mut self) -> std::result::Result<Cow<'a, [u8]>, String> {
         if self.peek() != Some(b'"') {
             return Err(format!("expected JSON string at offset {}", self.pos));
         }
         self.pos += 1;
-        let mut out = String::new();
-        let mut chunk_start = self.pos;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    out.push_str(&self.src[chunk_start..self.pos]);
+        let mut out = Vec::new();
+        loop {
+            let start = self.pos;
+            while let Some(byte) = self.peek()
+                && byte >= b' ' && !matches!(byte, b'"' | b'\\')
+            {
+                self.pos += 1;
+            }
+            let span = &self.bytes[start..self.pos];
+            match self.peek() {
+                Some(b'"') => {
                     self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    out.push_str(&self.src[chunk_start..self.pos]);
-                    self.pos += 1;
-                    let esc = self
-                        .peek()
-                        .ok_or_else(|| "unterminated JSON string escape".to_string())?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code)
-                                && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
-                            {
-                                self.pos += 2;
-                                let lo = self.parse_hex4()?;
-                                if (0xDC00..=0xDFFF).contains(&lo) {
-                                    let cp = 0x10000
-                                        + (((code as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
-                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                                } else {
-                                    out.push('\u{FFFD}');
-                                }
-                            } else {
-                                out.push(char::from_u32(code as u32).unwrap_or('\u{FFFD}'));
-                            }
-                        }
-                        _ => return Err(format!("invalid JSON escape \\{}", esc as char)),
+                    if out.is_empty() {
+                        return Ok(Cow::Borrowed(span));
                     }
-                    chunk_start = self.pos;
+                    out.extend_from_slice(span);
+                    return Ok(Cow::Owned(out));
                 }
-                0x00..=0x1F => {
-                    return Err(format!("unescaped control char in JSON at {}", self.pos));
+                Some(b'\\') => out.extend_from_slice(span),
+                Some(_) => return Err(format!("unescaped control char in JSON at {}", self.pos)),
+                None => return Err("unterminated JSON string".into()),
+            }
+            self.pos += 1;
+            let esc = self.peek().ok_or_else(|| "unterminated JSON string escape".to_string())?;
+            self.pos += 1;
+            match esc {
+                b'"' | b'\\' | b'/' => out.push(esc),
+                b'b' => out.push(8),
+                b'f' => out.push(12),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'u' => {
+                    // Each escape contributes one UTF-16 unit. The string
+                    // pool decodes lone surrogates and pairs without loss.
+                    let unit = self.parse_hex4()?;
+                    if let Some(ch) = char::from_u32(u32::from(unit)) {
+                        out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                    } else {
+                        out.extend_from_slice(&[
+                            0xed, 0x80 | ((unit >> 6) & 63) as u8, 0x80 | (unit & 63) as u8,
+                        ]);
+                    }
                 }
-                _ => {
-                    // `self.src` is already valid UTF-8, and ASCII delimiters (`"`, `\`, <= 0x1F)
-                    // never occur inside multi-byte UTF-8 sequences, so advancing byte-by-byte
-                    // keeps `chunk_start..self.pos` aligned to UTF-8 char boundaries in O(n).
-                    self.pos += 1;
-                }
+                _ => return Err(format!("invalid JSON escape \\{}", esc as char)),
             }
         }
-        Err("unterminated JSON string".into())
     }
 
     fn parse_hex4(&mut self) -> std::result::Result<u16, String> {
@@ -727,8 +967,24 @@ impl<'a> JsonParser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| "truncated \\u escape in JSON".to_string())?;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err("bad \\u escape".into());
+        }
         self.pos += 4;
         let s = core::str::from_utf8(slice).map_err(|_| "bad \\u escape".to_string())?;
         u16::from_str_radix(s, 16).map_err(|_| format!("invalid \\u{s} escape"))
+    }
+}
+
+#[test]
+fn json_string_spans_and_escapes() {
+    let src = r#""α🦌界""#;
+    assert!(matches!(
+        parse_json(src),
+        Ok(JsonVal::Str(Cow::Borrowed(s))) if s.as_ptr() == src.as_bytes()[1..].as_ptr()
+            && s == "α🦌界".as_bytes()
+    ));
+    for invalid in [r#""\u+123""#, r#""\u123"#, r#""\u12é""#, "\"a\nb\"", "\"a\\"] {
+        assert!(parse_json(invalid).is_err(), "{invalid:?}");
     }
 }

@@ -36,7 +36,7 @@ fn finish_cli_turn(vm: &mut Vm, handle: &CliHostHandle) -> i32 {
             return code;
         }
         report_error(vm, &e);
-        return 1;
+        return handle.failure_exit_code(vm);
     }
 
     let (unhandled, _) = vm.take_unhandled_rejections();
@@ -51,7 +51,9 @@ fn finish_cli_turn(vm: &mut Vm, handle: &CliHostHandle) -> i32 {
     handle.exit_code(vm)
 }
 
-fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, no_lockdown: bool, web_fetch: bool) -> i32 {
+fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, flags: u32, packaged: bool) -> i32 {
+    let no_lockdown = flags & FLAG_NO_LOCKDOWN != 0;
+    let web_fetch = flags & FLAG_WEB_FETCH != 0;
     let _tty_guard = TtyRestoreGuard;
     let cfg = VmConfig {
         lockdown: false,
@@ -74,12 +76,22 @@ fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, no_lockdown: bool, web_fetch: 
         }
     };
 
-    match vm.run_module(ibc_bytes) {
+    // @ref LLP 0019.003#62-webassembly — a packaged dependency such as
+    // Undici can interpret binary Wasm without a JS loader or compiler.
+    #[cfg(feature = "wasm")]
+    if packaged && let Err(e) = ibex_standalone::cli_host::install_wasm(&mut vm) {
+        report_error(&vm, &e);
+        return 1;
+    }
+    #[cfg(not(feature = "wasm"))]
+    let _ = packaged;
+    let entry = vm.run_module(ibc_bytes);
+    match handle.finish_entry(&mut vm, entry) {
         Ok(v) => {
             if let Some(reason) = vm.promise_rejection(v) {
                 let rep = vm.inspect_thrown(reason);
                 eprintln!("Uncaught (in promise): {}", rep.format_with_stack());
-                return 1;
+                return handle.failure_exit_code(&mut vm);
             }
         }
         Err(e) => {
@@ -87,7 +99,7 @@ fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, no_lockdown: bool, web_fetch: 
                 return code;
             }
             report_error(&vm, &e);
-            return 1;
+            return handle.failure_exit_code(&mut vm);
         }
     }
 
@@ -116,12 +128,13 @@ fn run_snapshot(snap_bytes: &[u8], argv: Vec<String>) -> i32 {
         }
     };
 
-    match vm.call_global("__ibex_entry", &[]) {
+    let entry = vm.call_global("__ibex_entry", &[]);
+    match handle.finish_entry(&mut vm, entry) {
         Ok(v) => {
             if let Some(reason) = vm.promise_rejection(v) {
                 let rep = vm.inspect_thrown(reason);
                 eprintln!("Uncaught (in promise): {}", rep.format_with_stack());
-                return 1;
+                return handle.failure_exit_code(&mut vm);
             }
         }
         Err(e) => {
@@ -129,7 +142,7 @@ fn run_snapshot(snap_bytes: &[u8], argv: Vec<String>) -> i32 {
                 return code;
             }
             report_error(&vm, &e);
-            return 1;
+            return handle.failure_exit_code(&mut vm);
         }
     }
 
@@ -147,8 +160,14 @@ fn report_error(vm: &Vm, err: &VmError) {
 }
 
 fn main() {
+    // SAFETY: claim any inherited IPC socket before opening files or launching threads.
+    #[cfg(unix)]
+    if let Err(e) = unsafe { ibex_standalone::cli_host::capture_parent_channel(false) } {
+        eprintln!("ibex: {e}");
+        process::exit(1);
+    }
     let exe_path = match env::current_exe() {
-        Ok(p) => p,
+        Ok(p) => p.canonicalize().unwrap_or(p),
         Err(e) => {
             eprintln!("ibex-stub: cannot resolve current_exe: {e}");
             process::exit(2);
@@ -161,9 +180,8 @@ fn main() {
         Ok(Some(embedded)) => {
             set_embedded_vfs(embedded.vfs);
             let exe_abs = exe_path.to_string_lossy().into_owned();
-            let exe_argv0 = raw_args.first().cloned().unwrap_or_else(|| exe_abs.clone());
             let mut argv = Vec::with_capacity(raw_args.len() + 1);
-            argv.push(exe_argv0);
+            argv.push(exe_abs.clone());
             argv.push(exe_abs);
             argv.extend(raw_args.into_iter().skip(1));
 
@@ -188,9 +206,7 @@ fn main() {
             if (embedded.flags & FLAG_SNAPSHOT) != 0 {
                 exit_with_restore(run_snapshot(&embedded.ibc_bytes, argv));
             }
-            let no_lockdown = (embedded.flags & FLAG_NO_LOCKDOWN) != 0;
-            let web_fetch = (embedded.flags & FLAG_WEB_FETCH) != 0;
-            exit_with_restore(run_ibc(embedded.ibc_bytes, argv, no_lockdown, web_fetch));
+            exit_with_restore(run_ibc(embedded.ibc_bytes, argv, embedded.flags, true));
         }
         Ok(None) => {}
         Err(e) => {
@@ -234,5 +250,6 @@ fn main() {
     argv.push(ibc_path.clone());
     argv.extend(raw_args.into_iter().skip(idx + 1));
 
-    exit_with_restore(run_ibc(ibc_bytes, argv, no_lockdown, true));
+    let flags = FLAG_WEB_FETCH | if no_lockdown { FLAG_NO_LOCKDOWN } else { 0 };
+    exit_with_restore(run_ibc(ibc_bytes, argv, flags, false));
 }

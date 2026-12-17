@@ -174,6 +174,8 @@ impl Vm {
         let empty_doubles: Arc<[f64]> = Arc::from([]);
         let mod_id = self.install_loaded_module(
             LoadedModule {
+                #[cfg(feature = "host-source-text")]
+                source_files: Vec::new(),
                 bytes: Arc::clone(&inner.bytes),
                 header: inner.header,
                 funcs,

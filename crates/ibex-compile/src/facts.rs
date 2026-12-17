@@ -23,6 +23,7 @@ pub(crate) struct Facts<'a> {
     pub by_value: FxHashSet<SymbolId>,
     pub captured_numbers: FxHashMap<SymbolId, f64>,
     pub arrow_this: Vec<bool>,
+    pub receiver_owners: FxHashSet<u16>,
     pub inline: FxHashMap<SymbolId, u16>,
     pub inline_owner: FxHashMap<SymbolId, Option<u16>>,
     pub inline_stmts: Vec<Option<&'a [Statement<'a>]>>,
@@ -37,11 +38,17 @@ pub(crate) struct Facts<'a> {
     pub dynamic_globals: bool,
 }
 
+// @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — retain all
+// exits for array proofs, including bare returns and non-identifiers (None).
+// Index once by lexical owner instead of rescanning the module at each call site.
+type ReturnSymbols = Vec<Option<SymbolId>>;
+
 impl<'a> Facts<'a> {
     pub fn new(
         analysis: &Analysis<'a>,
         nodes: &AstNodes<'a>,
         initialized_aliases: &[(SymbolId, SymbolId)],
+        dynamic_function: bool,
     ) -> Self {
         let mut facts = Self {
             arrow_this: vec![false; analysis.functions.len()],
@@ -73,7 +80,15 @@ impl<'a> Facts<'a> {
             }),
             ..Self::default()
         };
+        let mut returns = vec![ReturnSymbols::new(); analysis.functions.len()];
         for node in nodes.iter() {
+            if let AstKind::ReturnStatement(r) = node.kind() {
+                let owner = analysis.owner(node.scope_id()) as usize;
+                returns[owner].push(match &r.argument {
+                    Some(Expression::Identifier(id)) => analysis.symbol(id),
+                    _ => None,
+                });
+            }
             if matches!(node.kind(), AstKind::ThisExpression(_) | AstKind::Super(_)) {
                 let mut owner = analysis.owner(node.scope_id());
                 while analysis.functions[owner as usize].is_arrow() {
@@ -85,6 +100,9 @@ impl<'a> Facts<'a> {
                         break;
                     };
                     owner = parent;
+                }
+                if dynamic_function || (analysis.is_cjs && analysis.source_loader.is_some()) {
+                    facts.receiver_owners.insert(owner);
                 }
             }
             if let AstKind::ForStatement(statement) = node.kind() {
@@ -356,8 +374,8 @@ impl<'a> Facts<'a> {
         }
         facts.immutable_captures(analysis, nodes, &declarations);
         facts.literal_prefixes(analysis, &declarations);
-        facts.array_facts(analysis, nodes, &declarations);
-        facts.plain_object_facts(analysis, nodes, &declarations);
+        facts.array_facts(analysis, nodes, &declarations, &returns);
+        facts.plain_object_facts(analysis, nodes, &declarations, &returns);
         facts.wrapped_callables(analysis, nodes, &declarations);
         facts
     }
@@ -414,15 +432,7 @@ impl<'a> Facts<'a> {
         nodes: &AstNodes<'a>,
         declarations: &FxHashMap<SymbolId, usize>,
     ) {
-        let mut self_bindings = FxHashSet::default();
-        for &unit in &analysis.functions {
-            if let Unit::Function(f) = unit
-                && f.r#type == FunctionType::FunctionExpression
-                && let Some(sym) = f.id.as_ref().and_then(|id| id.symbol_id.get())
-            {
-                self_bindings.insert(sym);
-            }
-        }
+        let self_bindings = &analysis.self_bindings;
         // Unmutated simple formal parameters (no default/rest initializers).
         for &unit in &analysis.functions {
             let Some(params) = unit.params() else {
@@ -592,6 +602,7 @@ impl<'a> Facts<'a> {
         analysis: &Analysis<'a>,
         nodes: &AstNodes<'a>,
         declarations: &FxHashMap<SymbolId, usize>,
+        returns: &[ReturnSymbols],
     ) {
         loop {
             let before = self.arrays.len();
@@ -602,7 +613,7 @@ impl<'a> Facts<'a> {
                     && analysis.writes[&symbol].is_empty()
                     && declarations.get(&symbol) == Some(&1)
                     && let Some(init) = &d.init
-                    && self.array_expression(init, analysis, nodes)
+                    && self.array_expression(init, analysis, nodes, returns)
                 {
                     self.arrays.insert(symbol);
                 }
@@ -683,6 +694,7 @@ impl<'a> Facts<'a> {
         e: &Expression<'a>,
         analysis: &Analysis<'a>,
         nodes: &AstNodes<'a>,
+        returns: &[ReturnSymbols],
     ) -> bool {
         match e.without_parentheses() {
             Expression::ArrayExpression(_) => true,
@@ -713,28 +725,18 @@ impl<'a> Facts<'a> {
                 ) {
                     return false;
                 }
-                let mut returned = false;
-                for node in nodes
-                    .iter()
-                    .filter(|n| analysis.owner(n.scope_id()) == *function)
-                {
-                    if let AstKind::ReturnStatement(r) = node.kind() {
-                        returned = true;
-                        if !matches!(&r.argument, Some(Expression::Identifier(id)) if analysis.symbol(id).is_some_and(|s| {
-                            self.arrays.contains(&s) && !analysis.captured.contains(&s)
-                                && analysis.owners.get(&s) == Some(function)
-                                && analysis.scoping.get_resolved_references(s).all(|r| match nodes.parent_kind(r.node_id()) {
-                                    AstKind::StaticMemberExpression(m) => m.property.name == "length",
-                                    AstKind::ComputedMemberExpression(m) => opt::is_number(&m.expression, analysis, &analysis.numeric),
-                                    AstKind::ReturnStatement(_) => true,
-                                    _ => false,
-                                })
-                        })) {
-                            return false;
-                        }
-                    }
-                }
-                returned
+                let exits = &returns[*function as usize];
+                !exits.is_empty() && exits.iter().all(|symbol| {
+                    let Some(s) = *symbol else { return false };
+                    self.arrays.contains(&s) && !analysis.captured.contains(&s)
+                        && analysis.owners.get(&s) == Some(function)
+                        && analysis.scoping.get_resolved_references(s).all(|r| match nodes.parent_kind(r.node_id()) {
+                            AstKind::StaticMemberExpression(m) => m.property.name == "length",
+                            AstKind::ComputedMemberExpression(m) => opt::is_number(&m.expression, analysis, &analysis.numeric),
+                            AstKind::ReturnStatement(_) => true,
+                            _ => false,
+                        })
+                })
             }
             _ => false,
         }
@@ -931,6 +933,7 @@ impl<'a> Facts<'a> {
         analysis: &Analysis<'a>,
         nodes: &AstNodes<'a>,
         declarations: &FxHashMap<SymbolId, usize>,
+        returns: &[ReturnSymbols],
     ) {
         // 1. Unescaped local/root single-assignment plain object literals (`const o = { x: 1, ... }`).
         for node in nodes.iter() {
@@ -1159,7 +1162,7 @@ impl<'a> Facts<'a> {
                     if ok { acc } else { None }
                 }
                 Expression::CallExpression(c) => {
-                    self.helper_plain_object_array_shape(c, analysis, nodes)
+                    self.helper_plain_object_array_shape(c, analysis, nodes, returns)
                 }
                 _ => None,
             };
@@ -1176,25 +1179,17 @@ impl<'a> Facts<'a> {
         c: &CallExpression<'a>,
         analysis: &Analysis<'a>,
         nodes: &AstNodes<'a>,
+        returns: &[ReturnSymbols],
     ) -> Option<PlainDataShape> {
         let Expression::Identifier(id) = &c.callee else {
             return None;
         };
         let &function = analysis.symbol(id).and_then(|s| self.callables.get(&s))?;
-        let mut returned_sym = None;
-        for node in nodes.iter().filter(|n| analysis.owner(n.scope_id()) == function) {
-            if let AstKind::ReturnStatement(r) = node.kind() {
-                let Some(Expression::Identifier(rid)) = &r.argument else {
-                    return None;
-                };
-                let s = analysis.symbol(rid)?;
-                if returned_sym.is_some_and(|prev| prev != s) {
-                    return None;
-                }
-                returned_sym = Some(s);
-            }
+        let exits = &returns[function as usize];
+        let arr_sym = (*exits.first()?)?;
+        if !exits.iter().all(|&s| s == Some(arr_sym)) {
+            return None;
         }
-        let arr_sym = returned_sym?;
         let mut acc: Option<PlainDataShape> = None;
         for r in analysis.scoping.get_resolved_references(arr_sym) {
             let rnode = nodes.get_node(r.node_id());

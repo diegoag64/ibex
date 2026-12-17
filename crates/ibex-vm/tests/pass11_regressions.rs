@@ -412,3 +412,75 @@ fn pass11_intl_datetimeformat_uses_ecma402_tonumber() {
         r#"{"forgedErr":"TypeError","overridden":"1/2/1970","objVal":"1/1/1970"}"#
     );
 }
+
+// @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — compaction can move entries without moving the keys.
+#[test]
+fn weak_collections_reindex_survivors_after_deletions() {
+    let src = r#"
+        const map = new WeakMap(), set = new WeakSet(), keep = [];
+        let misses = 0;
+        for (let batch = 0; batch < 16; batch++) {
+            for (let j = 0; j < 4; j++) {
+                const key = {};
+                map.set(key, keep.length);
+                set.add(key);
+                keep.push(key);
+            }
+            for (let i = 0; i < keep.length; i++) {
+                const live = i % 4 === 0 || i >= keep.length - 4;
+                if (map.has(keep[i]) !== live || set.has(keep[i]) !== live ||
+                    (live && map.get(keep[i]) !== i)) misses++;
+            }
+            for (let j = 1; j < 4; j++) {
+                map.delete(keep[keep.length - j]);
+                set.delete(keep[keep.length - j]);
+            }
+        }
+        globalThis.__out = misses;
+    "#;
+    for stress in [false, true] {
+        assert_eq!(run_js(src, stress), "0");
+    }
+}
+
+// @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — GC can remove keys between two surviving entries.
+#[test]
+fn weak_collection_gc_drops_offsets_into_the_old_entries() {
+    use ibex_heap::CollectionCell;
+    fn index_state(vm: &mut Vm, name: &str) -> (u32, bool, u32) {
+        let atom = vm.roots.atoms.intern(name);
+        let global = Value::from_object(vm.roots.intrinsics.global_obj);
+        let ptr = ibex_vm::object::get_prop_by_atom(vm, global, atom).as_ptr().unwrap();
+        let cell = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell) };
+        (cell.header.extra, cell.hash_table.is_null(), cell.pad)
+    }
+    for major in [false, true] {
+        let src = r#"
+            globalThis.map = new WeakMap();
+            globalThis.set = new WeakSet();
+            globalThis.keep = [];
+            (function () {
+                for (let i = 0; i < 24; i++) {
+                    const key = {};
+                    map.set(key, i);
+                    set.add(key);
+                    if (i % 2 === 0) keep.push(key);
+                }
+            })();
+        "#;
+        let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
+        vm.run_module(compile_source(src, &CompileOptions::default()).unwrap()).unwrap();
+        for name in ["map", "set"] {
+            let (size, empty, _) = index_state(&mut vm, name);
+            assert_eq!((size, empty), (24, false), "{name}");
+        }
+        if major {
+            vm.collect_major().unwrap();
+        } else {
+            vm.collect_minor().unwrap();
+        }
+        for name in ["map", "set"] {
+            assert_eq!(index_state(&mut vm, name), (12, true, 0), "{name}");
+        }
+    }
+}

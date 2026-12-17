@@ -588,6 +588,7 @@ fn init_typed_array_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("Float32Array", BuiltinId::Float32ArrayCtor, 4.0),
         ("BigInt64Array", BuiltinId::BigInt64ArrayCtor, 8.0),
         ("BigUint64Array", BuiltinId::BigUint64ArrayCtor, 8.0),
+        ("Float16Array", BuiltinId::Float16ArrayCtor, 2.0),
     ]
     .into_iter()
     .enumerate()
@@ -684,6 +685,7 @@ fn call_typed_array_subsys(
         BuiltinId::Int16ArrayCtor => crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Int16, args),
         BuiltinId::Uint16ArrayCtor => crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Uint16, args),
         BuiltinId::Uint32ArrayCtor => crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Uint32, args),
+        BuiltinId::Float16ArrayCtor => crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Float16, args),
         BuiltinId::Float32ArrayCtor => crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::Float32, args),
         BuiltinId::BigInt64ArrayCtor => crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::BigInt64, args),
         BuiltinId::BigUint64ArrayCtor => crate::typed_array::alloc_ta_from_arg(vm, TypedArrayKind::BigUint64, args),
@@ -744,6 +746,7 @@ fn call_typed_array_subsys(
         | BuiltinId::DataViewGetUint16
         | BuiltinId::DataViewGetInt32
         | BuiltinId::DataViewGetUint32
+        | BuiltinId::DataViewGetFloat16
         | BuiltinId::DataViewGetFloat32
         | BuiltinId::DataViewGetFloat64
         | BuiltinId::DataViewGetBigInt64
@@ -754,6 +757,7 @@ fn call_typed_array_subsys(
         | BuiltinId::DataViewSetUint16
         | BuiltinId::DataViewSetInt32
         | BuiltinId::DataViewSetUint32
+        | BuiltinId::DataViewSetFloat16
         | BuiltinId::DataViewSetFloat32
         | BuiltinId::DataViewSetFloat64
         | BuiltinId::DataViewSetBigInt64

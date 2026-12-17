@@ -1050,14 +1050,7 @@ fn compile_aot_sharded(
     {
         cmd.arg("-Wl,-dead_strip");
         cmd.args(["-lm", "-lpthread"]);
-        // Standalone AOT runtime with `+net` links `rustls-platform-verifier` / `security-framework`.
-        if rt_lib
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|n| n.contains("standalone"))
-        {
-            cmd.args(["-framework", "CoreFoundation", "-framework", "Security"]);
-        }
+        crate::link_standalone_frameworks(&mut cmd, rt_lib);
     }
     let out = cmd.output().map_err(|e| format!("failed to invoke `{cc}`: {e}"))?;
     if !out.status.success() {
@@ -1268,6 +1261,18 @@ pub fn compile_selective_aot_binary_with_emit(
     };
     compile_aot_binary_with_emit(ibc_bytes, output, opts, &emit_opts)?;
     Ok(report)
+}
+
+// @ref LLP 0019.003#41-file-io — Clang links standalone archives without
+// Cargo's framework metadata. FSEvents is used even in a CLI-only build.
+#[cfg(target_os = "macos")]
+fn link_standalone_frameworks(cmd: &mut Command, rt_lib: &Path) {
+    let name = rt_lib.file_name().and_then(|s| s.to_str());
+    if name.is_some_and(|name| name.contains("standalone")) {
+        for framework in ["CoreFoundation", "Security", "CoreServices"] {
+            cmd.args(["-framework", framework]);
+        }
+    }
 }
 
 #[cfg(test)]

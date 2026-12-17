@@ -207,6 +207,9 @@ fn main() {
         if target_arch == "x86_64" || target_arch == "aarch64" {
             build.define("IBEX_USE_CGOTO", "1");
         }
+        if env::var_os("CARGO_FEATURE_HOST_ASYNC_CONTEXT").is_some() {
+            build.define("IBEX_HOST_ASYNC_CONTEXT", "1");
+        }
         if env::var_os("CARGO_FEATURE_SHARED_MEMORY").is_some() {
             // @ref LLP 0012#42-untyped-raw-sharedbacking--audited-isa-level-primitive-layer — opt-in SAB C fast path
             build.define("IBEX_SHARED_MEMORY", "1");

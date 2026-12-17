@@ -245,6 +245,11 @@ pub fn has_prop_result(vm: &mut Vm, obj: Value, atom: u32) -> Result<bool, Value
     Ok(false)
 }
 
+pub(crate) fn invalid_instanceof_prototype(vm: &mut Vm, proto: Value) -> Value {
+    let value = vm.format_diagnostic(proto);
+    vm.make_type_error(&format!("Function has non-object prototype '{value}' in instanceof check"))
+}
+
 /// ES2024 §13.10.2 `InstanceofOperator(V, target)` with `Symbol.hasInstance` and Proxy `getPrototypeOf`.
 pub fn es2024_instanceof(vm: &mut Vm, lhs: Value, rhs: Value) -> Result<bool, Value> {
     if !rhs.is_object() {
@@ -287,9 +292,7 @@ pub fn es2024_instanceof(vm: &mut Vm, lhs: Value, rhs: Value) -> Result<bool, Va
     let rv = scope.get(h_rhs);
     let proto_val = get_prop_result(scope.vm(), rv, a_proto, None)?;
     if !proto_val.is_object() {
-        return Err(scope
-            .vm()
-            .make_type_error("Function has non-object prototype in instanceof check"));
+        return Err(invalid_instanceof_prototype(scope.vm(), proto_val));
     }
     let h_target = scope.root(proto_val);
     let mut cur_val = scope.get(h_lhs);

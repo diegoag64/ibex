@@ -277,6 +277,7 @@ fn ta_ctor_name(kind: TypedArrayKind) -> &'static str {
         TypedArrayKind::Uint16 => "Uint16Array",
         TypedArrayKind::Int32 => "Int32Array",
         TypedArrayKind::Uint32 => "Uint32Array",
+        TypedArrayKind::Float16 => "Float16Array",
         TypedArrayKind::Float32 => "Float32Array",
         TypedArrayKind::Float64 => "Float64Array",
         TypedArrayKind::BigInt64 => "BigInt64Array",

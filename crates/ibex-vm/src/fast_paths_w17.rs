@@ -111,7 +111,14 @@ mod wave17_tests {
             const tsOk = '   hello '.trimStart() === 'hello '
                 && 'plain'.trimStart() === 'plain'
                 && '  \t\n  '.trimStart() === ''
-                && '  x'.trimStart() === 'x';
+                && '  x'.trimStart() === 'x'
+                && String.prototype.trimLeft === String.prototype.trimStart
+                && String.prototype.trimRight === String.prototype.trimEnd
+                && '  x'.trimLeft.name === 'trimStart'
+                && 'x  '.trimRight.name === 'trimEnd'
+                && !Object.getOwnPropertyDescriptor(String.prototype, 'trimRight').enumerable
+                && '\uFEFFa '.trimLeft() === 'a '
+                && ' b\u3000'.trimRight() === ' b';
 
             const addOk = ('item_' + 42) === 'item_42'
                 && (0 + '_zero') === '0_zero'

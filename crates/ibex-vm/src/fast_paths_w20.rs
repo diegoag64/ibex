@@ -353,6 +353,49 @@ mod tests {
     }
 
     #[test]
+    fn minor_gc_relocates_module_strings_and_evicts_only_young_cache_entries() {
+        use crate::abi::{PIC_OWN_INLINE, PIC_PROTO_INLINE, PicEntry};
+        use crate::pic_cache::{
+            record_by_val_get, record_by_val_get_raw, record_by_val_put, record_mega_get_key_impl,
+        };
+        use ibex_value::HeapPtr32;
+
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.clear_dirty_caches();
+        let key = vm.alloc_ascii(b"live module key").unwrap();
+        assert!(vm.heap.is_nursery(key));
+        let id = vm.roots.mod_strings.len();
+        vm.roots.mod_strings.push(vec![key, HeapPtr32::NULL, key]);
+        let own = PIC_OWN_INLINE << 24;
+        record_by_val_get(&mut vm, 1, key, own, 0);
+        record_by_val_put(&mut vm, 1, key, own, 0);
+        record_by_val_get_raw(&mut vm, 2, 0x8000_0001, PIC_PROTO_INLINE << 24, key.raw());
+        record_mega_get_key_impl(&mut vm, 3, PicEntry {
+            shape_id: 3, aux_u32: key.raw(), slot: 0, kind_epoch: PIC_PROTO_INLINE,
+        });
+        assert_eq!(vm.caches_dirty & 7, 7);
+        vm.collect_minor().unwrap();
+        let promoted = vm.roots.mod_strings[id][0];
+        assert_ne!(key, promoted);
+        assert!(!promoted.is_null() && !vm.heap.is_nursery(promoted));
+        assert_eq!(vm.roots.mod_strings[id], [promoted, HeapPtr32::NULL, promoted]);
+        assert!(vm.caches.by_val_get.iter().all(|e| e.shape_id == 0));
+        assert!(vm.caches.by_val_put.iter().all(|e| e.shape_id == 0));
+        assert!(vm.caches.mega_get.iter().all(|e| e.shape_id == 0));
+        assert_eq!(vm.caches_dirty & 7, 7);
+
+        record_by_val_get(&mut vm, 1, promoted, own, 0);
+        vm.collect_minor().unwrap();
+        assert!(vm.caches.by_val_get.iter().any(|e| e.key_str == promoted.raw()));
+        vm.collect_major().unwrap();
+        assert!(vm.caches.by_val_get.iter().all(|e| e.shape_id == 0));
+        let moved = vm.roots.mod_strings[id][0];
+        assert!(!moved.is_null() && moved != promoted);
+        assert_eq!(vm.roots.mod_strings[id], [moved, HeapPtr32::NULL, moved]);
+    }
+
+    #[test]
     fn wave23_minor_gc_tenured_cache_and_pic_survival() {
         let src = r#"
             const dict = Object.create(null);

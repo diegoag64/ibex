@@ -25,7 +25,18 @@ impl std::error::Error for VmError {}
 
 pub type HostCapFn = Box<dyn FnMut(&mut Vm, HostCap, &[Value]) -> Result<Value, Value>>;
 pub type PrintSinkFn = Box<dyn FnMut(&str)>;
-pub type EvalCompilerFn = Box<dyn FnMut(&mut Vm, &str) -> Result<Value, Value>>;
+/// Inputs to CreateDynamicFunction, coerced in argument order by the VM.
+pub struct FunctionSource<'a> {
+    pub params: &'a str,
+    pub body: &'a str,
+    pub is_async: bool,
+    pub generator: bool,
+}
+
+pub type FunctionCompilerFn = fn(&Vm, FunctionSource<'_>) -> Result<Vec<u8>, String>;
+/// @ref LLP 0019.003#6-source-loader — a script can evaluate another script.
+/// Copy the hook before calling it so nested evaluation retains the compiler.
+pub type EvalCompilerFn = fn(&mut Vm, &str) -> Result<Value, Value>;
 
 /// Outcome of a stepped/resumable execution (`run_module_stepped` / `resume_with_fuel`).
 #[derive(Copy, Clone, Debug)]
@@ -172,13 +183,20 @@ pub struct Intrinsics {
     pub map_iter_proto: HeapPtr32,
     pub set_iter_proto: HeapPtr32,
     pub regexp_str_iter_proto: HeapPtr32,
-    pub extra_ta_protos: [HeapPtr32; 8],
-    pub extra_ta_ctors: [HeapPtr32; 8],
+    pub extra_ta_protos: [HeapPtr32; EXTRA_TA_COUNT],
+    pub extra_ta_ctors: [HeapPtr32; EXTRA_TA_COUNT],
     pub typeof_strs: [HeapPtr32; 8],
 }
 
+const CORE_INTRINSICS: usize = 62;
+const EXTRA_TA_COUNT: usize = 9;
+
 impl Intrinsics {
-    pub(crate) fn all_ptrs(&self) -> [HeapPtr32; 62] {
+    pub(crate) const EXTRA_CTORS_START: usize = CORE_INTRINSICS + EXTRA_TA_COUNT;
+    pub(crate) const TYPEOF_START: usize = Self::EXTRA_CTORS_START + EXTRA_TA_COUNT;
+    pub(crate) const SNAPSHOT_LEN: usize = Self::TYPEOF_START + 8;
+
+    pub(crate) fn all_ptrs(&self) -> [HeapPtr32; CORE_INTRINSICS] {
         [
             self.global_obj,
             self.object_proto,
@@ -245,7 +263,7 @@ impl Intrinsics {
         ]
     }
 
-    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; 62] {
+    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; CORE_INTRINSICS] {
         [
             &mut self.global_obj,
             &mut self.object_proto,
@@ -313,7 +331,7 @@ impl Intrinsics {
     }
 
     pub fn to_u32_vec(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(86);
+        let mut out = Vec::with_capacity(Self::SNAPSHOT_LEN);
         for p in self.all_ptrs() {
             out.push(p.offset());
         }
@@ -330,20 +348,20 @@ impl Intrinsics {
     }
 
     pub fn from_u32_slice(slice: &[u32]) -> Option<Self> {
-        if slice.len() != 86 {
+        if slice.len() != Self::SNAPSHOT_LEN {
             return None;
         }
         let mut intr = Self::default();
         for (dst, &v) in intr.all_ptrs_mut().into_iter().zip(slice.iter()) {
             *dst = HeapPtr32::try_new(v)?;
         }
-        for (i, &v) in slice[62..70].iter().enumerate() {
+        for (i, &v) in slice[CORE_INTRINSICS..Self::EXTRA_CTORS_START].iter().enumerate() {
             intr.extra_ta_protos[i] = HeapPtr32::try_new(v)?;
         }
-        for (i, &v) in slice[70..78].iter().enumerate() {
+        for (i, &v) in slice[Self::EXTRA_CTORS_START..Self::TYPEOF_START].iter().enumerate() {
             intr.extra_ta_ctors[i] = HeapPtr32::try_new(v)?;
         }
-        for (i, &v) in slice[78..86].iter().enumerate() {
+        for (i, &v) in slice[Self::TYPEOF_START..].iter().enumerate() {
             intr.typeof_strs[i] = HeapPtr32::try_new(v)?;
         }
         Some(intr)
@@ -389,23 +407,23 @@ impl RootVisitor for VmRoots {
         for h in &mut self.handles {
             v.visit_value(h);
         }
+        #[cfg(feature = "host-source-text")]
+        if let Some(gc) = &mut self.explicit_gc {
+            for target in &mut gc.kept {
+                v.visit_value(target);
+            }
+        }
         // 3. Realm intrinsics.
         self.intrinsics.visit(v);
         // 4. Cached atom string cells and single-char ASCII string singletons.
-        for c in &mut self.atoms.cells {
-            v.visit_ptr(c);
-        }
+        v.visit_ptr_slice(&mut self.atoms.cells);
         v.visit_ptr(&mut self.empty_str);
         v.visit_ptr(&mut self.iter_proto);
         v.visit_ptr(&mut self.host_slots);
-        for c in self.ascii_chars.iter_mut() {
-            v.visit_ptr(c);
-        }
+        v.visit_ptr_slice(&mut self.ascii_chars[..]);
         // 5. Lazily materialized module string cells across all loaded modules.
         for ms in &mut self.mod_strings {
-            for s in ms {
-                v.visit_ptr(s);
-            }
+            v.visit_ptr_slice(ms);
         }
         // 6. Pre-materialized object template slots across all loaded modules.
         for mod_tmpls in &mut self.obj_tmpl_slots {
@@ -429,10 +447,11 @@ impl RootVisitor for VmRoots {
             v.visit_value(&mut job.arg);
             v.visit_ptr(&mut job.child);
         }
-        // 9. Bound native callbacks: visited on minor GC to evacuate nursery captures;
-        //    during major GC, tracing and retention are driven strictly by live NativeFnCells!
+        // 9. The minor collector visits new captures when their owners
+        // are promoted. Major collection traces every capture that way.
         if !self.callback_gc.active {
-            for cb in &mut self.bound_callbacks {
+            let prefix = self.bound_callbacks.len() - self.callback_gc.young_count();
+            for cb in &mut self.bound_callbacks[..prefix] {
                 cb.visit_slots(v);
             }
         }
@@ -453,6 +472,16 @@ impl RootVisitor for VmRoots {
         for p in &mut self.unhandled_rejections {
             v.visit_ptr(p);
         }
+        #[cfg(feature = "host-async-context")]
+        if let Some(events) = &mut self.rejection_events {
+            for (promise, context) in &mut events.pending {
+                v.visit_ptr(promise);
+                v.visit_value(context);
+            }
+            for promise in &mut events.handled {
+                v.visit_ptr(promise);
+            }
+        }
         // 13. Realm-side ES2024 tagged-template object cache.
         for val in self.template_cache.values_mut() {
             v.visit_value(val);
@@ -465,6 +494,40 @@ impl RootVisitor for VmRoots {
         for p in &mut self.jit_handles {
             v.visit_ptr(p);
         }
+    }
+
+    fn begin_minor_gc(&mut self) {
+        self.callback_gc.begin_minor(self.bound_callbacks.len());
+    }
+
+    fn on_promoted_native_fn(
+        &mut self, builtin_id: u32, bound_cap: u32, visitor: &mut dyn SlotVisitor,
+    ) -> bool {
+        self.callback_gc.trace_promoted(&mut self.bound_callbacks, builtin_id, bound_cap, visitor)
+    }
+
+    fn finish_minor_gc(&mut self) -> (usize, Vec<u32>) {
+        let gc = &mut self.callback_gc;
+        if gc.young_count() == 0 {
+            return (0, Vec::new());
+        }
+        let old_len = self.bound_callbacks.len();
+        let result = gc.compact_young(&mut self.bound_callbacks);
+        if old_len != self.bound_callbacks.len() {
+            gc.begin_shared(
+                &mut self.promise_settled,
+                &mut self.combinator_remaining,
+                &mut self.settled_pins,
+                &mut self.counter_pins,
+            );
+            for cb in &mut self.bound_callbacks {
+                gc.remap_shared(cb);
+            }
+            gc.finish_shared(true, &mut self.promise_settled, &mut self.combinator_remaining);
+            self.bound_preset_bytes =
+                crate::aux_budget::bound_callbacks_preset_bytes(&self.bound_callbacks);
+        }
+        result
     }
 
     fn begin_major_gc(&mut self) {

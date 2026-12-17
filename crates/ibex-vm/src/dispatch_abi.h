@@ -1,9 +1,7 @@
 /* Shared C ABI, slow paths and NaN-box/SmallValue helpers for dispatch.c.
  * @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — Rust/C interpreter ABI. */
-
 #ifndef IBEX_DISPATCH_ABI_H
 #define IBEX_DISPATCH_ABI_H
-
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -11,7 +9,6 @@
 #ifndef IBEX_DISPATCH_CELL_LAYOUT_H
 #  include "dispatch_cell_layout.h"
 #endif
-
 /* Value & SmallValue Constants (exact lockstep with crates/ibex-value) */
 #define CANONICAL_NAN_BITS  UINT64_C(0x7ff8000000000000)
 #define FIRST_TAG_BITS      UINT64_C(0xfff9000000000000)
@@ -24,7 +21,6 @@
 #define ETAG_SYMBOL         UINT64_C(0xfffb000000000000)
 #define ETAG_HOST_CAP       UINT64_C(0xfffb800000000000)
 #define ETAG_MASK           UINT64_C(0xffff800000000000)
-
 #define PTAG_STRING         UINT64_C(0xfffc000000000000)
 #define PTAG_BIGINT         UINT64_C(0xfffd000000000000)
 #define PTAG_OBJECT         UINT64_C(0xfffe000000000000)
@@ -337,6 +333,9 @@ struct VmState {
     uint32_t closure_keys[64];
     uint32_t factory_owners[4][4];
 #endif
+#endif
+#ifdef IBEX_HOST_ASYNC_CONTEXT
+    uint32_t async_context_atom;
 #endif
 };
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))

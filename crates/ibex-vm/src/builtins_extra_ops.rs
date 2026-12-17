@@ -127,106 +127,67 @@ pub(super) fn percent_decode_utf16(units: &[u16], preserve_reserved: bool) -> Re
 }
 
 pub(super) fn builtin_eval(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     if vm.locked_down && !vm.allow_eval {
         return Err(vm.make_type_error("eval() is disabled in capability-lockdown mode"));
     }
-    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !arg.is_string() {
         return Ok(arg);
     }
     let src = vm.format_value(arg);
-    if let Some(mut hook) = vm.eval_compiler.take() {
-        let res = hook(vm, &src);
-        vm.eval_compiler = Some(hook);
-        res
+    if let Some(hook) = vm.eval_compiler {
+        hook(vm, &src)
     } else {
         Err(vm.make_type_error("eval() requires linking the optional 'eval' compiler feature"))
     }
 }
 
-/// Opt-in `Function(...params, body)` / `new Function(...)` gated on `--allow-eval` + `eval` compiler hook.
-pub fn builtin_function_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    if !vm.allow_eval {
+/// @ref LLP 0019.003#6-source-loader — the host supplies a compiler, never a global mailbox.
+pub fn builtin_function_ctor(vm: &mut Vm, args: &[Value], kind: u32) -> Result<Value, Value> {
+    use crate::vm::VmError;
+    let Some(compile) = vm.function_compiler else {
         return Err(vm.make_type_error("Function constructor is disabled in capability-safe mode"));
-    }
-    if vm.eval_compiler.is_none() {
-        return Err(vm.make_type_error(
-            "Function constructor requires linking the optional 'eval' compiler feature",
-        ));
-    }
-    let saved = vm.roots.handles.len();
-    for &a in args {
-        vm.push_root(a);
-    }
-    let tmp_name = "__ibex_fn_ctor__";
-    let src = if args.is_empty() {
-        format!("globalThis.{tmp_name} = (function anonymous(\n) {{\n\n}});")
-    } else {
+    };
+    let (params, body) = {
+        // ToString may re-enter JS and collect every subsequent argument.
+        let mut scope = vm.root_scope();
+        let handles = scope.root_slice(args);
         let mut params = String::new();
-        for i in 0..(args.len() - 1) {
-            if i > 0 {
-                params.push(',');
-            }
-            match crate::coerce::to_string_val(vm, vm.root_at(saved + i)) {
-                Ok(p) => params.push_str(&p),
-                Err(e) => {
-                    vm.pop_roots(saved);
-                    return Err(e);
+        let mut body = String::new();
+        for i in 0..args.len() {
+            let arg = scope.slice_get(handles, i);
+            let s = crate::coerce::to_string_val(scope.vm(), arg)?;
+            if i + 1 == args.len() {
+                body = s;
+            } else {
+                if i > 0 {
+                    params.push(',');
                 }
+                params.push_str(&s);
             }
         }
-        let body = match crate::coerce::to_string_val(vm, vm.root_at(saved + args.len() - 1)) {
-            Ok(b) => b,
-            Err(e) => {
-                vm.pop_roots(saved);
-                return Err(e);
-            }
-        };
-        format!("globalThis.{tmp_name} = (function anonymous({params}\n) {{\n{body}\n}});")
+        (params, body)
     };
-    vm.pop_roots(saved);
-
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let tmp_atom = vm.roots.atoms.intern(tmp_name);
-    let had_prev = crate::object::has_prop_by_atom(vm, g, tmp_atom);
-    let prev_val = if had_prev {
-        crate::object::get_prop_by_atom(vm, g, tmp_atom)
-    } else {
-        Value::UNDEFINED
+    // FunctionCtor's native payload distinguishes the four constructor kinds.
+    let source = crate::vm::FunctionSource {
+        params: &params,
+        body: &body,
+        is_async: kind & 2 != 0,
+        generator: kind & 1 != 0,
     };
-    let r_prev = vm.push_root(prev_val);
-
-    let res = if let Some(mut hook) = vm.eval_compiler.take() {
-        let r = hook(vm, &src);
-        vm.eval_compiler = Some(hook);
-        r
-    } else {
-        vm.pop_roots(r_prev);
-        return Err(vm.make_type_error(
-            "Function constructor requires linking the optional 'eval' compiler feature",
-        ));
-    };
-
-    let g2 = Value::from_object(vm.roots.intrinsics.global_obj);
-    let out = match res {
-        Ok(v) if crate::proxy::is_callable(vm, v) => Ok(v),
-        Ok(_) => Ok(crate::object::get_prop_by_atom(vm, g2, tmp_atom)),
-        Err(e) => Err(e),
-    };
-    let is_ok = out.is_ok();
-    let r_out = vm.push_root(match out {
-        Ok(v) | Err(v) => v,
-    });
-    let g3 = Value::from_object(vm.roots.intrinsics.global_obj);
-    if had_prev {
-        let pv = vm.root_at(r_prev);
-        let _ = crate::object::put_own_prop_unchecked(vm, g3.as_ptr().unwrap(), tmp_atom, pv);
-    } else {
-        crate::object::delete_prop_by_atom(vm, g3, tmp_atom);
-    }
-    let live_out = vm.root_at(r_out);
-    vm.pop_roots(r_prev);
-    if is_ok { Ok(live_out) } else { Err(live_out) }
+    let bytes = compile(vm, source).map_err(|msg| vm.make_syntax_error(&msg))?;
+    vm.run_module(bytes).map_err(|e| match e {
+        VmError::Thrown(_) => vm.roots.pending_exception,
+        VmError::BudgetExceeded => {
+            vm.state.status = crate::abi::DISPATCH_BUDGET;
+            Value::UNDEFINED
+        }
+        VmError::OutOfMemory => {
+            vm.state.status = crate::abi::DISPATCH_OOM;
+            Value::UNDEFINED
+        }
+        other => vm.make_type_error(&other.to_string()),
+    })
 }
 
 /// ECMA-262 `Array.from(items, mapFn?, thisArg?)`: consults `[Symbol.iterator]` first
@@ -674,6 +635,11 @@ pub(super) fn structured_clone_val(
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             }
             Ok(vm.root_at(r_dst))
+        }
+        #[cfg(feature = "host-clone-record")]
+        Some(CellKind::Proxy) if crate::proxy::is_clone_record(vm, val) => {
+            let (target, _) = crate::proxy::proxy_parts(vm, ptr)?;
+            structured_clone_val(vm, Value::from_object(target), seen, depth + 1)
         }
         _ => Err(vm.make_type_error("Value cannot be cloned")),
     }

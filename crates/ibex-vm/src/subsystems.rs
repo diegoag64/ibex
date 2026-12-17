@@ -15,7 +15,7 @@ use crate::subsystems_init::{
     TYPED_ARRAY_HOOKS, URI_CLONE_HOOKS,
 };
 use crate::vm::{Vm, VmConfig, VmError};
-use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayCell, TypedArrayKind};
+use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayCell};
 use ibex_value::{HeapPtr32, Value};
 
 // ---------------------------------------------------------------------------
@@ -221,38 +221,9 @@ pub fn try_record_dataview_byte_len_pic(
     }
 }
 
-#[inline]
-pub fn typed_array_kind_from_u16(aux: u16) -> Option<TypedArrayKind> {
-    match aux {
-        0 => Some(TypedArrayKind::Uint8),
-        1 => Some(TypedArrayKind::Int8),
-        2 => Some(TypedArrayKind::Uint8Clamped),
-        3 => Some(TypedArrayKind::Int16),
-        4 => Some(TypedArrayKind::Uint16),
-        5 => Some(TypedArrayKind::Int32),
-        6 => Some(TypedArrayKind::Uint32),
-        7 => Some(TypedArrayKind::Float32),
-        8 => Some(TypedArrayKind::Float64),
-        9 => Some(TypedArrayKind::BigInt64),
-        10 => Some(TypedArrayKind::BigUint64),
-        _ => None,
-    }
-}
-
-#[inline]
-pub const fn typed_array_elem_size(kind: TypedArrayKind) -> usize {
-    match kind {
-        TypedArrayKind::Uint8 | TypedArrayKind::Int8 | TypedArrayKind::Uint8Clamped => 1,
-        TypedArrayKind::Int16 | TypedArrayKind::Uint16 => 2,
-        TypedArrayKind::Int32 | TypedArrayKind::Uint32 | TypedArrayKind::Float32 => 4,
-        TypedArrayKind::Float64 | TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => 8,
-    }
-}
-
-#[inline]
-pub const fn is_bigint_ta_kind(kind: TypedArrayKind) -> bool {
-    matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64)
-}
+pub use crate::typed_array::{
+    is_bigint_typed_array as is_bigint_ta_kind, typed_array_elem_size, typed_array_kind_from_u16,
+};
 
 pub fn canonical_numeric_index_string(s: &str) -> Option<f64> {
     if s == "-0" {

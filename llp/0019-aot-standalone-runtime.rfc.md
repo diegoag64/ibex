@@ -9,6 +9,11 @@
 **Revised:** 2026-12-06 (Major architectural pivot after unanimous 5/5 blind Pass 1 panel review by Neon `gemini-4-neon-xhigh`, Fable `claude-fable xhigh`, Astra `gpt-6.2-astra max`, Opus `claude-opus xhigh`, and Grok `grok-4.7 xhigh` — see `llp/reviews/0019-aot-standalone-runtime.{neon,fable,astra,opus,grok}.md`: pivoted default release packaging from per-app Clang C11 AOT + per-module Rust `staticlib` DCE to **3–4 explicit prebuilt per-target runtime profile stubs + appended `.ibc` (+ optional `IBS0` snapshot)** with `--aot` / `--aot-select` strictly opt-in; decoupled Wedge 1 standalone CLIs from Wedge 2 capability sandboxes which already ship on `ibex-agent` (`LLP 0014.002`); cut Tier 2 server networking (`node:http`/`https`/`net`/`tls`/`dns`/`AsyncLocalStorage`) from the roadmap; fronted `ibex-compile` with a production JS/TS bundler (`rolldown`/`esbuild`/`bun build`) to handle `node_modules` resolution, CJS lowering, and statement-level tree-shaking; re-baselined binary sizes and boot numbers to current `main` PGO/size builds and added closest small-runtime rivals (`LLRT`, `Static Hermes`, `QuickJS`, `Javy`); replaced the "zero bleed" claim with an explicit upstream-change ledger; and inserted a mandatory **Phase −1 npm compatibility & size census** before any runtime code is written.)
 **Related:** LLP 0000, LLP 0004, LLP 0005.004, LLP 0005.005, LLP 0005.006, LLP 0006.002, LLP 0006.004, LLP 0006.005, LLP 0010, LLP 0012, LLP 0013, LLP 0014
 
+> **Scope update, 2026-12-13.** [LLP 0019.003](./0019.003-node-compatibility.rfc.md)
+> and [the scope trade](../rules/NOT-DOING.md) reopen server APIs and optional
+> Node-API work in standalone. The exclusions recorded below describe the
+> original decision. The embedded boundary and listener limits still apply.
+
 ---
 
 ## 1. Summary & Panel-Converged Thesis
@@ -103,7 +108,7 @@ flowchart LR
    - **`core`:** `ibex-vm` + `ibex-web-core` Tier 1 (pure compute, `URL`, `TextEncoder`, `EventTarget`, `AbortController`, `performance`). Zero OS I/O, zero reactor.
    - **`cli`:** `core` + corpus-validated Tier 1 CLI host (`node:fs` sync/async core, `node:path`, `node:os`, `node:process`, `node:buffer`, `node:events`, `node:url`, `node:util`, `node:timers`, `node:assert`, plus `node:child_process` / `node:stream` only as required by real corpus). **Zero `tokio`/`hyper`/`rustls`.**
    - **`net`:** `cli` + single-threaded `tokio` (`current_thread`) + `hyper` + `rustls` + `ibex-web-core` Tier 2/3 (`fetch`, `Request`, `Response`, `ReadableStream`, `WebSocket`).
-   - **`full` (future, demand-gated):** `net` + pure-Rust `node:crypto`, `node:zlib`, `node:sqlite`.
+   - **`full` (future, demand-gated):** `net` + `node:crypto`, `node:zlib`, `node:sqlite`. The standalone crypto profile uses RustCrypto and AWS-LC for RSA per [LLP 0019.003 §3.2](./0019.003-node-compatibility.rfc.md#32-binary-data).
 4. **Opt-in native AOT (`--aot` / `--aot-select`):** For compute-bound CLIs with profiled hot numeric/TypedArray kernels, link `ibex-aot` C11 output against a matching prebuilt `libibex_rt_<profile>.a` archive under `LLP 0005.006`'s absolute `__TEXT` cap.
 
 ### 3.2 Product & Security Boundary (Decoupled from `ibex-agent`)

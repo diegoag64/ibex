@@ -179,6 +179,11 @@ impl<'a> Lower<'_, '_, 'a> {
         if let Some(scope) = statement.scope_id.get() {
             self.enter_scope(scope)?;
         }
+        if let Some(ForStatementInit::VariableDeclaration(d)) = &statement.init
+            && d.kind.is_using()
+        {
+            return self.resource_loop(statement, d);
+        }
         if let Some(init) = &statement.init {
             match init {
                 ForStatementInit::VariableDeclaration(d) => self.variable(d)?,
@@ -188,6 +193,11 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             self.release(mark);
         }
+        self.for_after_init(statement)
+    }
+
+    pub(crate) fn for_after_init(&mut self, statement: &ForStatement<'a>) -> Result<()> {
+        let mark = self.mark();
         self.reset_completion();
         self.clone_loop_cells(statement)?;
         let labels = std::mem::take(&mut self.pending_labels);

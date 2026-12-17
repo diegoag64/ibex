@@ -82,6 +82,11 @@ impl Vm {
                 "cannot reset RealmTemplate while JS frames are active".into(),
             ));
         }
+        // @ref LLP 0019.003#61-native-addons — stop native work before replacing external storage.
+        #[cfg(feature = "host-native-state")]
+        {
+            self.host_native_state = None;
+        }
         let was_oom = self.heap.is_oom_latched();
         // Restore can replace cage contents before a later budget check fails.
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -389,6 +394,8 @@ impl Vm {
                 self.roots.mod_strings.push(tm.mod_strings.clone());
                 self.roots.obj_tmpl_slots.push(obj_slots);
                 self.modules.push(LoadedModule {
+                    #[cfg(feature = "host-source-text")]
+                    source_files: Vec::new(),
                     bytes: Arc::clone(&tm.bytes),
                     header: tm.header,
                     funcs: funcs.into_boxed_slice(),
@@ -494,7 +501,10 @@ impl Vm {
                 host_cap_handler: _host_preserved_cap,
                 runtime_profile: _host_preserved_profile,
                 capability_resolver: _host_preserved_resolver,
+                function_compiler: _host_preserved_function_compiler,
                 eval_compiler: _host_preserved_eval,
+                #[cfg(feature = "host-source-text")]
+                spread_stack_available: _host_preserved_stack_check,
                 profiler: _host_preserved_profiler,
                 locked_down,
                 resolver_active,
@@ -580,6 +590,8 @@ impl Vm {
                 jit_engine_state: _jit_engine_preserved,
                 #[cfg(feature = "jit")]
                 jit_hotness_threshold: _jit_hotness_preserved,
+                #[cfg(feature = "host-native-state")]
+                host_native_state: _host_native_state_cleared,
             } = self;
             *host_seam_registry = None;
 
@@ -588,6 +600,8 @@ impl Vm {
                 frames: _frames_reused,
                 active_frames,
                 handles,
+                #[cfg(feature = "host-source-text")]
+                explicit_gc,
                 intrinsics: _intrinsics_restored,
                 atoms: _atoms_restored,
                 mod_strings: _mod_strings_restored,
@@ -614,6 +628,8 @@ impl Vm {
                 web_slots: _web_slots_restored,
                 abort_signal_atom: _abort_atom_restored,
                 unhandled_rejections,
+                #[cfg(feature = "host-async-context")]
+                rejection_events,
                 last_throw_exc,
                 template_cache: _template_cache_cleared,
                 template_cache_bytes: _template_cache_bytes_cleared,
@@ -628,6 +644,8 @@ impl Vm {
             *jit_root_active_len = 0;
             jit_root_stack.fill(Value::UNDEFINED);
             jit_handles.clear();
+            #[cfg(feature = "host-source-text")]
+            { *explicit_gc = None; }
             handles.clear();
             if handles.capacity() > 256 {
                 handles.shrink_to(64);
@@ -640,6 +658,10 @@ impl Vm {
             c_microtasks.fill(crate::abi::CMicrotaskJob::default());
             self.state.c_microtasks_len = 0;
             unhandled_rejections.clear();
+            #[cfg(feature = "host-async-context")]
+            {
+                *rejection_events = None;
+            }
             *unhandled_rejections_overflow = 0;
             console_state.clear();
             *interrupted_abort = false;

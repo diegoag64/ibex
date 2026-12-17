@@ -17,6 +17,57 @@ use ibex_heap::{
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
+// @ref LLP 0019.003#43-async-context — a host can opt into registration-time
+// binding. The atom is an index, never a heap pointer. The realm owns the
+// current dispatcher and ordinary BoundFn callbacks keep older ones alive.
+#[cfg(feature = "host-async-context")]
+pub fn set_async_context(vm: &mut Vm, dispatch: Value) -> Result<(), OutOfMemory> {
+    let atom = vm.roots.atoms.intern_internal("\0@asyncContext");
+    let global = vm.roots.intrinsics.global_obj;
+    crate::object::put_own_prop_with_attrs(vm, global, atom, dispatch, crate::shape::PROP_WRITABLE)?;
+    vm.state.async_context_atom = if dispatch.is_undefined() { 0 } else { atom };
+    Ok(())
+}
+
+#[cfg(feature = "host-async-context")]
+fn bind_context(vm: &mut Vm, callback: Value) -> Result<Value, OutOfMemory> {
+    if callback.is_undefined() {
+        return Ok(callback);
+    }
+    let mut scope = vm.root_scope();
+    let cb = scope.root(callback);
+    let bound = alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX)?;
+    let callback = scope.get(cb);
+    let vm = scope.vm();
+    let global = Value::from_object(vm.roots.intrinsics.global_obj);
+    let target = get_prop_by_atom(vm, global, vm.state.async_context_atom);
+    vm.attach_bound_callback(bound, BoundCallback::BoundFn {
+        target,
+        this_arg: Value::UNDEFINED,
+        preset_args: vec![callback],
+    });
+    Ok(Value::from_object(bound))
+}
+
+/// Already fulfilled await, thenable resolution and queueMicrotask register
+/// and enqueue at once. Settlement of pending reactions must never rebind.
+#[inline]
+pub(crate) fn enqueue_callback(vm: &mut Vm, job: MicrotaskJob) -> Result<(), OutOfMemory> {
+    #[cfg(feature = "host-async-context")]
+    if vm.state.async_context_atom != 0 {
+        let mut scope = vm.root_scope();
+        let arg = scope.root(job.arg);
+        let child = (!job.child.is_null()).then(|| scope.root(Value::from_object(job.child)));
+        let callback = bind_context(scope.vm(), job.callback)?;
+        let arg = scope.get(arg);
+        let child = child.map_or(HeapPtr32::NULL, |h| scope.get_ptr(h));
+        return scope.vm().enqueue_microtask(MicrotaskJob {
+            callback, arg, child, is_reject: job.is_reject,
+        });
+    }
+    vm.enqueue_microtask(job)
+}
+
 #[inline]
 fn clear_throw_status(vm: &mut Vm) {
     vm.state.status = DISPATCH_OK;
@@ -164,7 +215,7 @@ pub fn settle_promise(
             i += 3;
         }
     } else if state == PROMISE_REJECTED {
-        vm.record_unhandled_rejection(p_live);
+        vm.record_unhandled_rejection(p_live)?;
     }
     Ok(())
 }
@@ -225,7 +276,7 @@ pub fn resolve_promise(vm: &mut Vm, promise: HeapPtr32, val: Value) -> Result<()
                     preset_args: vec![tf_live, res_live, rej_live],
                 },
             );
-            vm.enqueue_microtask(MicrotaskJob {
+            enqueue_callback(vm, MicrotaskJob {
                 callback: Value::from_object(job_fn),
                 arg: Value::UNDEFINED,
                 child: HeapPtr32::NULL,
@@ -287,6 +338,15 @@ pub fn perform_promise_then(
     let h_f = scope.root(on_f);
     let h_r = scope.root(on_r);
     let h_child = (!child.is_null()).then(|| scope.root(Value::from_object(child)));
+
+    #[cfg(feature = "host-async-context")]
+    if scope.vm_ref().state.async_context_atom != 0 {
+        for handle in [h_f, h_r] {
+            let callback = scope.get(handle);
+            let bound = bind_context(scope.vm(), callback)?;
+            scope.set(handle, bound);
+        }
+    }
 
     let p_live = scope.get_ptr(h_p);
     let (state, result_sv, reactions_ptr) = unsafe {
@@ -396,7 +456,13 @@ pub fn perform_promise_then(
 
 /// Drain the realm's FIFO microtask queue while cooperatively consuming VM fuel.
 pub fn drain_microtasks(vm: &mut Vm) -> Result<(), VmError> {
-    match drain_microtasks_stepped(vm, false) {
+    // @ref LLP 0019.003#4-scheduling — native callbacks in a host drain
+    // must not start a recursive checkpoint. Mark the turn separately
+    // from nested_rust_depth, which grants overdraw to pausable drains.
+    let phase = std::mem::replace(&mut vm.state.pad0, crate::fuel::TURN_DRAINING_SYNC);
+    let result = drain_microtasks_stepped(vm, false);
+    vm.state.pad0 = phase;
+    match result {
         Ok(DrainStepOutcome::Done) => Ok(()),
         Ok(DrainStepOutcome::PausedQueue | DrainStepOutcome::PausedFrame(_))
         | Err(VmError::BudgetExceeded) => {
@@ -1089,7 +1155,7 @@ pub fn builtin_queue_microtask(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     if !is_callable(vm, cb) {
         return Err(vm.make_type_error("queueMicrotask argument must be a function"));
     }
-    vm.enqueue_microtask(MicrotaskJob {
+    enqueue_callback(vm, MicrotaskJob {
         callback: cb,
         arg: Value::UNDEFINED,
         child: HeapPtr32::NULL,

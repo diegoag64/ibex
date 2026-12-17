@@ -20,7 +20,8 @@ use ibex_bc::{FuncBuild, ModuleBuilder, Opcode};
 use crate::{CompileError, Result, debug_info::LineIndex, ir::Ir, pool::Pools};
 
 /// Convert a filesystem path (canonicalized when available) into a canonical `file://` URL
-/// matching Node.js's `import.meta.url` format with RFC 3986 UTF-8 percent-encoding.
+/// @ref LLP 0019.003#31-paths — Node's file URL encoding escapes even the
+/// otherwise unreserved tilde. A loader key must match pathToFileURL().
 pub fn path_to_file_url(path: &Path) -> String {
     let raw = path.to_string_lossy();
     if raw.starts_with("file://") {
@@ -43,7 +44,7 @@ pub fn path_to_file_url(path: &Path) -> String {
     for byte in raw.as_bytes() {
         let b = *byte;
         if b <= 0x20
-            || b >= 0x7F
+            || b >= 0x7E
             || matches!(
                 b,
                 b'%' | b'#' | b'?' | b'[' | b']' | b'\\' | b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'|' | b'}'
@@ -77,6 +78,11 @@ fn has_hierarchical_uri_scheme(s: &str) -> bool {
 
 /// Convert an in-memory `CompileOptions::filename` into a canonical `import.meta.url` specifier.
 pub(crate) fn filename_to_url(filename: &str) -> String {
+    // @ref LLP 0019.003#6-source-loader — a data URL is already the
+    // module identity. Preserve escapes and the entire fragment.
+    if filename.starts_with("data:") {
+        return filename.to_string();
+    }
     if has_hierarchical_uri_scheme(filename) {
         return filename.to_string();
     }
@@ -155,6 +161,9 @@ pub(crate) fn build_bundle_entry(
     helpers: BundleHelperIds,
     has_cjs: bool,
     return_module_namespace: bool,
+    checkpoint: Option<&str>,
+    entry_global: Option<&str>,
+    host_files: Option<SourceFiles<'_>>,
 ) -> Result<FuncBuild> {
     let mut ir = Ir::default();
     let mut num_ics = 0u16;
@@ -213,8 +222,12 @@ pub(crate) fn build_bundle_entry(
         ir.emit(Opcode::ArrayPush, &[import_promises, tmp]);
         ir.emit(Opcode::ArrayPush, &[errors, tmp]);
 
-        // is_async_arr[i] = is_async[idx]
-        if is_async[idx] {
+        // @ref LLP 0019.003#6-source-loader — both async cases are truthy
+        // for the evaluator. The source host needs to distinguish an await
+        // in this file from one in a static dependency for diagnostics.
+        if host_files.as_ref().is_some_and(|files| files.own_tla[idx]) {
+            ir.emit(Opcode::LoadI8, &[tmp, 2]);
+        } else if is_async[idx] {
             ir.emit(Opcode::LoadTrue, &[tmp]);
         } else {
             ir.emit(Opcode::LoadFalse, &[tmp]);
@@ -232,6 +245,78 @@ pub(crate) fn build_bundle_entry(
     ir.emit(Opcode::SetClosureUpval, &[run_dep, 4, errors]);
     ir.emit(Opcode::SetClosureUpval, &[run_dep, 5, is_async_arr]);
     ir.emit(Opcode::ArrayPush, &[mods_arr, run_dep]);
+
+    let mut max_regs = 16u16;
+    // @ref LLP 0019.003#6-source-loader — the standalone loader owns require.cache.
+    // Capture its runner in both static dependencies and lazy imports. Preserve the
+    // original state machine for ESM, including rejected promises.
+    if let Some(SourceFiles { hook, paths, hints, resolutions, .. }) = host_files {
+        // Pass the transitive TLA flags so synchronous require can reject
+        // before calling a single initializer. Closed graphs keep their ABI.
+        let files = call_base + 2;
+        ir.emit(Opcode::NewArray, &[files, nlo, nhi]);
+        for path in paths {
+            if let Some(name) = path {
+                let [a, b, c, d] = module.intern_string(&name).to_le_bytes();
+                ir.emit(Opcode::LoadStr, &[tmp, a, b, c, d]);
+            } else {
+                ir.emit(Opcode::LoadUndef, &[tmp]);
+            }
+            ir.emit(Opcode::ArrayPush, &[files, tmp]);
+        }
+        emit_get_global(&mut ir, module, &mut num_ics, call_base, hook)?;
+        ir.emit(Opcode::LoadUndef, &[call_base + 1]);
+        ir.emit(Opcode::Mov, &[call_base + 3, init_fns]);
+        ir.emit(Opcode::Mov, &[call_base + 4, mods_arr]);
+        ir.emit(Opcode::Mov, &[call_base + 5, is_async_arr]);
+        // @ref LLP 0019.003#6-source-loader — sparse rows carry literal
+        // export names and numeric re-export targets to the file loader.
+        let rows = call_base + 6;
+        let row = call_base + 7;
+        ir.emit(Opcode::NewArray, &[rows, 0, 0]);
+        for (id, names) in hints.into_iter().enumerate() {
+            if names.is_empty() {
+                continue;
+            }
+            ir.emit(Opcode::NewArray, &[row, 0, 0]);
+            emit_int(&mut ir, module, pools, tmp, id)?;
+            ir.emit(Opcode::ArrayPush, &[row, tmp]);
+            for hint in names {
+                match hint {
+                    crate::cjs::ExportHint::Name(name) => {
+                        let [a, b, c, d] = module.intern_string(&name).to_le_bytes();
+                        ir.emit(Opcode::LoadStr, &[tmp, a, b, c, d]);
+                    }
+                    crate::cjs::ExportHint::Reexport(dep) => {
+                        emit_int(&mut ir, module, pools, tmp, dep)?
+                    }
+                }
+                ir.emit(Opcode::ArrayPush, &[row, tmp]);
+            }
+            ir.emit(Opcode::ArrayPush, &[rows, row]);
+        }
+        // @ref LLP 0019.003#6-source-loader — the scratch row register
+        // can carry static request triples to the loader when needed.
+        let argc = if resolutions.is_empty() {
+            5
+        } else {
+            ir.emit(Opcode::NewArray, &[row, 0, 0]);
+            for (from, request, to) in resolutions {
+                emit_int(&mut ir, module, pools, tmp, from)?;
+                ir.emit(Opcode::ArrayPush, &[row, tmp]);
+                let [a, b, c, d] = module.intern_string(&request).to_le_bytes();
+                ir.emit(Opcode::LoadStr, &[tmp, a, b, c, d]);
+                ir.emit(Opcode::ArrayPush, &[row, tmp]);
+                emit_int(&mut ir, module, pools, tmp, to)?;
+                ir.emit(Opcode::ArrayPush, &[row, tmp]);
+            }
+            6
+        };
+        ir.emit(Opcode::Call, &[run_dep, call_base, argc]);
+        max_regs = u16::from(call_base) + 8;
+        emit_int(&mut ir, module, pools, tmp, m)?;
+        ir.emit(Opcode::PutByVal, &[mods_arr, tmp, run_dep]);
+    }
 
     // import_lazy = closure(helpers.import_lazy, [mods_arr, run_dep, import_promises, states, errors])
     let [ia, ib] = helpers.import_lazy.to_le_bytes();
@@ -253,10 +338,18 @@ pub(crate) fn build_bundle_entry(
         let [ea, eb] = exp_atom.to_le_bytes();
         let exp_ic = num_ics as u8;
         num_ics += 1;
-        for _ in 0..m {
-            ir.emit(Opcode::NewObject, &[mod_obj, 1]);
-            ir.emit(Opcode::NewObject, &[exp_obj, 4]);
-            ir.emit(Opcode::PutById, &[mod_obj, exp_obj, ea, eb, exp_ic]);
+        for i in 0..m {
+            // @ref LLP 0019.003#3-built-in-identity-and-discovery — an inline
+            // CommonJS command shares its host's module and exports objects.
+            if i == entry_idx
+                && let Some(name) = entry_global
+            {
+                emit_get_global(&mut ir, module, &mut num_ics, mod_obj, name)?;
+            } else {
+                ir.emit(Opcode::NewObject, &[mod_obj, 1]);
+                ir.emit(Opcode::NewObject, &[exp_obj, 4]);
+                ir.emit(Opcode::PutById, &[mod_obj, exp_obj, ea, eb, exp_ic]);
+            }
             ir.emit(Opcode::ArrayPush, &[cjs_arr, mod_obj]);
         }
         ir.emit(Opcode::ArrayPush, &[mods_arr, cjs_arr]);
@@ -264,21 +357,20 @@ pub(crate) fn build_bundle_entry(
 
     // Evaluate entry module and return either its exports namespace (LLP 0006.001) or undefined/Promise.
     emit_int(&mut ir, module, pools, tmp, entry_idx)?;
-    if return_module_namespace {
-        if is_async[entry_idx] {
-            ir.emit(Opcode::Call1, &[null_reg, import_lazy, tmp]);
-            ir.emit(Opcode::Ret, &[null_reg]);
-        } else {
-            ir.emit(Opcode::Call1, &[null_reg, run_dep, tmp]);
-            ir.emit(Opcode::GetByVal, &[null_reg, mods_arr, tmp]);
-            ir.emit(Opcode::Ret, &[null_reg]);
-        }
+    if return_module_namespace && is_async[entry_idx] {
+        ir.emit(Opcode::Call1, &[null_reg, import_lazy, tmp]);
     } else {
         ir.emit(Opcode::Call1, &[null_reg, run_dep, tmp]);
-        ir.emit(Opcode::Ret, &[null_reg]);
+        if return_module_namespace {
+            ir.emit(Opcode::GetByVal, &[null_reg, mods_arr, tmp]);
+        }
+        if let Some(name) = checkpoint {
+            emit_get_global(&mut ir, module, &mut num_ics, tmp, name)?;
+            ir.emit(Opcode::Call0, &[obj_ctor, tmp]);
+        }
     }
+    ir.emit(Opcode::Ret, &[null_reg]);
 
-    let mut max_regs = 16u16;
     let empty = LineIndex::new("");
     let (code, handlers, _) = ir.finish(0, 0, &mut max_regs, &empty)?;
     Ok(FuncBuild {
@@ -291,6 +383,39 @@ pub(crate) fn build_bundle_entry(
         code,
         handlers,
     })
+}
+
+pub(crate) struct SourceFiles<'a> {
+    pub hook: &'a str,
+    pub paths: Vec<Option<String>>,
+    pub own_tla: Vec<bool>,
+    pub hints: Vec<Vec<crate::cjs::ExportHint>>,
+    pub resolutions: Vec<(usize, String, usize)>,
+}
+
+// Only a module containing import() can request a static dependency
+// again at runtime. Preserve the original spelling and remapped IDs.
+pub(crate) fn import_resolutions(nodes: &[crate::resolver::Node<'_>]) -> Vec<(usize, String, usize)> {
+    let mut edges = Vec::new();
+    for (from, node) in nodes.iter().enumerate() {
+        if node.dependencies.is_empty() {
+            continue;
+        }
+        let (Some(program), Some(semantic)) = (node.program, node.semantic.as_ref()) else {
+            continue;
+        };
+        if !semantic.nodes().iter().any(|n| matches!(n.kind(), oxc_ast::AstKind::ImportExpression(_))) {
+            continue;
+        }
+        for stmt in &program.body {
+            if let Some((lit, _)) = crate::resolver::static_import(stmt)
+                && let Some(&to) = node.dependencies.get(&lit.span.start)
+            {
+                edges.push((from, lit.value.display().to_string(), to));
+            }
+        }
+    }
+    edges
 }
 
 /// Emit `<mod_run_dep>(id)` with explicit 4-state evaluation machine:

@@ -244,38 +244,22 @@ pub use crate::string_es2024::{
 /// # Safety
 /// `ptr` must point to a valid string cell inside `heap`.
 pub unsafe fn heap_string_to_utf16_units(heap: &Heap, ptr: HeapPtr32) -> Vec<u16> {
-    let (raw, is_two_byte, _, _) = unsafe { string_parts(heap, ptr) };
-    if !is_two_byte {
-        raw.iter().map(|&b| b as u16).collect()
-    } else {
-        raw.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect()
-    }
+    let mut out = Vec::new();
+    unsafe { push_heap_string_units(&mut out, heap, ptr) };
+    out
 }
 
-/// Append a heap string cell onto `out` without an intermediate allocation.
+/// Append a heap string without replacing unpaired surrogates.
 ///
 /// # Safety
-/// `ptr` must point to a valid string cell inside `heap`.
-pub unsafe fn push_heap_string(out: &mut String, heap: &Heap, ptr: HeapPtr32) {
+/// The pointer must identify a valid string cell in the heap.
+pub(crate) unsafe fn push_heap_string_units(out: &mut Vec<u16>, heap: &Heap, ptr: HeapPtr32) {
     let (raw, is_two_byte, _, _) = unsafe { string_parts(heap, ptr) };
-    if !is_two_byte {
-        if is_all_ascii(raw) {
-            out.push_str(unsafe { core::str::from_utf8_unchecked(raw) });
-        } else {
-            out.extend(raw.iter().map(|&b| b as char));
-        }
-        return;
+    if is_two_byte {
+        out.extend(raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)));
+    } else {
+        out.extend(raw.iter().map(|&b| u16::from(b)));
     }
-    let units = raw
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_le_bytes(c));
-    out.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
 }
 
 /// Compare a heap string against a UTF-16 code-unit slice in JS lexicographical order.
@@ -394,6 +378,17 @@ impl RootVisitor for WithOnePtrRoot<'_> {
         self.inner.visit_roots(visitor);
         visitor.visit_ptr(&mut self.ptr);
     }
+    fn begin_minor_gc(&mut self) {
+        self.inner.begin_minor_gc();
+    }
+    fn on_promoted_native_fn(
+        &mut self, builtin_id: u32, bound_cap: u32, visitor: &mut dyn ibex_heap::SlotVisitor,
+    ) -> bool {
+        self.inner.on_promoted_native_fn(builtin_id, bound_cap, visitor)
+    }
+    fn finish_minor_gc(&mut self) -> (usize, Vec<u32>) {
+        self.inner.finish_minor_gc()
+    }
     fn begin_major_gc(&mut self) {
         self.inner.begin_major_gc();
     }
@@ -425,6 +420,22 @@ fn alloc_external_string_cell(
     hash: u32,
     roots: &mut dyn RootVisitor,
 ) -> Result<HeapPtr32, OutOfMemory> {
+    with_string_storage(heap, extra_flags, unit_len, byte_len, hash, roots, |heap, roots| {
+        let (id, handle) = heap.alloc_external_gc(payload, EPT_KIND_STRING, roots)?;
+        Ok((id, handle, ()))
+    }).map(|(ptr, ())| ptr)
+}
+
+/// Root the new cell across a possible collection when registering its bytes.
+pub(crate) fn with_string_storage<T>(
+    heap: &mut Heap,
+    extra_flags: u32,
+    unit_len: usize,
+    byte_len: usize,
+    hash: u32,
+    roots: &mut dyn RootVisitor,
+    register: impl FnOnce(&mut Heap, &mut dyn RootVisitor) -> Result<(u32, u32, T), OutOfMemory>,
+) -> Result<(HeapPtr32, T), OutOfMemory> {
     let ptr = heap.alloc_gc(core::mem::size_of::<StringExternalCell>(), roots)?;
     unsafe {
         *(heap.ptr_to_raw(ptr) as *mut StringExternalCell) = StringExternalCell {
@@ -438,7 +449,7 @@ fn alloc_external_string_cell(
         };
     }
     let mut rooted = WithOnePtrRoot { inner: roots, ptr };
-    let (ext_id, ept_handle) = heap.alloc_external_gc(payload, EPT_KIND_STRING, &mut rooted)?;
+    let (ext_id, ept_handle, token) = register(heap, &mut rooted)?;
     let ptr = rooted.ptr;
     unsafe {
         let cell = heap.ptr_to_raw(ptr) as *mut StringExternalCell;
@@ -458,7 +469,7 @@ fn alloc_external_string_cell(
     if heap.is_nursery(ptr) {
         heap.register_young_external(ext_id);
     }
-    Ok(ptr)
+    Ok((ptr, token))
 }
 
 /// Allocate a 1-byte ASCII/Latin-1 string taking ownership of `bytes` (zero-copy for external strings >16 KiB!).

@@ -3,12 +3,12 @@
 //! Architecture:
 //! - Reuses `net_ops::net_runtime_spawn()`'s lazily spawned `tokio` (`current_thread`) runtime
 //!   (0 threads until `Ibex.serve()` is invoked; 0 bytes in `ibex-vm`/`ibex-cli`/`cli`/`crypto`).
-//! - Binds `std::net::TcpListener` synchronously on the calling JS thread so `port: 0` returns
+//! - Binds TCP listeners and Node socket paths on the calling JS thread so `port: 0` returns
 //!   the OS-assigned ephemeral port immediately and `EADDRINUSE`/`EACCES` throw synchronously.
 //! - Enforces RFC 9112 `Host` validation, default loopback DNS-rebinding protection (`403`),
-//!   opt-in `allowedOrigins` checking (`403`), per-request `maxRequestBodyBytes` (`413`),
+//!   opt-in `allowedOrigins` checking (`403`), Web listener `maxRequestBodyBytes` (`413`),
 //!   server-wide 32 MiB aggregate buffered-body byte semaphore, and bounded 64-request pending
-//!   dispatch semaphore BEFORE waking JS.
+//!   dispatch semaphore. Only the Node listener receives body frames after dispatch.
 //! - Outbound streaming uses non-blocking `try_send` fast path + `HostPromise`-backed
 //!   `reserve_owned()` on `Full` so the single-threaded VM never blocks or deadlocks on
 //!   in-process `fetch()` <-> `Ibex.serve` streaming.
@@ -33,7 +33,6 @@ use ibex_vm::{HostPromise, Vm, VmError};
 use ibex_web_core::{make_server_request, take_server_response};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener, ToSocketAddrs};
 use std::pin::Pin;
@@ -41,8 +40,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, oneshot};
+use super::tcp_ops::{self, BoundListener, HttpIo, SocketGuard, Upgrade};
+
+mod connection;
+pub(super) mod input;
+mod pipeline;
+mod response;
+mod source;
+mod upload;
 
 pub const OP_HTTP_SRV_LISTEN: u16 = 90;
 pub const OP_HTTP_SRV_STOP: u16 = 91;
@@ -54,28 +60,72 @@ pub const OP_HTTP_SRV_RESP_END: u16 = 96;
 pub const OP_HTTP_SRV_RESP_ABORT: u16 = 97;
 pub const OP_HTTP_SRV_MAKE_REQUEST: u16 = 98;
 pub const OP_HTTP_SRV_TAKE_RESPONSE: u16 = 99;
+pub const OP_HTTP_SRV_CLOSE_CONNECTION: u16 = 118;
+pub const OP_HTTPS_CHECK: u16 = 132;
+pub const OP_HTTP_SRV_UPGRADE: u16 = 134;
+pub const OP_HTTP_SRV_READ: u16 = 136;
+pub const OP_HTTP_SRV_CONNECTIONS: u16 = 137;
+pub const OP_HTTP_SRV_SOCKET_OPTIONS: u16 = 150;
+pub const OP_HTTP_SRV_REPLAY: u16 = 173;
+pub const OP_HTTP_SRV_BYTES_READ: u16 = 174;
 
-const BODY_BUDGET_UNIT: usize = 4096;
+pub(super) const BODY_BUDGET_UNIT: usize = 4096;
 const MAX_GLOBAL_INFLIGHT_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_GLOBAL_BODY_PERMITS: usize = MAX_GLOBAL_INFLIGHT_BODY_BYTES / BODY_BUDGET_UNIT;
 const MAX_PENDING_DISPATCH: usize = 64;
 const OUTBOUND_CHUNK_CHANNEL_CAP: usize = 16;
 
 static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PROMISE_ID: AtomicU64 = AtomicU64::new(1);
 
+// @ref LLP 0019.003#5-http-server — ownership ends on close or a single HTTP upgrade.
+pub struct HttpConnection {
+    bytes_read: AtomicU64,
+    replay: Option<input::Replay>,
+    h2: bool,
+    id: u64,
+    tcp: std::sync::Weak<tokio::net::TcpStream>,
+    endpoints: Option<(SocketAddr, SocketAddr)>,
+    tls: Option<TlsInfo>,
+    state: tokio::sync::watch::Sender<connection::State>,
+    exhausted: AtomicBool,
+    close: tokio::sync::Notify,
+    upgrade: Mutex<Option<oneshot::Sender<Upgrade>>>,
+}
+
 /// Events posted from the Tokio HTTP server tasks into the single-threaded VM `EventLoop`.
 pub enum HttpServerEvent {
+    SocketData { id: u64, bytes: Bytes, ack: oneshot::Sender<bool> },
+    PeerEnd { id: u64 },
+    Connected {
+        ready: Option<oneshot::Sender<(bool, pipeline::HeaderLimits)>>,
+        server_id: u64,
+        connection: Arc<HttpConnection>,
+        _permit: OwnedSemaphorePermit,
+    },
     Request {
         server_id: u64,
+        connection: Option<Arc<HttpConnection>>,
+        following: Option<pipeline::ParseError>,
         req_id: u64,
+        minor: u8,
         method: String,
         url: String,
         headers: Vec<(String, String)>,
+        streaming: bool,
         body: Option<Vec<u8>>,
         _body_permits: Vec<OwnedSemaphorePermit>,
         _dispatch_permit: OwnedSemaphorePermit,
+    },
+    ParseError {
+        id: u64,
+        error: pipeline::ParseError,
+    },
+    Upload {
+        id: u64,
+        part: upload::Part,
     },
     ChunkAck {
         promise_id: u64,
@@ -83,6 +133,9 @@ pub enum HttpServerEvent {
     },
     ClientClosed {
         req_id: u64,
+    },
+    ConnectionClosed {
+        id: u64,
     },
     ResponseFlushed {
         server_id: u64,
@@ -99,28 +152,38 @@ pub struct HttpServerControl {
     pub refed: bool,
     shutdown_tx: Option<oneshot::Sender<bool>>,
     stop_promise: Option<HostPromise>,
+    guard: Option<Box<SocketGuard>>,
+    capacity: usize,
+    slots: Arc<Semaphore>,
 }
 
 impl HttpServerControl {
     pub fn trigger_shutdown(&mut self, force: bool) {
         if let Some(tx) = self.shutdown_tx.take() {
+            self.guard.take();
             let _ = tx.send(force);
         }
     }
 }
 
 struct ServerConfig {
+    methods: pipeline::Methods,
+    h2: Option<connection::Http2>,
+    limits: connection::Limits,
+    socket: connection::SocketOptions,
+    node_http: bool,
+    require_host: bool,
+    tls: Option<tokio_rustls::TlsAcceptor>,
     server_id: u64,
-    bound_addr: SocketAddr,
+    bound_addr: Option<SocketAddr>,
     is_loopback: bool,
     idle_timeout: Option<Duration>,
-    max_body_bytes: usize,
-    max_conns: usize,
+    max_buffered_body_bytes: usize,
+    slots: Arc<Semaphore>,
     allowed_hosts: Option<Vec<String>>,
     allowed_origins: Option<Vec<String>>,
     body_budget: Arc<Semaphore>,
     dispatch_budget: Arc<Semaphore>,
-    active_conns: Arc<AtomicUsize>,
     in_flight_reqs: Arc<AtomicUsize>,
     drain_notify: Arc<tokio::sync::Notify>,
 }
@@ -131,17 +194,35 @@ enum OutboundBody {
 }
 
 struct OutboundResponse {
+    close_delimited: bool,
+    trailers: Option<response::Trailers>,
+    exhausted: bool,
     status: StatusCode,
+    reason: Option<hyper::ext::ReasonPhrase>,
     headers: Vec<(String, String)>,
     body: OutboundBody,
     done_guard: Option<ResponseFlushGuard>,
 }
 
+// A response can finish while Hyper is still reading its request. Keep
+// graceful shutdown waiting for both sides of that exchange.
+struct InFlight {
+    config: Arc<ServerConfig>,
+    _exchange: Option<connection::Exchange>,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.config.in_flight_reqs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.config.drain_notify.notify_waiters();
+        }
+    }
+}
+
 struct ResponseFlushGuard {
     server_id: u64,
     req_id: u64,
-    in_flight: Arc<AtomicUsize>,
-    drain_notify: Arc<tokio::sync::Notify>,
+    _active: Arc<InFlight>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
     client_closed_sent: Arc<AtomicBool>,
     finished_normally: bool,
@@ -155,10 +236,6 @@ impl Drop for ResponseFlushGuard {
                 .send(HostEvent::HttpServer(HttpServerEvent::ClientClosed {
                     req_id: self.req_id,
                 }));
-        }
-        let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
-        if prev <= 1 {
-            self.drain_notify.notify_waiters();
         }
         let _ = self
             .event_tx
@@ -177,6 +254,7 @@ enum StreamFrame {
 struct StreamingRespBody {
     rx: tokio_mpsc::Receiver<StreamFrame>,
     done_guard: Option<ResponseFlushGuard>,
+    remaining: Option<u64>,
     ended: bool,
 }
 
@@ -192,7 +270,18 @@ impl hyper::body::Body for StreamingRespBody {
             return Poll::Ready(None);
         }
         match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(StreamFrame::Chunk(b))) => Poll::Ready(Some(Ok(Frame::data(b)))),
+            Poll::Ready(Some(StreamFrame::Chunk(b))) => {
+                // Hyper can drop a fixed-length body immediately after
+                // the last byte. No final poll for EOF is guaranteed.
+                if let Some(n) = self.remaining {
+                    let left = n.saturating_sub(b.len() as u64);
+                    self.remaining = Some(left);
+                    if left == 0 && let Some(guard) = &mut self.done_guard {
+                        guard.finished_normally = true;
+                    }
+                }
+                Poll::Ready(Some(Ok(Frame::data(b))))
+            }
             Poll::Ready(Some(StreamFrame::Abort)) => {
                 self.ended = true;
                 self.done_guard.take();
@@ -283,13 +372,18 @@ impl hyper::body::Body for HyperRespBody {
 }
 
 struct PendingReqChannels {
+    information: Option<response::Information>,
+    trailers: Option<response::Trailers>,
+    upload: Option<upload::Reader>,
+    upgrade: Option<Arc<HttpConnection>>,
     head_tx: Option<oneshot::Sender<OutboundResponse>>,
+    corked: Option<Box<response::Corked>>,
     stream_tx: Option<tokio_mpsc::Sender<StreamFrame>>,
     guard: Option<ResponseFlushGuard>,
 }
 
 thread_local! {
-    static PENDING_REQS: RefCell<HashMap<u64, PendingReqChannels>> = RefCell::new(HashMap::new());
+    static HTTP_CONNECTIONS: RefCell<HashMap<u64, Arc<HttpConnection>>> = RefCell::new(HashMap::new());
     static PENDING_CHUNK_PROMISES: RefCell<HashMap<u64, HostPromise>> = RefCell::new(HashMap::new());
     static PENDING_REQ_HANDLES: RefCell<Arc<Mutex<HashMap<u64, PendingReqChannels>>>> =
         RefCell::new(Arc::new(Mutex::new(HashMap::new())));
@@ -301,7 +395,11 @@ fn shared_pending_map() -> Arc<Mutex<HashMap<u64, PendingReqChannels>>> {
 
 /// Reset per-VM HTTP server thread-local maps (called on `install_cli_host` / `EventLoop::reset`).
 pub fn reset_http_server_state() {
-    PENDING_REQS.with(|m| m.borrow_mut().clear());
+    HTTP_CONNECTIONS.with(|m| {
+        for (_, connection) in m.borrow_mut().drain() {
+            connection.close.notify_one();
+        }
+    });
     PENDING_CHUNK_PROMISES.with(|m| m.borrow_mut().clear());
     PENDING_REQ_HANDLES.with(|m| {
         let mut cell = m.borrow_mut();
@@ -363,7 +461,7 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
 
 /// Extract validated RFC 9112 `Host` hostname (lowercased, brackets kept for IPv6) and full
 /// authority string. Rejects empty, whitespace, userinfo (`@`), or malformed authorities.
-fn validate_host_header(raw: &str) -> Result<(String, String), ()> {
+pub(super) fn validate_host_header(raw: &str) -> Result<(String, String), ()> {
     if raw.is_empty() || raw.contains('@') || raw.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
         return Err(());
     }
@@ -378,7 +476,7 @@ fn validate_host_header(raw: &str) -> Result<(String, String), ()> {
     Ok((host, auth.as_str().to_string()))
 }
 
-fn is_allowed_loopback_host(host: &str) -> bool {
+pub(super) fn is_allowed_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
 }
 
@@ -394,15 +492,44 @@ fn simple_response(status: StatusCode, body: &'static str) -> hyper::Response<Hy
         .unwrap()
 }
 
-fn build_hyper_response(out: OutboundResponse) -> hyper::Response<HyperRespBody> {
+fn build_hyper_response(out: OutboundResponse, node_http: bool) -> hyper::Response<HyperRespBody> {
     let mut b = hyper::Response::builder().status(out.status);
+    let mut names = Vec::new();
+    if let Some(reason) = out.reason {
+        b = b.extension(reason);
+    }
     for (k, v) in out.headers {
-        if let (Ok(hn), Ok(hv)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(&v),
-        ) {
+        // @ref LLP 0019.003#5-http-server — Hyper expects a bare decimal length.
+        let v = if node_http && k.eq_ignore_ascii_case("content-length") {
+            v.trim_matches([' ', '\t'])
+        } else { v.as_str() };
+        // Node strings carry one Latin-1 code point per wire byte.
+        let value = if node_http && !v.is_ascii() {
+            let bytes: Result<Vec<u8>, _> = v.chars().map(u8::try_from).collect();
+            bytes.ok().and_then(|b| HeaderValue::from_bytes(&b).ok())
+        } else {
+            HeaderValue::from_str(v).ok()
+        };
+        if let (Ok(hn), Some(hv)) = (HeaderName::from_bytes(k.as_bytes()), value) {
+            if node_http { names.push(k); }
             b = b.header(hn, hv);
         }
+    }
+    if node_http {
+        // @ref LLP 0019.003#5-http-server — select Hyper's close-delimited
+        // encoder when automatic framing was explicitly removed.
+        let close_delimited = out.close_delimited
+            && !names.iter().any(|name| {
+                name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("transfer-encoding")
+            });
+        if close_delimited {
+            b = b.version(http::Version::HTTP_10);
+        }
+        b = b.extension(response::Fields {
+            names,
+            trailers: out.trailers,
+        });
     }
     let body = match out.body {
         OutboundBody::Full(bytes) => HyperRespBody::Full(FullRespBody {
@@ -441,11 +568,31 @@ impl std::future::Future for TokioSleep {
 impl hyper::rt::Sleep for TokioSleep {}
 
 async fn handle_hyper_request(
-    req: hyper::Request<Incoming>,
+    mut req: hyper::Request<Incoming>,
     cfg: Arc<ServerConfig>,
+    connection: Option<Arc<HttpConnection>>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
     pending_map: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
-) -> Result<hyper::Response<HyperRespBody>, Infallible> {
+    admitted: Option<oneshot::Sender<()>>,
+    information: Option<response::Information>,
+) -> io::Result<hyper::Response<HyperRespBody>> {
+    let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    let exchange = connection
+        .as_ref()
+        .map(|c| c.begin(req_id, !hyper::body::Body::is_end_stream(req.body())));
+    // @ref LLP 0019.003#5-http-server — only a Node listener can hand
+    // CONNECT to the application. Its Host may name the tunnel target.
+    let tunnel = if cfg.node_http && req.method() == http::Method::CONNECT {
+        let Some(target) = req.uri().authority().filter(|a| {
+            req.uri().scheme().is_none() && req.uri().path_and_query().is_none()
+                && validate_host_header(a.as_str()).is_ok()
+        }) else {
+            return Ok(simple_response(StatusCode::BAD_REQUEST, "Bad CONNECT target"));
+        };
+        Some(target.as_str().to_owned())
+    } else {
+        None
+    };
     // 1. Validate Host header (RFC 9112 + loopback DNS-rebinding protection).
     let host_authority = match req.headers().get(http::header::HOST) {
         Some(hv) => {
@@ -459,7 +606,9 @@ async fn handle_hyper_request(
                 if !list.iter().any(|h| h == &host_lc || h == &auth.to_ascii_lowercase()) {
                     return Ok(simple_response(StatusCode::FORBIDDEN, "Host not allowed"));
                 }
-            } else if cfg.is_loopback && !is_allowed_loopback_host(&host_lc) {
+            } else if cfg.is_loopback && !is_allowed_loopback_host(&host_lc)
+                && !tunnel.as_ref().is_some_and(|t| t.eq_ignore_ascii_case(&auth))
+            {
                 return Ok(simple_response(
                     StatusCode::FORBIDDEN,
                     "DNS rebinding rejected: non-loopback Host header",
@@ -468,13 +617,10 @@ async fn handle_hyper_request(
             auth
         }
         None => {
-            if req.version() == http::Version::HTTP_11 {
+            if tunnel.is_none() && cfg.require_host && req.version() == http::Version::HTTP_11 {
                 return Ok(simple_response(StatusCode::BAD_REQUEST, "Missing Host header"));
             }
-            match cfg.bound_addr.ip() {
-                IpAddr::V6(v6) => format!("[{v6}]:{}", cfg.bound_addr.port()),
-                IpAddr::V4(v4) => format!("{v4}:{}", cfg.bound_addr.port()),
-            }
+            cfg.bound_addr.map_or_else(|| "localhost".into(), |addr| addr.to_string())
         }
     };
 
@@ -491,11 +637,13 @@ async fn handle_hyper_request(
         }
     }
 
-    // 3. Early Content-Length 413 check before reading any body bytes.
-    if let Some(cl_val) = req.headers().get(http::header::CONTENT_LENGTH)
+    // @ref LLP 0019.003#5-http-server — only a buffered Web request has
+    // to fit in full. Charge streamed Node requests one frame at a time.
+    if !cfg.node_http
+        && let Some(cl_val) = req.headers().get(http::header::CONTENT_LENGTH)
         && let Ok(s) = cl_val.to_str()
-        && let Ok(cl) = s.trim().parse::<usize>()
-        && cl > cfg.max_body_bytes
+        && let Ok(cl) = s.trim().parse::<u64>()
+        && cl > cfg.max_buffered_body_bytes as u64
     {
         return Ok(simple_response(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -504,6 +652,15 @@ async fn handle_hyper_request(
     }
 
     let method = req.method().as_str().to_string();
+    let following = req.extensions_mut().remove::<pipeline::ParseError>();
+    let minor = u8::from(req.version() == http::Version::HTTP_11);
+    let upgrade = connection.as_ref().filter(|_| {
+        tunnel.is_some() || req.version() == http::Version::HTTP_11
+            && req.headers().contains_key(http::header::UPGRADE)
+            && req.headers().get_all(http::header::CONNECTION).iter().any(|v| {
+                v.to_str().is_ok_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")))
+            })
+    }).cloned();
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -514,75 +671,47 @@ async fn handle_hyper_request(
     } else {
         format!("/{path_and_query}")
     };
-    let full_url = format!("http://{host_authority}{path_norm}");
+    let scheme = if cfg.tls.is_some() { "https" } else { "http" };
+    let full_url = tunnel.unwrap_or_else(|| format!("{scheme}://{host_authority}{path_norm}"));
 
-    let mut headers: Vec<(String, String)> = Vec::with_capacity(req.headers().len());
-    for (k, v) in req.headers() {
-        if let Ok(vs) = v.to_str() {
-            headers.push((k.as_str().to_string(), vs.to_string()));
-        }
-    }
-
-    // 4. Collect request body with per-request cap, global 32 MiB byte semaphore, and read timeout.
-    let mut incoming = req.into_body();
-    let mut body_buf: Vec<u8> = Vec::new();
-    let mut body_permits: Vec<OwnedSemaphorePermit> = Vec::new();
-    let mut charged_units: usize = 0;
-
-    let read_fut = async {
-        while let Some(frame_res) = incoming.frame().await {
-            let frame = match frame_res {
-                Ok(f) => f,
-                Err(_) => return Err(StatusCode::BAD_REQUEST),
-            };
-            if let Ok(data) = frame.into_data() {
-                if data.is_empty() {
-                    continue;
-                }
-                let next_len = body_buf.len().saturating_add(data.len());
-                if next_len > cfg.max_body_bytes {
-                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
-                }
-                let need_units = next_len.div_ceil(BODY_BUDGET_UNIT);
-                let delta_units = need_units.saturating_sub(charged_units);
-                if delta_units > 0 {
-                    let permit = match cfg
-                        .body_budget
-                        .clone()
-                        .acquire_many_owned(delta_units as u32)
-                        .await
-                    {
-                        Ok(p) => p,
-                        Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
-                    };
-                    body_permits.push(permit);
-                    charged_units = need_units;
-                }
-                body_buf.extend_from_slice(&data);
+    let headers = if let Some(fields) = req.extensions_mut().remove::<pipeline::WireFields>() {
+        fields.0
+    } else {
+        let mut headers = Vec::with_capacity(req.headers().len());
+        for (k, v) in req.headers() {
+            if cfg.node_http {
+                headers.push((
+                    k.to_string(),
+                    v.as_bytes().iter().copied().map(char::from).collect(),
+                ));
+            } else if let Ok(vs) = v.to_str() {
+                headers.push((k.to_string(), vs.to_string()));
             }
         }
-        Ok(())
+        headers
     };
 
-    let read_outcome = if let Some(dur) = cfg.idle_timeout {
-        match tokio::time::timeout(dur, read_fut).await {
-            Ok(r) => r,
-            Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
-        }
+    // @ref LLP 0019.003#5-http-server — only the Node server pulls
+    // request bodies incrementally. The Web listener gets a validated body.
+    let capture = req
+        .extensions_mut()
+        .remove::<Arc<Mutex<pipeline::TrailerCapture>>>();
+    let mut incoming = req.into_body();
+    let streaming = cfg.node_http && !hyper::body::Body::is_end_stream(&incoming);
+    let (upload, source) = if streaming {
+        let (reader, source) = upload::channel(capture);
+        (Some(reader), Some(source))
     } else {
-        read_fut.await
+        (None, None)
     };
-    if let Err(st) = read_outcome {
-        let msg = match st {
-            StatusCode::PAYLOAD_TOO_LARGE => "Payload Too Large",
-            StatusCode::REQUEST_TIMEOUT => "Request Timeout",
-            StatusCode::SERVICE_UNAVAILABLE => "Server Busy",
-            _ => "Bad Request",
-        };
-        return Ok(simple_response(st, msg));
-    }
-
-    let body = (!body_buf.is_empty()).then_some(body_buf);
+    let (body, body_permits) = if cfg.node_http {
+        (None, Vec::new())
+    } else {
+        match upload::collect(&cfg, &mut incoming).await {
+            Ok(result) => result,
+            Err(status) => return Ok(upload::rejected(status)),
+        }
+    };
 
     // 5. Acquire bounded pending-dispatch permit so EventLoop queue never grows unboundedly.
     let dispatch_permit = match cfg.dispatch_budget.clone().acquire_owned().await {
@@ -590,15 +719,17 @@ async fn handle_hyper_request(
         Err(_) => return Ok(simple_response(StatusCode::SERVICE_UNAVAILABLE, "Server closing")),
     };
 
-    let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
     let (head_tx, head_rx) = oneshot::channel::<OutboundResponse>();
     let client_closed_sent = Arc::new(AtomicBool::new(false));
     cfg.in_flight_reqs.fetch_add(1, Ordering::AcqRel);
+    let active = Arc::new(InFlight {
+        config: cfg.clone(),
+        _exchange: exchange,
+    });
     let guard = ResponseFlushGuard {
         server_id: cfg.server_id,
         req_id,
-        in_flight: cfg.in_flight_reqs.clone(),
-        drain_notify: cfg.drain_notify.clone(),
+        _active: active.clone(),
         event_tx: event_tx.clone(),
         client_closed_sent: client_closed_sent.clone(),
         finished_normally: false,
@@ -607,7 +738,12 @@ async fn handle_hyper_request(
     pending_map.lock().unwrap().insert(
         req_id,
         PendingReqChannels {
+            information,
+            trailers: None,
+            upload,
+            upgrade,
             head_tx: Some(head_tx),
+            corked: None,
             stream_tx: None,
             guard: Some(guard),
         },
@@ -616,7 +752,11 @@ async fn handle_hyper_request(
     if event_tx
         .send(HostEvent::HttpServer(HttpServerEvent::Request {
             server_id: cfg.server_id,
+            following,
+            connection: connection.clone(),
+            streaming,
             req_id,
+            minor,
             method,
             url: full_url,
             headers,
@@ -630,6 +770,9 @@ async fn handle_hyper_request(
         return Ok(simple_response(StatusCode::SERVICE_UNAVAILABLE, "Server closed"));
     }
 
+    if let Some(sent) = admitted {
+        let _ = sent.send(());
+    }
     // Wait for JS handler to send response head (or detect client cancellation if hyper drops future).
     struct CancelBeforeHead {
         req_id: u64,
@@ -661,13 +804,35 @@ async fn handle_hyper_request(
         armed: true,
     };
 
-    match head_rx.await {
+    let response = if let (Some(source), Some(conn)) = (source, connection.clone()) {
+        match source.respond(active, incoming, req_id, event_tx, head_rx, conn).await {
+            Ok(result) => result,
+            Err(status) => return Ok(upload::rejected(status)),
+        }
+    } else {
+        head_rx.await
+    };
+    match response {
         Ok(out_resp) => {
             cancel_guard.armed = false;
-            Ok(build_hyper_response(out_resp))
+            if out_resp.exhausted
+                && let Some(c) = connection
+            {
+                c.mark_exhausted();
+            }
+            Ok(build_hyper_response(out_resp, cfg.node_http))
         }
         Err(_) => {
             cancel_guard.armed = false;
+            // @ref LLP 0019.003#5-http-server — dropping a Node response
+            // after writeHead can race socket closure. Never synthesize a
+            // different response if the head channel closes first.
+            if cfg.node_http {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "response aborted",
+                ));
+            }
             Ok(simple_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Handler failed to produce a response",
@@ -676,14 +841,54 @@ async fn handle_hyper_request(
     }
 }
 
+// @ref LLP 0019.003#5-http-server — validate before binding. Missing credentials
+// may create a server but can never send a connection to the plaintext parser.
+fn tls_acceptor(vm: &mut Vm, args: &[Value]) -> Result<tokio_rustls::TlsAcceptor, Value> {
+    server_tls(vm, args, vec![b"http/1.1".to_vec()])
+}
+
+// @ref LLP 0019.003#51-duplex-tcp — raw TLS shares credential checks
+// with HTTPS but has no default application protocol.
+pub(super) fn server_tls(
+    vm: &mut Vm,
+    args: &[Value],
+    protocols: Vec<Vec<u8>>,
+) -> Result<tokio_rustls::TlsAcceptor, Value> {
+    // Same provider as the HTTPS and raw TLS clients.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| throw_io(vm, "HTTPS protocol configuration failed"))?
+        .with_no_client_auth();
+    let cert = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let key = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    let mut config = if cert.is_undefined() && key.is_undefined() {
+        builder.with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()))
+    } else {
+        let (chain, private) = super::tcp_ops::pem_identity(vm, cert, key)?;
+        builder.with_single_cert(chain, private)
+            .map_err(|_| throw_io(vm, "Invalid or mismatched HTTPS credentials"))?
+    };
+    config.alpn_protocols = protocols;
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+
+struct TlsInfo {
+    name: Option<String>,
+    alpn: bool,
+    version: &'static str,
+}
+
+// Share one HTTP/1 driver, including its cancellation and resource accounting.
 async fn run_server_loop(
-    std_listener: StdTcpListener,
+    std_listener: BoundListener,
     cfg: Arc<ServerConfig>,
     mut shutdown_rx: oneshot::Receiver<bool>,
     event_tx: std::sync::mpsc::Sender<HostEvent>,
     pending_map: Arc<Mutex<HashMap<u64, PendingReqChannels>>>,
 ) {
-    let listener = match TcpListener::from_std(std_listener) {
+    let mut listener = match std_listener.register() {
         Ok(l) => l,
         Err(_) => {
             let _ = event_tx.send(HostEvent::HttpServer(HttpServerEvent::Stopped {
@@ -693,57 +898,34 @@ async fn run_server_loop(
         }
     };
 
-    let conn_sem = Arc::new(Semaphore::new(cfg.max_conns));
     let conn_abort_notify = Arc::new(tokio::sync::Notify::new());
+    let (closing, _) = tokio::sync::watch::channel(false);
     let force_shutdown = loop {
         tokio::select! {
             res = &mut shutdown_rx => {
                 break res.unwrap_or(true);
             }
             accepted = listener.accept() => {
-                let (stream, _peer) = match accepted {
+                let stream = match accepted {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
-                let _ = stream.set_nodelay(true);
-                let permit = match conn_sem.clone().try_acquire_owned() {
+                if let Some(s) = stream.tcp() { cfg.socket.apply(s); }
+                let permit = match cfg.slots.clone().try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => {
                         drop(stream);
                         continue;
                     }
                 };
-                let cfg_c = cfg.clone();
-                let tx_c = event_tx.clone();
-                let pm_c = pending_map.clone();
-                let abort_c = conn_abort_notify.clone();
-                cfg.active_conns.fetch_add(1, Ordering::AcqRel);
-                tokio::task::spawn_local(async move {
-                    let _permit = permit;
-                    let io = TokioIo::new(stream);
-                    let mut builder = http1::Builder::new();
-                    builder.timer(TokioHttpTimer);
-                    if let Some(dur) = cfg_c.idle_timeout {
-                        builder.header_read_timeout(dur);
-                    } else {
-                        builder.header_read_timeout(None);
-                    }
-                    let cfg_svc = cfg_c.clone();
-                    let tx_svc = tx_c.clone();
-                    let pm_svc = pm_c.clone();
-                    let svc = service_fn(move |req| {
-                        handle_hyper_request(req, cfg_svc.clone(), tx_svc.clone(), pm_svc.clone())
-                    });
-                    let conn = builder.serve_connection(io, svc);
-                    tokio::pin!(conn);
-                    tokio::select! {
-                        _ = &mut conn => {}
-                        _ = abort_c.notified() => {
-                            conn.as_mut().graceful_shutdown();
-                        }
-                    }
-                    cfg_c.active_conns.fetch_sub(1, Ordering::AcqRel);
-                });
+                let driver = connection::Listener {
+                    cfg: cfg.clone(),
+                    tx: event_tx.clone(),
+                    pending: pending_map.clone(),
+                    closing: closing.subscribe(),
+                };
+                let stopped = conn_abort_notify.clone().notified_owned();
+                tokio::task::spawn_local(driver.serve(stream, permit, stopped, Vec::new()));
             }
         }
     };
@@ -759,8 +941,16 @@ async fn run_server_loop(
                 .is_none_or(|g| g.server_id != cfg.server_id)
         });
     } else {
+        // Stop accepting new work on idle sockets. A partial request
+        // already has a connection task but may not have an InFlight yet.
+        if cfg.node_http {
+            closing.send_replace(true);
+        }
         // Graceful stop: wait until all in-flight requests have flushed to the socket.
         let drain_wait = async {
+            if cfg.node_http {
+                closing.closed().await;
+            }
             loop {
                 let notified = cfg.drain_notify.notified();
                 tokio::pin!(notified);
@@ -783,7 +973,65 @@ async fn run_server_loop(
 
 pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
+        OP_HTTPS_CHECK => tls_acceptor(vm, args).map(|_| Value::UNDEFINED),
+        OP_HTTP_SRV_REPLAY => input::replay(vm, args),
+        OP_HTTP_SRV_SOCKET_OPTIONS => connection::options(args),
+        OP_HTTP_SRV_CONNECTIONS => connection::count(args),
+        OP_HTTP_SRV_BYTES_READ => connection::bytes_read(args),
+        OP_HTTP_SRV_READ => {
+            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            let pending = shared_pending_map();
+            if let Some(reader) = pending.lock().unwrap().get(&id).and_then(|p| p.upload.as_ref()) {
+                reader.pull();
+            }
+            Ok(Value::UNDEFINED)
+        }
+        OP_HTTP_SRV_UPGRADE => {
+            let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            let pending = shared_pending_map();
+            let mut map = pending.lock().unwrap();
+            let Some(p) = map.get_mut(&req_id).filter(|p| p.head_tx.is_some()) else {
+                return Ok(Value::UNDEFINED);
+            };
+            let Some(c) = p.upgrade.as_ref().cloned() else { return Ok(Value::UNDEFINED) };
+            if p.upload.as_ref().is_some_and(|u| u.handoff.is_some()) {
+                return Ok(Value::UNDEFINED);
+            }
+            let (id, send) = tcp_ops::upgrade();
+            if let Some(reader) = &mut p.upload {
+                reader.handoff = Some(send);
+            } else {
+                p.upgrade = None;
+                p.handoff(&c, send);
+            }
+            Ok(Value::from_f64(id as f64))
+        }
+        OP_HTTP_SRV_CLOSE_CONNECTION => {
+            let id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+            HTTP_CONNECTIONS.with(|m| {
+                if let Some(connection) = m.borrow().get(&id)
+                    && (args.get(1).and_then(|v| v.as_bool()) != Some(true) || connection.idle())
+                {
+                    if args.get(2).and_then(|v| v.as_bool()) == Some(true) {
+                        connection.drain();
+                    } else {
+                        connection.close.notify_one();
+                    }
+                }
+            });
+            Ok(Value::UNDEFINED)
+        }
         OP_HTTP_SRV_LISTEN => {
+            let methods = pipeline::Methods::new(vm, args)?;
+            let h2 = connection::Http2::options(vm, args)?;
+            let tls = if args.get(8).and_then(|v| v.as_bool()) == Some(true) {
+                Some(match &h2 {
+                    Some(protocol) => server_tls(vm, &args[9..], protocol.alpn())?,
+                    None => tls_acceptor(vm, &args[9..])?,
+                })
+            } else {
+                None
+            };
             let hostname = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
             let port = args.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as u16;
             let idle_secs = args.get(2).and_then(|v| v.as_f64()).unwrap_or(30.0);
@@ -796,33 +1044,12 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             let allowed_origins =
                 read_opt_string_vec(vm, args.get(6).copied().unwrap_or(Value::NULL))?;
 
-            let bind_host = if hostname.eq_ignore_ascii_case("localhost") {
-                "127.0.0.1"
-            } else {
-                hostname.as_str()
-            };
-            let addr: SocketAddr = if let Ok(ip) = bind_host.parse::<IpAddr>() {
-                SocketAddr::new(ip, port)
-            } else {
-                (bind_host, port)
-                    .to_socket_addrs()
-                    .map_err(|e| throw_errno(vm, &e, "listen", Some(&hostname)))?
-                    .next()
-                    .ok_or_else(|| {
-                        throw_io(vm, &format!("Ibex.serve: failed to resolve hostname {hostname:?}"))
-                    })?
-            };
-
-            let std_listener = StdTcpListener::bind(addr)
-                .map_err(|e| throw_errno(vm, &e, "listen", Some(&format!("{hostname}:{port}"))))?;
-            std_listener
-                .set_nonblocking(true)
-                .map_err(|e| throw_errno(vm, &e, "listen", None))?;
-            let bound_addr = std_listener
-                .local_addr()
-                .map_err(|e| throw_errno(vm, &e, "listen", None))?;
-
+            let node_http = args.get(7).and_then(|v| v.as_bool()).unwrap_or(false);
+            let source::Binding { source, addr: bound_addr, guard } =
+                source::bind(vm, args, node_http, &hostname, port)?;
             let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::Relaxed);
+            let capacity = max_conns.clamp(1, 1024);
+            let source::Budgets { slots, body, dispatch } = source.budgets(capacity);
             let (shutdown_tx, shutdown_rx) = oneshot::channel::<bool>();
             let event_tx = EVENT_LOOP.with(|el| {
                 let mut el = el.borrow_mut();
@@ -832,34 +1059,45 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                         refed: true,
                         shutdown_tx: Some(shutdown_tx),
                         stop_promise: None,
+                        guard,
+                        capacity,
+                        slots: slots.clone(),
                     },
                 );
                 el.sender()
             });
 
-            let idle_timeout = if idle_secs > 0.0 {
+            // Node's connection task already tracks headersTimeout and
+            // requestTimeout. A second Web deadline cuts off slow uploads.
+            let idle_timeout = if !node_http && idle_secs > 0.0 {
                 Some(Duration::from_secs_f64(idle_secs.clamp(0.1, 300.0)))
             } else {
                 None
             };
             let cfg = Arc::new(ServerConfig {
+                methods,
+                h2,
+                limits: connection::Limits::new(args),
+                socket: connection::SocketOptions::new(args, node_http),
+                node_http,
+                require_host: !node_http || args.get(20).and_then(|v| v.as_bool()) != Some(false),
+                tls,
                 server_id,
                 bound_addr,
-                is_loopback: is_loopback_ip(bound_addr.ip()),
+                is_loopback: bound_addr.is_none_or(|addr| is_loopback_ip(addr.ip())),
                 idle_timeout,
-                max_body_bytes: max_body.min(64 * 1024 * 1024),
-                max_conns: max_conns.clamp(1, 1024),
+                max_buffered_body_bytes: max_body.min(64 * 1024 * 1024),
+                slots,
                 allowed_hosts,
                 allowed_origins,
-                body_budget: Arc::new(Semaphore::new(MAX_GLOBAL_BODY_PERMITS)),
-                dispatch_budget: Arc::new(Semaphore::new(MAX_PENDING_DISPATCH)),
-                active_conns: Arc::new(AtomicUsize::new(0)),
+                body_budget: body,
+                dispatch_budget: dispatch,
                 in_flight_reqs: Arc::new(AtomicUsize::new(0)),
                 drain_notify: Arc::new(tokio::sync::Notify::new()),
             });
             let pending_map = shared_pending_map();
             net_runtime_spawn(async move {
-                run_server_loop(std_listener, cfg, shutdown_rx, event_tx, pending_map).await;
+                source.run(cfg, shutdown_rx, event_tx, pending_map).await;
             });
 
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
@@ -867,9 +1105,12 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             let r_o = vm.push_root(Value::from_object(obj));
             let res = (|| -> Result<(), Value> {
                 set_prop(vm, r_o, "id", Value::from_f64(server_id as f64))?;
-                let h_s = alloc_str_val(vm, &format_bound_host(bound_addr.ip()))?;
-                set_prop(vm, r_o, "hostname", h_s)?;
-                set_prop(vm, r_o, "port", Value::from_f64(bound_addr.port() as f64))
+                if let Some(addr) = bound_addr {
+                    let h_s = alloc_str_val(vm, &format_bound_host(addr.ip()))?;
+                    set_prop(vm, r_o, "hostname", h_s)?;
+                    set_prop(vm, r_o, "port", Value::from_f64(addr.port() as f64))?;
+                }
+                Ok(())
             })();
             let out = vm.root_at(r_o);
             vm.pop_roots(r_o);
@@ -920,7 +1161,11 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 && let Some(tx) = ch.head_tx.take()
             {
                 let _ = tx.send(OutboundResponse {
+                    close_delimited: false,
+                    trailers: None,
+                    exhausted: false,
                     status,
+                    reason: None,
                     headers,
                     body: OutboundBody::Full(body_bytes),
                     done_guard: ch.guard.take(),
@@ -933,27 +1178,79 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             let status_u16 = args.get(1).and_then(|v| v.as_f64()).unwrap_or(200.0) as u16;
             let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            // The Web host passes four arguments. The Node host validates
+            // the phrase before committing its response and uses Latin-1.
+            let reason = if args.len() > 4 {
+                let text = to_string_val(vm, args[2])?;
+                let bytes: Result<Vec<u8>, _> = text.chars().map(u8::try_from).collect();
+                bytes
+                    .ok()
+                    .and_then(|v| hyper::ext::ReasonPhrase::try_from(v).ok())
+            } else {
+                None
+            };
             let headers = read_header_pairs(vm, args.get(3).copied().unwrap_or(Value::UNDEFINED))?;
+            if args.len() > 4 && status.is_informational() {
+                return response::inform(vm, req_id, status, headers);
+            }
             let (stream_tx, stream_rx) = tokio_mpsc::channel::<StreamFrame>(OUTBOUND_CHUNK_CHANNEL_CAP);
+            // @ref LLP 0019.003#5-http-server — queue the first write
+            // before waking Hyper. It occupies one normal channel slot.
+            if let Some(&chunk) = args.get(5).filter(|v| !v.is_undefined()) {
+                let frame = StreamFrame::Chunk(Bytes::from(extract_bytes(vm, chunk)?));
+                if stream_tx.try_send(frame).is_err() {
+                    return Ok(Value::FALSE);
+                }
+            }
             let shared = shared_pending_map();
             let mut map = shared.lock().unwrap();
             if let Some(ch) = map.get_mut(&req_id)
                 && let Some(head_tx) = ch.head_tx.take()
             {
-                let guard = ch.guard.take();
-                ch.stream_tx = Some(stream_tx);
-                let ok = head_tx
-                    .send(OutboundResponse {
-                        status,
-                        headers,
-                        body: OutboundBody::Stream(StreamingRespBody {
-                            rx: stream_rx,
-                            done_guard: guard,
-                            ended: false,
-                        }),
-                        done_guard: None,
-                    })
-                    .is_ok();
+                // A final reply declining 100-continue must finish even
+                // when the peer never starts the advertised upload.
+                if args.get(10).and_then(|v| v.as_bool()) == Some(true) {
+                    ch.upload = None;
+                }
+                let remaining = if args.get(4).and_then(|v| v.as_bool()) == Some(false) {
+                    Some(0)
+                } else {
+                    headers.iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+                };
+                let mut guard = ch.guard.take();
+                if remaining == Some(0) && let Some(g) = &mut guard {
+                    g.finished_normally = true;
+                }
+                if args.get(6).and_then(|v| v.as_bool()) == Some(true) {
+                    drop(stream_tx);
+                } else {
+                    ch.stream_tx = Some(stream_tx);
+                }
+                if args.get(8).and_then(|v| v.as_bool()) == Some(true) {
+                    ch.trailers = Some(response::Trailers::default());
+                }
+                let reply = OutboundResponse {
+                    close_delimited: args.get(9).and_then(|v| v.as_bool()) == Some(true),
+                    trailers: ch.trailers.clone(),
+                    exhausted: args.get(7).and_then(|v| v.as_bool()) == Some(true),
+                    status,
+                    reason,
+                    headers,
+                    body: OutboundBody::Stream(StreamingRespBody {
+                        rx: stream_rx,
+                        done_guard: guard,
+                        remaining,
+                        ended: false,
+                    }),
+                    done_guard: None,
+                };
+                if args.get(11).and_then(|v| v.as_bool()) == Some(true) {
+                    ch.corked = Some(Box::new(response::Corked(head_tx, reply)));
+                    return Ok(Value::TRUE);
+                }
+                let ok = head_tx.send(reply).is_ok();
                 if !ok {
                     map.remove(&req_id);
                 }
@@ -963,10 +1260,10 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
         }
         OP_HTTP_SRV_RESP_CHUNK => {
             let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            let chunk_bytes = Bytes::from(extract_bytes(
-                vm,
-                args.get(1).copied().unwrap_or(Value::UNDEFINED),
-            )?);
+            let Some(&bytes) = args.get(1) else {
+                return Ok(Value::from_bool(response::flush(req_id)));
+            };
+            let chunk_bytes = Bytes::from(extract_bytes(vm, bytes)?);
             let tx_opt = shared_pending_map()
                 .lock()
                 .unwrap()
@@ -1005,11 +1302,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 }
             }
         }
-        OP_HTTP_SRV_RESP_END => {
-            let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-            shared_pending_map().lock().unwrap().remove(&req_id);
-            Ok(Value::UNDEFINED)
-        }
+        OP_HTTP_SRV_RESP_END => response::finish(vm, args),
         OP_HTTP_SRV_RESP_ABORT => {
             let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
             if let Some(ch) = shared_pending_map().lock().unwrap().remove(&req_id)
@@ -1048,13 +1341,25 @@ pub fn handle_http_server_event(
     ev: HttpServerEvent,
 ) -> Result<(), VmError> {
     match ev {
+        HttpServerEvent::SocketData { id, bytes, ack } => input::deliver(vm, server_handle_root, id, bytes, ack)?,
+        HttpServerEvent::PeerEnd { id } => connection::peer_end(vm, server_handle_root, id)?,
+        HttpServerEvent::Connected { server_id, connection, ready, .. } => {
+            connection::deliver(vm, server_handle_root, server_id, connection, ready)?
+        }
+        HttpServerEvent::ParseError { id, error } => {
+            connection::parse_error(vm, server_handle_root, id, 0, error)?
+        }
         HttpServerEvent::Request {
             server_id,
+            connection,
+            following,
             req_id,
+            minor,
             method,
             url,
             headers,
             body,
+            streaming,
             _body_permits,
             _dispatch_permit,
         } => {
@@ -1064,7 +1369,11 @@ pub fn handle_http_server_event(
                 return Ok(());
             };
             let mut scope = vm.root_scope();
-            let m_s = scope.vm().alloc_str(&method).map_err(|_| VmError::OutOfMemory)?;
+            let connection_id = connection.as_ref().map_or(0, |c| c.id);
+            let m_s = scope
+                .vm()
+                .alloc_str(&method)
+                .map_err(|_| VmError::OutOfMemory)?;
             let h_m = scope.root(Value::from_string(m_s));
             let u_s = scope.vm().alloc_str(&url).map_err(|_| VmError::OutOfMemory)?;
             let h_u = scope.root(Value::from_string(u_s));
@@ -1086,6 +1395,7 @@ pub fn handle_http_server_event(
                 let _ = array_push(scope.vm(), hp, pv);
             }
             let body_v = match body {
+                None if streaming => Value::UNDEFINED,
                 Some(b) => super::alloc_u8_array(scope.vm(), b).map_err(|_| VmError::OutOfMemory)?,
                 None => Value::NULL,
             };
@@ -1105,8 +1415,19 @@ pub fn handle_http_server_event(
                     scope.get(h_u),
                     scope.get(h_hdrs),
                     scope.get(h_body),
+                    Value::from_f64(connection_id as f64),
+                    Value::from_f64(minor as f64),
                 ];
                 let _ = scope.vm().call_value(fn_val, Value::UNDEFINED, &args);
+            }
+            if let Some(error) = following {
+                connection::parse_error(scope.vm(), server_handle_root,
+                    connection_id, req_id, error)?;
+            }
+        }
+        HttpServerEvent::Upload { id, part } => {
+            if let Some(root) = server_handle_root {
+                upload::deliver(vm, root, id, part)?;
             }
         }
         HttpServerEvent::ChunkAck { promise_id, ok } => {
@@ -1122,10 +1443,12 @@ pub fn handle_http_server_event(
                 let a_fn = vm.roots.atoms.intern("onHttpClientClosed");
                 let fn_val = get_prop_by_atom(vm, srv_obj, a_fn);
                 if fn_val.is_object() {
-                    let _ = vm.call_value(fn_val, Value::UNDEFINED, &[Value::from_f64(req_id as f64)]);
+                    let _ =
+                        vm.call_value(fn_val, Value::UNDEFINED, &[Value::from_f64(req_id as f64)]);
                 }
             }
         }
+        HttpServerEvent::ConnectionClosed { id } => connection::closed(vm, server_handle_root, id),
         HttpServerEvent::ResponseFlushed {
             server_id: _,
             req_id: _,
@@ -1144,6 +1467,13 @@ pub fn handle_http_server_event(
             });
             if let Some(hp) = hp_opt {
                 let _ = vm.resolve_host_promise(&hp, Value::UNDEFINED);
+            } else if let Some(root) = server_handle_root {
+                let key = vm.roots.atoms.intern("onHttpServerStopped");
+                let callback = get_prop_by_atom(vm, vm.root_at(root), key);
+                if callback.is_object() {
+                    let _ =
+                        vm.call_value(callback, Value::UNDEFINED, &[Value::from_f64(server_id as f64)]);
+                }
             }
         }
     }

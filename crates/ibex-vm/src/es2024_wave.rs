@@ -40,6 +40,10 @@ pub(crate) fn dispatch_wave(
         BuiltinId::MathAtanh => Ok(Value::from_f64(to_number(vm, arg0)?.atanh())),
         BuiltinId::MathCosh => Ok(Value::from_f64(to_number(vm, arg0)?.cosh())),
         BuiltinId::MathExpm1 => Ok(Value::from_f64(to_number(vm, arg0)?.exp_m1())),
+        BuiltinId::MathF16round => {
+            use crate::typed_array::half::{pack, unpack};
+            Ok(Value::from_f64(unpack(pack(to_number(vm, arg0)?))))
+        }
         BuiltinId::MathFround => Ok(Value::from_f64((to_number(vm, arg0)? as f32) as f64)),
         BuiltinId::MathLog1p => Ok(Value::from_f64(to_number(vm, arg0)?.ln_1p())),
         BuiltinId::MathSinh => Ok(Value::from_f64(to_number(vm, arg0)?.sinh())),
@@ -981,6 +985,11 @@ fn builtin_aggregate_error(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> 
     }
     def_non_enum_data(vm, vm.root_at(r_obj), "errors", vm.root_at(r_arr))
         .inspect_err(|_| vm.pop_roots(r_errs))?;
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — aggregate
+    // errors use the same lazy formatter once their reasons are rooted.
+    #[cfg(feature = "host-error-stack")]
+    crate::stack_trace::capture_error(vm, vm.root_at(r_obj))
+        .inspect_err(|_| vm.pop_roots(r_errs))?;
     let out = vm.root_at(r_obj);
     vm.pop_roots(r_errs);
     Ok(out)
@@ -1136,14 +1145,21 @@ pub(crate) fn builtin_error_ctor(
         def_non_enum_data(vm, vm.root_at(r_obj), "message", Value::from_string(ms))
             .inspect_err(|_| vm.pop_roots(r_proto))?;
     }
-    let stack_str =
-        crate::stack_trace::format_stack_trace(vm, name, msg_opt.as_deref().unwrap_or(""), None);
-    let ss = vm.alloc_str(&stack_str).map_err(|_| {
-        vm.pop_roots(r_proto);
-        vm.make_range_error("oom")
-    })?;
-    def_non_enum_data(vm, vm.root_at(r_obj), "stack", Value::from_string(ss))
+    #[cfg(feature = "host-error-stack")]
+    let captured = crate::stack_trace::capture_error(vm, vm.root_at(r_obj))
         .inspect_err(|_| vm.pop_roots(r_proto))?;
+    #[cfg(not(feature = "host-error-stack"))]
+    let captured = false;
+    if !captured {
+        let stack_str =
+            crate::stack_trace::format_stack_trace(vm, name, msg_opt.as_deref().unwrap_or(""), None);
+        let ss = vm.alloc_str(&stack_str).map_err(|_| {
+            vm.pop_roots(r_proto);
+            vm.make_range_error("oom")
+        })?;
+        def_non_enum_data(vm, vm.root_at(r_obj), "stack", Value::from_string(ss))
+            .inspect_err(|_| vm.pop_roots(r_proto))?;
+    }
     // ES2022 InstallErrorCause(O, options)
     let opts_v = vm.root_at(r_opts);
     if opts_v.is_object() {
@@ -1227,7 +1243,7 @@ fn builtin_function_has_instance(vm: &mut Vm, this: Value, v: Value) -> Result<V
     let p_val = get_prop_result(vm, ctor, vm.wk.prototype, None).inspect_err(|_| vm.pop_roots(r_v))?;
     if !p_val.is_object() {
         vm.pop_roots(r_v);
-        return Err(vm.make_type_error("Function has non-object prototype in instanceof check"));
+        return Err(crate::object_es2024::invalid_instanceof_prototype(vm, p_val));
     }
     let r_target = vm.push_root(p_val);
     let mut cur = vm.root_at(r_v);
@@ -1364,7 +1380,7 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
     def_attrs_oom(vm, vm.root_at(r_agp).as_ptr().unwrap(), "constructor", agfp_v, false, false, true)?;
     let agfp_tag = vm.alloc_ascii(b"AsyncGeneratorFunction")?;
     def_attrs_oom(vm, vm.root_at(r_agfp).as_ptr().unwrap(), &sym_tag_k, Value::from_string(agfp_tag), false, false, true)?;
-    let agf_ctor = crate::object::alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "AsyncGeneratorFunction", 0)?;
+    let agf_ctor = crate::object::alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "AsyncGeneratorFunction", 3)?;
     let r_agfc = vm.push_root(Value::from_object(agf_ctor));
     let fctor = vm.roots.intrinsics.function_ctor;
     let _ = crate::object::set_prototype_of(vm, vm.root_at(r_agfc).as_ptr().unwrap(), fctor);
@@ -1379,7 +1395,7 @@ pub(crate) fn init_wave_intrinsics(vm: &mut Vm) -> Result<(), ibex_heap::OutOfMe
     let r_afp = vm.push_root(Value::from_object(async_fn_proto));
     let afp_tag = vm.alloc_ascii(b"AsyncFunction")?;
     def_attrs_oom(vm, vm.root_at(r_afp).as_ptr().unwrap(), &sym_tag_k, Value::from_string(afp_tag), false, false, true)?;
-    let af_ctor = crate::object::alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "AsyncFunction", 0)?;
+    let af_ctor = crate::object::alloc_native_fn(vm, BuiltinId::FunctionCtor as u32, "AsyncFunction", 2)?;
     let r_afc = vm.push_root(Value::from_object(af_ctor));
     let fctor = vm.roots.intrinsics.function_ctor;
     let _ = crate::object::set_prototype_of(vm, vm.root_at(r_afc).as_ptr().unwrap(), fctor);

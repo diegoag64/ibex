@@ -534,11 +534,31 @@
                 regs[dst] = pbr;
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
-        } else if (bid == BID_CALL_SUPER || bid == BID_CALL_SUPER_SPREAD || bid == BID_CALL_SUPER_FORWARD) {
+        } else if (bid == BID_REFLECT_APPLY || bid == BID_CALL_SUPER
+                   || bid == BID_CALL_SUPER_SPREAD || bid == BID_CALL_SUPER_FORWARD) {
             CallFrame *snxt = NULL;
             const uint8_t *scode = NULL;
-            if (argc >= 2u && (regs[base + 1] & PTAG_MASK) == PTAG_OBJECT
-                && ibex_try_call_super_fast(vm, cage, fp, regs, ics, ip + OP_LEN_CALL_BUILTIN, dst, bid, base, argc, &snxt, &scode)) {
+            const uint8_t *ret_ip = ip + OP_LEN_CALL_BUILTIN;
+            int forwarded = 0;
+            if (bid == BID_REFLECT_APPLY) {
+                /* @ref LLP 0019.003#35-large-argument-lists — recursive spread calls
+                 * must push a VM frame rather than recursively enter Rust. */
+                if (argc == 3u && (regs[base] & PTAG_MASK) == PTAG_OBJECT
+                    && (regs[base + 2] & PTAG_MASK) == PTAG_OBJECT) {
+                    uint64_t result = ETAG_UNDEFINED;
+                    forwarded = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, ret_ip, dst,
+                        regs[base], regs + base + 1, 2u, 1, &snxt, &scode, &result);
+                    if (forwarded == 2) {
+                        regs[dst] = result;
+                        NEXT_AT(ret_ip);
+                    }
+                    if (forwarded == 1) snxt->call_len = OP_LEN_CALL_BUILTIN;
+                }
+            } else if (argc >= 2u && (regs[base + 1] & PTAG_MASK) == PTAG_OBJECT) {
+                forwarded = ibex_try_call_super_fast(vm, cage, fp, regs, ics, ret_ip, dst,
+                                                     bid, base, argc, &snxt, &scode);
+            }
+            if (forwarded) {
                 FuncExecMeta *sfm = &vm->funcs[snxt->fn_id];
                 if (__builtin_expect(sfm->aot_fn != NULL, 0)) {
                     slow_aot_fn = sfm->aot_fn; slow_aot_nxt = snxt; slow_aot_code = scode;

@@ -17,7 +17,7 @@ pub enum UnicodeProperty {
     M, Mn, Mc, Me,
     C, Cc, Cf, Cs, Co, Cn,
     // Binary properties
-    Ascii, AsciiHexDigit, Alphabetic, WhiteSpace, HexDigit, IdStart, IdContinue,
+    Ascii, AsciiHexDigit, Alphabetic, WhiteSpace, HexDigit, IdStart, IdContinue, JoinControl,
     ExtendedPictographic, RegionalIndicator, DefaultIgnorableCodePoint,
     // Scripts
     ScriptLatin, ScriptGreek, ScriptCyrillic, ScriptArabic, ScriptHebrew,
@@ -88,6 +88,7 @@ impl UnicodeProperty {
             "Hex_Digit" | "Hex" => Ok(Self::HexDigit),
             "ID_Start" | "IDS" => Ok(Self::IdStart),
             "ID_Continue" | "IDC" => Ok(Self::IdContinue),
+            "Join_Control" | "Join_C" => Ok(Self::JoinControl),
             "Extended_Pictographic" | "ExtPict" => Ok(Self::ExtendedPictographic),
             "Regional_Indicator" | "RI" => Ok(Self::RegionalIndicator),
             "Default_Ignorable_Code_Point" | "DI" => Ok(Self::DefaultIgnorableCodePoint),
@@ -249,6 +250,7 @@ impl UnicodeProperty {
                 let c = gc_cat(cp);
                 c <= 4 || c == 6 || in_ranges(ALPHA_ADD_RANGES, cp)
             }
+            Self::JoinControl => matches!(cp, 0x200C | 0x200D),
             Self::IdStart => is_id_start(cp),
             Self::IdContinue => {
                 if in_ranges(IDC_REM_RANGES, cp) {

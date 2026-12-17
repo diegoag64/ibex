@@ -2,6 +2,377 @@
 
 use super::*;
 
+pub(super) fn parse_embed_spec(raw: &str) -> (PathBuf, Option<String>) {
+    if let Some((src, mount)) = raw.split_once('=') {
+        (PathBuf::from(src), Some(mount.to_string()))
+    } else {
+        (PathBuf::from(raw), None)
+    }
+}
+
+pub(super) const FILE_HEAP_BYTES: usize = 256 * 1024 * 1024;
+
+// @ref LLP 0019.003#46-test-runner — reporter selection also
+// applies when a file registers tests without the CLI coordinator.
+pub(super) fn test_option_end(args: &[String], start: usize) -> Result<usize, String> {
+    let flag = &args[start];
+    if flag.contains('=') || matches!(flag.as_str(), "--test-only" | "--test-randomize" | "--test-force-exit") {
+        return Ok(start);
+    }
+    args.get(start + 1).filter(|v| !v.is_empty() && !v.starts_with("--"))
+        .map(|_| start + 1).ok_or_else(|| format!("{flag} requires an argument"))
+}
+
+pub(super) fn direct_test_flags(args: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < args.len() {
+        if !matches!(args[i].split('=').next(), Some(
+            "--test-reporter" | "--test-reporter-destination" | "--test-force-exit" |
+            "--test-randomize" | "--test-random-seed" | "--test-only"
+        )) {
+            return Err(format!("{} requires --test", args[i]));
+        }
+        i = test_option_end(args, i)? + 1;
+    }
+    Ok(())
+}
+
+pub(super) fn heap_flag(flag: &str) -> bool {
+    matches!(flag.split('=').next(), Some("--max-old-space-size" | "--max_old_space_size"))
+}
+
+pub(super) fn valid_heap_size(flag: &str) -> bool {
+    flag.split_once('=').is_some_and(|(_, value)| {
+        !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok()
+    })
+}
+
+// @ref LLP 0019.003#6-source-loader — the final NODE_OPTIONS may come
+// from an env file. Reserve virtual space before loading the CLI, then
+// apply the requested budget only once the loader has parsed all options.
+pub(super) fn run_vm(flags: &[String], live: bool, file: bool) -> Result<Vm, VmError> {
+    const MIB: usize = 1024 * 1024;
+    let default = if file { FILE_HEAP_BYTES } else { ibex_heap::DEFAULT_MAX_HEAP_BYTES };
+    let reserve = live && (flags.iter().any(|s| heap_flag(s) || s.starts_with("--env-file"))
+        || env::var("NODE_OPTIONS").is_ok_and(|s| !s.is_empty()));
+    // The two copying semispaces, nursery and template share 32-bit offsets.
+    let room = u32::MAX - ibex_heap::TEMPLATE_END - ibex_heap::DEFAULT_NURSERY_BYTES;
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        max_heap_bytes: if reserve { room as usize / (2 * MIB) * MIB } else { default },
+        ..VmConfig::default()
+    })?;
+    if reserve {
+        vm.heap.max_heap_bytes = default;
+        vm.roots.atoms.set_limit(default);
+        vm.sync_state_from_heap();
+    }
+    Ok(vm)
+}
+
+pub(super) fn report_switch(flag: &str) -> bool {
+    let key = flag.strip_prefix("--report-").or_else(|| flag.strip_prefix("--no-report-"));
+    matches!(key, Some("compact" | "exclude-env" | "exclude-network" | "uncaught-exception"))
+}
+
+fn warning_switch(flag: &str) -> bool {
+    let key = flag.strip_prefix("--no-").or_else(|| flag.strip_prefix("--"));
+    matches!(key, Some("warnings" | "trace-warnings" | "deprecation" | "pending-deprecation"
+        | "throw-deprecation" | "trace-deprecation"))
+}
+
+fn symlink_switch(flag: &str) -> bool {
+    matches!(flag, "--preserve-symlinks" | "--no-preserve-symlinks"
+        | "--preserve-symlinks-main" | "--no-preserve-symlinks-main")
+}
+
+pub(super) fn source_switch(flag: &str) -> bool {
+    warning_switch(flag) || report_switch(flag) || symlink_switch(flag)
+        || matches!(flag, "--expose-gc" | "--expose_gc" | "--no-expose-gc" | "--no-expose_gc"
+            | "--no_expose_gc" | "--no_expose-gc" | "--noexpose-gc" | "--noexpose_gc")
+        || require_module_flag(flag).is_some() || strip_types_flag(flag).is_some()
+}
+
+pub(super) fn runtime_argument(flag: &str) -> bool {
+    matches!(flag.split('=').next(), Some("--report-directory" | "--report-dir" | "--report-filename"
+        | "--redirect-warnings" | "--disable-warning" | "--trace-require-module"))
+}
+
+// @ref LLP 0019.003#6-source-loader — keep the original flag spelling
+// and its value together for execArgv, workers and the test runner.
+pub(super) fn parse_runtime_argument(
+    args: &[String],
+    index: &mut usize,
+    flags: &mut Vec<String>,
+) -> Result<(), String> {
+    let start = *index;
+    let flag = &args[start];
+    let (name, value) = flag.split_once('=').map_or((flag.as_str(), None), |(k, v)| (k, Some(v)));
+    if !matches!(name, "--env-file" | "--env-file-if-exists") && !runtime_argument(name) {
+        return Err(format!("bad option: {flag}"));
+    }
+    if value.is_none() {
+        *index += 1;
+        if *index == args.len() {
+            return Err(format!("{flag} requires an argument"));
+        }
+    }
+    if matches!(name, "--disable-warning" | "--redirect-warnings" | "--trace-require-module") {
+        let argument = value.unwrap_or(&args[*index]);
+        if argument.is_empty() || (value.is_none() && argument.starts_with('-')) {
+            return Err(format!("{flag} requires an argument"));
+        }
+        if name == "--trace-require-module" && !matches!(argument, "all" | "no-node-modules") {
+            return Err(format!("invalid value for {name}"));
+        }
+    }
+    flags.extend_from_slice(&args[start..=*index]);
+    Ok(())
+}
+
+pub(super) fn parse_rejection_mode(
+    args: &[String],
+    index: &mut usize,
+    flags: &mut Vec<String>,
+) -> Result<(), String> {
+    let start = *index;
+    let value = if let Some((_, value)) = args[start].split_once('=') {
+        value
+    } else {
+        *index += 1;
+        args.get(*index).map_or("", String::as_str)
+    };
+    if !matches!(
+        value,
+        "strict" | "throw" | "warn" | "warn-with-error-code" | "none"
+    ) {
+        return Err(format!("invalid value for --unhandled-rejections: {value}"));
+    }
+    flags.extend_from_slice(&args[start..=*index]);
+    Ok(())
+}
+
+// @ref LLP 0019.003#6-source-loader — disabling require(esm) changes
+// package resolution, so it must take effect before compiling the entry.
+pub(super) fn require_module_flag(flag: &str) -> Option<bool> {
+    match flag {
+        "--require-module" | "--experimental-require-module" => Some(true),
+        "--no-require-module" | "--no-experimental-require-module" => Some(false),
+        _ => None,
+    }
+}
+
+pub(super) fn require_module_enabled(flags: &[String]) -> bool {
+    flags
+        .iter()
+        .rev()
+        .find_map(|flag| require_module_flag(flag))
+        .unwrap_or(true)
+}
+
+// @ref LLP 0019.003#6-source-loader — evaluate files through the live
+// loader when the CLI disables the compiler's normal extension inference.
+pub(super) fn strip_types_flag(flag: &str) -> Option<bool> {
+    match flag {
+        "--strip-types" | "--experimental-strip-types" => Some(true),
+        "--no-strip-types" | "--no-experimental-strip-types" => Some(false),
+        _ => None,
+    }
+}
+
+fn strip_types_enabled(flags: &[String]) -> bool {
+    flags.iter().rev().find_map(|flag| strip_types_flag(flag))
+        .or_else(|| env::var("NODE_OPTIONS").ok()?.split_whitespace().rev().find_map(strip_types_flag))
+        .unwrap_or(true)
+}
+
+pub(super) fn loader_option(flag: &str) -> bool {
+    matches!(flag.split('=').next(), Some("--loader" | "--experimental-loader"))
+}
+
+pub(super) fn preload_option(flag: &str) -> bool {
+    loader_option(flag)
+        || flag == "-r"
+        || matches!(flag.split('=').next(), Some("--require" | "--import" | "--conditions" | "-C"))
+}
+
+pub(super) fn parse_preload(
+    args: &[String],
+    i: &mut usize,
+    preloads: &mut Vec<String>,
+) -> Result<(), String> {
+    let start = *i;
+    let flag = &args[start];
+    let (name, value) = if let Some(pair) = flag.split_once('=') {
+        pair
+    } else {
+        *i += 1;
+        let spec = args.get(*i).map(String::as_str).filter(|s| !s.starts_with('-'));
+        (flag.as_str(), spec.unwrap_or(""))
+    };
+    if value.is_empty() {
+        let what = match name {
+            "-C" | "--conditions" => "a condition",
+            "--loader" | "--experimental-loader" => "an argument",
+            _ => "a module specifier",
+        };
+        return Err(format!("{flag} requires {what}"));
+    }
+    preloads.extend_from_slice(&args[start..=*i]);
+    Ok(())
+}
+
+pub(super) fn needs_entry_lookup(metadata: &std::io::Result<fs::Metadata>) -> bool {
+    match metadata {
+        Ok(meta) => meta.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+pub(super) fn entry_label(path: &Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_owned())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub(super) fn loader_start() -> Vec<u8> {
+    include_bytes!(concat!(env!("OUT_DIR"), "/cli_start.ibc")).to_vec()
+}
+
+pub(super) fn needs_loader_start(flags: &[String]) -> bool {
+    // @ref LLP 0019.003#6-source-loader — initialize the per-VM cache
+    // before compiling the main file as well as any preloads.
+    env::var_os("NODE_COMPILE_CACHE").is_some_and(|v| !v.is_empty())
+        || env::var_os("NODE_OPTIONS").is_some_and(|v| !v.is_empty())
+        || env::var_os("NODE_PRESERVE_SYMLINKS").is_some_and(|v| v == "1")
+        || env::var_os("NODE_PRESERVE_SYMLINKS_MAIN").is_some_and(|v| v == "1")
+        || !require_module_enabled(flags)
+        || !strip_types_enabled(flags)
+        || flags.iter().any(|flag| preload_option(flag) || flag.starts_with("--env-file") || symlink_switch(flag))
+}
+
+pub(super) fn runtime_flags_only(flags: &[String]) -> bool {
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        if flag == "--unhandled-rejections" || (runtime_argument(flag) && !flag.contains('=')) {
+            flags.next();
+        } else if !warning_switch(flag) && !report_switch(flag) && !runtime_argument(flag)
+            && !flag.starts_with("--unhandled-rejections=")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct InputType {
+    pub format: ModuleFormat,
+    pub typescript: bool,
+}
+
+pub(super) fn parse_input_type(value: &str) -> Result<InputType, String> {
+    let format = match value {
+        "commonjs" | "commonjs-typescript" => ModuleFormat::Cjs,
+        "module" | "module-typescript" => ModuleFormat::Esm,
+        _ => return Err(format!("Invalid --input-type: {value}")),
+    };
+    Ok(InputType { format, typescript: value.ends_with("-typescript") })
+}
+
+// @ref LLP 0019.003#6-source-loader — the initial graph and live resolution
+// must select the same export branch. Keep the original text for process._eval.
+type CommandInput = (String, bool, Option<ibex_standalone::native_resolver::NativeCompileOutcome>);
+
+pub(super) fn compile_command_input(opts: &RunOpts) -> Result<CommandInput, (i32, String)> {
+    let (text, print) = match &opts.source {
+        RunSource::Eval { code, print_result } => (code.clone(), *print_result),
+        RunSource::Stdin => {
+            let mut text = String::new();
+            std::io::stdin()
+                .lock()
+                .take(MAX_STDIN_SOURCE_BYTES + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| (EXIT_USAGE_OR_IO, format!("ibex: failed to read stdin: {e}")))?;
+            if text.len() as u64 > MAX_STDIN_SOURCE_BYTES {
+                return Err((EXIT_USAGE_OR_IO, "ibex: stdin exceeds max source size".into()));
+            }
+            (text, false)
+        }
+        _ => unreachable!(),
+    };
+    if print && opts.input.format == ModuleFormat::Esm {
+        return Err((EXIT_RUNTIME_ERROR, "ERR_EVAL_ESM_CANNOT_PRINT: --print cannot be used with ESM input".into()));
+    }
+    // @ref LLP 0019.003#6-source-loader — let preloads install hooks before
+    // resolving a static import, including imports in --eval and stdin.
+    if !print && opts.input.format != ModuleFormat::Cjs && needs_loader_start(&opts.preloads) {
+        return Ok((text, false, None));
+    }
+    let mut conditions = Vec::new();
+    let mut flags = opts.preloads.iter();
+    while let Some(flag) = flags.next() {
+        if matches!(flag.as_str(), "--conditions" | "-C") {
+            conditions.extend(flags.next().cloned());
+        } else if let Some(value) = flag.strip_prefix("--conditions=").or_else(|| flag.strip_prefix("-C=")) {
+            conditions.push(value.to_owned());
+        }
+    }
+    let compile = |src: &str| compile_command(src, CommandOptions {
+        module_sync: require_module_enabled(&opts.preloads),
+        conditions: &conditions,
+        format: opts.input.format,
+        input_typescript: opts.input.typescript,
+        strip_types: strip_types_enabled(&opts.preloads),
+    });
+    let out = if print {
+        let expr = text.trim_end().trim_end_matches(';');
+        let wrapped = format!("globalThis.__ibex_print_result = (\n{expr}\n);");
+        compile(&wrapped).or_else(|_| compile(&text))
+    } else {
+        compile(&text)
+    };
+    Ok((text, print, Some(out.map_err(|e| (EXIT_COMPILE_ERROR, e.message))?)))
+}
+
+// @ref LLP 0016.000#21-vm-diagnostic--microtask-cleanup-cratesibex-vmsrcdiagnosticsrs-hostrs — retain
+// the VM's sanitized trace. Print the dependency chain as a separate list.
+pub(super) fn report_thrown(vm: &Vm) {
+    let mut report = vm.inspect_pending_exception();
+    let mut chain = Vec::new();
+    if let Some(code) = report.code.as_deref()
+        && ((report.summary.starts_with("DeprecationWarning: ") && !code.chars().any(char::is_control)) || matches!(
+            code,
+            "ERR_REQUIRE_ASYNC_MODULE" | "ERR_REQUIRE_CYCLE_MODULE" | "ERR_REQUIRE_ESM"
+                | "ERR_INVALID_URL" | "ERR_UNSUPPORTED_RESOLVE_REQUEST" | "ERR_INVALID_MODULE_SPECIFIER"
+                | "ERR_MODULE_NOT_FOUND" | "MODULE_NOT_FOUND" | "ERR_INVALID_PACKAGE_CONFIG"
+                | "ERR_PACKAGE_PATH_NOT_EXPORTED"
+                | "ERR_UNKNOWN_FILE_EXTENSION" | "ERR_UNKNOWN_MODULE_FORMAT"
+                | "ERR_INVALID_ARG_TYPE" | "ERR_INVALID_ARG_VALUE"
+                | "ERR_INVALID_RETURN_PROPERTY_VALUE" | "ERR_INVALID_RETURN_VALUE"
+                | "ERR_LOADER_CHAIN_INCOMPLETE" | "ERR_ASYNC_LOADER_REQUEST_NEVER_SETTLED"
+        ))
+    {
+        if let Some((message, files)) = report.summary.split_once("\nRequire stack:\n") {
+            chain = files
+                .lines()
+                .map_while(|line| line.strip_prefix("- "))
+                .map(|file| file.chars().filter(|c| !c.is_control()).collect::<String>())
+                .collect();
+            report.summary = message.to_owned();
+        }
+        report.summary = format!("[{code}] {}", report.summary);
+    }
+    eprintln!("{}", report.format_with_stack());
+    if !chain.is_empty() {
+        eprintln!("Require stack:");
+        for file in chain {
+            eprintln!("- {file}");
+        }
+    }
+}
+
 pub(super) fn locate_aot_rt_lib(
     explicit: Option<PathBuf>,
     optimize_size: bool,
@@ -267,6 +638,25 @@ pub(super) fn build_aot_cli_binary(
     Ok(fs::metadata(output_path).map(|m| m.len()).unwrap_or(0))
 }
 
+pub(super) fn build_vfs(embeds: &[(PathBuf, Option<String>)]) -> Result<EmbeddedVfs, String> {
+    let mut vfs = EmbeddedVfs::new();
+    for (src_path, mount_opt) in embeds {
+        let mount = match mount_opt {
+            Some(m) if m.starts_with('/') => m.clone(),
+            Some(m) => format!("/$ibex/{m}"),
+            None => {
+                let base = src_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "assets".to_string());
+                format!("/$ibex/{base}")
+            }
+        };
+        vfs.add_host_path(src_path, &mount)?;
+    }
+    Ok(vfs)
+}
+
 pub(super) fn locate_stub(
     explicit: Option<PathBuf>,
     profile: StubProfile,
@@ -312,8 +702,14 @@ pub(super) fn locate_stub(
             dirs.push(base);
         }
     }
-    if let Some(root) = ibex_standalone::stubs_fetch::user_stubs_root() {
-        dirs.push(root.join(effective_target));
+    if let Ok(home) = env::var("HOME") {
+        // Always search `~/.ibex/stubs/<host_target>/` where `ibex stubs pull host` installs (LLP 0022 §2.2).
+        dirs.push(
+            PathBuf::from(home)
+                .join(".ibex")
+                .join("stubs")
+                .join(effective_target),
+        );
     }
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
@@ -323,8 +719,7 @@ pub(super) fn locate_stub(
             if let Some(td) = dir.parent() {
                 dirs.push(td.join("release-size").join(t));
             }
-        }
-        if effective_target == host_target_name() {
+        } else {
             dirs.push(dir.to_path_buf());
         }
     }
@@ -338,10 +733,7 @@ pub(super) fn locate_stub(
 
     for name in fallbacks {
         for dir in &dirs {
-            let mut cand = dir.join(name);
-            if effective_target == "windows-x64" {
-                cand.set_extension("exe");
-            }
+            let cand = dir.join(name);
             if cand.is_file() {
                 return Ok(cand);
             }
@@ -483,24 +875,18 @@ pub(super) fn capture_snapshot_payload(
     vfs: &EmbeddedVfs,
     chosen_profile: StubProfile,
     opts: &BuildOpts,
-    windows_paths: bool,
 ) -> Result<Vec<u8>, String> {
+    let windows_paths=opts.target.as_deref().map_or(cfg!(windows), |target|target.starts_with("windows-"));
     set_embedded_vfs(vfs.clone().for_snapshot(windows_paths));
     let cfg = VmConfig {
         lockdown: false,
         ..VmConfig::default()
     };
     let mut vm = Vm::new(cfg).map_err(|e| format!("snapshot VM init failed: {e}"))?;
-    let snap_crypto = matches!(
-        chosen_profile,
-        StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
-    );
-    let snap_net = matches!(chosen_profile, StubProfile::Net | StubProfile::Sqlite);
-    ibex_standalone::cli_host::install_snapshot_host(
+    let handle = ibex_standalone::cli_host::install_snapshot_host(
         &mut vm,
         opts.web_fetch,
-        snap_crypto,
-        snap_net,
+        chosen_profile,
         !opts.no_lockdown,
         windows_paths,
     )
@@ -513,6 +899,9 @@ pub(super) fn capture_snapshot_payload(
         .run_module(ibc_bytes.to_vec())
         .map_err(|e| format!("snapshot module init failed: {e}"))?;
     let r_ns = vm.push_root(ns);
+    handle
+        .drain_jobs(&mut vm)
+        .map_err(|e| format!("snapshot initialization jobs failed: {e}"))?;
     let g = vm.roots.intrinsics.global_obj;
     let _ = put_own_prop_unchecked(&mut vm, g, a_snap, ibex_value::Value::from_bool(false));
     let entry_fn = if let Some(ref name) = opts.snapshot_entry {

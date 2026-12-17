@@ -551,6 +551,86 @@ fn detach_array_buffer_safely_zeroes_buffer_and_typed_array_views() {
     assert!(vm.unpin_host_root(ta_root));
 }
 
+// @ref LLP 0005.001#tier-2--heap-reclaimable-native-callback-captures —
+// the only path to a resolver may cross both an ephemeron and a bound
+// function. Keep the first result while the adopted promise is pending.
+#[test]
+fn tier2_minor_gc_reclaims_young_callbacks_and_keeps_transitive_captures() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    vm.run_module(compile_js(r#"
+        globalThis.early = Promise.withResolvers();
+        globalThis.calls = [];
+        early.promise.then(v => calls.push(v));
+    "#)).unwrap();
+    let minor = |vm: &mut Vm| {
+        let before = vm.heap.major_gcs;
+        vm.collect_minor().unwrap();
+        assert_eq!(before, vm.heap.major_gcs);
+    };
+    minor(&mut vm);
+    vm.run_module(compile_js(r#"
+        // Promise.withResolvers always takes the callback table path, including on JIT hosts.
+        for (let i = 0; i < 200; i++) Promise.withResolvers();
+        globalThis.key = {};
+        globalThis.map = new WeakMap();
+        globalThis.last = Promise.withResolvers();
+        const p = new Promise((resolve, reject) => {
+            map.set(key, resolve.bind(null, last.promise));
+            globalThis.lateReject = reject;
+        });
+        Promise.all([p, early.promise]).then(values => calls.push(values.join("+")));
+    "#)).unwrap();
+    let count = vm.roots.bound_callbacks.len();
+    let flags = vm.roots.promise_settled.len();
+    assert!(count >= 400 && flags >= 200);
+    minor(&mut vm);
+    assert!(vm.roots.bound_callbacks.len() <= count - 400);
+    assert!(vm.roots.promise_settled.len() <= flags - 200);
+    vm.run_module(compile_js(r#"
+        early.resolve(10);
+        map.get(key)();
+        for (let i = 0; i < 200; i++) Promise.withResolvers();
+    "#)).unwrap();
+    minor(&mut vm);
+    vm.run_module(compile_js(r#"
+        lateReject("ignored");
+        last.resolve(32);
+        last.reject("ignored");
+    "#)).unwrap();
+    vm.run_module(compile_js("globalThis.result = calls.join(',');")).unwrap();
+    let result = vm.get_global("result");
+    assert_eq!(vm.format_value(result), "10,32+10");
+}
+
+#[test]
+fn tier2_minor_gc_keeps_captures_attached_after_owner_promotion() {
+    use ibex_vm::{builtin_ids::BuiltinId, vm::BoundCallback};
+
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.heap.gc_stress = false;
+    let f = object::alloc_native_fn(&mut vm, BuiltinId::BoundCallback as u32, "", u32::MAX).unwrap();
+    let saved = vm.push_root(Value::from_object(f));
+    vm.collect_minor().unwrap();
+    // The function has already survived promotion. Only its capture is new.
+    let p = promise::alloc_promise(&mut vm).unwrap();
+    let owner = vm.root_at(saved).as_ptr().unwrap();
+    assert!(!vm.heap.is_nursery(owner) && vm.heap.is_nursery(p));
+    let settled_id = vm.roots.promise_settled.len() as u32;
+    vm.roots.promise_settled.push(false);
+    vm.attach_bound_callback(owner, BoundCallback::PromiseResolve { promise: p, settled_id });
+    let kept = vm.roots.bound_callbacks.len();
+    for _ in 0..80 {
+        let dead = promise::alloc_promise(&mut vm).unwrap();
+        promise::make_resolver_pair(&mut vm, dead).unwrap();
+    }
+    vm.collect_minor().unwrap();
+    assert_eq!(vm.roots.bound_callbacks.len(), kept);
+    vm.call_value(vm.root_at(saved), Value::UNDEFINED, &[Value::from_f64(42.0)]).unwrap();
+    assert!(vm.roots.promise_settled[settled_id as usize]);
+    vm.pop_roots(saved);
+}
+
 #[test]
 fn tier2_major_gc_reclaims_discarded_callbacks_under_gc_stress() {
     let mut vm = Vm::new(VmConfig::default()).unwrap();

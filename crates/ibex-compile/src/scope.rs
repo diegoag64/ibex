@@ -149,12 +149,15 @@ pub(crate) struct ModulePlan {
     pub dynamic_imports: HashMap<u32, usize>,
     /// True if this module has top-level `await` or transitively imports an async module.
     pub is_async: bool,
-    /// True if this module is lowered as strict CommonJS (`ModuleFormat::Cjs`).
     pub is_cjs: bool,
+    /// @ref LLP 0019.003#6-source-loader — source files have a CommonJS argument list.
+    pub cjs_wrapper: bool,
+    pub source_loader: Option<&'static str>,
+    pub packaged_location: Option<(&'static str, String)>,
     /// When true, freeze CJS `module.exports` and `module` on export bridge completion.
     pub freeze_cjs_exports: bool,
-    /// Statically resolved CJS `require("spec")` call sites (`CallExpression` span.start -> `(dep_mod, kind)`).
-    pub cjs_requires: HashMap<u32, (usize, CjsDepKind)>,
+    /// Statically resolved CJS `require("spec")` call sites (`CallExpression` span -> `(dep_mod, kind)`).
+    pub cjs_requires: HashMap<Span, (usize, CjsDepKind)>,
     /// Optional `<import_source>/jsx-runtime` dependency module ID for automatic JSX (`LLP 0006.003`).
     pub jsx_runtime_mod: Option<usize>,
     /// Per-package lexical global injections (`ident_name -> (cap_mod_id, prop_name)`) (`LLP 0006.005`).
@@ -223,6 +226,8 @@ pub(crate) enum SynthId {
     HomeObject(u32),
     /// Multi-file module namespace array `[ns_0, ..., ns_{M-1}, run_dep, import_lazy]` passed to `mod_init_m`.
     ModulesArray,
+    /// Private callback supplied to an unwrapped script entry.
+    ScriptImport,
     /// Cell holding anonymous `export default <expr>` value in a multi-file module.
     ModuleDefault,
     /// TDZ initialized-flag cell for `ModuleDefault` (false until `export default` evaluates).
@@ -306,6 +311,7 @@ pub(crate) struct Analysis<'a> {
     pub class_ids: FxHashMap<u32, u16>,
     pub ctor_class: FxHashMap<u16, u16>,
     pub non_constructors: FxHashSet<u16>,
+    pub method_spans: FxHashMap<u16, (oxc_span::Span, bool)>,
     pub fn_class_ctx: FxHashMap<u16, MethodClassCtx>,
     pub obj_home_spans: FxHashSet<u32>,
     pub fn_home_obj: FxHashMap<u16, u32>,
@@ -314,7 +320,7 @@ pub(crate) struct Analysis<'a> {
     pub fn_new_target: FxHashMap<u16, u16>,
     pub has_delete: bool,
     pub derived_this_target: FxHashMap<u16, u16>,
-    pub private_refs: FxHashMap<u32, (u16, u16)>,
+    pub private_refs: FxHashMap<Span, (u16, u16)>,
     pub jsx_react_symbols: FxHashMap<u32, SymbolId>,
     pub max_ctor_arity: usize,
     pub is_module: bool,
@@ -329,8 +335,12 @@ pub(crate) struct Analysis<'a> {
     pub uses_import_meta: bool,
     pub has_module_default_synth: bool,
     pub is_cjs: bool,
+    pub cjs_main: Option<usize>,
+    pub source_loader: Option<&'static str>,
+    pub script_offsets: Option<crate::debug_info::ScriptOffsets>,
+    pub packaged_location: Option<(&'static str, String)>,
     pub freeze_cjs_exports: bool,
-    pub cjs_requires: HashMap<u32, (usize, CjsDepKind)>,
+    pub cjs_requires: HashMap<Span, (usize, CjsDepKind)>,
     pub jsx_runtime_mod: Option<usize>,
     pub injected_globals: HashMap<String, (usize, String)>,
     pub owners: FxHashMap<SymbolId, u16>,
@@ -338,6 +348,7 @@ pub(crate) struct Analysis<'a> {
     pub owned_synths_by_fn: Vec<Vec<SynthId>>,
     pub root_const_globals: Vec<(SymbolId, String)>,
     pub captured: FxHashSet<SymbolId>,
+    pub self_bindings: FxHashSet<SymbolId>,
     pub upvalues: Vec<Vec<SymbolId>>,
     pub synth_owners: FxHashMap<SynthId, u16>,
     pub synth_cells: FxHashSet<SynthId>,
@@ -368,72 +379,65 @@ pub(crate) struct Analysis<'a> {
     pub(crate) deferred_fn_decls: FxHashSet<u16>,
     pub facts: Facts<'a>,
     pub inline_leaves: FxHashMap<SymbolId, crate::inline::InlineLeaf<'a>>,
-    pub immutable_upvalues: FxHashSet<(u16, SymbolId)>,
+    pub immutable_upvalues: crate::inline::ImmutableUpvalues,
     pub(crate) atoms: Vec<String>,
 }
 
 impl<'a> Analysis<'a> {
-    pub fn new_single(
-        program: &'a Program<'a>,
-        semantic: Semantic<'a>,
-        module_url: String,
-    ) -> Result<Self> {
-        Self::new_with_module(program, semantic, None, module_url)
+    pub(crate) fn cjs_binding(&self, name: &str) -> Option<SynthId> {
+        if !self.is_cjs {
+            return None;
+        }
+        match name {
+            "require" if self.source_loader.is_none() => Some(SynthId::ModulesArray),
+            "exports" => Some(SynthId::CjsExports),
+            "module" | "require" => Some(SynthId::CjsModule),
+            "__filename" | "__dirname"
+                if self.source_loader.is_some() || self.packaged_location.is_some() =>
+            {
+                Some(SynthId::CjsModule)
+            }
+            _ => None,
+        }
     }
 
     pub fn new_with_module(
+        program: &'a Program<'a>, semantic: Semantic<'a>, module_plan: Option<ModulePlan>,
+        fallback_url: String, dynamic_function: bool,
+    ) -> Result<Self> {
+        Self::new_with_imports(false, program, semantic, module_plan, fallback_url, dynamic_function)
+    }
+
+    pub fn new_with_imports(
+        import_parameter: bool,
         program: &'a Program<'a>,
         semantic: Semantic<'a>,
         module_plan: Option<ModulePlan>,
         fallback_url: String,
+        dynamic_function: bool,
     ) -> Result<Self> {
         let is_module = module_plan.is_some();
-        let (
-            module_id,
+        let ModulePlan {
+            mod_id: module_id,
             num_modules,
             module_url,
-            module_imports,
-            raw_exports,
-            module_static_deps,
-            module_dynamic_imports,
-            plan_is_async,
+            imports: module_imports,
+            exports: raw_exports,
+            static_deps: module_static_deps,
+            dynamic_imports: module_dynamic_imports,
+            is_async: plan_is_async,
             is_cjs,
+            cjs_wrapper,
+            source_loader,
+            packaged_location,
             freeze_cjs_exports,
             cjs_requires,
             jsx_runtime_mod,
             injected_globals,
-        ) = match module_plan {
-            Some(p) => (
-                p.mod_id,
-                p.num_modules,
-                p.module_url,
-                p.imports,
-                p.exports,
-                p.static_deps,
-                p.dynamic_imports,
-                p.is_async,
-                p.is_cjs,
-                p.freeze_cjs_exports,
-                p.cjs_requires,
-                p.jsx_runtime_mod,
-                p.injected_globals,
-            ),
-            None => (
-                0,
-                0,
-                fallback_url,
-                HashMap::new(),
-                Vec::new(),
-                Vec::new(),
-                HashMap::new(),
-                false,
-                false,
-                false,
-                HashMap::new(),
-                None,
-                HashMap::new(),
-            ),
-        };
+        } = module_plan.unwrap_or_else(|| ModulePlan {
+            module_url: fallback_url,
+            ..ModulePlan::default()
+        });
         let (scoping, nodes) = semantic.into_scoping_and_nodes();
         let root = scoping.root_scope_id();
         let mut functions = vec![Unit::Script(program)];
@@ -441,6 +445,7 @@ impl<'a> Analysis<'a> {
         function_ids.insert(root, 0);
         let mut fn_names = FxHashMap::default();
         let mut non_constructors: FxHashSet<u16> = FxHashSet::default();
+        let mut method_spans = FxHashMap::default();
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::Function(f) if f.body.is_some() => {
@@ -453,6 +458,9 @@ impl<'a> Analysis<'a> {
                         functions.push(Unit::Function(f));
                         match nodes.parent_kind(node.id()) {
                             AstKind::MethodDefinition(m) => {
+                                if source_loader.is_some() {
+                                    method_spans.insert(id, (m.span, m.r#static));
+                                }
                                 if m.kind == MethodDefinitionKind::Constructor {
                                     // Will be named after class in analyze_classes if available.
                                     fn_names.insert(id, "<ctor>".to_string());
@@ -473,6 +481,9 @@ impl<'a> Analysis<'a> {
                             AstKind::ObjectProperty(m) => {
                                 if m.method || m.kind != PropertyKind::Init {
                                     non_constructors.insert(id);
+                                    if source_loader.is_some() {
+                                        method_spans.insert(id, (m.span, false));
+                                    }
                                 }
                                 if f.id.is_none()
                                     && let Some(k) = crate::aggregate::static_key(&m.key)
@@ -546,6 +557,7 @@ impl<'a> Analysis<'a> {
             class_ids: FxHashMap::default(),
             ctor_class: FxHashMap::default(),
             non_constructors,
+            method_spans,
             fn_class_ctx: FxHashMap::default(),
             obj_home_spans: FxHashSet::default(),
             fn_home_obj: FxHashMap::default(),
@@ -582,7 +594,11 @@ impl<'a> Analysis<'a> {
             is_async_module: plan_is_async,
             uses_import_meta: false,
             has_module_default_synth: false,
+            cjs_main: None,
             is_cjs,
+            source_loader,
+            script_offsets: None,
+            packaged_location,
             freeze_cjs_exports,
             cjs_requires,
             jsx_runtime_mod,
@@ -592,6 +608,7 @@ impl<'a> Analysis<'a> {
             owned_synths_by_fn: Vec::new(),
             root_const_globals: Vec::new(),
             captured: FxHashSet::default(),
+            self_bindings: FxHashSet::default(),
             numeric: FxHashSet::default(),
             writes: FxHashMap::default(),
             all_refs: FxHashMap::default(),
@@ -602,13 +619,13 @@ impl<'a> Analysis<'a> {
             deferred_fn_decls: FxHashSet::default(),
             facts: Facts::default(),
             inline_leaves: FxHashMap::default(),
-            immutable_upvalues: FxHashSet::default(),
+            immutable_upvalues: crate::inline::ImmutableUpvalues::default(),
             atoms: Vec::new(),
         };
         result.register_static_blocks(&nodes)?;
         if !result.is_async_module
             && nodes.iter().any(|n| {
-                matches!(n.kind(), AstKind::AwaitExpression(_)) && result.owner(n.scope_id()) == 0
+                crate::modules::is_await(n.kind()) && result.owner(n.scope_id()) == 0
             })
         {
             result.is_async_module = true;
@@ -625,16 +642,15 @@ impl<'a> Analysis<'a> {
                 result.owners.insert(symbol, result.owner(scope));
             }
         }
-        // A named expression needs its own cell, filled after NewClosure. That cell is
-        // created in the enclosing frame because the ISA has no LoadCurrentClosure.
+        // Named expressions fill their own cell after NewClosure. There is no LoadCurrentClosure.
         for node in nodes.iter() {
             if let AstKind::Function(f) = node.kind()
                 && f.r#type == FunctionType::FunctionExpression
                 && f.body.is_some()
                 && let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get())
             {
-                let parent = result.owner(node.scope_id());
-                result.owners.insert(symbol, parent);
+                result.self_bindings.insert(symbol);
+                result.owners.insert(symbol, result.owner(node.scope_id()));
                 result.captured.insert(symbol);
                 result.capture(result.function_ids[&f.scope_id.get().unwrap()], symbol);
             }
@@ -831,6 +847,10 @@ impl<'a> Analysis<'a> {
                     }
                 }
                 AstKind::ImportExpression(_) => {
+                    if import_parameter {
+                        result.add_synth(SynthId::ScriptImport, 0, false);
+                        result.capture_synth(result.owner(node.scope_id()), SynthId::ScriptImport);
+                    }
                     result
                         .atoms
                         .extend(["Promise", "reject", "TypeError"].map(str::to_string));
@@ -840,7 +860,7 @@ impl<'a> Analysis<'a> {
         }
         result.analyze_module_bindings(&nodes, raw_exports);
         result.analyze_classes(&nodes)?;
-        result.analyze_arguments(&nodes)?;
+        result.analyze_arguments(&nodes, cjs_wrapper)?;
         if result.functions.len() > u16::MAX as usize + 1 {
             return Err(CompileError::new("more than 65536 functions"));
         }
@@ -875,7 +895,7 @@ impl<'a> Analysis<'a> {
         // Seed index types before proving array accesses, then propagate the richer
         // call-result and length facts through accumulators.
         result.numeric = opt::number_locals(&result, &nodes);
-        result.facts = Facts::new(&result, &nodes, &initialized_aliases);
+        result.facts = Facts::new(&result, &nodes, &initialized_aliases, dynamic_function);
         if !result.facts.captured_numbers.is_empty() {
             result.captured.retain(|s| !result.facts.captured_numbers.contains_key(s));
             for captures in &mut result.upvalues {
@@ -1012,6 +1032,20 @@ impl<'a> Analysis<'a> {
             "default",
             "exports",
         ]);
+        if let Some(hook) = self.source_loader {
+            self.add_atoms([
+                hook,
+                "require",
+                "path",
+                "filename",
+                "deferImport",
+                "importFile",
+                "importMeta",
+            ]);
+        }
+        if let Some((hook, _)) = &self.packaged_location {
+            self.add_atoms([*hook, "filename", "path", "loaded"]);
+        }
         if self.is_cjs {
             self.add_synth(SynthId::CjsModule, 0, true);
             self.add_synth(SynthId::CjsExports, 0, true);
@@ -1061,17 +1095,24 @@ impl<'a> Analysis<'a> {
                         if f != 0 && self.injected_globals.contains_key(name) {
                             import_users.insert(f);
                         }
-                        if self.is_cjs && f != 0 {
-                            if name == "module" {
-                                cjs_mod_users.insert(f);
-                            } else if name == "exports" {
-                                cjs_exp_users.insert(f);
+                        if f != 0 {
+                            match self.cjs_binding(name) {
+                                Some(SynthId::ModulesArray) => {
+                                    import_users.insert(f);
+                                }
+                                Some(SynthId::CjsModule) => {
+                                    cjs_mod_users.insert(f);
+                                }
+                                Some(SynthId::CjsExports) => {
+                                    cjs_exp_users.insert(f);
+                                }
+                                _ => {}
                             }
                         }
                     }
                 }
                 AstKind::CallExpression(call)
-                    if self.cjs_requires.contains_key(&call.span.start) =>
+                    if self.cjs_requires.contains_key(&call.span) =>
                 {
                     let f = self.owner(node.scope_id());
                     if f != 0 {

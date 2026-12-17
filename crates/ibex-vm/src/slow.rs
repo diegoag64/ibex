@@ -22,6 +22,11 @@ use ibex_heap::{
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
+#[cfg(feature = "host-source-text")]
+mod source_put;
+#[cfg(feature = "host-source-text")]
+pub(crate) use source_put::sloppy as non_strict_source;
+
 pub use crate::aot_rt::{
     ibex_aot_dispatch_interpreted, ibex_slow_find_handler_in_frame, ibex_slow_stack_overflow,
 };
@@ -867,6 +872,28 @@ pub unsafe extern "C" fn ibex_slow_get_global_by_id(
     };
     let global_val = Value(obj_raw);
     if !crate::object::has_prop_by_atom(vm, global_val, atom) {
+        // @ref LLP 0019.003#63-script-contexts — a sandbox can supply
+        // names through a window's prototype without advertising them
+        // through `in`. Read once. Either trap can throw or collect.
+        #[cfg(feature = "host-source-text")]
+        {
+            let parent = crate::object::prototype_of(vm, global_val);
+            if !parent.is_null() && crate::proxy::is_proxy(vm, Value::from_object(parent)) {
+                let value = get_prop_with_ic(vm, global_val, atom, None);
+                if !value.is_undefined() || vm.state.status != DISPATCH_OK {
+                    return value.raw();
+                }
+                let live = Value::from_object(vm.roots.intrinsics.global_obj);
+                match crate::object_es2024::has_prop_result(vm, live, atom) {
+                    Ok(false) => {}
+                    Ok(true) => return value.raw(),
+                    Err(err) => {
+                        set_throw(vm, err);
+                        return Value::UNDEFINED.raw();
+                    }
+                }
+            }
+        }
         let name = vm.roots.atoms.names.get(atom as usize).cloned().unwrap_or_default();
         let proto = vm.roots.intrinsics.reference_error_proto;
         let err = vm.make_error_with_proto(proto, "ReferenceError", &format!("{name} is not defined"));
@@ -940,6 +967,10 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
         return 1;
     };
     vm.slow_stats.record_put_by_id(atom);
+    #[cfg(feature = "host-source-text")]
+    if let Some(status) = source_put::by_id(vm, Value(obj_raw), atom, Value(val_raw)) {
+        return status;
+    }
     let pic_ref = if pic.is_null() { None } else { Some(unsafe { &mut *pic }) };
     let saved = vm.push_root(Value(obj_raw));
     let is_full = pic_ref.as_ref().is_some_and(|p| {
@@ -1111,6 +1142,10 @@ pub unsafe extern "C" fn ibex_slow_put_by_val(state: *mut VmState, obj_raw: u64,
     let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.put_by_val += 1;
     let (obj, key, val) = (Value(obj_raw), Value(key_raw), Value(val_raw));
+    #[cfg(feature = "host-source-text")]
+    if let Some(status) = source_put::by_value(vm, obj, key, val) {
+        return status;
+    }
     if obj.is_null() || obj.is_undefined() {
         let err = vm.make_type_error("Cannot set properties of null or undefined");
         set_throw(vm, err);

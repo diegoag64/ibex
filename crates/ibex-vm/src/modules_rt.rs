@@ -128,8 +128,21 @@ where
     }
 }
 
+/// @ref LLP 0019.003#6-source-loader — optional original input for Function.prototype.toString.
+#[cfg(feature = "host-source-text")]
+pub struct FunctionSourceFile {
+    pub base: u16,
+    pub text: String,
+    pub ranges: Vec<std::ops::Range<u32>>,
+    pub source_map: Option<std::ops::Range<u32>>,
+    // @ref LLP 0019.003#6-source-loader — empty for strict graphs.
+    pub sloppy: Vec<bool>,
+}
+
 /// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.
 pub struct LoadedModule {
+    #[cfg(feature = "host-source-text")]
+    pub(crate) source_files: Vec<FunctionSourceFile>,
     pub bytes: Arc<[u8]>,
     pub header: IbcHeader,
     pub funcs: Box<[FuncExecMeta]>,
@@ -190,6 +203,8 @@ impl LoadedModule {
         }
     }
 }
+
+mod execution;
 
 impl Vm {
     #[inline]
@@ -436,6 +451,8 @@ impl Vm {
         let header = view.header;
         let mod_id = self.install_loaded_module(
             LoadedModule {
+                #[cfg(feature = "host-source-text")]
+                source_files: Vec::new(),
                 bytes,
                 header,
                 funcs,
@@ -968,15 +985,24 @@ fn call_super_impl(
     if !crate::es2024_ops::is_constructor(vm, base) {
         return Err(vm.make_type_error("Super constructor is not a constructor"));
     }
+    // @ref LLP 0019.003#63-script-contexts — super() on a proxy must
+    // invoke its construct trap with the derived constructor as new.target.
+    if crate::proxy::is_proxy(vm, base) {
+        let nt = crate::es2024_ops::resolve_new_target(vm);
+        let target = if nt.is_undefined() { base } else { nt };
+        return crate::proxy::proxy_construct(vm, base.as_ptr().unwrap(), call_args, target);
+    }
     let is_native_base = base.as_ptr().filter(|_| base.is_object()).is_some_and(|p| {
         let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const ibex_heap::CellHeader) };
         hdr.kind() == Some(ibex_heap::CellKind::NativeFn)
     });
+    let mut external = false;
     if is_native_base {
         let extra = unsafe {
             (*(vm.heap.ptr_to_raw(base.as_ptr().unwrap()) as *const ibex_heap::CellHeader)).extra
         };
         let bid = crate::builtin_ids::BuiltinId::from_u32(extra);
+        external = bid == crate::builtin_ids::BuiltinId::InvokeExternalNative;
         if matches!(
             bid,
             crate::builtin_ids::BuiltinId::BigIntCtor | crate::builtin_ids::BuiltinId::SymbolCtor
@@ -989,18 +1015,18 @@ fn call_super_impl(
         let nt = crate::es2024_ops::resolve_new_target(vm);
         (!nt.is_undefined()).then_some(nt)
     };
-    let pushed_nt = if let Some(nt) = caller_nt {
+    // @ref LLP 0019.003#61-native-addons — external constructors use
+    // the same consumable new.target slot as new and Reflect.construct.
+    // A host that takes it owns the receiver, including any replacement.
+    let saved = vm.construct_targets.len();
+    if let Some(nt) = caller_nt.or_else(|| external.then_some(base)) {
         let r_nt = vm.push_root(nt);
-        let expected_fp = unsafe { vm.state.fp.add(1) as usize };
-        vm.construct_targets.push((expected_fp, r_nt));
-        true
-    } else {
-        false
-    };
-    let ret = vm.construct_closure(base, this_val, call_args);
-    if pushed_nt {
-        vm.construct_targets.pop();
+        let fp = if external { 0 } else { unsafe { vm.state.fp.add(1) as usize } };
+        vm.construct_targets.push((fp, r_nt));
     }
+    let ret = vm.construct_closure(base, this_val, call_args);
+    let handled = external && vm.construct_targets.len() == saved;
+    vm.construct_targets.truncate(saved);
     let ret = ret.inspect_err(|_| {
         vm.pop_roots(r_this);
     })?;
@@ -1008,7 +1034,7 @@ fn call_super_impl(
     vm.pop_roots(r_this);
     // When subclassing a built-in (`class Sub extends Array/Error/Map/Set/RegExp/Date/TypedArray`),
     // apply `newTarget.prototype` (carried on pre-allocated `this_val`) to the returned exotic object.
-    if is_native_base && ret.is_object() && this_live.is_object() && ret != this_live {
+    if is_native_base && !handled && ret.is_object() && this_live.is_object() && ret != this_live {
         let sub_proto = crate::object::prototype_of(vm, this_live);
         if !sub_proto.is_null() {
             let r_ret = vm.push_root(ret);
@@ -1120,16 +1146,23 @@ pub(crate) fn builtin_call_super_forward(vm: &mut Vm, args: &[Value]) -> Result<
     call_super_impl(vm, base, this_val, &fwd)
 }
 
-/// Builtin 404 (`InternalThrowTypeError(msg)`): throw a genuine `TypeError` without `globalThis.TypeError`.
+/// Builtin 404 throws a genuine `TypeError` without `globalThis.TypeError`.
+/// @ref LLP 0019.003#61-native-addons — the two-operand form reports a failed
+/// strict delete. Never coerce a computed object key for a second time.
 pub(crate) fn builtin_internal_throw_type_error(
     vm: &mut Vm,
     args: &[Value],
 ) -> Result<Value, Value> {
-    let msg = args
-        .first()
-        .copied()
-        .map(|v| vm.format_value(v))
-        .unwrap_or_else(|| "TypeError".to_string());
+    let msg = match args {
+        [obj, key] if !key.is_object() => {
+            let key = vm.format_diagnostic(*key);
+            let label = crate::object::mutation_target(vm, *obj);
+            format!("Cannot delete property '{key}' of {label}")
+        }
+        [_, _] => "Cannot delete property".into(),
+        [message] => vm.format_value(*message),
+        _ => "TypeError".into(),
+    };
     Err(vm.make_type_error(&msg))
 }
 

@@ -168,15 +168,9 @@ fn is_compiler_internal_builtin_id(id: u32) -> bool {
 }
 
 fn typed_array_elem_size(kind: u16) -> Result<u32, VmError> {
-    match kind {
-        0..=2 => Ok(1),
-        3 | 4 => Ok(2),
-        5..=7 => Ok(4),
-        8..=10 => Ok(8),
-        _ => Err(VmError::Verify(format!(
-            "invalid IBS0 TypedArrayKind {kind}"
-        ))),
-    }
+    crate::typed_array::typed_array_kind_from_u16(kind)
+        .map(|k| crate::typed_array::typed_array_elem_size(k) as u32)
+        .ok_or_else(|| VmError::Verify(format!("invalid IBS0 TypedArrayKind {kind}")))
 }
 
 fn validate_ptr_kind(

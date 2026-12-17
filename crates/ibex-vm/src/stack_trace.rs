@@ -13,6 +13,51 @@ use std::fmt::Write;
 
 const MAX_STACK_FRAMES: usize = 64;
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — only an opting-in host
+// installs a trusted stack collector. Keep its reference on the realm graph
+// so moving GC and snapshot restore treat it like any other closure.
+#[cfg(feature = "host-error-stack")]
+const CAPTURE: &str = "\0@hostErrorCapture";
+
+/// The interpreter records fast constructors on the frame and reentrant
+/// constructors in the same side table used for new.target.
+#[cfg(feature = "host-error-stack")]
+pub fn is_constructor_frame(vm: &Vm, index: usize) -> bool {
+    let frame = &vm.roots.frames[index];
+    let ptr = std::ptr::from_ref(frame) as usize;
+    frame.is_construct() || vm.construct_targets.iter().any(|&(fp, _)| fp == ptr)
+}
+
+#[cfg(feature = "host-error-stack")]
+pub fn install_error_capture(vm: &mut Vm, capture: Value) -> Result<(), crate::VmError> {
+    let atom = vm.roots.atoms.intern_internal(CAPTURE);
+    object::put_own_prop_with_attrs(vm, vm.roots.intrinsics.error_proto, atom, capture, 0)
+        .map_err(|_| crate::VmError::OutOfMemory)
+}
+
+/// Only ordinary JS constructors take this path. VM exceptions, including
+/// allocation failures, must never reenter JS while constructing a diagnostic.
+#[cfg(feature = "host-error-stack")]
+pub(crate) fn capture_error(vm: &mut Vm, target: Value) -> Result<bool, Value> {
+    let Some(atom) = vm.roots.atoms.lookup_internal(CAPTURE) else {
+        return Ok(false);
+    };
+    let proto = Value::from_object(vm.roots.intrinsics.error_proto);
+    let capture = object::get_prop_by_atom(vm, proto, atom);
+    if capture.is_undefined() {
+        return Ok(false);
+    }
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — super()
+    // reserves new.target for the next JS frame. The native Error
+    // constructor has no frame of its own. Hide the chain through the
+    // original constructor only while that reservation is still pending.
+    let skip = vm.construct_targets.last()
+        .filter(|&&(fp, _)| fp == vm.state.fp.wrapping_add(1) as usize)
+        .map_or(Value::UNDEFINED, |&(_, root)| vm.root_at(root));
+    vm.call_value(capture, Value::UNDEFINED, &[target, skip])?;
+    Ok(true)
+}
+
 /// Format a V8-compatible stack trace string from the currently active `Vm` frame stack.
 /// Never allocates on the GC heap or triggers GC.
 pub fn format_stack_trace(

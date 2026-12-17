@@ -1209,7 +1209,7 @@ pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, 
         } else {
             Value::UNDEFINED
         };
-        vm.enqueue_microtask(crate::vm::MicrotaskJob {
+        crate::promise::enqueue_callback(vm, crate::vm::MicrotaskJob {
             callback: cb,
             arg: val,
             child: HeapPtr32::NULL,
@@ -1236,7 +1236,7 @@ pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, 
             } else {
                 Value::UNDEFINED
             };
-            vm.enqueue_microtask(crate::vm::MicrotaskJob {
+            crate::promise::enqueue_callback(vm, crate::vm::MicrotaskJob {
                 callback: cb,
                 arg: res_val,
                 child: HeapPtr32::NULL,

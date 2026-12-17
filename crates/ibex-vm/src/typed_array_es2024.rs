@@ -52,6 +52,7 @@ pub fn default_ta_ctor(vm: &mut Vm, kind: TypedArrayKind) -> Value {
         TypedArrayKind::Uint16 => intr.extra_ta_ctors[3],
         TypedArrayKind::Int32 => intr.int32_array_ctor,
         TypedArrayKind::Uint32 => intr.extra_ta_ctors[4],
+        TypedArrayKind::Float16 => intr.extra_ta_ctors[8],
         TypedArrayKind::Float32 => intr.extra_ta_ctors[5],
         TypedArrayKind::Float64 => intr.float64_array_ctor,
         TypedArrayKind::BigInt64 => intr.extra_ta_ctors[6],
@@ -863,7 +864,7 @@ pub fn regexp_put_prop(vm: &mut Vm, ptr: HeapPtr32, atom: u32, val: Value) -> Re
                         let slot_val = crate::object::read_own_slot(scope.vm_ref(), cur, d.slot);
                         let re_v = scope.get(h_re);
                         let vv = scope.get(h_val);
-                        return crate::descriptor::invoke_setter(scope.vm(), re_v, slot_val, vv);
+                        return crate::descriptor::invoke_setter(scope.vm(), re_v, atom, slot_val, vv);
                     }
                     if (d.attrs & crate::shape::PROP_WRITABLE) == 0 {
                         return Err(scope

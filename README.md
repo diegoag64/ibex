@@ -67,6 +67,73 @@ Ibex is built for coding agents from the ground up. Instead of Chrome DevTools, 
 - Deterministic **fuel** instead of wall-clock timeouts
 - Hard control over memory caps
 
+## Trying a Node application
+
+The standalone runner has [experimental Node compatibility](./llp/0019.003-node-compatibility.rfc.md).
+Use trusted programs with their dependencies already installed. The runner can
+read files, load CommonJS and ESM plugins, make [HTTP and HTTPS requests](./llp/0019.003-node-compatibility.rfc.md#52-http-client),
+open [HTTP/2 client sessions](./llp/0019.003-node-compatibility.rfc.md#53-http2-client)
+and open network listeners with the flags below.
+
+```sh
+cargo build --locked --release -p ibex-standalone --features net,sqlite --bins
+./target/release/ibex app.js
+```
+
+The native source runner can launch [child processes](./llp/0019.003-node-compatibility.rfc.md#44-child-processes)
+and run [file-based workers](./llp/0019.003-node-compatibility.rfc.md#45-worker-threads).
+The default `workers` feature includes message ports, shared memory and Atomics
+for trusted source files. Worker scripts supplied as strings and workers in
+packaged applications remain unsupported.
+
+Use `execFile` or `execFileSync` for a program and a list of literal
+arguments. `exec` and `execSync` interpret a shell command. Both async
+helpers also work with `util.promisify`.
+
+On Unix, `child_process.fork()` runs child scripts in Ibex. The default
+JSON channel supports `send()`, message events and disconnect. Packaged
+programs can receive IPC messages or specify an external `execPath` to
+fork a script. Advanced serialization and handle transfer remain unsupported.
+
+On Unix, use `./target/release/ibex --test` to discover tests or pass file
+paths after the flag. For example, run
+`./target/release/ibex --test --test-reporter=tap test/routes.test.js`.
+Each file runs in a separate Ibex process. The experimental
+[`node:test` implementation](./llp/0019.003-node-compatibility.rfc.md#46-test-runner)
+supports suites, hooks, subtests and scoped mocks. Snapshot assertions,
+mock timers and coverage remain unsupported.
+
+The [TCP example](./llp/0019.003-node-compatibility.rfc.md#51-duplex-tcp)
+uses `127.0.0.1` to stay local. Omitting the host in `net.Server.listen()`
+can expose the service on other interfaces.
+
+The [tested workflows and gaps](./llp/0019.003-node-compatibility.rfc.md#7-evidence-and-next-decisions)
+include separate results for source and packaged execution.
+For trusted native dependencies, add `node-api` to the Cargo feature list
+to try the [experimental Node-API loader](./llp/0019.003-node-compatibility.rfc.md#61-native-addons)
+in source mode. Native code runs with the process's full permissions.
+Only a subset of Node-API is available. Packaged executables cannot load addons.
+
+To try Vite with an existing trusted project, build the standalone runner
+from this repository, then switch to the project with dependencies installed.
+Run the two Vite commands separately.
+
+```sh
+cargo build --locked --release -p ibex-standalone --all-features --bins
+IBEX="$PWD/target/release/ibex"
+cd /path/to/vite-project
+"$IBEX" node_modules/vite/bin/vite.js build
+"$IBEX" node_modules/vite/bin/vite.js --host 127.0.0.1
+```
+
+On macOS arm64, the [Vite 7.1.12 and React 19.2.4 example](./llp/0019.003-node-compatibility.rfc.md#7-evidence-and-next-decisions)
+passed production builds, lazy imports and Fast Refresh in Chromium.
+Other plugin combinations and platforms need separate testing.
+
+For package engine checks, `process.version` reports the Node compatibility
+target, currently v26.7.0. Check `process.versions.ibex` for the actual runtime
+version and test the features your application needs.
+
 ## In Practice
 
 Ibex will be the JS VM powering **Exact** — and we've already found a bunch of other uses for it. Hopefully this gives some relief to all the computers out there on fire from compiling agentic Rust rewrites 24/7.

@@ -67,6 +67,14 @@ impl Vm {
                 .capacity()
                 .saturating_mul(core::mem::size_of::<BoundCallback>()),
         );
+        #[cfg(feature = "host-async-context")]
+        if let Some(events) = &self.roots.rejection_events {
+            total = total.saturating_add(events.bytes());
+        }
+        #[cfg(feature = "host-source-text")]
+        if let Some(gc) = &self.roots.explicit_gc {
+            total = total.saturating_add(gc.kept.capacity().saturating_mul(size_of::<Value>()));
+        }
         total = total.saturating_add(self.roots.bound_preset_bytes);
         total = total.saturating_add(self.roots.promise_settled.capacity());
         total = total.saturating_add(self.roots.combinator_remaining.capacity().saturating_mul(4));
@@ -155,7 +163,7 @@ impl Vm {
 
     /// Returns `true` if either the Rust microtask queue or C staging buffer has pending jobs.
     #[inline(always)]
-    pub(crate) fn has_pending_microtasks(&self) -> bool {
+    pub fn has_pending_microtasks(&self) -> bool {
         !self.roots.microtasks.is_empty() || self.state.c_microtasks_len != 0
     }
 

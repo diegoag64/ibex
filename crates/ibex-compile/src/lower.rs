@@ -115,10 +115,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let num_params = if let Some((p, _)) = unit.fixed_signature() {
             p as usize
         } else {
-            crate::spill::fn_num_params(unit, analysis.is_module)
+            crate::spill::fn_num_params(unit, analysis)
         };
-        if num_params > 255 {
-            return Err(CompileError::new("more than 255 incoming parameters"));
+        if unit.params().is_some_and(|p| p.items.len() > u16::MAX as usize) {
+            return Err(CompileError::new("too many function parameters"));
         }
         let mut result = Self {
             module,
@@ -162,7 +162,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             return Ok(result);
         }
         if let Some(params) = unit.params() {
-            for (index, param) in params.items.iter().enumerate() {
+            for (index, param) in params.items.iter().take(num_params).enumerate() {
                 if let BindingPattern::BindingIdentifier(binding) = &param.pattern
                     && let Some(symbol) = binding.symbol_id.get()
                     && !analysis.is_cell(symbol)
@@ -266,7 +266,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
             if matches!(
                 synth,
-                SynthId::ModulesArray
+                SynthId::ModulesArray | SynthId::ScriptImport
                     | SynthId::ResumableSpill(_)
                     | SynthId::ResumableThis(_)
                     | SynthId::AsyncRawParam(_, _)
@@ -838,6 +838,18 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         } else if symbol.is_none() && self.analysis.is_cjs && name == "module" {
             self.load_synth(dst, SynthId::CjsModule)?;
+        } else if symbol.is_none()
+            && self.analysis.cjs_binding(name) == Some(SynthId::CjsModule)
+        {
+            let prop = match name {
+                "__filename" => "filename",
+                "__dirname" => "path",
+                _ => "require",
+            };
+            self.load_synth(dst, SynthId::CjsModule)?;
+            self.get_id(dst, dst, prop)?;
+        } else if symbol.is_none() && self.analysis.is_cjs && name == "require" {
+            return Err(CompileError::new("dynamic require() is disabled in capability-safe mode"));
         } else if symbol.is_none() && self.analysis.is_cjs && name == "exports" {
             self.load_synth(dst, SynthId::CjsExports)?;
         } else if symbol.is_none()
@@ -1315,7 +1327,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.emit_cell_store(target, dst, self.is_array_boxed(symbol))?;
         }
         self.release(outer_mark);
-        Ok(())
+        self.set_wide_length(dst, unit)
     }
 
     pub fn call_registers(
@@ -1374,7 +1386,21 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
     pub(crate) fn init_import_meta(&mut self) -> Result<()> {
         let meta_reg = self.synth_locals[&SynthId::ImportMeta];
+        if self.analysis.packaged_location.is_some() {
+            return self.emit_packaged_location(meta_reg, None);
+        }
         let mark = self.mark();
+        // @ref LLP 0019.003#6-source-loader — only the host knows the process entry.
+        if let Some(hook) = self.analysis.source_loader {
+            let create = self.alloc()?;
+            self.get_global(create, hook)?;
+            self.get_id(create, create, "importMeta")?;
+            let url = self.alloc()?;
+            self.string(url, &self.analysis.module_url);
+            self.emit(Opcode::Call1, &[meta_reg, create, url]);
+            self.release(mark);
+            return Ok(());
+        }
         let obj_ctor = self.alloc()?;
         self.get_global(obj_ctor, "Object")?;
         let create_fn = self.alloc()?;

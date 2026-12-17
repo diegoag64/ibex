@@ -191,7 +191,7 @@ pub fn check_inherited_put(
             if let Some(desc) = vm.shapes.lookup(hdr.extra, atom) {
                 if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, cur, desc.slot);
-                    crate::descriptor::invoke_setter(vm, receiver, slot_val, val)?;
+                    crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val)?;
                     return Ok(true);
                 }
                 if (desc.attrs & crate::shape::PROP_WRITABLE) == 0 {
@@ -228,7 +228,7 @@ pub fn check_inherited_put(
                 if let Some(desc) = vm.shapes.lookup(ps, atom) {
                     if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
                         let slot_val = read_own_slot(vm, props, desc.slot);
-                        crate::descriptor::invoke_setter(vm, receiver, slot_val, val)?;
+                        crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val)?;
                         return Ok(true);
                     }
                     if (desc.attrs & crate::shape::PROP_WRITABLE) == 0 {
@@ -917,6 +917,13 @@ pub fn dispatch_es2024(
                     // @ref LLP 0007.023#23-pure-c-setgeneratorproto503-64-entry-cache-abirs-dispatch_abih-vmrs-realm_templaters-es2024_opsrs-fast_paths_w18rs-dispatch_callincc-dispatch_fast_w18c — populate C SetGeneratorProto cache
                     let live_callee = vm.root_at(r_callee);
                     let live_iter = vm.root_at(saved).as_ptr().unwrap();
+                    // @ref LLP 0019.003#3-built-in-identity-and-discovery — cache the
+                    // branded shape so C hits retain the same generator identity.
+                    // SAFETY: deriving a shape never allocates on the JS heap.
+                    let header = unsafe { &mut *(vm.heap.ptr_to_raw(live_iter) as *mut CellHeader) };
+                    if header.kind() == Some(CellKind::Object) {
+                        header.extra = vm.shapes.derive_with_flags(header.extra, crate::shape::SHAPE_FLAG_GENERATOR, false);
+                    }
                     crate::fast_paths_w18::record_gen_proto_cache(
                         vm, live_callee, live_iter, old_sh, old_proto, target_proto,
                     );
@@ -970,7 +977,11 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
     }
 
 
-    let call_args: Vec<Value> = (0..len).map(|i| vm.root_at(arg_base + i)).collect();
+    // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — prototype getters
+    // and receiver allocation can move every argument. Copy them only at dispatch.
+    let live_args = |vm: &Vm| -> Vec<Value> {
+        (0..len).map(|i| vm.root_at(arg_base + i)).collect()
+    };
     let t_live = vm.root_at(saved);
     let ptr = t_live.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
@@ -979,9 +990,9 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
     let mut pre_proto_root: Option<usize> = None;
     let res = match hdr.kind() {
         Some(CellKind::NativeFn) => {
-            let (extra, aux, bound_cap, name_str) = unsafe {
+            let (extra, bound_cap) = unsafe {
                 let nf = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::NativeFnCell);
-                (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
+                (nf.header.extra, nf.bound_cap)
             };
             let bid = BuiltinId::from_u32(extra);
             if !bid.is_constructor(bound_cap) {
@@ -995,7 +1006,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
             if bid == BuiltinId::PromiseCtor
                 && !crate::proxy::is_callable(
                     vm,
-                    call_args.first().copied().unwrap_or(Value::UNDEFINED),
+                    if len == 0 { Value::UNDEFINED } else { vm.root_at(arg_base) },
                 )
             {
                 vm.pop_roots(saved);
@@ -1008,23 +1019,34 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                     ..
                 }) = vm.roots.bound_callbacks.get(bound_cap as usize).cloned()
                 {
-                    let mut combined = preset_args;
-                    combined.extend_from_slice(&call_args);
                     let nt = vm.root_at(r_nt);
-                    let next_nt = if nt == vm.root_at(saved) { target } else { nt };
+                    let r_target = vm.push_root(target);
+                    let r_next = if nt == vm.root_at(saved) { r_target } else { r_nt };
+                    let preset_base = vm.roots.handles.len();
+                    let count = preset_args.len();
+                    for arg in preset_args {
+                        vm.push_root(arg);
+                    }
                     let arr = crate::array::alloc_array(
                         vm,
-                        combined.len().max(2),
+                        (count + len).max(2),
                         ibex_heap::ElementsKind::PackedValues,
                     )
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    .map_err(|_| {
+                        vm.pop_roots(saved);
+                        vm.make_range_error("Out of memory")
+                    })?;
                     let r_a = vm.push_root(Value::from_object(arr));
-                    for v in combined {
-                        let _ = crate::array::array_push(vm, vm.root_at(r_a).as_ptr().unwrap(), v);
+                    for i in (preset_base..preset_base + count).chain(arg_base..arg_base + len) {
+                        let arr = vm.root_at(r_a).as_ptr().unwrap();
+                        let value = vm.root_at(i);
+                        crate::array::array_push(vm, arr, value).map_err(|_| {
+                            vm.pop_roots(saved);
+                            vm.make_range_error("Out of memory")
+                        })?;
                     }
-                    let al = vm.root_at(r_a);
-                    vm.pop_roots(r_a);
-                    builtin_reflect_construct(vm, &[target, al, next_nt])
+                    let args = [vm.root_at(r_target), vm.root_at(r_a), vm.root_at(r_next)];
+                    builtin_reflect_construct(vm, &args)
                 } else {
                     Err(vm.make_type_error("Reflect.construct target is not a constructor"))
                 }
@@ -1042,6 +1064,12 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                     }
                     pre_proto_root = Some(vm.push_root(p_val));
                 }
+                let target = vm.root_at(saved).as_ptr().unwrap();
+                let (aux, name_str) = unsafe {
+                    let nf = &*(vm.heap.ptr_to_raw(target) as *const ibex_heap::NativeFnCell);
+                    (nf.header.aux(), nf.name_str)
+                };
+                let call_args = live_args(vm);
                 let r = if (bid == BuiltinId::ObjectCtor || bid == BuiltinId::IteratorCtor)
                     && vm.root_at(r_nt) != vm.root_at(saved)
                 {
@@ -1102,7 +1130,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
             let r_inst = vm.push_root(inst_v);
             let expected_fp = unsafe { vm.state.fp.add(1) as usize };
             vm.construct_targets.push((expected_fp, r_nt));
-            let res = vm.construct_closure(vm.root_at(saved), inst_v, &call_args);
+            let res = vm.construct_closure(vm.root_at(saved), inst_v, &live_args(vm));
             vm.construct_targets.pop();
             let inst_live = vm.root_at(r_inst);
             match res {
@@ -1113,7 +1141,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
         }
         Some(CellKind::Proxy) => {
             let nt_live = vm.root_at(r_nt);
-            crate::proxy::proxy_construct(vm, ptr, &call_args, nt_live)
+            crate::proxy::proxy_construct(vm, ptr, &live_args(vm), nt_live)
         }
         _ => Err(vm.make_type_error("Reflect.construct target is not a constructor")),
     };
@@ -1142,8 +1170,9 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                 p_val.as_ptr().unwrap(),
             );
         }
+        let result = vm.root_at(r_v);
         vm.pop_roots(saved);
-        return Ok(v_live);
+        return Ok(result);
     }
     vm.pop_roots(saved);
     res
@@ -1456,27 +1485,5 @@ pub(crate) fn delete_by_val(vm: &mut Vm, obj: Value, key: Value) -> Result<bool,
     delete_by_atom(scope.vm(), obj_live, atom)
 }
 
-/// Resolve `new.target` for the active frame, walking past fast-path `super(...)` frames.
-pub(crate) fn resolve_new_target(vm: &Vm) -> Value {
-    let mut f = vm.state.fp;
-    if f.is_null() || f < vm.state.frames_base {
-        return Value::UNDEFINED;
-    }
-    loop {
-        let cur = f as usize;
-        if let Some(&(_, root_idx)) = vm.construct_targets.iter().rev().find(|&&(fp, _)| fp == cur) {
-            return vm.root_at(root_idx);
-        }
-        unsafe {
-            if (*f).is_super_call() && f > vm.state.frames_base {
-                f = f.sub(1);
-                continue;
-            }
-            return if (*f).is_construct() {
-                (*f).closure
-            } else {
-                Value::UNDEFINED
-            };
-        }
-    }
-}
+mod new_target;
+pub(crate) use new_target::resolve_new_target;

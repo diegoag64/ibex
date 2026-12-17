@@ -319,7 +319,13 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::UpdateExpression(e) => self.update(e, dst)?,
             Expression::AssignmentExpression(e) => self.assignment(e, dst)?,
             Expression::StaticMemberExpression(e) => {
-                if matches!(e.object, Expression::Super(_)) {
+                if self.analysis.is_cjs && self.analysis.source_loader.is_none()
+                    && e.property.name == "main"
+                    && let Expression::Identifier(id) = &e.object
+                    && id.name == "require" && self.analysis.symbol(id).is_none()
+                {
+                    self.emit_cjs_main(dst)?;
+                } else if matches!(e.object, Expression::Super(_)) {
                     let (target, recv, key) = self.eval_super_ref(
                         None,
                         Some(e.property.name.as_str()),
@@ -366,17 +372,17 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::PrivateFieldExpression(e) => {
                 let obj = self.expr(&e.object)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 self.emit_private_get(dst, obj, class_id, priv_idx)?;
             }
             Expression::PrivateInExpression(e) => {
                 let obj = self.expr(&e.right)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 self.emit_private_in(dst, obj, class_id, priv_idx)?;
             }
             Expression::CallExpression(e) => {
-                if let Some(&(dep_mod, dep_kind)) = self.analysis.cjs_requires.get(&e.span.start) {
-                    self.emit_cjs_require(dst, dep_mod, dep_kind)?;
+                if let Some(&(dep_mod, dep_kind)) = self.analysis.cjs_requires.get(&e.span) {
+                    self.emit_cjs_require(dst, dep_mod, dep_kind, e)?;
                 } else if e.arguments.is_empty()
                     && !e.optional
                     && let Expression::Identifier(id) = &e.callee
@@ -387,6 +393,8 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.call_builtin(dst, crate::class::BUILTIN_CALL_ARGC, &[])?;
                 } else if self.try_inline_leaf_call(e, dst)? {
                 } else {
+                    let pos = crate::debug_info::source_call_offset(self.analysis, e);
+                    self.ir.set_span(Some(pos));
                     self.call(&e.callee, &e.arguments, dst, false, e.optional)?;
                 }
             }
@@ -564,16 +572,6 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    pub(crate) fn check_strict_delete(&mut self, dst: u8) -> Result<()> {
-        if self.is_strict_mode() {
-            let ok = self.ir.label();
-            self.ir.branch(Opcode::JTrue, &[dst], ok);
-            self.throw_internal_type_error("Cannot delete property")?;
-            self.ir.bind(ok);
-        }
-        Ok(())
-    }
-
     fn unary(&mut self, expression: &UnaryExpression<'a>, dst: u8) -> Result<()> {
         if expression.operator.as_str() == "delete" {
             match crate::ts::unwrap_parens_and_ts(&expression.argument) {
@@ -589,7 +587,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         let obj = self.expr(&e.object)?;
                         let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
                         self.emit(Opcode::DeleteById, &[dst, obj, a, b]);
-                        self.check_strict_delete(dst)?;
+                        self.check_strict_delete(dst, obj, |s, key| s.string(key, e.property.name.as_str()))?;
                     }
                 }
                 Expression::ComputedMemberExpression(e) => {
@@ -610,12 +608,12 @@ impl<'a> Lower<'_, '_, 'a> {
                         self.load_spill(obj2, obj_slot)?;
                         self.emit(Opcode::DeleteByVal, &[dst, obj2, key]);
                         self.release_spill(sm);
-                        self.check_strict_delete(dst)?;
+                        self.check_strict_delete(dst, obj2, |s, out| s.mov(out, key))?;
                     } else {
                         let obj = self.expr(&e.object)?;
                         let key = self.expr(&e.expression)?;
                         self.emit(Opcode::DeleteByVal, &[dst, obj, key]);
-                        self.check_strict_delete(dst)?;
+                        self.check_strict_delete(dst, obj, |s, out| s.mov(out, key))?;
                     }
                 }
                 Expression::ChainExpression(e) => {
@@ -638,7 +636,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         && !self.analysis.module_imports.contains_key(&s)
                 })
                 .unwrap_or(true)
-                && !(self.analysis.is_cjs && (id.name == "module" || id.name == "exports"))
+                && self.analysis.cjs_binding(id.name.as_str()).is_none()
                 && !self
                     .analysis
                     .injected_globals
@@ -748,7 +746,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             SimpleAssignmentTarget::PrivateFieldExpression(e) => {
                 let obj = self.expr(&e.object)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 Ok(Place::PrivateField(obj, class_id, priv_idx))
             }
             SimpleAssignmentTarget::TSAsExpression(e) => self.expr_as_place(&e.expression),
@@ -811,7 +809,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::PrivateFieldExpression(e) => {
                 let obj = self.expr(&e.object)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 Ok(Place::PrivateField(obj, class_id, priv_idx))
             }
             _ => Err(CompileError::new("unsupported assignment reference")),
@@ -915,7 +913,7 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::PrivateFieldExpression(m) => {
                 let obj = self.expr(&m.object)?;
                 let f = self.alloc()?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(f, obj, class_id, priv_idx)?;
                 self.emit_outer_ts_wrappers_parens(&t.tag, f)?;
                 (f, Some(obj))
@@ -946,6 +944,11 @@ impl<'a> Lower<'_, '_, 'a> {
             return self.resumable_assignment(expression, dst);
         }
         if expression.operator.as_str() == "=" {
+            if matches!(expression.right, Expression::AssignmentExpression(_))
+                && self.shared_assignment_receiver(expression, dst)?
+            {
+                return Ok(());
+            }
             if expression.left.as_simple_assignment_target().is_some() {
                 let place = self.place(&expression.left)?;
                 // ES2024 PutValue in strict mode: check whether an unresolved global exists
@@ -1179,7 +1182,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 );
             }
         }
-        if arguments.iter().any(|a| a.as_expression().is_none()) {
+        if self.needs_argument_array(arguments) {
             return self.spread_call(orig_callee, arguments, dst, construct);
         }
         if !construct && !optional && self.inline_call(callee, arguments, dst)? {
@@ -1285,7 +1288,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         obj = tmp;
                     }
                     let callee_reg = self.alloc()?;
-                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                     self.emit_private_get(callee_reg, obj, class_id, priv_idx)?;
                     self.emit_call_this_short(dst, callee_reg, obj, arguments)?;
                     self.release(mark);
@@ -1336,7 +1339,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 Expression::PrivateFieldExpression(e) => {
                     self.expr_into(&e.object, base + 1)?;
-                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                     self.emit_private_get(base, base + 1, class_id, priv_idx)?;
                     self.emit_outer_ts_wrappers_parens(orig_callee, base)?;
                 }

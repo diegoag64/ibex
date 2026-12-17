@@ -108,6 +108,8 @@ pub struct VmRoots {
     pub frames: Box<[CallFrame]>,
     pub active_frames: usize,
     pub handles: Vec<Value>,
+    #[cfg(feature = "host-source-text")]
+    pub(crate) explicit_gc: Option<crate::weakref::ExplicitGc>,
     pub intrinsics: Intrinsics,
     pub atoms: AtomTable,
     pub mod_strings: Vec<Vec<HeapPtr32>>,
@@ -144,6 +146,8 @@ pub struct VmRoots {
     ///
     /// @ref LLP 0014.000#23-bounded-deterministic-unhandled-promise-rejection-tracking — bounded unhandled rejections
     pub unhandled_rejections: Vec<HeapPtr32>,
+    #[cfg(feature = "host-async-context")]
+    pub(crate) rejection_events: Option<Box<crate::diagnostics::RejectionEvents>>,
     /// GC-traced realm-side ES2024 tagged-template object cache keyed by `(loaded_mod_id, site_key)`.
     /// Unreachable from JS so packages cannot collide or poison each other's template arrays.
     pub template_cache: std::collections::HashMap<(u32, String), Value>,
@@ -164,6 +168,9 @@ pub struct VmRoots {
 include!("vm_config.rs");
 
 pub struct Vm {
+    /// @ref LLP 0019.003#61-native-addons — Drop first so native workers finish before heap storage is released.
+    #[cfg(feature = "host-native-state")]
+    pub host_native_state: Option<Box<dyn core::any::Any>>,
     pub heap: Heap,
     pub roots: VmRoots,
     pub shapes: ShapeTable,
@@ -183,7 +190,13 @@ pub struct Vm {
     pub host_cap_handler: Option<HostCapFn>,
     pub(crate) runtime_profile: crate::modules_rt::RuntimeProfile,
     pub(crate) capability_resolver: Option<Box<dyn crate::modules_rt::CapabilityResolver>>,
+    /// A separate, opt-in compiler for global-scope Function bodies.
+    pub function_compiler: Option<FunctionCompilerFn>,
     pub eval_compiler: Option<EvalCompilerFn>,
+    /// Trusted source hosts may check the calling thread's native stack
+    /// before continuing a deeply nested spread call.
+    #[cfg(feature = "host-source-text")]
+    pub spread_stack_available: Option<fn() -> bool>,
     /// Optional opt-in profiler sink (LLP 0005.004); `None` by default with zero hot-path overhead.
     pub profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
     pub locked_down: bool,
@@ -430,6 +443,8 @@ impl Vm {
             uint8_array_proto: HeapPtr32::NULL,
             int32_array_proto: HeapPtr32::NULL,
             float64_array_proto: HeapPtr32::NULL,
+            #[cfg(feature = "host-async-context")]
+            async_context_atom: 0,
             string_split_clean_epoch: 0,
             proto_mutation_epoch: 1,
             match_props_shape: 0,
@@ -514,6 +529,8 @@ impl Vm {
                 frames,
                 active_frames: 0,
                 handles: Vec::with_capacity(64),
+                #[cfg(feature = "host-source-text")]
+                explicit_gc: None,
                 intrinsics: Intrinsics::default(),
                 atoms,
                 mod_strings: Vec::new(),
@@ -540,6 +557,8 @@ impl Vm {
                 web_slots: [Value::UNDEFINED; 4],
                 abort_signal_atom: 0,
                 unhandled_rejections: Vec::new(),
+                #[cfg(feature = "host-async-context")]
+                rejection_events: None,
                 template_cache: std::collections::HashMap::new(),
                 template_cache_bytes: 0,
                 live_object_shapes: Vec::new(),
@@ -562,6 +581,9 @@ impl Vm {
             host_cap_handler: None,
             runtime_profile: crate::modules_rt::RuntimeProfile::default(),
             capability_resolver: None,
+            function_compiler: None,
+            #[cfg(feature = "host-source-text")]
+            spread_stack_available: None,
             eval_compiler: None,
             profiler: None,
             locked_down: false,
@@ -655,6 +677,8 @@ impl Vm {
             jit_engine_state: None,
             #[cfg(feature = "jit")]
             jit_hotness_threshold: 16,
+            #[cfg(feature = "host-native-state")]
+            host_native_state: None,
         })
     }
 
@@ -749,6 +773,9 @@ impl Vm {
     /// Register `cb` and bind it onto an already-allocated `NativeFnCell` with zero intervening allocations.
     pub fn attach_bound_callback(&mut self, nf_ptr: HeapPtr32, cb: BoundCallback) -> u32 {
         let id = self.register_bound_callback(cb);
+        if self.heap.is_nursery(nf_ptr) {
+            self.roots.callback_gc.note_young_owner(id as usize);
+        }
         unsafe {
             let nf = self.heap.ptr_to_raw(nf_ptr) as *mut ibex_heap::NativeFnCell;
             (*nf).bound_cap = id;
@@ -1436,14 +1463,12 @@ impl Vm {
             ));
         }
         self.sync_heap_from_state();
+        let (minor, major) = (self.heap.minor_gcs, self.heap.major_gcs);
         let cleared = self
             .heap
             .collect_major_clearing_weak_refs(&mut self.roots)
             .map_err(|_| VmError::OutOfMemory)?;
-        self.reclaim_dead_dict_shapes_after_major();
-        self.bump_gc_proto_epoch();
-        self.last_major_live_callbacks = self.roots.bound_callbacks.len();
-        let _ = self.sync_kernel_aux_bytes();
+        self.after_gc_caches(minor, major);
         self.sync_state_from_heap();
         Ok(cleared)
     }
@@ -1463,16 +1488,7 @@ impl Vm {
         object::get_prop_by_atom(self, Value::from_object(g), atom)
     }
 
-    /// Load and execute an `.ibc` module's entry function, returning its result `Value`.
-    pub fn run_module(&mut self, ibc_bytes: Vec<u8>) -> Result<Value, VmError> {
-        self.run_module_once(|vm| vm.run_module_stepped(ibc_bytes))
-    }
 
-    /// Load and execute a pre-verified [`crate::VerifiedModule`]'s entry function,
-    /// skipping redundant bytecode verification while enforcing all per-VM admission gates.
-    pub fn run_verified_module(&mut self, module: &crate::VerifiedModule) -> Result<Value, VmError> {
-        self.run_module_once(|vm| vm.run_verified_module_stepped(module))
-    }
 }
 
 #[path = "vm_exec.rs"]

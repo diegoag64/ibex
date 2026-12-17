@@ -29,6 +29,14 @@ fn run_cli_js_with_rng(
     )
     .expect("compile_source failed");
 
+    run_with_rng(ibc, argv, crypto_rng)
+}
+
+fn run_cli_bytecode(ibc: Vec<u8>, argv: Vec<String>) -> (String, i32) {
+    run_with_rng(ibc, argv, ibex_vm::HostCryptoRng::default())
+}
+
+fn run_with_rng(ibc: Vec<u8>, argv: Vec<String>, crypto_rng: ibex_vm::HostCryptoRng) -> (String, i32) {
     let cfg = VmConfig {
         lockdown: false,
         host_env: ibex_vm::HostEnv {
@@ -41,9 +49,9 @@ fn run_cli_js_with_rng(
     let handle = install_cli_host(&mut vm, argv, true, true).expect("install_cli_host failed");
 
     let _ = vm.run_module(ibc).expect("run_module failed");
-    handle
-        .run_until_idle(&mut vm)
-        .expect("run_until_idle failed");
+    handle.run_until_idle(&mut vm).expect("run_until_idle failed");
+    // @ref LLP 0019.003#47-node-and-web-streams — completed I/O releases its cancellation observer.
+    assert!(vm.abort_hooks.is_empty(), "idle VM retained an abort hook or live resource");
     let val = vm.get_global("__test_out");
     let out = vm.format_value(val);
     let code = handle.exit_code(&mut vm);
@@ -125,11 +133,36 @@ mod process_env;
 #[path = "standalone_integration/windows_fs.rs"]
 mod windows_fs;
 
+// Supply the current split buffer, events, FS and URL shims to the simulated host.
+fn shim_test(src:&str)->String {
+    let module=|source:&str,name:&str|source.replacen("export function init(", &format!("function {name}("), 1);
+    let mut result=module(include_str!("../js/cli_buffer.js"),"buffers");
+    result.push_str(&module(include_str!("../js/cli_events.js"),"events"));
+    result.push_str(&module(include_str!("../js/cli_core.js"),"core"));
+    result.push_str(&module(include_str!("../js/cli_fs_path.js"),"files"));
+    result.push_str(&module(include_str!("../js/cli_url.js"),"urls"));
+    result.push_str(r#"
+function init(host,handle) {
+  host.setTimeZone=()=>{};
+  host.constants=()=>({O_RDONLY:0});
+  if (!handle) return core(host,true,buffers(true),events());
+  const c=handle._ctx;
+  c.proc.cwd ||= host.cwd;
+  c.proc.platform ||= c.getOsInfo().platform;
+  c.Buffer ||= Buffer;
+  c.EventEmitter ||= events()(()=>c).EventEmitter;
+  const fs=files(host,handle);
+  urls(host,handle,fs);
+}
+"#);
+    result.push_str(src);
+    result
+}
+
 #[test]
 fn windows_file_urls_resolve_from_the_drive_or_share_root() {
     // Load the actual shim in Ibex with a Windows cwd, including on Unix CI.
-    let src = concat!(
-        include_str!("../js/cli_fs_path.js"),
+    let src = shim_test(
         r#"
 function check(cwd, entry, expected, path) {
   const ctx = { modules: {}, proc: { argv: ["ibex", entry], env: { "=E:": "E:\\src" } },
@@ -154,7 +187,7 @@ check("C:\\work", "\\\\?\\UNC\\server\\share\\dir\\", "file://server/share/dir/"
 globalThis.__test_out = "ok";
 "#
     );
-    let (out, code) = run_cli_js(src, vec!["ibex".into(), "test.mjs".into()]);
+    let (out, code) = run_cli_js(&src, vec!["ibex".into(), "test.mjs".into()]);
     assert_eq!(code, 0);
     assert_eq!(out, "ok");
 }
@@ -254,21 +287,19 @@ console.log(fs.readFileSync(name, "utf8"), fs.statSync(name).size,
 #[test]
 fn windows_chdir_remembers_each_drive_until_snapshot_restore() {
     // Simulate two drives without changing the test process's working directory.
-    let mut src = include_str!("../js/cli_core.js").replacen("function init(", "function core(", 1);
-    src.push_str(include_str!("../js/cli_fs_path.js"));
-    src.push_str(
+    let src = shim_test(
         r#"
 let cwd = "C:\\work";
 const host = {
   osInfo: () => ({ platform: "win32" }), getEnvPairs: () => [],
   getArgv: () => ["ibex"], pid: () => 1, isTty: () => false, ttySize: () => [80, 24],
-  cwd: () => cwd, fsReadFileUtf8: (p, disk) => disk || p,
+  cwd: () => cwd, fsReadFileUtf8: p => p,
   chdir(dir) {
     if (dir === "F:\\missing") throw Error("missing");
     cwd = dir === "sub" ? cwd + "\\sub" : dir;
   }
 };
-const handle = core(host);
+const handle = init(host);
 init(host, handle);
 const { proc, modules } = handle._ctx;
 const path = modules["node:path"];
@@ -300,8 +331,7 @@ globalThis.__test_out = "ok";
 
 #[test]
 fn standalone_path_modules_follow_the_host_and_explicit_flavor() {
-    let src = concat!(
-        include_str!("../js/cli_fs_path.js"),
+    let src = shim_test(
         r#"
 function eq(actual, expected) {
   if (actual !== expected) throw Error(JSON.stringify([actual, expected]));
@@ -311,9 +341,9 @@ function checkPaths(platform, cwd) {
                 getOsInfo: () => ({ platform }) };
   init({ cwd: () => cwd }, { _ctx: ctx });
   const path = ctx.modules["node:path"];
-  const win = ctx.modules["node:path/win32"].default;
-  const posix = ctx.modules["node:path/posix"].default;
-  eq(path.default, platform === "win32" ? win : posix);
+  const win = ctx.modules["node:path/win32"];
+  const posix = ctx.modules["node:path/posix"];
+  eq(path, platform === "win32" ? win : posix);
   eq(path.win32, win);
   eq(path.posix, posix);
   eq(posix.join("a", "b"), "a/b");
@@ -355,9 +385,62 @@ checkPaths("linux", "/work/app");
 globalThis.__test_out = "ok";
 "#
     );
-    let (out, code) = run_cli_js(src, vec!["ibex".into()]);
+    let (out, code) = run_cli_js(&src, vec!["ibex".into()]);
     assert_eq!(code, 0);
     assert_eq!(out, "ok");
+}
+
+// @ref LLP 0019.003#41-file-io — releasing one subscription must leave its
+// siblings live. Stop all timers even if the OS drops a notification.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn filesystem_watch_subscriptions_polling_and_abort() {
+    let tmp = std::env::temp_dir().join(format!("ibex-watches-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("nested")).unwrap();
+    let js = r#"
+const fs = globalThis.__ibex_node_modules["node:fs"];
+const dir = process.argv[2], file = dir + "/nested/test.js";
+const checks = new Set();
+const stopped = fs.watch(dir, () => { throw Error("closed listener called"); });
+const live = fs.watch(dir, {recursive:true,encoding:"buffer",ignore:"*.log"});
+stopped.close();
+stopped.close();
+live.on("change", (type, name) => {
+  if (!Buffer.isBuffer(name) || name.toString().endsWith(".log")) throw Error("watch filter");
+  if (name.toString() !== "nested/test.js") return;
+  live.close();
+  record("native");
+});
+const control = new AbortController();
+fs.promises.watch(dir,{signal:control.signal}).next().catch(e => record(e.code));
+control.abort();
+const polled = fs.watchFile(file,{bigint:true,interval:20},(now,prev) => {
+  if (!now.isFile()) {
+    if (now.size !== 0n) throw Error("absent file");
+    fs.writeFileSync(dir+"/nested/ignore.log","skip");
+    fs.writeFileSync(file,"42");
+    return;
+  }
+  fs.unwatchFile(file);
+  if (now.size !== 2n || prev.ino !== 0n || now.mtimeNs !== fs.statSync(file,{bigint:true}).mtimeNs)
+    throw Error("stat metadata");
+  record("poll");
+});
+function record(name) {
+  checks.add(name);
+  if (checks.size === 3) {
+    clearTimeout(deadline);
+    globalThis.__test_out = Array.from(checks).sort().join(",");
+  }
+}
+const deadline = setTimeout(() => { live.close(); polled.stop(); },5000);
+"#;
+    let args = vec!["ibex".into(), "watch.js".into(), tmp.to_string_lossy().into_owned()];
+    let (out, code) = run_cli_js(js, args);
+    fs::remove_dir_all(&tmp).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(out, "ABORT_ERR,native,poll");
 }
 
 #[test]
@@ -435,35 +518,27 @@ const child = cp.spawn({ibex:?}, ["-e", "import fs from 'node:fs'; process.stdou
 let childOut = "";
 child.stdout.setEncoding("utf8");
 child.stdout.on("data", (d) => {{ childOut += d; }});
+// @ref LLP 0019.003#44-child-processes — close follows pipe delivery.
+// A timer can fire before the OS schedules cat on a busy machine.
+const childClosed = new Promise(resolve => child.once("close", resolve));
+const linesRead = new Promise(resolve => rl.once("close", resolve));
 child.stdin.end("piped-async-ok");
 
-const timerDone = new Promise(resolve => setTimeout(() => {{
+const fired = new Promise(resolve => setTimeout(() => {{
   events.push("TIMER_OK");
   resolve();
-}}, 25));
-Promise.all([
-  timerDone,
-  new Promise(resolve => rl.on("close", resolve)),
-  new Promise(resolve => child.on("close", resolve)),
-]).then(() => {{
+}}, 1));
+Promise.all([childClosed, linesRead, fired]).then(([code]) => {{
+  assert.strictEqual(code, 0);
   globalThis.__test_out = JSON.stringify({{
-    lockedOk,
-    enoentCode,
+    lockedOk, enoentCode,
     direntOk: entries.length === 1 && entries[0].name === "hello.txt" && entries[0].isFile(),
-    bufIdx,
-    ungz,
-    inf,
-    sha,
-    hmacLen: hmac.length,
-    uuidLen: uuid.length,
-    eq,
-    pbk,
-    hkd,
+    bufIdx, ungz, inf,
+    sha, hmacLen: hmac.length, uuidLen: uuid.length,
+    eq, pbk, hkd,
     qB: q.b,
     port: parsed.values.port,
-    events,
-    rlLines,
-    childOut,
+    events, rlLines, childOut,
   }});
   fs.rmSync(dir, {{ recursive: true, force: true }});
 }});
@@ -801,6 +876,12 @@ fn embedded_host_mode_routes_output_and_tui_invalidate_and_soft_exit() {
     };
 
     let js = r#"
+const net = process.getBuiltinModule("net");
+if (globalThis.Request && Reflect.defineProperty(globalThis, "Request", {value:null})) throw Error("mutable embedded Request");
+if (Error.prepareStackTrace !== undefined) throw Error("standalone stack hook in embedded terminal");
+if (net && (net.createServer || net.connect)) throw Error("raw TCP in embedded terminal");
+if (process.getBuiltinModule("tls") || process.getBuiltinModule("https") ||
+    process.getBuiltinModule("http")?.request) throw Error("HTTP client in embedded terminal");
 console.log("hello-console");
 process.stdout.write("hello-stdout\n");
 process.stderr.write("hello-stderr\n");
@@ -872,7 +953,7 @@ globalThis.__rawOk = rawOk;
 
 #[test]
 fn native_zero_bun_bundler_and_elf_stub_format_detection() {
-    use ibex_standalone::bundler::{BundlerMode, bundle_entry, detect_stub_format};
+    use ibex_standalone::bundler::{BundlerMode, StubProfile, compile_entry, detect_stub_format};
 
     let dir = std::env::temp_dir().join(format!("ibex-native-it-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -886,22 +967,27 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     )
     .unwrap();
 
-    let (bundled, imports, backend) =
-        bundle_entry(&script, true, BundlerMode::Native).expect("native bundle");
-    assert_eq!(backend, "native");
-    assert_eq!(
-        imports,
-        vec!["node:fs".to_string(), "node:path".to_string()]
+    let entry = compile_entry(&script, true, BundlerMode::Native, false).expect("native compile");
+    assert_eq!(entry.bundler_used, "native");
+    assert_eq!(entry.used_node, ["node:fs", "node:path"]);
+    let (out, code) = run_cli_bytecode(
+        entry.ibc_bytes,
+        vec!["ibex".into(), script.to_string_lossy().into_owned()],
     );
-    let (out, code) = run_cli_js(&bundled, vec!["ibex".into(), "/tmp/cli.mjs".into()]);
     assert_eq!(code, 0);
     assert_eq!(out, format!("a{}function", std::path::MAIN_SEPARATOR));
 
     // 2. Fail-closed on unsupported Node built-in even in native zero-bun mode
     let bad = dir.join("bad.mjs");
-    fs::write(&bad, "import http from 'node:http';\nconsole.log(http);\n").unwrap();
-    let err = bundle_entry(&bad, true, BundlerMode::Native).unwrap_err();
-    assert!(err.contains("node:http"), "unexpected err: {err}");
+    fs::write(
+        &bad,
+        "import inspector from 'node:inspector';\nconsole.log(inspector);\n",
+    )
+    .unwrap();
+    let err = compile_entry(&bad, true, BundlerMode::Native, false)
+        .err()
+        .expect("unsupported built-in");
+    assert!(err.contains("node:inspector"), "unexpected err: {err}");
 
     // 3. Container format detection for cross-target stubs
     let elf = dir.join("stub-linux-x64");
@@ -912,7 +998,6 @@ fn native_zero_bun_bundler_and_elf_stub_format_detection() {
     assert_eq!(detect_stub_format(&macho), "Mach-O");
 
     // 4. Multi-file zero-bun native Oxc resolver (TS + subdir index + JSON + CJS + node:*)
-    use ibex_standalone::bundler::{StubProfile, compile_entry};
     let sub = dir.join("util");
     fs::create_dir_all(&sub).unwrap();
     fs::write(
@@ -1256,7 +1341,8 @@ expectEq("sd.incompleteEnd3", runDec("utf8", [[0xf0, 0x9f, 0x98]]), ["", "\ufffd
 expectEq("sd.incompleteEnd1", runDec("utf8", [[0xc2]]), ["", "\ufffd"]);
 expectEq("sd.invalidCont", runDec("utf8", [[0xe2, 0x82], [0x41]]), ["", "\ufffdA", ""]);
 expectEq("sd.overlong", runDec("utf8", [[0xe0], [0x80, 0x41]]), ["", "\ufffd\ufffdA", ""]);
-expectEq("sd.invalidLead", runDec("utf8", [[0xc0], [0xaf]]), ["\ufffd", "\ufffd", ""]);
+// Node 26 buffers a two-byte lead until it sees the overlong sequence.
+expectEq("sd.invalidLead", runDec("utf8", [[0xc0], [0xaf]]), ["", "\ufffd\ufffd", ""]);
 expectEq("sd.loneCont", runDec("utf8", [[0x80]]), ["\ufffd", ""]);
 expectEq("sd.emptyMiddle", runDec("utf8", [[0xe2], [], [0x82]], [0xac]), ["", "", "", "\u20ac"]);
 expectEq("sd.bomSplit", runDec("utf8", [[0xef, 0xbb], [0xbf, 0x61]]), ["", "\ufeffa", ""]);
@@ -1294,182 +1380,5 @@ globalThis.__test_out = failures.length === 0 ? "OK" : failures.join("\n");
     assert_eq!(out, "OK", "failures:\n{out}");
 }
 
-#[cfg(feature = "builder")]
-#[test]
-fn packaged_cli_executable_verifies_embedded_empty_dirs_and_all_five_fixes() {
-    use std::process::Command;
-
-    let tmp = std::env::temp_dir().join(format!("ibex-e2e-packaged-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
-    let assets = tmp.join("assets");
-    fs::create_dir_all(assets.join("empty")).unwrap();
-    fs::create_dir_all(assets.join("nested").join("deep_empty")).unwrap();
-    fs::write(assets.join("marker"), "hello-marker").unwrap();
-
-    let only_empty = tmp.join("only_empty");
-    fs::create_dir_all(only_empty.join("leaf")).unwrap();
-
-    let entry = tmp.join("cli_check.mjs");
-    fs::write(
-        &entry,
-        r#"
-import fs from "node:fs";
-import util from "node:util";
-import assert from "node:assert";
-import { pathToFileURL, fileURLToPath } from "node:url";
-import { StringDecoder } from "node:string_decoder";
-
-// 1. Embedded empty subdirectories
-const markerExists = fs.existsSync("/$ibex/assets/marker");
-const emptyExists = fs.existsSync("/$ibex/assets/empty");
-const deepExists = fs.existsSync("/$ibex/assets/nested/deep_empty");
-const emptyStat = fs.statSync("/$ibex/assets/empty");
-const deepStat = fs.statSync("/$ibex/assets/nested/deep_empty");
-const dirEntries = fs.readdirSync("/$ibex/assets");
-const dirents = fs.readdirSync("/$ibex/assets", { withFileTypes: true }).map((d) => [d.name, d.isFile(), d.isDirectory()]);
-const recEntries = fs.readdirSync("/$ibex/assets", { recursive: true });
-const emptyList = fs.readdirSync("/$ibex/assets/empty");
-let readDirCode = "";
-try { fs.readFileSync("/$ibex/assets/empty"); } catch (e) { readDirCode = e.code; }
-let readdirFileCode = "";
-try { fs.readdirSync("/$ibex/assets/marker"); } catch (e) { readdirFileCode = e.code; }
-
-// 2. Buffer base64url
-const b64u = Buffer.from([0xfb, 0xff]).toString("base64url");
-const b64uDec = Array.from(Buffer.from("-_8", "base64url"));
-
-// 3. Deep equality
-const sparseEq = util.isDeepStrictEqual([,], [undefined]);
-const abEq = util.isDeepStrictEqual(new Uint8Array([1]).buffer, new Uint8Array([2]).buffer);
-let assertRejected = false;
-try { assert.deepStrictEqual(new Uint8Array([1]).buffer, new Uint8Array([2]).buffer); } catch { assertRejected = true; }
-
-// 4. file URLs
-const prefix = process.platform === "win32" ? "C:\\tmp\\" : "/tmp/";
-const hashPath = prefix + "Chapter #4.md";
-const queryPath = prefix + "why?.md";
-const rtHash = fileURLToPath(pathToFileURL(hashPath)) === hashPath;
-const rtQuery = fileURLToPath(pathToFileURL(queryPath)) === queryPath;
-
-// 5. StringDecoder
-const dec = new StringDecoder("utf8");
-const sd1 = dec.write(Buffer.from([0xe2, 0x82]));
-const sd2 = dec.end(Buffer.from([0xac]));
-
-console.log(JSON.stringify({
-  markerExists,
-  emptyExists,
-  deepExists,
-  emptyIsDir: emptyStat.isDirectory() && !emptyStat.isFile(),
-  deepIsDir: deepStat.isDirectory() && !deepStat.isFile(),
-  dirEntries,
-  dirents,
-  recEntries,
-  emptyList,
-  readDirCode,
-  readdirFileCode,
-  b64u,
-  b64uDec,
-  sparseEq,
-  abEq,
-  assertRejected,
-  rtHash,
-  rtQuery,
-  sd: [sd1, sd2],
-}));
-"#,
-    )
-    .unwrap();
-
-    let build_bin = env!("CARGO_BIN_EXE_ibex");
-    let stub_bin = env!("CARGO_BIN_EXE_ibex-stub");
-    let app_bin = tmp.join("app_cli");
-
-    let build_out = Command::new(build_bin)
-        .arg("build")
-        .arg(&entry)
-        .arg("-o")
-        .arg(&app_bin)
-        .arg("--profile")
-        .arg("cli")
-        .arg("--bundler")
-        .arg("native")
-        .arg("--stub")
-        .arg(stub_bin)
-        .arg("--embed")
-        .arg(&assets)
-        .output()
-        .expect("failed to run ibex build");
-    assert!(
-        build_out.status.success(),
-        "ibex build failed: {}\n{}",
-        String::from_utf8_lossy(&build_out.stdout),
-        String::from_utf8_lossy(&build_out.stderr)
-    );
-
-    let run_out = Command::new(&app_bin)
-        .output()
-        .expect("failed to execute packaged CLI");
-    assert!(
-        run_out.status.success(),
-        "packaged CLI failed ({}): {}",
-        run_out.status,
-        String::from_utf8_lossy(&run_out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&run_out.stdout).trim(),
-        r#"{"markerExists":true,"emptyExists":true,"deepExists":true,"emptyIsDir":true,"deepIsDir":true,"dirEntries":["empty","marker","nested"],"dirents":[["empty",false,true],["marker",true,false],["nested",false,true]],"recEntries":["empty","marker","nested","nested/deep_empty"],"emptyList":[],"readDirCode":"EISDIR","readdirFileCode":"ENOTDIR","b64u":"-_8","b64uDec":[251,255],"sparseEq":false,"abEq":false,"assertRejected":true,"rtHash":true,"rtQuery":true,"sd":["","€"]}"#
-    );
-
-    // Also test a packaged CLI embedding ONLY an empty directory tree (zero files)
-    let entry_empty = tmp.join("empty_only.mjs");
-    fs::write(
-        &entry_empty,
-        r#"
-import fs from "node:fs";
-console.log(JSON.stringify({
-  root: fs.existsSync("/$ibex/only_empty"),
-  leaf: fs.existsSync("/$ibex/only_empty/leaf"),
-  isDir: fs.statSync("/$ibex/only_empty/leaf").isDirectory(),
-  entries: fs.readdirSync("/$ibex/only_empty"),
-  leafEntries: fs.readdirSync("/$ibex/only_empty/leaf"),
-}));
-"#,
-    )
-    .unwrap();
-    let app_empty = tmp.join("app_empty_only");
-    let build_empty = Command::new(build_bin)
-        .arg("build")
-        .arg(&entry_empty)
-        .arg("-o")
-        .arg(&app_empty)
-        .arg("--profile")
-        .arg("cli")
-        .arg("--bundler")
-        .arg("native")
-        .arg("--stub")
-        .arg(stub_bin)
-        .arg("--embed")
-        .arg(&only_empty)
-        .output()
-        .expect("failed to build empty-only CLI");
-    assert!(
-        build_empty.status.success(),
-        "empty-only ibex build failed: {}",
-        String::from_utf8_lossy(&build_empty.stderr)
-    );
-    let run_empty = Command::new(&app_empty)
-        .output()
-        .expect("failed to execute empty-only CLI");
-    assert!(
-        run_empty.status.success(),
-        "empty-only CLI failed: {}",
-        String::from_utf8_lossy(&run_empty.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&run_empty.stdout).trim(),
-        r#"{"root":true,"leaf":true,"isDir":true,"entries":["leaf"],"leafEntries":[]}"#
-    );
-
-    let _ = fs::remove_dir_all(&tmp);
-}
+#[path = "standalone_integration/packaged.rs"]
+mod packaged;

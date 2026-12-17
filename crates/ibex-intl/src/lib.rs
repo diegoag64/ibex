@@ -44,11 +44,27 @@ pub fn get_canonical_locales(tags: &[String]) -> Result<Vec<String>, String> {
         if raw.is_empty() || raw.contains('_') {
             return Err(format!("Invalid language tag: {raw}"));
         }
-        let mut loc: Locale = raw
+        // ICU4X stores only 2-3 letter languages. For a valid 5-8 letter
+        // language use a private-use placeholder while ICU validates and
+        // canonicalizes the remaining subtags, then restore the language.
+        let (language, suffix) = raw.split_at(raw.find('-').unwrap_or(raw.len()));
+        let long =
+            (5..=8).contains(&language.len()) && language.bytes().all(|b| b.is_ascii_alphabetic());
+        let placeholder;
+        let tag = if long {
+            placeholder = format!("qaa{suffix}");
+            &placeholder
+        } else {
+            raw
+        };
+        let mut loc: Locale = tag
             .parse()
             .map_err(|_| format!("Invalid language tag: {raw}"))?;
         canon.canonicalize(&mut loc);
-        let s = loc.write_to_string().into_owned();
+        let mut s = loc.write_to_string().into_owned();
+        if long {
+            s.replace_range(..3, &language.to_ascii_lowercase());
+        }
         if !out.contains(&s) {
             out.push(s);
         }
@@ -56,24 +72,22 @@ pub fn get_canonical_locales(tags: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Resolve the first valid locale from `requested` or fall back to `default_locale` (then `"en-US"`).
+/// Resolve the first representable locale, falling back to the realm default and then en-US.
 pub fn resolve_locale(
     requested: &[String],
     default_locale: &str,
 ) -> Result<(Locale, String), String> {
-    let canonical = get_canonical_locales(requested)?;
-    let chosen_str = if let Some(first) = canonical.into_iter().next() {
-        first
-    } else {
-        get_canonical_locales(&[default_locale.to_string()])
-            .ok()
-            .and_then(|v| v.into_iter().next())
-            .unwrap_or_else(|| "en-US".to_string())
-    };
-    let loc: Locale = chosen_str
-        .parse()
-        .unwrap_or_else(|_| "en-US".parse().expect("valid en-US"));
-    Ok((loc, chosen_str))
+    let supported = |tag: String| tag.parse::<Locale>().ok().map(|loc| (loc, tag));
+    Ok(get_canonical_locales(requested)?
+        .into_iter()
+        .find_map(supported)
+        .or_else(|| {
+            get_canonical_locales(&[default_locale.to_string()])
+                .ok()?
+                .into_iter()
+                .find_map(supported)
+        })
+        .unwrap_or_else(|| ("en-US".parse().expect("valid en-US"), "en-US".into())))
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -973,6 +987,24 @@ mod tests {
         assert_eq!(res, vec!["en-US", "zh-Hans-CN", "de-DE"]);
         assert!(get_canonical_locales(&["en_US".into()]).is_err());
         assert!(get_canonical_locales(&["".into()]).is_err());
+    }
+
+    #[test]
+    fn long_language_subtags_are_valid_but_do_not_select_a_formatter() {
+        let tags = ["GENERIC-us", "aBcde-HanS-Tw", "abcdefgh", "generic-US"].map(String::from);
+        assert_eq!(
+            get_canonical_locales(&tags).unwrap(),
+            ["generic-US", "abcde-Hans-TW", "abcdefgh"]
+        );
+        assert_eq!(resolve_locale(&tags, "de-DE").unwrap().1, "de-DE");
+        let requested = ["generic".into(), "SV".into()];
+        assert_eq!(resolve_locale(&requested, "en-US").unwrap().1, "sv");
+        for tag in ["abcd", "abcdefghi", "12345", "generic--US", "generic-"] {
+            assert!(
+                resolve_locale(&["fr".into(), tag.into()], "de").is_err(),
+                "{tag}"
+            );
+        }
     }
 
     #[test]

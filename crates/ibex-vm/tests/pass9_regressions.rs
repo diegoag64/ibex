@@ -38,6 +38,26 @@ fn run_js_str(src: &str, gc_stress: bool) -> String {
 }
 
 #[test]
+fn reflect_construct_preserves_moving_arguments_and_typed_array_species() {
+    let src = r#"
+class Bytes extends Uint8Array {}
+class Pair { constructor(a, b) { this.a = a; this.b = b; } }
+for (let i = 0; i < 24; i++) {
+  const data = new Bytes([i, 2, 3]);
+  const view = data.subarray(0, 2);
+  if (!(view instanceof Bytes) || view.buffer !== data.buffer || view[0] !== i) return "view";
+  const bound = Pair.bind(null, data);
+  const instance = Reflect.construct(bound, [view]);
+  if (instance.a !== data || instance.b !== view || !(instance instanceof Pair)) return "bound";
+  const arg = {i};
+  if (Reflect.construct(Pair, [arg, data]).a !== arg) return "direct";
+}
+return "ok";
+"#;
+    assert_eq!(run_js_str(src, true), "ok");
+}
+
+#[test]
 fn pass9_old_gen_array_append_dense_write_barrier_survives_gc() {
     let src = r#"
 function churn() {

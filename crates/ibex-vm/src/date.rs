@@ -4,6 +4,7 @@
 //! @ref LLP 0005.005#2-deterministic-hostenv-complete-date-unicode-p-and-opt-in-icu4x-intl — complete Date.prototype & HostEnv determinism
 
 use crate::builtins::BuiltinId;
+use crate::host::HostEnv;
 use crate::object::{alloc_object_with_proto, put_own_prop_unchecked, read_own_slot};
 use crate::shape::PROP_ACCESSOR;
 use crate::vm::Vm;
@@ -130,13 +131,29 @@ pub(crate) fn split_ms(ms_i64: i64) -> DateParts {
 }
 
 #[inline]
-fn tz_offset_ms(vm: &Vm) -> f64 {
-    (vm.host_env.tz_offset_minutes as i64 * MS_PER_MINUTE) as f64
+fn offset_ms(env: &HostEnv, _instant: f64) -> i64 {
+    #[cfg(feature = "host-time-zone")]
+    if let Some(zone) = &env.time_zone {
+        return i64::from(zone.current().offset_seconds(_instant as i64)) * MS_PER_SECOND;
+    }
+    i64::from(env.tz_offset_minutes) * MS_PER_MINUTE
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — resolve local fields
+// after normalization. A setter can cross an offset transition.
+#[inline]
+fn local_to_utc(env: &HostEnv, wall: f64) -> f64 {
+    #[cfg(feature = "host-time-zone")]
+    if let Some(zone) = &env.time_zone {
+        let offset = zone.current().local_offset_seconds(wall as i64);
+        return wall - f64::from(offset) * MS_PER_SECOND as f64;
+    }
+    wall - (i64::from(env.tz_offset_minutes) * MS_PER_MINUTE) as f64
 }
 
 /// Read a receiver's OWN `[[DateValue]]` internal slot (`\0@date_ms`) without consulting its
 /// prototype chain (ES2024 §21.4.4 `thisTimeValue`).
-pub(crate) fn read_own_date_ms(vm: &Vm, val: Value) -> Option<f64> {
+pub fn read_own_date_ms(vm: &Vm, val: Value) -> Option<f64> {
     if !val.is_object() {
         return None;
     }
@@ -221,11 +238,11 @@ fn format_utc_string(ms_f64: f64) -> String {
     )
 }
 
-fn format_date_string(ms_f64: f64, tz_min: i32) -> String {
+fn format_date_string(ms_f64: f64, offset: i64) -> String {
     if !ms_f64.is_finite() {
         return "Invalid Date".to_string();
     }
-    let local = (ms_f64 as i64) + (tz_min as i64) * MS_PER_MINUTE;
+    let local = (ms_f64 as i64) + offset;
     let p = split_ms(local);
     let y = if p.year < 0 {
         format!("-{:04}", -(p.year as i64))
@@ -238,49 +255,65 @@ fn format_date_string(ms_f64: f64, tz_min: i32) -> String {
     )
 }
 
-fn format_time_string(ms_f64: f64, tz_min: i32) -> String {
+fn format_local_time(ms_f64: f64, env: &HostEnv, with_date: bool) -> String {
     if !ms_f64.is_finite() {
         return "Invalid Date".to_string();
     }
-    let local = (ms_f64 as i64) + (tz_min as i64) * MS_PER_MINUTE;
+    // Read one zone for the date, numeric offset and label, even when
+    // another thread updates a shared environment concurrently.
+    let fixed = (
+        i64::from(env.tz_offset_minutes) * MS_PER_MINUTE,
+        None::<String>,
+    );
+    #[cfg(feature = "host-time-zone")]
+    let (offset, name) = match &env.time_zone {
+        Some(shared) => {
+            let zone = shared.current();
+            (
+                i64::from(zone.offset_seconds(ms_f64 as i64)) * MS_PER_SECOND,
+                Some(zone.display_name(ms_f64 as i64)),
+            )
+        }
+        None => fixed,
+    };
+    #[cfg(not(feature = "host-time-zone"))]
+    let (offset, name) = fixed;
+    let local = (ms_f64 as i64) + offset;
     let p = split_ms(local);
+    let tz_min = offset / MS_PER_MINUTE;
     let sign = if tz_min >= 0 { '+' } else { '-' };
     let abs_min = tz_min.unsigned_abs();
     let tz_h = abs_min / 60;
     let tz_m = abs_min % 60;
-    let tz_label = if tz_min == 0 {
+    let tz_label = if let Some(name) = name {
+        name
+    } else if tz_min == 0 {
         "Coordinated Universal Time".to_string()
     } else {
         format!("GMT{sign}{tz_h:02}:{tz_m:02}")
     };
-    format!(
+    let time = format!(
         "{:02}:{:02}:{:02} GMT{sign}{tz_h:02}{tz_m:02} ({tz_label})",
         p.hour, p.minute, p.second
-    )
-}
-
-fn format_to_string(ms_f64: f64, tz_min: i32) -> String {
-    if !ms_f64.is_finite() {
-        return "Invalid Date".to_string();
+    );
+    if with_date {
+        format!("{} {time}", format_date_string(ms_f64, offset))
+    } else {
+        time
     }
-    format!(
-        "{} {}",
-        format_date_string(ms_f64, tz_min),
-        format_time_string(ms_f64, tz_min)
-    )
 }
 
 /// Parse ISO 8601 date-time strings (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, `YYYY-MM-DDTHH:mm:ss.sssZ`,
 /// `±HH:mm`, extended `±YYYYYY`) and RFC 2822 / `toUTCString` strings into UTC epoch ms.
-pub(crate) fn parse_date_string(raw: &str, tz_min: i32) -> f64 {
+pub(crate) fn parse_date_string(raw: &str, env: &HostEnv) -> f64 {
     let s = raw.trim();
     if s.is_empty() {
         return f64::NAN;
     }
-    if let Some(ms) = parse_iso8601(s, tz_min) {
+    if let Some(ms) = parse_iso8601(s, env) {
         return time_clip(ms);
     }
-    if let Some(ms) = parse_rfc2822_or_to_string(s, tz_min) {
+    if let Some(ms) = parse_rfc2822_or_to_string(s, env) {
         return time_clip(ms);
     }
     f64::NAN
@@ -314,7 +347,7 @@ fn parse_digits(bytes: &[u8], pos: &mut usize, count: usize) -> Option<i64> {
     Some(v)
 }
 
-fn parse_iso8601(s: &str, tz_min: i32) -> Option<f64> {
+fn parse_iso8601(s: &str, env: &HostEnv) -> Option<f64> {
     let b = s.as_bytes();
     let mut pos = 0usize;
     let year: i64 = if matches!(b.first(), Some(b'+' | b'-')) {
@@ -401,9 +434,12 @@ fn parse_iso8601(s: &str, tz_min: i32) -> Option<f64> {
         return None;
     }
 
+    let wall = make_date(
+        days_from_civil(year, month, day) as f64,
+        make_time(hour as f64, minute as f64, second as f64, ms as f64),
+    );
     let offset_ms: i64 = if pos == b.len() {
-        // Date-time without zone uses local time zone per ES262!
-        (tz_min as i64) * MS_PER_MINUTE
+        return Some(local_to_utc(env, wall));
     } else if matches!(b[pos], b'Z' | b'z') {
         pos += 1;
         if pos != b.len() {
@@ -426,12 +462,7 @@ fn parse_iso8601(s: &str, tz_min: i32) -> Option<f64> {
         return None;
     };
 
-    let d = days_from_civil(year, month, day);
-    let utc = make_date(
-        d as f64,
-        make_time(hour as f64, minute as f64, second as f64, ms as f64),
-    ) - (offset_ms as f64);
-    Some(utc)
+    Some(wall - offset_ms as f64)
 }
 
 fn month_name_to_num(s: &str) -> Option<i64> {
@@ -444,7 +475,7 @@ fn month_name_to_num(s: &str) -> Option<i64> {
     None
 }
 
-fn parse_rfc2822_or_to_string(s: &str, tz_min: i32) -> Option<f64> {
+fn parse_rfc2822_or_to_string(s: &str, env: &HostEnv) -> Option<f64> {
     // Supports "Thu, 01 Jan 1970 00:00:00 GMT", "Thu Jan 01 1970 00:00:00 GMT+0000 (...)",
     // and 3-token forms like "Jan 1 2000" / "Dec 25, 1995".
     let cleaned = s.split('(').next()?.trim();
@@ -500,39 +531,38 @@ fn parse_rfc2822_or_to_string(s: &str, tz_min: i32) -> Option<f64> {
         }
         i += 1;
     }
-    let mut offset_ms = (tz_min as i64) * MS_PER_MINUTE;
-    if i < tokens.len() {
-        let tz = tokens[i];
-        if tz.eq_ignore_ascii_case("GMT") || tz.eq_ignore_ascii_case("UTC") || tz == "Z" {
-            offset_ms = 0;
-        } else if let Some(rest) = tz
-            .strip_prefix("GMT")
-            .or_else(|| tz.strip_prefix("UTC"))
-            .or(Some(tz))
-            && (rest.starts_with('+') || rest.starts_with('-'))
-        {
-            let sign = if rest.starts_with('+') { 1i64 } else { -1i64 };
-            let digits: String = rest[1..].chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() == 4 {
-                let oh: i64 = digits[0..2].parse().ok()?;
-                let om: i64 = digits[2..4].parse().ok()?;
-                if oh > 23 || om > 59 {
-                    return None;
-                }
-                offset_ms = sign * (oh * 60 + om) * MS_PER_MINUTE;
-            } else {
+    let wall = make_date(
+        days_from_civil(year, month, day) as f64,
+        make_time(hour as f64, min as f64, sec as f64, 0.0),
+    );
+    let Some(&tz) = tokens.get(i) else {
+        return Some(local_to_utc(env, wall));
+    };
+    let offset_ms;
+    if tz.eq_ignore_ascii_case("GMT") || tz.eq_ignore_ascii_case("UTC") || tz == "Z" {
+        offset_ms = 0;
+    } else if let Some(rest) = tz
+        .strip_prefix("GMT")
+        .or_else(|| tz.strip_prefix("UTC"))
+        .or(Some(tz))
+        && (rest.starts_with('+') || rest.starts_with('-'))
+    {
+        let sign = if rest.starts_with('+') { 1i64 } else { -1i64 };
+        let digits: String = rest[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 4 {
+            let oh: i64 = digits[0..2].parse().ok()?;
+            let om: i64 = digits[2..4].parse().ok()?;
+            if oh > 23 || om > 59 {
                 return None;
             }
+            offset_ms = sign * (oh * 60 + om) * MS_PER_MINUTE;
         } else {
             return None;
         }
+    } else {
+        return None;
     }
-    let d = days_from_civil(year, month, day);
-    let utc = make_date(
-        d as f64,
-        make_time(hour as f64, min as f64, sec as f64, 0.0),
-    ) - (offset_ms as f64);
-    Some(utc)
+    Some(wall - offset_ms as f64)
 }
 
 fn adjust_2digit_year(y: f64) -> f64 {
@@ -563,12 +593,13 @@ fn eval_date_args(vm: &mut Vm, args: &[Value], utc: bool) -> Result<f64, Value> 
     let adjusted = if utc {
         raw
     } else {
-        raw - tz_offset_ms(scope.vm_ref())
+        local_to_utc(&scope.vm_ref().host_env, raw)
     };
     Ok(time_clip(adjusted))
 }
 
-pub(crate) fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+/// Construct a genuine Date using the realm's intrinsic prototype.
+pub fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let ms = if args.is_empty() {
         vm.host_env.clock.now_ms() as f64
     } else if args.len() == 1 {
@@ -584,14 +615,14 @@ pub(crate) fn construct_date_obj(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                     crate::coerce::to_primitive(scope.vm(), v, crate::coerce::PrimHint::Default)?;
                 if prim.is_string() {
                     let s = crate::coerce::to_string_val(scope.vm(), prim)?;
-                    parse_date_string(&s, scope.vm_ref().host_env.tz_offset_minutes)
+                    parse_date_string(&s, &scope.vm_ref().host_env)
                 } else {
                     time_clip(crate::coerce::to_number(scope.vm(), prim)?)
                 }
             }
         } else if a0.is_string() {
             let s = crate::coerce::to_string_val(scope.vm(), a0)?;
-            parse_date_string(&s, scope.vm_ref().host_env.tz_offset_minutes)
+            parse_date_string(&s, &scope.vm_ref().host_env)
         } else {
             time_clip(crate::coerce::to_number(scope.vm(), a0)?)
         }
@@ -633,7 +664,7 @@ pub(crate) fn dispatch_date_and_locale(
         BuiltinId::DateCtor => {
             // Calling Date(...) without `new` returns current time string per ES2024 §21.4.2.1.
             let now = vm.host_env.clock.now_ms() as f64;
-            let s = format_to_string(now, vm.host_env.tz_offset_minutes);
+            let s = format_local_time(now, &vm.host_env, true);
             alloc_string_val(vm, &s)
         }
         BuiltinId::DateUtc => {
@@ -647,10 +678,7 @@ pub(crate) fn dispatch_date_and_locale(
                 vm,
                 args.first().copied().unwrap_or(Value::UNDEFINED),
             )?;
-            Ok(Value::from_f64(parse_date_string(
-                &s,
-                vm.host_env.tz_offset_minutes,
-            )))
+            Ok(Value::from_f64(parse_date_string(&s, &vm.host_env)))
         }
         BuiltinId::DateGetTime => Ok(Value::from_f64(read_date_ms(vm, this)?)),
         BuiltinId::DateGetUtcFullYear
@@ -691,7 +719,7 @@ pub(crate) fn dispatch_date_and_locale(
             if !ms.is_finite() {
                 return Ok(Value::NAN);
             }
-            let local = (ms as i64) + (vm.host_env.tz_offset_minutes as i64) * MS_PER_MINUTE;
+            let local = (ms as i64) + offset_ms(&vm.host_env, ms);
             let p = split_ms(local);
             let n = match id {
                 BuiltinId::DateGetFullYear => p.year as f64,
@@ -711,7 +739,7 @@ pub(crate) fn dispatch_date_and_locale(
             if !ms.is_finite() {
                 return Ok(Value::NAN);
             }
-            let off = -(vm.host_env.tz_offset_minutes as f64);
+            let off = -((offset_ms(&vm.host_env, ms) / MS_PER_MINUTE) as f64);
             Ok(Value::from_f64(if off == 0.0 { 0.0 } else { off }))
         }
         BuiltinId::DateSetTime => {
@@ -787,7 +815,11 @@ pub(crate) fn dispatch_date_and_locale(
             let this_live = vm.root_at(saved);
             vm.pop_roots(saved);
             let base = if cur.is_finite() {
-                if is_utc { cur } else { cur + tz_offset_ms(vm) }
+                if is_utc {
+                    cur
+                } else {
+                    cur + offset_ms(&vm.host_env, cur) as f64
+                }
             } else if is_set_year {
                 0.0
             } else {
@@ -853,7 +885,7 @@ pub(crate) fn dispatch_date_and_locale(
             let utc_ms = if is_utc {
                 updated
             } else {
-                updated - tz_offset_ms(vm)
+                local_to_utc(&vm.host_env, updated)
             };
             write_date_ms(vm, this_live, utc_ms)
         }
@@ -870,15 +902,15 @@ pub(crate) fn dispatch_date_and_locale(
         }
         BuiltinId::DateToDateString => {
             let ms = read_date_ms(vm, this)?;
-            alloc_string_val(vm, &format_date_string(ms, vm.host_env.tz_offset_minutes))
+            alloc_string_val(vm, &format_date_string(ms, offset_ms(&vm.host_env, ms)))
         }
         BuiltinId::DateToTimeString => {
             let ms = read_date_ms(vm, this)?;
-            alloc_string_val(vm, &format_time_string(ms, vm.host_env.tz_offset_minutes))
+            alloc_string_val(vm, &format_local_time(ms, &vm.host_env, false))
         }
         BuiltinId::DateToString => {
             let ms = read_date_ms(vm, this)?;
-            alloc_string_val(vm, &format_to_string(ms, vm.host_env.tz_offset_minutes))
+            alloc_string_val(vm, &format_local_time(ms, &vm.host_env, true))
         }
         BuiltinId::DateToJson => crate::es2024_wave2::builtin_date_to_json(vm, this),
         BuiltinId::DateToLocaleString
@@ -905,12 +937,10 @@ pub(crate) fn dispatch_date_and_locale(
             {
                 let s = match id {
                     BuiltinId::DateToLocaleDateString => {
-                        format_date_string(ms, vm.host_env.tz_offset_minutes)
+                        format_date_string(ms, offset_ms(&vm.host_env, ms))
                     }
-                    BuiltinId::DateToLocaleTimeString => {
-                        format_time_string(ms, vm.host_env.tz_offset_minutes)
-                    }
-                    _ => format_to_string(ms, vm.host_env.tz_offset_minutes),
+                    BuiltinId::DateToLocaleTimeString => format_local_time(ms, &vm.host_env, false),
+                    _ => format_local_time(ms, &vm.host_env, true),
                 };
                 alloc_string_val(vm, &s)
             }

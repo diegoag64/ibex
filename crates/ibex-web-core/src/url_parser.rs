@@ -35,7 +35,11 @@ fn is_c0_or_space(c: char) -> bool {
 
 // @ref LLP 0007.010#2-nursery-direct-jsonparse-native-getter-pics-and-zero-alloc-url_parser — zero-alloc Cow strip_tab_newline & fast-skip percent encoding
 fn strip_tab_newline(s: &str) -> std::borrow::Cow<'_, str> {
-    let trimmed = s.trim_matches(is_c0_or_space);
+    strip_component_controls(s.trim_matches(is_c0_or_space))
+}
+
+// @ref LLP 0019.003#31-paths — spaces in component assignments are data.
+fn strip_component_controls(trimmed: &str) -> std::borrow::Cow<'_, str> {
     if !trimmed.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
         return std::borrow::Cow::Borrowed(trimmed);
     }
@@ -314,10 +318,38 @@ fn is_double_dot(seg: &str) -> bool {
         || seg.eq_ignore_ascii_case("%2e%2e")
 }
 
-fn push_path_segments(segments: &mut Vec<String>, raw_path: &str, special: bool) {
+fn starts_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [c, b':' | b'|', rest @ ..]
+        if c.is_ascii_alphabetic() && matches!(rest, [] | [b'/' | b'\\', ..]))
+}
+
+fn shorten(path: &mut Vec<String>, file: bool) {
+    if !file || path.len() != 1 || !starts_drive(&path[0]) {
+        path.pop();
+    }
+}
+
+// File URLs can put the drive in the apparent host position. A hostname
+// other than localhost starts a network path, even with a local base.
+fn file_authority(after: &str) -> Result<(String, &str), &'static str> {
+    if starts_drive(after) {
+        return Ok((String::new(), after));
+    }
+    let (name, path) = after.split_once(['/', '\\']).unwrap_or((after, ""));
+    let host = if name.is_empty() {
+        String::new()
+    } else {
+        parse_host(name, true)?
+    };
+    Ok((if host == "localhost" { String::new() } else { host }, path))
+}
+
+fn push_path_segments(segments: &mut Vec<String>, raw_path: &str, scheme: &str) {
+    let special = is_special_scheme(scheme);
+    let file = scheme == "file";
     let flush = |segs: &mut Vec<String>, s: &str, is_end: bool| {
         if is_double_dot(s) {
-            segs.pop();
+            shorten(segs, file);
             if is_end {
                 segs.push(String::new());
             }
@@ -325,6 +357,8 @@ fn push_path_segments(segments: &mut Vec<String>, raw_path: &str, special: bool)
             if is_end {
                 segs.push(String::new());
             }
+        } else if file && segs.is_empty() && starts_drive(s) {
+            segs.push(format!("{}:", &s[..1]));
         } else {
             segs.push(percent_encode_str(s, encode_path));
         }
@@ -357,6 +391,17 @@ impl ParsedUrl {
         let cleaned = strip_tab_newline(input);
         if let Some((scheme, rest)) = split_scheme(&cleaned) {
             let special = is_special_scheme(&scheme);
+            // @ref LLP 0019.003#41-file-io — npm resolves file:. against its
+            // package directory. A repeated special scheme without a new
+            // authority still uses the base. Do not parse the tail as a URL
+            // in its own right (a colon there can belong to a path).
+            if special
+                && let Some(base) = base
+                && base.scheme == scheme
+                && !matches!(rest.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
+            {
+                return Self::relative(rest, base);
+            }
             let (before_qf, query_raw, frag_raw) = split_query_and_fragment(rest);
             let query = query_raw.map(|q| {
                 percent_encode_str(q, if special { encode_special_query } else { encode_query })
@@ -364,32 +409,18 @@ impl ParsedUrl {
             let fragment = frag_raw.map(|f| percent_encode_str(f, encode_fragment));
 
             if scheme == "file" {
-                let norm = before_qf.replace('\\', "/");
-                let after = norm.strip_prefix("//").unwrap_or(&norm);
-                let (host, path_str) = if norm.starts_with("//") {
-                    if let Some(slash) = after.find('/') {
-                        let h = &after[..slash];
-                        let host = if h.is_empty() || h.eq_ignore_ascii_case("localhost") {
-                            String::new()
-                        } else {
-                            parse_host(h, true)?
-                        };
-                        (Some(host), &after[slash + 1..])
-                    } else if after.is_empty() || after.eq_ignore_ascii_case("localhost") {
-                        (Some(String::new()), "")
-                    } else {
-                        (Some(parse_host(after, true)?), "")
-                    }
+                let (host, path_str) = if matches!(before_qf.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]) {
+                    file_authority(&before_qf[2..])?
                 } else {
-                    (Some(String::new()), after.trim_start_matches('/'))
+                    (String::new(), before_qf.trim_start_matches(['/', '\\']))
                 };
                 let mut path = Vec::new();
-                push_path_segments(&mut path, path_str, true);
+                push_path_segments(&mut path, path_str, &scheme);
                 return Ok(Self {
                     scheme,
                     username: String::new(),
                     password: String::new(),
-                    host,
+                    host: Some(host),
                     port: None,
                     path,
                     opaque_path: None,
@@ -407,7 +438,7 @@ impl ParsedUrl {
                 };
                 let (username, password, host, port) = parse_authority(auth, &scheme, true)?;
                 let mut path = Vec::new();
-                push_path_segments(&mut path, path_raw, true);
+                push_path_segments(&mut path, path_raw, &scheme);
                 return Ok(Self {
                     scheme,
                     username,
@@ -430,7 +461,7 @@ impl ParsedUrl {
                 let (username, password, host, port) = parse_authority(auth, &scheme, false)?;
                 let mut path = Vec::new();
                 if let Some(pr) = path_raw {
-                    push_path_segments(&mut path, pr, false);
+                    push_path_segments(&mut path, pr, &scheme);
                 }
                 return Ok(Self {
                     scheme,
@@ -462,6 +493,10 @@ impl ParsedUrl {
         let Some(base) = base else {
             return Err("Invalid URL");
         };
+        Self::relative(&cleaned, base)
+    }
+
+    fn relative(cleaned: &str, base: &Self) -> Result<Self, &'static str> {
         if base.opaque_path.is_some() {
             if cleaned.is_empty() {
                 let mut out = base.clone();
@@ -477,7 +512,7 @@ impl ParsedUrl {
         }
 
         let special = is_special_scheme(&base.scheme);
-        let (before_qf, query_raw, frag_raw) = split_query_and_fragment(&cleaned);
+        let (before_qf, query_raw, frag_raw) = split_query_and_fragment(cleaned);
         let q_enc = |q: &str| {
             percent_encode_str(q, if special { encode_special_query } else { encode_query })
         };
@@ -508,6 +543,16 @@ impl ParsedUrl {
                 && matches!(before_qf.as_bytes()[1], b'/' | b'\\'));
         if is_scheme_rel {
             let after = &before_qf[2..];
+            if base.scheme == "file" {
+                let (host, raw) = file_authority(after)?;
+                let mut out = base.clone();
+                out.host = Some(host);
+                out.path.clear();
+                push_path_segments(&mut out.path, raw, &base.scheme);
+                out.query = query_raw.map(q_enc);
+                out.fragment = frag_raw.map(f_enc);
+                return Ok(out);
+            }
             let (auth, path_raw) = if special {
                 match after.find(['/', '\\']) {
                     Some(i) => (&after[..i], &after[i + 1..]),
@@ -521,7 +566,7 @@ impl ParsedUrl {
             };
             let (username, password, host, port) = parse_authority(auth, &base.scheme, special)?;
             let mut path = Vec::new();
-            push_path_segments(&mut path, path_raw, special);
+            push_path_segments(&mut path, path_raw, &base.scheme);
             return Ok(Self {
                 scheme: base.scheme.clone(),
                 username,
@@ -540,13 +585,17 @@ impl ParsedUrl {
         out.query = query_raw.map(q_enc);
         out.fragment = frag_raw.map(f_enc);
         let starts_slash = before_qf.starts_with('/') || (special && before_qf.starts_with('\\'));
-        if starts_slash {
+        let file = base.scheme == "file";
+        let path = if starts_slash { &before_qf[1..] } else { before_qf };
+        if file && starts_drive(path) {
             out.path.clear();
-            push_path_segments(&mut out.path, &before_qf[1..], special);
+        } else if starts_slash {
+            let keep_drive = file && out.path.first().is_some_and(|s| starts_drive(s));
+            out.path.truncate(usize::from(keep_drive));
         } else {
-            out.path.pop();
-            push_path_segments(&mut out.path, before_qf, special);
+            shorten(&mut out.path, file);
         }
+        push_path_segments(&mut out.path, path, &base.scheme);
         Ok(out)
     }
 
@@ -771,15 +820,14 @@ impl ParsedUrl {
         if self.opaque_path.is_some() {
             return;
         }
-        let cleaned = strip_tab_newline(val);
-        let special = is_special_scheme(&self.scheme);
+        let cleaned = strip_component_controls(val);
         self.path.clear();
         let trimmed = cleaned.strip_prefix('/').unwrap_or(&cleaned);
-        push_path_segments(&mut self.path, trimmed, special);
+        push_path_segments(&mut self.path, trimmed, &self.scheme);
     }
 
     pub fn set_search(&mut self, val: &str) {
-        let cleaned = strip_tab_newline(val);
+        let cleaned = strip_component_controls(val);
         if cleaned.is_empty() {
             self.query = None;
             return;
@@ -793,7 +841,7 @@ impl ParsedUrl {
     }
 
     pub fn set_hash(&mut self, val: &str) {
-        let cleaned = strip_tab_newline(val);
+        let cleaned = strip_component_controls(val);
         if cleaned.is_empty() {
             self.fragment = None;
             return;
@@ -909,7 +957,7 @@ fn percent_decode_cow(s: &str) -> std::borrow::Cow<'_, str> {
     })
 }
 
-fn form_decode_cow(s: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn form_decode_cow(s: &str) -> std::borrow::Cow<'_, str> {
     let bytes = s.as_bytes();
     if !bytes.iter().any(|&b| b == b'+' || b == b'%') {
         return std::borrow::Cow::Borrowed(s);
@@ -1134,6 +1182,27 @@ pub fn serialize_urlencoded(pairs: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_scheme_references_use_the_base_without_reparsing_the_path() {
+        for (base, spec, expected) in [
+            ("file:///tmp/pkg/", "file:.", "file:///tmp/pkg/"),
+            ("file:///tmp/pkg/", "file:../item", "file:///tmp/item"),
+            ("file:///a?q#old", "file:#next", "file:///a?q#next"),
+            ("file://host/a/", "file:/x", "file://host/x"),
+            ("file://host/a/", "//localhost/x", "file:///x"),
+            ("file:///C:/a/b", "file:../../../x", "file:///C:/x"),
+            ("file:///C:/a/b", "file:/x", "file:///C:/x"),
+            ("file:///C:/a/b", "file://D|/x", "file:///D:/x"),
+            ("https://site:8080/p/a", "https:b:c", "https://site:8080/p/b:c"),
+            ("https://site/p/a", "https://new/b", "https://new/b"),
+            ("https://site/p/a", "file:.", "file:///"),
+        ] {
+            let parsed = ParsedUrl::parse(base, None).unwrap();
+            let url = ParsedUrl::parse(spec, Some(&parsed)).unwrap();
+            assert_eq!(url.href(), expected, "{base} + {spec}");
+        }
+    }
 
     #[test]
     fn canonical_href_slices_match_parsed_url_exact() {

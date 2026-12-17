@@ -412,17 +412,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
         self.release(temps);
         self.ir.bind(body);
-        match &statement.left {
-            ForStatementLeft::VariableDeclaration(d) => {
-                if let Some(scope) = statement.scope_id.get() {
-                    self.enter_scope(scope)?;
-                }
-                self.bind_pattern(&d.declarations[0].id, value)?;
-            }
-            target => self.assign_pattern(target.to_assignment_target(), value)?,
-        }
-        self.release(step_mark);
-        self.stmt(&statement.body)?;
+        self.for_of_body(statement, value, step_mark)?;
         self.ir.jump(top);
         self.ir.bind(try_end);
 
@@ -459,8 +449,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.ir.branch(Opcode::JStrictEq, &[kind_val, tag], on_throw);
 
         self.async_iterator_close(close_iter, false, statement.span.start)?;
-        // Awaiting return() resumes in a fresh frame. Recover the pending action.
-        self.load_spill(kind_val, kind_slot)?;
+        // @ref LLP 0019.003#47-node-and-web-streams — awaiting return()
+        // can resume in a fresh frame. Recover the pending jump or return.
+        if !context.actions.is_empty() {
+            self.load_spill(kind_val, kind_slot)?;
+        }
         let action_labels = context
             .actions
             .iter()

@@ -1,8 +1,8 @@
 //! GC-traced internal native callbacks (`Promise` resolvers, `Function.prototype.bind`,
 //! `Proxy.revocable`, and built-in iterators) with major-GC reachability compaction.
 //!
-//! During minor GC, all registered callbacks have their nursery pointers evacuated so old-gen
-//! `NativeFnCell`s never observe dangling nursery targets. During major GC, tracing and
+//! During minor GC, old callbacks root their captures. A contiguous batch attached to
+//! nursery functions is traced through its promoted owners. During major GC, tracing and
 //! retention are tied strictly to live `NativeFnCell`s (`BuiltinId::BoundCallback`), reclaiming
 //! discarded batches and compacting `bound_callbacks`, `promise_settled`, and
 //! `combinator_remaining` while preserving shared resolver/combinator IDs.
@@ -102,6 +102,7 @@ impl BoundCallback {
 #[derive(Default)]
 pub struct MajorCallbackGc {
     pub active: bool,
+    young: core::ops::Range<usize>,
     old_callbacks: Vec<Option<BoundCallback>>,
     cb_remap: Vec<u32>,
     new_callbacks: Vec<BoundCallback>,
@@ -114,6 +115,74 @@ pub struct MajorCallbackGc {
 }
 
 impl MajorCallbackGc {
+    // @ref LLP 0005.001#tier-2--heap-reclaimable-native-callback-captures —
+    // An allocation between creating a native function and attaching its
+    // capture can promote the owner. A gap (including a raw registration)
+    // therefore makes the entire preceding range conservative.
+    pub(crate) fn note_young_owner(&mut self, id: usize) {
+        if id != self.young.end {
+            self.young.start = id;
+        }
+        self.young.end = id + 1;
+    }
+
+    pub(crate) fn begin_minor(&mut self, count: usize) {
+        let young = core::mem::take(&mut self.young);
+        // Leave small batches to the ordinary major collector.
+        if young.end == count && young.len() >= 64 {
+            self.cb_remap = vec![u32::MAX; young.len()];
+        }
+    }
+
+    pub(crate) fn young_count(&self) -> usize {
+        self.cb_remap.len()
+    }
+
+    pub(crate) fn trace_promoted(
+        &mut self,
+        callbacks: &mut [BoundCallback],
+        builtin_id: u32,
+        id: u32,
+        visitor: &mut dyn SlotVisitor,
+    ) -> bool {
+        if builtin_id != BuiltinId::BoundCallback as u32 {
+            return false;
+        }
+        let start = callbacks.len() - self.cb_remap.len();
+        let id = id as usize;
+        if id < start || id >= callbacks.len() {
+            return false;
+        }
+        let mark = &mut self.cb_remap[id - start];
+        if *mark == u32::MAX {
+            *mark = 0;
+            callbacks[id].visit_slots(visitor);
+        }
+        true
+    }
+
+    pub(crate) fn compact_young(&mut self, callbacks: &mut Vec<BoundCallback>) -> (usize, Vec<u32>) {
+        let mut remap = core::mem::take(&mut self.cb_remap);
+        let start = callbacks.len() - remap.len();
+        let mut next = start as u32;
+        let mut i = 0;
+        callbacks.retain(|_| {
+            let old = i;
+            i += 1;
+            if old < start {
+                return true;
+            }
+            let slot = &mut remap[old - start];
+            if *slot == u32::MAX {
+                return false;
+            }
+            *slot = next;
+            next += 1;
+            true
+        });
+        (start, remap)
+    }
+
     pub fn begin(
         &mut self,
         callbacks: &mut Vec<BoundCallback>,
@@ -122,21 +191,32 @@ impl MajorCallbackGc {
         settled_pins: &mut [u32],
         counter_pins: &mut [u32],
     ) {
+        self.young = 0..0;
         let old_cbs = core::mem::take(callbacks);
-        let old_set = core::mem::take(settled);
-        let old_cnt = core::mem::take(counters);
         self.cb_remap = vec![u32::MAX; old_cbs.len()];
         self.old_callbacks = old_cbs.into_iter().map(Some).collect();
         self.new_callbacks.clear();
+        self.active = true;
+        self.begin_shared(settled, counters, settled_pins, counter_pins);
+    }
+
+    pub(crate) fn begin_shared(
+        &mut self,
+        settled: &mut Vec<bool>,
+        counters: &mut Vec<u32>,
+        settled_pins: &mut [u32],
+        counter_pins: &mut [u32],
+    ) {
+        let old_set = core::mem::take(settled);
+        let old_cnt = core::mem::take(counters);
         self.settled_remap = vec![u32::MAX; old_set.len()];
         self.old_settled = old_set;
         self.new_settled.clear();
         self.counter_remap = vec![u32::MAX; old_cnt.len()];
         self.old_counters = old_cnt;
         self.new_counters.clear();
-        self.active = true;
 
-        // Preserve any in-flight pinned settled/counter IDs across major GC mid-construction.
+        // Keep IDs pinned while a combinator is under construction across either collection.
         for id in settled_pins {
             *id = self.remap_settled(*id);
         }
@@ -203,7 +283,13 @@ impl MajorCallbackGc {
         self.cb_remap[old_id] = new_id;
         *bound_cap = new_id;
 
-        match &mut cb {
+        self.remap_shared(&mut cb);
+        cb.visit_slots(visitor);
+        self.new_callbacks.push(cb);
+    }
+
+    pub(crate) fn remap_shared(&mut self, cb: &mut BoundCallback) {
+        match cb {
             BoundCallback::PromiseResolve { settled_id, .. }
             | BoundCallback::PromiseReject { settled_id, .. } => {
                 *settled_id = self.remap_settled(*settled_id);
@@ -218,8 +304,6 @@ impl MajorCallbackGc {
             }
             _ => {}
         }
-        cb.visit_slots(visitor);
-        self.new_callbacks.push(cb);
     }
 
     pub fn finish(
@@ -233,18 +317,21 @@ impl MajorCallbackGc {
             return;
         }
         self.active = false;
+        self.old_callbacks = Vec::new();
+        self.cb_remap = Vec::new();
+        *callbacks = core::mem::take(&mut self.new_callbacks);
+        self.finish_shared(commit, settled, counters);
+    }
+
+    pub(crate) fn finish_shared(&mut self, commit: bool, settled: &mut Vec<bool>, counters: &mut Vec<u32>) {
         if commit {
-            *callbacks = core::mem::take(&mut self.new_callbacks);
             *settled = core::mem::take(&mut self.new_settled);
             *counters = core::mem::take(&mut self.new_counters);
         } else {
             // On aborted major GC OOM, put back whatever remains so nothing panics if inspected.
-            *callbacks = core::mem::take(&mut self.new_callbacks);
             *settled = core::mem::take(&mut self.old_settled);
             *counters = core::mem::take(&mut self.old_counters);
         }
-        self.old_callbacks = Vec::new();
-        self.cb_remap = Vec::new();
         self.old_settled = Vec::new();
         self.settled_remap = Vec::new();
         self.old_counters = Vec::new();

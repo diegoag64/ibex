@@ -5,7 +5,7 @@
 //! Covers:
 //! - Stage 1 table-range overflow/bounds checking (`check_table_range`)
 //! - Pass 1–3 register, call/builtin window, jump target, and exception handler bounds
-//! - Exact 30-ID `(bid, argc)` `Opcode::CallBuiltin` non-privileged allowlist (`is_allowed_call_builtin`)
+//! - Exact 38-ID `(bid, argc)` `Opcode::CallBuiltin` non-privileged allowlist (`is_allowed_call_builtin`)
 //! - Pass 4 `UpvalMask`, `UpvalDemands`, `RegType` lattice join (`join_reg_type_core`), and
 //!   typed operand gates (`is_valid_put_own_by_slot_obj`, `check_cell_operand_kind`,
 //!   `check_js_val_operand_kind`).
@@ -436,7 +436,7 @@ pub proof fn lemma_upval_mask_with_bit_superset(m: UpvalMask, idx: u8)
     lemma_u64_or_superset(m.w3, bit);
 }
 
-/// Exact 35-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist specification matching
+/// Exact 38-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist specification matching
 /// `formal/IbexFormal/Verifier.lean`.
 pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     (bid == 14u16 && argc >= 1u8)
@@ -444,12 +444,13 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     || (bid == 98u16 && argc == 2u8)
     || (bid == 170u16 && argc <= 2u8)
     || (bid == 180u16 && argc == 1u8)
+    || (bid == 254u16 && argc == 3u8)
     || (bid == 256u16 && argc == 1u8)
     || (bid == 261u16 && argc == 2u8)
     || (bid == 262u16 && argc == 3u8)
     || (bid == 400u16 && argc == 0u8)
     || (401u16 <= bid && bid <= 403u16 && argc == 2u8)
-    || (bid == 404u16 && argc == 1u8)
+    || (bid == 404u16 && (argc == 1u8 || argc == 2u8))
     || (bid == 405u16 && argc == 2u8)
     || (bid == 406u16 && argc == 1u8)
     || (bid == 407u16 && argc >= 1u8)
@@ -461,6 +462,7 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     || (bid == 414u16 && argc == 0u8)
     || (bid == 415u16 && argc == 2u8)
     || (bid == 462u16 && argc == 0u8)
+    || (bid == 500u16 && argc == 2u8)
     || ((bid == 502u16 || bid == 503u16 || bid == 549u16) && argc == 1u8)
     || (bid == 550u16 && argc == 2u8)
     || (bid == 563u16 && argc == 3u8)
@@ -504,12 +506,13 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
         98 => argc == 2,               // MathPow (intrinsic **)
         170 => argc <= 2,              // RegExpCtor
         180 => argc == 1,              // BigIntCtor (intrinsic BigInt literal / **)
+        254 => argc == 3,               // ReflectApply
         256 => argc == 1,              // ReflectOwnKeys
         261 => argc == 2,              // ObjectSetProto
         262 => argc == 3,              // ObjectDefineProp
         400 => argc == 0,              // PrivateBrandNew
         401..=403 => argc == 2,        // PrivateBrandInit / Get / Has
-        404 => argc == 1,              // InternalThrowTypeError
+        404 => argc == 1 || argc == 2,              // InternalThrowTypeError
         405 => argc == 2,              // HostCapResolve
         406 => argc == 1,              // InternalBytesFromHex
         407 => argc >= 1,              // ObjectRest
@@ -521,6 +524,7 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
         414 => argc == 0,              // CallArgc
         415 => argc == 2,              // CallSuperForward
         462 => argc == 0,              // GetNewTarget
+        500 => argc == 2,               // ReflectConstruct
         502 | 503 | 549 => argc == 1,  // TagArgumentsObj / SetGeneratorProto / ToPropertyKey
         550 => argc == 2,              // UpdateNumeric
         563 => argc == 3,              // SetFunctionName

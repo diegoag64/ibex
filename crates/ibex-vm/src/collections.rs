@@ -147,16 +147,17 @@ pub(super) fn ensure_entries_cap(
             return Ok(entries);
         }
     }
-    let len = if entries.is_null() {
-        0
-    } else {
-        unsafe { (*(scope.vm_ref().heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len }
-    };
     let new_cap = (cap * 2).max(8).max(need);
     let new_entries = scope.vm().alloc_gc(sv_array_size(new_cap))?;
     let col_live = scope.get_ptr(h_col);
     let vm = scope.vm();
     let old_entries = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
+    // Allocation can compact the old weak table. Copy its current live prefix.
+    let len = if old_entries.is_null() {
+        0
+    } else {
+        unsafe { (*(vm.heap.ptr_to_raw(old_entries) as *const SmallValueArrayCell)).len }
+    };
     let flags = if is_weak { FLAG_WEAK_ENTRIES } else { 0 };
     unsafe {
         let dst_raw = vm.heap.ptr_to_raw(new_entries);
@@ -208,9 +209,13 @@ pub(super) fn compact_weak_entries(vm: &mut Vm, col: HeapPtr32, entries: HeapPtr
         }
         slots[kept..].fill(SmallValue::EMPTY);
         (*ea).len = kept as u32;
-        (*(vm.heap.ptr_to_raw(col) as *mut CollectionCell))
-            .header
-            .extra = (kept / stride) as u32;
+        let collection = &mut *(vm.heap.ptr_to_raw(col) as *mut CollectionCell);
+        collection.header.extra = (kept / stride) as u32;
+        // @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — buckets store entry offsets. Deletion can shift these without a GC epoch change.
+        if kept != len {
+            collection.hash_table = HeapPtr32::NULL;
+            collection.pad = 0;
+        }
         kept as u32
     }
 }

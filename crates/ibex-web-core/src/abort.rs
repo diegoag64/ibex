@@ -95,6 +95,21 @@ pub fn is_signal_aborted(vm: &Vm, signal: Value) -> bool {
     read_signal_meta(vm, signal).is_some_and(|(_, aborted)| aborted)
 }
 
+/// @ref LLP 0019.003#47-node-and-web-streams — read the original JS value
+/// at settlement on the VM thread. Never invoke a shadowing public getter.
+/// The synchronous host hook and is_signal_aborted remain non-executing.
+pub fn aborted_signal_reason(vm: &mut Vm, signal: Value) -> Result<Option<Value>, VmError> {
+    if !is_signal_aborted(vm, signal) {
+        return Ok(None);
+    }
+    let core = vm.web_slot(crate::WEB_SLOT_CORE);
+    let key = vm.roots.atoms.intern("signalReason");
+    let read = ibex_vm::object::get_prop_by_atom(vm, core, key);
+    vm.call_value(read, Value::UNDEFINED, &[signal])
+        .map(Some)
+        .map_err(|err| VmError::Thrown(vm.format_value(err)))
+}
+
 pub fn dispatch(vm: &mut Vm, _this_val: Value, args: &[Value], op: u16) -> Result<Value, Value> {
     match op {
         OP_CORE_STAMP_SIGNAL => {

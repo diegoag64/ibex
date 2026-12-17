@@ -15,7 +15,7 @@
 use std::{borrow::Cow, cmp::Reverse, collections::HashMap};
 
 use ibex_bc::Opcode;
-use oxc_ast::ast::BindingPattern;
+use oxc_ast::ast::{AssignmentExpression, AssignmentTarget, BindingPattern, Expression};
 use oxc_semantic::SymbolId;
 
 use crate::{
@@ -89,12 +89,24 @@ pub(crate) struct FramePlan {
     pub spilled_direct_upvals: Vec<bool>,
 }
 
-pub(crate) fn fn_num_params(unit: Unit<'_>, is_module: bool) -> usize {
+impl Analysis<'_> {
+    pub(crate) fn has_import_parameter(&self) -> bool {
+        self.synth_owners.contains_key(&SynthId::ScriptImport)
+    }
+
+    // Module tables and script import callbacks occupy the same entry
+    // register in their respective kinds of program. Neither needs a local.
+    fn entry_parameter(&self, synth: SynthId, id: usize) -> bool {
+        id == 0 && (synth == SynthId::ScriptImport || (synth == SynthId::ModulesArray && self.is_module))
+    }
+}
+
+pub(crate) fn fn_num_params(unit: Unit<'_>, analysis: &Analysis<'_>) -> usize {
     if matches!(unit, Unit::ResumableDriver(_)) {
         2
-    } else if matches!(unit, Unit::Script(_)) && is_module {
+    } else if matches!(unit, Unit::Script(_)) && (analysis.is_module || analysis.has_import_parameter()) {
         1
-    } else if matches!(unit, Unit::DerivedEmptyConstructor(_)) {
+    } else if matches!(unit, Unit::DerivedEmptyConstructor(_)) || unit.wide_params() {
         0
     } else {
         unit.params().map_or(0, |p| p.items.len())
@@ -105,6 +117,7 @@ fn fn_has_raw_args(analysis: &Analysis<'_>, unit: Unit<'_>, id: u16) -> bool {
     (analysis.fns_using_arguments.contains(&id)
         && !matches!(unit, Unit::Script(_) | Unit::ResumableDriver(_)))
         || matches!(unit, Unit::DerivedEmptyConstructor(_))
+        || unit.wide_params()
 }
 
 #[inline]
@@ -251,12 +264,12 @@ fn synth_must_stay_in_reg(synth: SynthId) -> bool {
     matches!(
         synth,
         SynthId::ModulesArray
+            | SynthId::ScriptImport
             | SynthId::ImportMeta
             // Async helpers use LoadCell even when the frame spills.
             | SynthId::ResumableState(_)
             | SynthId::ResumableSpill(_)
             | SynthId::ResumableThis(_)
-            | SynthId::AsyncRawParam(_, _)
             | SynthId::AsyncRawRest(_)
             | SynthId::DerivedRawThis(_)
             | SynthId::ArrowNewTarget(_)
@@ -343,10 +356,10 @@ impl<'a> Analysis<'a> {
                     _ => {}
                 }
             }
-            let num_params = fn_num_params(unit, self.is_module);
+            let num_params = fn_num_params(unit, self);
             let mut direct_param_syms = FxHashSet::default();
             if let Some(params) = unit.params() {
-                for param in &params.items {
+                for param in params.items.iter().take(num_params) {
                     if let BindingPattern::BindingIdentifier(b) = &param.pattern
                         && let Some(sym) = b.symbol_id.get()
                         && !self.is_cell(sym)
@@ -360,7 +373,7 @@ impl<'a> Analysis<'a> {
             let base_regs = num_params + usize::from(has_raw_args) + usize::from(has_rest);
             let owned_synth_regs = owned_synths_by[id]
                 .iter()
-                .filter(|&&s| !(s == SynthId::ModulesArray && self.is_module && id == 0))
+                .filter(|&&s| !self.entry_parameter(s, id))
                 .count();
             let owned_sym_regs: usize = owned_by[id]
                 .iter()
@@ -386,7 +399,7 @@ impl<'a> Analysis<'a> {
                 .iter()
                 .filter(|&&s| {
                     synth_must_stay_in_reg(s)
-                        && !(s == SynthId::ModulesArray && self.is_module && id == 0)
+                        && !self.entry_parameter(s, id)
                 })
                 .count();
             let mandatory_direct = layout
@@ -579,6 +592,56 @@ impl<'a> Analysis<'a> {
 }
 
 impl<'m, 's, 'a> Lower<'m, 's, 'a> {
+    // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — bound temporaries in generated assignment chains.
+    // In x.a = x.b = rhs, both references capture x before evaluating rhs.
+    // Share only plain binding reads. Global lookups, module imports and
+    // computed keys can run user code between those reads.
+    pub(crate) fn shared_assignment_receiver(
+        &mut self,
+        expression: &AssignmentExpression<'a>,
+        dst: u8,
+    ) -> Result<bool> {
+        let AssignmentTarget::StaticMemberExpression(first) = &expression.left else {
+            return Ok(false);
+        };
+        let Expression::Identifier(id) = &first.object else {
+            return Ok(false);
+        };
+        let symbol = self.analysis.symbol(id);
+        let plain = match symbol {
+            Some(s) => self.analysis.owners.contains_key(&s)
+                && !self.analysis.module_imports.contains_key(&s),
+            None => self.analysis.is_cjs && matches!(id.name.as_str(), "module" | "exports"),
+        };
+        if !plain || self.active_enum.is_some() {
+            return Ok(false);
+        }
+        let mut stores = Vec::new();
+        let mut rhs = &expression.right;
+        while let Expression::AssignmentExpression(inner) = rhs
+            && inner.operator.as_str() == "="
+            && let AssignmentTarget::StaticMemberExpression(member) = &inner.left
+            && let Expression::Identifier(other) = &member.object
+            && other.name == id.name
+            && self.analysis.symbol(other) == symbol
+        {
+            stores.push((inner.span.start, member.property.name.as_str()));
+            rhs = &inner.right;
+        }
+        if stores.is_empty() {
+            return Ok(false);
+        }
+        let receiver = self.expr(&first.object)?;
+        self.expr_into(rhs, dst)?;
+        for (start, name) in stores.into_iter().rev() {
+            let prev = self.ir.set_span(Some(start));
+            self.put_id(receiver, name, dst)?;
+            self.ir.set_span(prev);
+        }
+        self.put_id(receiver, first.property.name.as_str(), dst)?;
+        Ok(true)
+    }
+
     #[inline]
     pub(crate) fn is_array_boxed(&self, symbol: SymbolId) -> bool {
         self.analysis.array_boxed_cells.contains(&symbol)
@@ -642,7 +705,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 let len = self.alloc()?;
                 self.emit(Opcode::GetLength, &[len, reg]);
                 let idx = self.alloc()?;
-                self.number(idx, self.num_params as f64)?;
+                self.number(idx, unit.params().unwrap().items.len() as f64)?;
                 let body = self.ir.label();
                 let end = self.ir.label();
                 self.ir.branch(Opcode::JLess, &[idx, len], body);
@@ -663,6 +726,24 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.rest_reg = Some(reg);
             self.needs_argc = true;
         }
+        // OrdinaryCallBindThis runs once, before default arguments. Keep the
+        // same boxed receiver for all references, including nested arrows.
+        if matches!(unit, Unit::Function(_))
+            && analysis.facts.receiver_owners.contains(&id)
+            && !self.is_strict_mode()
+        {
+            let reg = self.alloc()?;
+            let box_value = self.ir.label();
+            let ready = self.ir.label();
+            self.emit(Opcode::LoadThis, &[reg]);
+            self.ir.branch(Opcode::JNotNullish, &[reg], box_value);
+            self.emit(Opcode::LoadGlobal, &[reg]);
+            self.ir.jump(ready);
+            self.ir.bind(box_value);
+            self.emit_to_object(reg, reg)?;
+            self.ir.bind(ready);
+            self.this_upvalue = Some(reg);
+        }
         // @ref LLP 0001#3.5 — initialize private spill slots without consulting array prototypes
         let mut next_upval = 0;
         if let Some(plan) = plan {
@@ -675,7 +756,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.frame_spill.array_reg = Some(spill_reg);
         }
         for &synth in owned_synths {
-            if synth == SynthId::ModulesArray && analysis.is_module && id == 0 {
+            if analysis.entry_parameter(synth, id as usize) {
                 self.synth_locals.insert(synth, 0);
             } else if plan.is_some_and(|p| p.spilled_owned_synths.contains(&synth)) {
                 debug_assert!(!analysis.is_synth_cell(synth) || self.is_synth_array_boxed(synth));
@@ -749,18 +830,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         if !analysis.resumable.contains_key(&id)
                             && !matches!(unit, Unit::ResumableDriver(_))
                             && analysis.is_cell(symbol)
-                            && analysis.immutable_upvalues.contains(&(id, symbol))
                             && !analysis.needs_tdz(symbol)
+                            && let Some(&forwarded_to_child) = analysis.immutable_upvalues.get(&(id, symbol))
                         {
-                            let forwarded_to_child = analysis
-                                .upvalues
-                                .iter()
-                                .enumerate()
-                                .any(|(fid, uvs)| {
-                                    fid != id as usize
-                                        && analysis.parent_function(fid as u16) == Some(id)
-                                        && uvs.contains(&symbol)
-                                });
                             pending_hoists.push((symbol, reg, forwarded_to_child));
                         }
                     }

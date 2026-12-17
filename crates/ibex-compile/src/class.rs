@@ -61,6 +61,33 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    // @ref LLP 0019.003#61-native-addons — keep the receiver and key
+    // available for a strict delete diagnostic only on the failure branch.
+    pub(crate) fn check_strict_delete(
+        &mut self,
+        dst: u8,
+        object: u8,
+        load_key: impl FnOnce(&mut Self, u8),
+    ) -> Result<()> {
+        if !self.is_strict_mode() {
+            return Ok(());
+        }
+        let ok = self.ir.label();
+        self.ir.branch(Opcode::JTrue, &[dst], ok);
+        let mark = self.mark();
+        if let Ok(base) = self.alloc_n(2) {
+            self.mov(base, object);
+            load_key(self, base + 1);
+            self.call_builtin(dst, BUILTIN_INTERNAL_THROW_TYPE_ERROR, &[base, base + 1])?;
+        } else {
+            // Do not reject a function at the register limit for a diagnostic.
+            self.throw_internal_type_error("Cannot delete property")?;
+        }
+        self.release(mark);
+        self.ir.bind(ok);
+        Ok(())
+    }
+
     /// Throw a genuine internal `TypeError`, completely independent of `globalThis.TypeError`.
     pub(crate) fn throw_internal_type_error(&mut self, msg: &str) -> Result<()> {
         if let Ok(sid) = u16::try_from(self.module.intern_string(msg)) {
@@ -784,22 +811,11 @@ impl<'a> Lower<'_, '_, 'a> {
         }
 
         let ret = self.alloc()?;
-        let has_spread = arguments.iter().any(|a| a.as_expression().is_none());
-        if has_spread {
-            let arr = self.alloc()?;
-            self.emit_u16(Opcode::NewArray, arr, 0);
-            for arg in arguments {
-                match arg {
-                    Argument::SpreadElement(s) => {
-                        let v = self.expr(&s.argument)?;
-                        self.append_iterable(arr, v)?;
-                    }
-                    other => {
-                        let v = self.expr(other.to_expression())?;
-                        self.emit(Opcode::ArrayPush, &[arr, v]);
-                    }
-                }
-            }
+        // The direct path keeps the arguments live while building the builtin window.
+        if self.needs_argument_array(arguments)
+            || self.next_reg as usize + 2 * arguments.len() + 4 > 256
+        {
+            let arr = self.argument_array(arguments)?;
             self.call_builtin(ret, BUILTIN_CALL_SUPER_SPREAD, &[base, raw_this, arr])?;
         } else {
             let mut call_args = Vec::with_capacity(arguments.len() + 2);
@@ -992,25 +1008,9 @@ impl<'a> Lower<'_, '_, 'a> {
         self.call_registers(method, get_fn, Some(reflect), &[target, key_reg, recv])?;
         self.emit_outer_ts_wrappers_parens(orig_callee, method)?;
 
-        let has_spread = arguments.iter().any(|a| a.as_expression().is_none());
-        if has_spread {
-            let arr = self.alloc()?;
-            self.emit_u16(Opcode::NewArray, arr, 0);
-            for arg in arguments {
-                match arg {
-                    Argument::SpreadElement(s) => {
-                        let v = self.expr(&s.argument)?;
-                        self.append_iterable(arr, v)?;
-                    }
-                    other => {
-                        let v = self.expr(other.to_expression())?;
-                        self.emit(Opcode::ArrayPush, &[arr, v]);
-                    }
-                }
-            }
-            let apply = self.alloc()?;
-            self.get_id(apply, method, "apply")?;
-            self.call_registers(dst, apply, Some(method), &[recv, arr])?;
+        if self.needs_argument_array(arguments) {
+            let arr = self.argument_array(arguments)?;
+            self.call_with_array(dst, method, recv, arr, false)?;
         } else {
             let call_base = self.alloc_n(arguments.len() + 2)?;
             self.mov(call_base, method);

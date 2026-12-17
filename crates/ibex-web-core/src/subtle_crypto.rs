@@ -726,6 +726,8 @@ fn op_get_random_values(vm: &mut Vm, val: Value) -> Result<Value, Value> {
                 | TypedArrayKind::Uint16
                 | TypedArrayKind::Int32
                 | TypedArrayKind::Uint32
+                | TypedArrayKind::BigInt64
+                | TypedArrayKind::BigUint64
         )
     ) {
         return Err(type_mismatch(vm));

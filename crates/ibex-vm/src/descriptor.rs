@@ -1,6 +1,5 @@
 //! ECMAScript property descriptors, accessor pair cells (`get`/`set`), object integrity
 //! (`seal`/`freeze`/`preventExtensions`), and `OrdinaryOwnPropertyKeys` enumeration.
-
 use crate::collections::{prop_key_to_atom, same_value};
 use crate::object::{
     alloc_object_with_proto, array_get, array_has, array_len, array_set, array_set_length, ensure_aux_props, get_prop_result, put_own_prop_unchecked,
@@ -17,7 +16,6 @@ use ibex_heap::{
     SmallValueArrayCell, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
-
 pub use crate::proxy::is_callable;
 
 /// Allocate a GC-traced 2-slot `SmallValueArrayCell` holding `[getter, setter]`.
@@ -108,12 +106,16 @@ pub fn invoke_getter(vm: &mut Vm, receiver: Value, slot_val: Value) -> Result<Va
 pub fn invoke_setter(
     vm: &mut Vm,
     receiver: Value,
+    atom: u32,
     slot_val: Value,
     val: Value,
 ) -> Result<(), Value> {
     let (_, setter) = read_accessor_pair(vm, slot_val);
     if setter.is_undefined() {
-        return Err(vm.make_type_error("Cannot set property which has only a getter"));
+        let name = crate::object::receiver_class_name(vm, receiver);
+        let key = vm.roots.atoms.try_get_str(atom).unwrap_or("<unknown>");
+        let msg = format!("Cannot set property {key} of #<{name}> which has only a getter");
+        return Err(vm.make_type_error(&msg));
     }
     vm.call_value(setter, receiver, &[val])?;
     Ok(())

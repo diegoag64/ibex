@@ -13,7 +13,9 @@ export function init(bridge, streamsInternal) {
   let headersGetRawEntries;
   let headersMakeImmutable;
   let headersCheckBrand;
+  let headersIsHeaders;
   let blobGetBytes;
+  let createFileBlob;
   let blobIsBlob;
   let fileIsFile;
   let formDataGetEntries;
@@ -35,8 +37,9 @@ export function init(bridge, streamsInternal) {
     #guard = "none";
 
     static {
+      headersIsHeaders = h => h !== null && typeof h === "object" && (#entries in h);
       headersCheckBrand = (h) => {
-        if (h === null || h === undefined || typeof h !== "object" || !(#entries in h)) {
+        if (!headersIsHeaders(h)) {
           throw new TypeError("Expected a Headers object");
         }
       };
@@ -259,6 +262,56 @@ export function init(bridge, streamsInternal) {
   const UTF8_ENC = new TextEncoder();
   const UTF8_DEC = new TextDecoder("utf-8");
 
+  // @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core — the
+  // host supplies a range reader. Web Core only knows sizes and byte offsets.
+  const { ReadableStream } = globalThis;
+  class BlobRanges {
+    constructor(parts, byteLength, direct = false) {
+      this.parts = parts;
+      this.byteLength = byteLength;
+      this.direct = direct;
+    }
+
+    slice(start, end) {
+      const parts = [];
+      let base = 0;
+      for (const part of this.parts) {
+        if (base >= end) break;
+        const lo = Math.max(start - base, 0);
+        const hi = Math.min(end - base, part.byteLength);
+        if (lo < hi) {
+          parts.push(part instanceof Uint8Array ? part.subarray(lo, hi) :
+            { read: part.read, offset: part.offset + lo, byteLength: hi - lo });
+        }
+        base += part.byteLength;
+      }
+      return new BlobRanges(parts, end - start);
+    }
+
+    stream() {
+      const parts = this.parts;
+      let index = 0, offset = 0, cancelled = false;
+      return new ReadableStream({
+        type: "bytes",
+        async pull(controller) {
+          while (index < parts.length) {
+            const part = parts[index];
+            const n = Math.min(65536, part.byteLength - offset);
+            // Even a zero-length file must validate its version on read.
+            const bytes = part instanceof Uint8Array ? part.slice(offset, offset + n) :
+              await part.read(part.offset + offset, n);
+            if (cancelled) return;
+            offset += n;
+            if (offset === part.byteLength) { index++; offset = 0; }
+            if (n) { controller.enqueue(bytes); break; }
+          }
+          if (index === parts.length) controller.close();
+        },
+        cancel() { cancelled = true; },
+      });
+    }
+  }
+
   class Blob {
     #bytes;
     #type;
@@ -266,6 +319,12 @@ export function init(bridge, streamsInternal) {
     static {
       blobIsBlob = (v) => v !== null && v !== undefined && typeof v === "object" && (#bytes in v);
       blobGetBytes = (b) => b.#bytes;
+      createFileBlob = (byteLength, type, read) => {
+        const blob = new Blob();
+        blob.#bytes = new BlobRanges([{ read, offset: 0, byteLength }], byteLength, true);
+        blob.#type = type;
+        return blob;
+      };
     }
 
     constructor(blobParts = undefined, options = undefined) {
@@ -293,6 +352,7 @@ export function init(bridge, streamsInternal) {
       }
       const chunks = [];
       let total = 0;
+      let lazy = false;
       const nativeEndings = endings === "native";
       for (const part of blobParts) {
         let u8;
@@ -310,8 +370,17 @@ export function init(bridge, streamsInternal) {
             u8 = UTF8_ENC.encode(s);
           }
         }
-        chunks.push(u8);
+        if (u8 instanceof BlobRanges) {
+          lazy = true;
+          for (const range of u8.parts) chunks.push(range);
+        } else {
+          chunks.push(u8);
+        }
         total += u8.byteLength;
+      }
+      if (lazy) {
+        this.#bytes = new BlobRanges(chunks, total);
+        return;
       }
       const merged = new Uint8Array(total);
       let off = 0;
@@ -341,22 +410,30 @@ export function init(bridge, streamsInternal) {
       const span = Math.max(relEnd - relStart, 0);
       const sliced = this.#bytes.slice(relStart, relStart + span);
       const ct = contentType === undefined ? "" : bridge.normalizeMimeType(String(contentType));
-      return new Blob([sliced], { type: ct });
+      const blob = new Blob();
+      blob.#bytes = sliced;
+      blob.#type = ct;
+      return blob;
     }
 
     async arrayBuffer() {
-      return this.#bytes.slice().buffer;
+      const store = this.#bytes;
+      if (store instanceof BlobRanges) return (await streamsInternal.readAllBytesFromStream(store.stream())).buffer;
+      return store.slice().buffer;
     }
 
     async bytes() {
-      return this.#bytes.slice();
+      const store = this.#bytes;
+      return store instanceof BlobRanges ? streamsInternal.readAllBytesFromStream(store.stream()) : store.slice();
     }
 
     async text() {
-      return UTF8_DEC.decode(this.#bytes);
+      const store = this.#bytes;
+      return UTF8_DEC.decode(store instanceof BlobRanges ? await streamsInternal.readAllBytesFromStream(store.stream()) : store);
     }
 
     stream() {
+      if (this.#bytes instanceof BlobRanges) return this.#bytes.stream();
       return streamsInternal.createReadableStreamFromBytes(this.#bytes.slice());
     }
 
@@ -416,7 +493,8 @@ export function init(bridge, streamsInternal) {
         for (let i = 0; i < fd.#entries.length; i++) {
           const e = fd.#entries[i];
           if (fileIsFile(e[1])) {
-            out.push([e[0], true, e[1].name, e[1].type, blobGetBytes(e[1])]);
+            const store = blobGetBytes(e[1]);
+            out.push([e[0], true, e[1].name, e[1].type, store instanceof BlobRanges ? e[1] : store]);
           } else {
             out.push([e[0], false, e[1]]);
           }
@@ -562,12 +640,15 @@ export function init(bridge, streamsInternal) {
   return {
     Headers,
     headersCheckBrand,
+    headersIsHeaders,
     headersSetGuard,
     headersIsImmutable,
     headersGetRawEntries,
     headersMakeImmutable,
     blobIsBlob,
     blobGetBytes,
+    createFileBlob,
+    BlobRanges,
     fileIsFile,
     formDataIsFormData,
     formDataGetEntries,

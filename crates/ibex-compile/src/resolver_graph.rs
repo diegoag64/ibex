@@ -12,7 +12,7 @@ use oxc_span::GetSpan;
 use crate::{
     CompileError, Result,
     modules_bundle::filename_to_url,
-    resolver::{ModuleFormat, Node, extract_with_type},
+    resolver::{ModuleFormat, Node},
     scope::{CjsDepKind, ImportTarget, ModuleExport, ModulePlan},
 };
 
@@ -42,8 +42,8 @@ pub(crate) struct ModMeta {
     exports: HashMap<String, ExpEntry>,
     type_exports: HashMap<String, ExpEntry>,
     star_exports: Vec<usize>,
-    imports_to_check: Vec<(usize, String)>,
-    indirects_to_check: Vec<(usize, String)>,
+    imports_to_check: Vec<(usize, String, oxc_span::Span)>,
+    indirects_to_check: Vec<(usize, String, oxc_span::Span)>,
     bare_imports: Vec<usize>,
     namespace_imports: Vec<usize>,
 }
@@ -134,10 +134,7 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
             if d.import_kind.is_type() {
                 continue;
             }
-            let dep = node.dependencies[&(
-                d.source.value.display().to_string(),
-                extract_with_type(d.with_clause.as_deref()),
-            )];
+            let dep = node.dependencies[&d.source.span.start];
             if d.specifiers.as_ref().is_none_or(|s| s.is_empty()) {
                 meta.bare_imports.push(dep);
                 continue;
@@ -149,14 +146,14 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
                             continue;
                         }
                         let imported = export_name(&s.imported);
-                        meta.imports_to_check.push((dep, imported.clone()));
+                        meta.imports_to_check.push((dep, imported.clone(), d.source.span));
                         local_imports.insert(
                             s.local.symbol_id.get().unwrap(),
                             ExpEntry::Indirect(dep, imported),
                         );
                     }
                     ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                        meta.imports_to_check.push((dep, "default".into()));
+                        meta.imports_to_check.push((dep, "default".into(), d.source.span));
                         local_imports.insert(
                             s.local.symbol_id.get().unwrap(),
                             ExpEntry::Indirect(dep, "default".into()),
@@ -260,10 +257,7 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
                 if d.export_kind.is_type() {
                     continue;
                 }
-                let dep = node.dependencies[&(
-                    d.source.value.display().to_string(),
-                    extract_with_type(d.with_clause.as_deref()),
-                )];
+                let dep = node.dependencies[&d.source.span.start];
                 for s in &d.specifiers {
                     let local = export_name(&s.local);
                     let exported = export_name(&s.exported);
@@ -272,7 +266,7 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
                             .insert(exported, ExpEntry::Indirect(dep, local));
                         continue;
                     }
-                    meta.indirects_to_check.push((dep, local.clone()));
+                    meta.indirects_to_check.push((dep, local.clone(), d.source.span));
                     if meta
                         .exports
                         .insert(exported.clone(), ExpEntry::Indirect(dep, local))
@@ -289,10 +283,7 @@ pub(crate) fn analyze_node_meta(node: &Node<'_>, id: usize) -> Result<ModMeta> {
                 if d.export_kind.is_type() {
                     continue;
                 }
-                let dep = node.dependencies[&(
-                    d.source.value.display().to_string(),
-                    extract_with_type(d.with_clause.as_deref()),
-                )];
+                let dep = node.dependencies[&d.source.span.start];
                 if let Some(name) = &d.exported {
                     meta.exports
                         .insert(export_name(name), ExpEntry::Namespace(dep));
@@ -398,12 +389,25 @@ fn resolve_type_export_seen(
 pub(crate) fn validate_esm_graph(nodes: &[Node<'_>], meta: &[ModMeta]) -> Result<()> {
     let formats: Vec<ModuleFormat> = nodes.iter().map(|n| n.format).collect();
     for (id, m) in meta.iter().enumerate() {
-        for (dep, imported) in m.imports_to_check.iter().chain(m.indirects_to_check.iter()) {
+        for (dep, imported, span) in m.imports_to_check.iter().chain(m.indirects_to_check.iter()) {
             match resolve_export(meta, &formats, *dep, imported) {
                 ResOutcome::Resolved(_) => {}
                 ResOutcome::NotFound => {
                     if resolve_type_export(meta, &formats, *dep, imported) {
                         continue;
+                    }
+                    // @ref LLP 0006.004#3-json-text--binary-asset-imports — JSON
+                    // has only a default export. Cite the original request,
+                    // including when a bare package resolves to a JSON file.
+                    if formats[*dep] == ModuleFormat::Json {
+                        let node = &nodes[id];
+                        let spec = &node.source[span.start as usize + 1..span.end as usize - 1];
+                        let message = format!(
+                            "The requested module '{spec}' does not provide an export named '{imported}'"
+                        );
+                        return Err(crate::resolver::import_syntax_error(
+                            &node.id, node.source, span.start, message,
+                        ));
                     }
                     return Err(CompileError::new(format!(
                         "{}: SyntaxError: module {:?} does not provide an export named {imported:?}",
@@ -524,7 +528,7 @@ pub(crate) fn compute_live_modules(
                     &mut exp_queue,
                 );
             }
-            for (dep, imported) in &meta[id].imports_to_check {
+            for (dep, imported, _) in &meta[id].imports_to_check {
                 if nodes[*dep].side_effects {
                     mark_mod(*dep, &mut live_mods, &mut mod_queue);
                 }
@@ -692,6 +696,7 @@ pub(crate) fn build_node_plan(
         let mut cjs_reqs = HashMap::new();
         for (&span, &dep) in &node.cjs_requires {
             let kind = match formats[dep] {
+                ModuleFormat::Unambiguous => unreachable!("syntax determined during load"),
                 ModuleFormat::Cjs => CjsDepKind::Cjs,
                 ModuleFormat::Json | ModuleFormat::Text | ModuleFormat::Bytes => {
                     CjsDepKind::AssetDefault
@@ -712,9 +717,12 @@ pub(crate) fn build_node_plan(
             imports: HashMap::new(),
             exports: Vec::new(),
             static_deps,
-            dynamic_imports: HashMap::new(),
+            dynamic_imports: node.dynamic_imports.clone(),
             is_async: false,
             is_cjs: true,
+            cjs_wrapper: false,
+            source_loader: None,
+            packaged_location: None,
             freeze_cjs_exports: false,
             cjs_requires: cjs_reqs,
             jsx_runtime_mod: node.jsx_runtime_mod,
@@ -743,10 +751,7 @@ pub(crate) fn build_node_plan(
         if d.import_kind.is_type() {
             continue;
         }
-        let Some(&dep) = node.dependencies.get(&(
-            d.source.value.display().to_string(),
-            extract_with_type(d.with_clause.as_deref()),
-        )) else {
+        let Some(&dep) = node.dependencies.get(&d.source.span.start) else {
             continue;
         };
         for spec in d.specifiers.iter().flatten() {
@@ -932,10 +937,8 @@ pub(crate) fn build_node_plan(
                 if d.export_kind.is_type() {
                     continue;
                 }
-                let Some(&dep_mod) = node.dependencies.get(&(
-                    d.source.value.display().to_string(),
-                    extract_with_type(d.with_clause.as_deref()),
-                )) else {
+                let Some(&dep_mod) = node.dependencies.get(&d.source.span.start)
+                else {
                     continue;
                 };
                 for s in &d.specifiers {
@@ -978,10 +981,8 @@ pub(crate) fn build_node_plan(
                 if d.export_kind.is_type() {
                     continue;
                 }
-                let Some(&dep_mod) = node.dependencies.get(&(
-                    d.source.value.display().to_string(),
-                    extract_with_type(d.with_clause.as_deref()),
-                )) else {
+                let Some(&dep_mod) = node.dependencies.get(&d.source.span.start)
+                else {
                     continue;
                 };
                 if let Some(name) = &d.exported {
@@ -1035,6 +1036,9 @@ pub(crate) fn build_node_plan(
         dynamic_imports: node.dynamic_imports.clone(),
         is_async: is_async_table[id],
         is_cjs: false,
+        cjs_wrapper: false,
+        source_loader: None,
+        packaged_location: None,
         freeze_cjs_exports: false,
         cjs_requires: HashMap::new(),
         jsx_runtime_mod: node.jsx_runtime_mod,

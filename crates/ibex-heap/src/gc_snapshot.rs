@@ -9,6 +9,50 @@ pub(super) struct MajorScanCtx<'a> {
 }
 
 impl Heap {
+    pub(super) fn scan_minor_cell(
+        &mut self,
+        off: u32,
+        hdr: CellHeader,
+        weak_cells: &mut Vec<u32>,
+        status: &mut u8,
+        promoted: Option<&mut PromotedCallbacks<'_>>,
+    ) -> bool {
+        let base = self.cage.base_ptr();
+        if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
+            if weak_cells.try_reserve(1).is_err() {
+                *status = GC_STATUS_OOM;
+                return false;
+            }
+            weak_cells.push(off);
+            let p = unsafe { base.add(off as usize) };
+            let mut evac = MinorEvac::new(self, status);
+            unsafe {
+                let c = &mut *(p as *mut CollectionCell);
+                evac.visit_ptr(&mut c.proto); evac.visit_ptr(&mut c.props); evac.visit_ptr(&mut c.hash_table);
+                if !c.entries.is_null() {
+                    let ep = base.add(c.entries.raw() as usize) as *mut CellHeader;
+                    (*ep).meta |= FLAG_WEAK_ENTRIES;
+                    evac.visit_ptr(&mut c.entries);
+                }
+            }
+            true
+        } else {
+            let mut evac = MinorEvac::new(self, status);
+            unsafe { scan_cell_pointers_with(base, HeapPtr32::new(off), &mut evac) };
+            if hdr.kind() == Some(CellKind::NativeFn) && let Some(promoted) = promoted {
+                let cap = unsafe { (*base.add(off as usize).cast::<NativeFnCell>()).bound_cap };
+                if promoted.roots.on_promoted_native_fn(hdr.extra, cap, &mut evac) {
+                    if promoted.owners.try_reserve(1).is_err() {
+                        if *status == GC_STATUS_OK { *status = GC_STATUS_OOM; }
+                        return false;
+                    }
+                    promoted.owners.push(off);
+                }
+            }
+            false
+        }
+    }
+
     /// Clear and compact dead weak collection entries after minor/major ephemeron fixpoints.
     ///
     /// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — post-fixpoint WeakMap/WeakSet in-place compaction
@@ -41,7 +85,13 @@ impl Heap {
             slots[write..elen].fill(SmallValue::EMPTY);
             unsafe {
                 (*(ep as *mut SmallValueArrayCell)).len = write as u32;
-                (*(wp as *mut CollectionCell)).header.extra = (write / step) as u32;
+                let collection = &mut *(wp as *mut CollectionCell);
+                collection.header.extra = (write / step) as u32;
+                // @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — even when keys stay put, compaction can change bucket offsets.
+                if write != elen {
+                    collection.hash_table = HeapPtr32::NULL;
+                    collection.pad = 0;
+                }
             }
         }
     }
@@ -57,6 +107,7 @@ impl Heap {
         scan: &mut u32,
         weak_cells: &mut Vec<u32>,
         mut major: Option<MajorScanCtx<'_>>,
+        mut promoted: Option<&mut PromotedCallbacks<'_>>,
         status: &mut u8,
     ) -> bool {
         use crate::cell::{
@@ -152,7 +203,7 @@ impl Heap {
                             evac.status,
                         )
                     } else {
-                        evac.heap.scan_minor_cell(off, hdr, weak_cells, evac.status)
+                        evac.heap.scan_minor_cell(off, hdr, weak_cells, evac.status, promoted.as_deref_mut())
                     };
                     if weak {
                         added_weak = true;

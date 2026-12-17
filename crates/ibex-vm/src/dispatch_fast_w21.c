@@ -228,6 +228,12 @@ int ibex_try_proxy_set_fast(
         vm->fuel_budget_left = budget;
         ibex_slow_throw_proxy_set_falsy(vm);
         *io_budget = vm->fuel_budget_left;
+        /* @ref LLP 0019.003#6-source-loader — the non-strict caller
+         * ignores false. Resume without replaying the trap. */
+        if (vm->status == DISPATCH_OK) {
+            vm->cur_ip = prev_cur_ip;
+            return 1;
+        }
         return 2;
     }
 
@@ -258,7 +264,19 @@ int ibex_try_proxy_set_fast(
     return 1;
 }
 
-static inline int sort_call_cmp(
+static inline uint64_t read_sort_elem(const uint8_t *cage, uint32_t arr_off, uint32_t ek, uint32_t idx) {
+    uint32_t st_off; memcpy(&st_off, cage + arr_off + 12, 4);
+    if (ek == 0u) {
+        uint64_t v; memcpy(&v, cage + st_off + 16 + (size_t)idx * 8u, 8);
+        return v;
+    }
+    uint32_t sv; memcpy(&sv, cage + st_off + 16 + (size_t)idx * 4u, 4);
+    return unpack_sv(cage, sv);
+}
+
+/* Negative signals a thrown exception or interrupted callback. The comparison
+ * itself only asks whether a later value belongs before an earlier one. */
+static inline int sort_less(
     VmState *vm,
     CallFrame *hfp,
     uint64_t *hregs,
@@ -267,16 +285,18 @@ static inline int sort_call_cmp(
     uint32_t fn_id,
     FuncExecMeta *cfm,
     uint16_t cnregs,
-    uint64_t a,
-    uint64_t b,
     uint32_t *io_budget,
-    int *out_gt
+    uint32_t ek,
+    int slot,
+    uint32_t left,
+    uint32_t right
 ) {
     CallFrame *cfp = hfp + 1;
     uint64_t *cregs = hregs + 4;
     uint8_t *cage = vm->cage_base;
-    cregs[0] = a;
-    cregs[1] = b;
+    uint32_t source = (uint32_t)hregs[slot];
+    cregs[0] = read_sort_elem(cage, source, ek, left);
+    cregs[1] = read_sort_elem(cage, source, ek, right);
     if (cnregs > 2u) fill_undef_regs(cregs, 2u, cnregs);
     cfp->saved_ip = ret_ip;
     cfp->saved_regs = hregs;
@@ -333,22 +353,16 @@ static inline int sort_call_cmp(
         budget = vm->fuel_budget_left;
     }
     *io_budget = budget;
-    if (__builtin_expect(rc != DISPATCH_OK, 0)) return 0;
-    if (__builtin_expect(rv < FIRST_TAG_BITS, 1)) {
-        double d = u64_to_f64(rv);
-        *out_gt = (d > 0.0) ? 1 : 0;
-        return 1;
-    }
-    if (rv == ETAG_TRUE) { *out_gt = 1; return 1; }
-    if (rv == ETAG_FALSE || rv == ETAG_UNDEFINED || rv == ETAG_NULL) { *out_gt = 0; return 1; }
+    if (__builtin_expect(rc != DISPATCH_OK, 0)) return -1;
+    if (__builtin_expect(rv < FIRST_TAG_BITS, 1)) return u64_to_f64(rv) < 0.0;
+    if (rv == ETAG_TRUE || rv == ETAG_FALSE || rv == ETAG_UNDEFINED || rv == ETAG_NULL) return 0;
     vm->fp = hfp;
     vm->cur_ip = ret_ip;
     vm->fuel_budget_left = budget;
     double d = ibex_slow_to_number_raw(vm, rv);
     *io_budget = vm->fuel_budget_left;
-    if (__builtin_expect(vm->status != DISPATCH_OK, 0)) return 0;
-    *out_gt = (d > 0.0) ? 1 : 0;
-    return 1;
+    if (__builtin_expect(vm->status != DISPATCH_OK, 0)) return -1;
+    return d < 0.0;
 }
 
 static inline uint32_t alloc_nursery_sv_arr(VmState *vm, uint8_t *cage, uint32_t len, uint32_t *out_st_off) {
@@ -395,16 +409,6 @@ static inline uint32_t alloc_nursery_dbl_arr(VmState *vm, uint8_t *cage, uint32_
     memcpy(ar + 16, &aw2, 8);
     *out_st_off = st_off;
     return arr_off;
-}
-
-static inline uint64_t read_sort_elem(const uint8_t *cage, uint32_t arr_off, uint32_t ek, uint32_t idx) {
-    uint32_t st_off; memcpy(&st_off, cage + arr_off + 12, 4);
-    if (ek == 0u) {
-        uint64_t v; memcpy(&v, cage + st_off + 16 + (size_t)idx * 8u, 8);
-        return v;
-    }
-    uint32_t sv; memcpy(&sv, cage + st_off + 16 + (size_t)idx * 4u, 4);
-    return unpack_sv(cage, sv);
 }
 
 static inline uint64_t read_sort_raw(const uint8_t *cage, uint32_t arr_off, uint32_t ek, uint32_t idx) {
@@ -581,29 +585,33 @@ int ibex_try_array_sort_fast(
     uint16_t cnregs = cfm->num_regs < 2u ? 2u : cfm->num_regs;
     if (__builtin_expect(cfp >= vm->frames_end || (size_t)(vm->reg_stack_end - hregs) < (size_t)(4u + cnregs), 0)) return 0;
 
-    /* Allocate GC-rooted items + tmp working arrays in nursery (bail cleanly before cmp if full). */
+    /* Short sorts can scatter directly from one snapshot on writeback.
+     * Only merging needs a second GC-rooted array. */
+    enum { RUN = 64 };
     uint32_t saved_np = vm->nursery_ptr;
-    uint32_t items_st = 0u, tmp_st = 0u;
+    uint32_t items_st, tmp_st = 0;
     uint32_t items_off = (ek == 0u)
         ? alloc_nursery_dbl_arr(vm, cage, alen, &items_st)
         : alloc_nursery_sv_arr(vm, cage, alen, &items_st);
-    uint32_t tmp_off = (items_off != 0u)
-        ? ((ek == 0u) ? alloc_nursery_dbl_arr(vm, cage, alen, &tmp_st)
-                      : alloc_nursery_sv_arr(vm, cage, alen, &tmp_st))
-        : 0u;
-    if (__builtin_expect(tmp_off == 0u, 0)) {
-        vm->nursery_ptr = saved_np;
-        return 0;
+    if (items_off == 0u) return 0;
+    uint32_t tmp_off = 0;
+    if (alen > RUN) {
+        tmp_off = ek == 0u ? alloc_nursery_dbl_arr(vm, cage, alen, &tmp_st)
+                           : alloc_nursery_sv_arr(vm, cage, alen, &tmp_st);
+        if (tmp_off == 0u) {
+            vm->nursery_ptr = saved_np;
+            return 0;
+        }
     }
 
     size_t copy_bytes = (size_t)alen * (ek == 0u ? 8u : 4u);
     memcpy(cage + items_st + 16, cage + st_off + 16, copy_bytes);
-    memcpy(cage + tmp_st + 16, cage + st_off + 16, copy_bytes);
+    if (tmp_off) memcpy(cage + tmp_st + 16, cage + st_off + 16, copy_bytes);
 
     hregs[0] = arr_v;
     hregs[1] = cmp_v;
     hregs[2] = PTAG_OBJECT | (uint64_t)items_off;
-    hregs[3] = PTAG_OBJECT | (uint64_t)tmp_off;
+    hregs[3] = tmp_off ? PTAG_OBJECT | (uint64_t)tmp_off : ETAG_UNDEFINED;
 
     hfp->saved_ip = ret_ip;
     hfp->saved_regs = fp->regs;
@@ -620,36 +628,60 @@ int ibex_try_array_sort_fast(
     const uint8_t *prev_cur_ip = vm->cur_ip;
     uint32_t budget = *io_budget;
 
-    /* Phase 1: stable insertion sort on runs of size <= 16 directly in items_arr (hregs[2]). */
-    const uint32_t RUN = 16u;
-    for (uint32_t start = 0u; start < alen; start += RUN) {
-        uint32_t end = start + RUN;
-        if (end > alen) end = alen;
-        for (uint32_t i = start + 1u; i < end; i++) {
-            uint32_t j = i;
-            while (j > start) {
-                cage = vm->cage_base;
-                uint32_t cur_items = (uint32_t)hregs[2];
-                uint64_t a = read_sort_elem(cage, cur_items, ek, j - 1u);
-                uint64_t b = read_sort_elem(cage, cur_items, ek, j);
-                int gt = 0;
-                if (!sort_call_cmp(vm, hfp, hregs, ret_ip, cl_mod, fn_id, cfm, cnregs, a, b, &budget, &gt)) {
-                    goto L_sort_err;
-                }
-                if (!gt) break;
-                cage = vm->cage_base;
-                cur_items = (uint32_t)hregs[2];
-                uint64_t ra = read_sort_raw(cage, cur_items, ek, j - 1u);
-                uint64_t rb = read_sort_raw(cage, cur_items, ek, j);
-                write_sort_raw(vm, cage, cur_items, ek, j - 1u, rb);
-                write_sort_raw(vm, cage, cur_items, ek, j, ra);
-                j--;
+    /* @ref LLP 0019.003#34-array-sorting — match array_sort.rs. Keep only indices
+     * across callbacks, since both values and backing arrays may move. */
+    uint32_t order[RUN];
+    const uint32_t *permutation = NULL;
+    for (uint32_t start = 0; start < alen; start += RUN) {
+        uint32_t count = alen - start < RUN ? alen - start : RUN;
+        uint32_t sorted = 1;
+        int descending = 0;
+        if (count >= 8) {
+            descending = sort_less(vm, hfp, hregs, ret_ip, cl_mod, fn_id, cfm, cnregs,
+                                   &budget, ek, 2, start + 1, start);
+            if (descending < 0) goto L_sort_err;
+            sorted = 2;
+            while (sorted < count) {
+                uint32_t i = start + sorted;
+                int less = sort_less(vm, hfp, hregs, ret_ip, cl_mod, fn_id, cfm, cnregs,
+                                     &budget, ek, 2, i, i - 1);
+                if (less < 0) goto L_sort_err;
+                if (less != descending) break;
+                sorted++;
             }
+        }
+        /* Both snapshots already contain any ascending run. */
+        if (!descending && sorted == count) continue;
+        for (uint32_t i = 0; i < sorted; i++)
+            order[i] = start + (descending ? sorted - 1 - i : i);
+
+        for (uint32_t i = sorted; i < count; i++) {
+            uint32_t lo = 0, hi = i;
+            while (lo < hi) {
+                uint32_t mid = (lo + hi) / 2;
+                int less = sort_less(vm, hfp, hregs, ret_ip, cl_mod, fn_id, cfm, cnregs,
+                                     &budget, ek, 2, start + i, order[mid]);
+                if (less < 0) goto L_sort_err;
+                if (less) hi = mid;
+                else lo = mid + 1;
+            }
+            if (lo < i) memmove(order + lo + 1, order + lo, (i - lo) * sizeof(order[0]));
+            order[lo] = start + i;
+        }
+
+        if (alen <= RUN) {
+            permutation = order;
+            break;
+        }
+        cage = vm->cage_base;
+        for (uint32_t i = 0; i < count; i++) {
+            uint64_t raw = read_sort_raw(cage, (uint32_t)hregs[2], ek, order[i]);
+            write_sort_raw(vm, cage, (uint32_t)hregs[3], ek, start + i, raw);
         }
     }
 
-    /* Phase 2: stable bottom-up merge sort ping-ponging between hregs[2] (src) and hregs[3] (dst). */
-    int src_slot = 2;
+    /* Phase 2: stable bottom-up merge between the two rooted arrays. */
+    int src_slot = alen > RUN ? 3 : 2;
     for (uint32_t width = RUN; width < alen; width <<= 1) {
         int dst_slot = src_slot ^ 1;
         for (uint32_t left = 0u; left < alen; left += (width << 1)) {
@@ -660,16 +692,10 @@ int ibex_try_array_sort_fast(
 
             uint32_t i = left, j = mid, k = left;
             if (mid < right) {
-                /* Fast check if already sorted across boundary: src[mid-1] <= src[mid]. */
-                cage = vm->cage_base;
-                uint32_t s_off = (uint32_t)hregs[src_slot];
-                uint64_t a = read_sort_elem(cage, s_off, ek, mid - 1u);
-                uint64_t b = read_sort_elem(cage, s_off, ek, mid);
-                int gt = 0;
-                if (!sort_call_cmp(vm, hfp, hregs, ret_ip, cl_mod, fn_id, cfm, cnregs, a, b, &budget, &gt)) {
-                    goto L_sort_err;
-                }
-                if (!gt) {
+                int overlap = sort_less(vm, hfp, hregs, ret_ip, cl_mod, fn_id, cfm, cnregs,
+                                        &budget, ek, src_slot, mid, mid - 1);
+                if (overlap < 0) goto L_sort_err;
+                if (!overlap) {
                     cage = vm->cage_base;
                     uint32_t s_arr = (uint32_t)hregs[src_slot];
                     uint32_t d_arr = (uint32_t)hregs[dst_slot];
@@ -680,18 +706,13 @@ int ibex_try_array_sort_fast(
                     continue;
                 }
                 while (i < mid && j < right) {
+                    int take_right = sort_less(vm, hfp, hregs, ret_ip, cl_mod, fn_id, cfm, cnregs,
+                                               &budget, ek, src_slot, j, i);
+                    if (take_right < 0) goto L_sort_err;
                     cage = vm->cage_base;
                     uint32_t s_arr = (uint32_t)hregs[src_slot];
-                    uint64_t va = read_sort_elem(cage, s_arr, ek, i);
-                    uint64_t vb = read_sort_elem(cage, s_arr, ek, j);
-                    int gt2 = 0;
-                    if (!sort_call_cmp(vm, hfp, hregs, ret_ip, cl_mod, fn_id, cfm, cnregs, va, vb, &budget, &gt2)) {
-                        goto L_sort_err;
-                    }
-                    cage = vm->cage_base;
-                    s_arr = (uint32_t)hregs[src_slot];
                     uint32_t d_arr = (uint32_t)hregs[dst_slot];
-                    if (gt2) {
+                    if (take_right) {
                         uint64_t r = read_sort_raw(cage, s_arr, ek, j++);
                         write_sort_raw(vm, cage, d_arr, ek, k++, r);
                     } else {
@@ -731,12 +752,17 @@ int ibex_try_array_sort_fast(
         && (fmeta >> 16) == ek && fprops == 0u && fst_off != 0u && flen >= alen && fst_len >= alen, 1)) {
         uint32_t s_st; memcpy(&s_st, cage + fin_src + 12, 4);
         if (ek == 0u) {
-            memcpy(cage + fst_off + 16, cage + s_st + 16, (size_t)alen * 8u);
+            if (permutation) {
+                for (uint32_t i = 0; i < alen; i++)
+                    memcpy(cage + fst_off + 16 + 8u*i, cage + s_st + 16 + 8u*permutation[i], 8);
+            } else {
+                memcpy(cage + fst_off + 16, cage + s_st + 16, (size_t)alen * 8u);
+            }
         } else {
             const uint32_t *src_sv = (const uint32_t *)(cage + s_st + 16);
             uint32_t *dst_sv = (uint32_t *)(cage + fst_off + 16);
             for (uint32_t i = 0u; i < alen; i++) {
-                uint32_t sv = src_sv[i];
+                uint32_t sv = src_sv[permutation ? permutation[i] : i];
                 dst_sv[i] = sv;
                 check_write_barrier(vm, cage, fst_off, sv);
             }
@@ -744,7 +770,7 @@ int ibex_try_array_sort_fast(
     } else {
         for (uint32_t i = 0u; i < alen; i++) {
             cage = vm->cage_base;
-            uint64_t v = read_sort_elem(cage, (uint32_t)hregs[src_slot], ek, i);
+            uint64_t v = read_sort_elem(cage, (uint32_t)hregs[src_slot], ek, permutation ? permutation[i] : i);
             vm->fp = hfp;
             vm->cur_ip = ret_ip;
             vm->fuel_budget_left = budget;

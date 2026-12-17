@@ -206,6 +206,8 @@ fn call_builtin_inner(
             }
             let mut scope = vm.root_scope();
             let h_raw_obj = scope.root(raw_obj);
+            // Boxing a primitive receiver may move a string key.
+            let h_raw_key = scope.root(raw_key);
             let obj = if id == BuiltinId::ObjectHasOwn {
                 let ro = scope.get(h_raw_obj);
                 crate::es2024_ops::to_object(scope.vm(), ro)?
@@ -213,7 +215,8 @@ fn call_builtin_inner(
                 Value::UNDEFINED
             };
             let h_obj = scope.root(obj);
-            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), raw_key)?;
+            let key = scope.get(h_raw_key);
+            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
             let ov = if id == BuiltinId::ObjectHasOwn {
                 scope.get(h_obj)
             } else {
@@ -565,7 +568,7 @@ fn call_builtin_inner(
         BuiltinId::ErrorToString => crate::stack_trace::builtin_error_to_string(vm, this_val),
 
         // Function
-        BuiltinId::FunctionCtor => crate::builtins_extra::builtin_function_ctor(vm, args),
+        BuiltinId::FunctionCtor => crate::builtins_extra::builtin_function_ctor(vm, args, bound_cap),
         BuiltinId::FunctionCall => {
             let rest = if args.len() > 1 { &args[1..] } else { &[] };
             vm.call_value(this_val, arg0, rest)
