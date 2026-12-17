@@ -65,7 +65,7 @@ pub struct ModuleCallHints<'a> {
     pub num_leaves: &'a [(u32, u16, Option<u64>)],
     pub numeric_twins: &'a [Option<crate::direct_call::NumericTwinInfo>],
     pub selective_mode: bool,
-    pub graph_roots: BTreeSet<u32>,
+    pub graph_roots: BTreeMap<u32, bool>,
 }
 
 pub(crate) use emit_call::infer_upval_fn_hints;
@@ -243,7 +243,7 @@ impl EmitCtx<'_> {
         self.spill(out, live_at_target, target_pc);
         out.push_str(" vm->paused_regs = fp->regs; vm->paused_ics = fm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET; }");
         let id = self.fa.fn_id;
-        if self.fa.start == Start::Entry && self.hints.graph_roots.contains(&id) {
+        if self.fa.start == Start::Entry && self.hints.graph_roots.contains_key(&id) {
             let _ = write!(out, " ty_refill(&vm->funcs[{id}u]);");
         }
         out.push_str(" }");
@@ -324,7 +324,10 @@ pub(super) fn emit_function_inner(
             Start::Headers(_) => "loop",
         }
     );
-    if fa.start == Start::Entry && hints.graph_roots.contains(&fn_id) {
+    if fa.start == Start::Entry && let Some(&sample_calls) = hints.graph_roots.get(&fn_id) {
+        if sample_calls {
+            let _ = writeln!(out, "    ty_call(&vm->funcs[{fn_id}u]);");
+        }
         // @ref LLP 0024#11-typed-tier-2026-12-12 — nothing in the loops themselves looks for the graph
         let _ = writeln!(out, "    if (__builtin_expect(TY_HOT(vm->funcs[{fn_id}u]), 0)) {{ int32_t _ty = {prefix}_ty_root_{fn_id}(vm, fp, out_ret); if (_ty != INT32_MIN) return _ty; }}");
     }

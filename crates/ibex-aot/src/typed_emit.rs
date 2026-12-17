@@ -80,7 +80,7 @@ const RUNTIME: &str = include_str!("typed_runtime.c");
 #[derive(Default)]
 pub(crate) struct Graph {
     /// Functions whose ordinary code calls `ty_root_<fn>` first.
-    pub(crate) roots: BTreeSet<u32>,
+    pub(crate) roots: BTreeMap<u32, bool>,
     /// What ordinary code needs to see.
     pub(crate) decls: String,
     /// Everything else. A build with several C files compiles it once.
@@ -99,7 +99,10 @@ fn emit(
     live: BTreeSet<u32>,
     cert: Option<(&CertPlan, &BTreeMap<u32, Body>)>,
 ) -> Graph {
-    let mut graph = Graph { roots: roots.iter().copied().collect(), decls: include_str!("typed_entry.h").to_owned(), code: String::new() };
+    let mut graph = Graph { roots: roots.iter().map(|&id| {
+        let b = &bodies[&id];
+        (id, !plan.owner.contains_key(&id) && (b.has_dyn || b.callees.contains(&id)))
+    }).collect(), decls: include_str!("typed_entry.h").to_owned(), code: String::new() };
     let out = &mut graph.code;
     let any_dyn_root = |start: u32| -> bool {
         let (mut seen, mut todo) = (BTreeSet::new(), vec![start]);
@@ -1402,16 +1405,22 @@ pub(crate) fn helpers(
 /// ordinary C, a byte of the tier takes up to 1.5 times as long to compile, and a byte of a loop
 /// that starts in the middle up to 2.5 times. An empty module takes as long as 60,000 bytes.
 fn affordable(plan: &Plan<'_, '_>, bodies: &BTreeMap<u32, Body>, copies: &BTreeMap<u32, (String, usize)>, roots: Vec<u32>, mut left: usize) -> (Vec<u32>, BTreeSet<u32>) {
-    // When the whole module does not fit, reserve space for the predicted
-    // cell targets. Other live functions remain available to the checked
+    // Each predicted cell target is already an edge in Body::callees.
+    // Other live functions remain available to the checked
     // dispatch. Calls outside this set leave at the original call PC.
     let cost_of = |f: &u32| 2 * bodies[f].code.len() + copies.get(f).map_or(0, |c| c.1);
     let fits = bodies.keys().map(cost_of).sum::<usize>() <= left;
     let dynamic: BTreeSet<u32> = if fits {
         bodies.keys().copied().filter(|id| !plan.owner.contains_key(id)).collect()
     } else {
-        plan.guesses.values().copied().filter(|id| plan.closures.contains(id)).collect()
+        BTreeSet::new()
     };
+    // Put call chains before independent loops. Stable ordering keeps
+    // equally connected roots in module order.
+    let mut roots = roots;
+    if !fits {
+        roots.sort_by_key(|id| std::cmp::Reverse((bodies[id].callees.len(), bodies[id].has_dyn)));
+    }
     let mut live = BTreeSet::new();
     let roots = roots
         .into_iter()
