@@ -106,7 +106,7 @@ pub unsafe extern "C" fn ibex_aot_ty_atoms(state: *mut VmState, sids: *const u16
 /// to `out`, and the shape's property count; `u32::MAX` when the shape is unusable (dictionary,
 /// frozen, a prototype, or a field that is an accessor or read-only). Never allocates.
 ///
-/// @ref LLP 0024#12-typed-tier-allocation-2026-12-13 — learned shape families
+/// @ref LLP 0024#112-classes-and-allocation — learned shape families
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_aot_ty_layout(state: *mut VmState, shape: u32, sids: *const u16, n: u32, out: *mut u8) -> u32 {

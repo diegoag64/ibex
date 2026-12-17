@@ -405,7 +405,7 @@ static CallFrame *ty_top;
     // has no call that returns into its fast path, so clang inlines it freely; the general one
     // (`tg_`) handles every number, string and object. A root starts lean and switches for
     // good at the first comparison the lean code cannot decide.
-    // @ref LLP 0024#14-lean-and-general-typed-functions-2026-12-13 — code size beats check count
+    // @ref LLP 0024#113-lean-and-general-copies — code size beats check count
     for &id in &live {
         let l_ty = ty_link(id, true);
         let l_tg = ty_link(id, false);
@@ -659,7 +659,7 @@ const UNROLL_MAX: usize = 128;
 /// A function that calls itself gets an always-inline copy for those calls, whose own
 /// recursive calls go back to the function: every second level of the recursion (the leaves of
 /// a unification or a rewrite) costs no call. Only the general copies, where Boyer runs.
-/// @ref LLP 0024#26-self-recursion-unrolled-once-2026-12-13 — half the calls of a recursion
+/// @ref LLP 0024#113-lean-and-general-copies — half the calls of a recursion
 fn unroll_self(code: &str, id: u32, ok: bool) -> String {
     let (head, call) = (format!("TY_LINK_{id} TyRet TYF_{id}("), format!("TYF_{id}("));
     if !ok || !code.starts_with(&head) || !code[head.len()..].contains(&call) {

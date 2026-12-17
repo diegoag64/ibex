@@ -3,7 +3,7 @@
 //! program, so these are known at compile time. They are only predictions: a region validates
 //! each one once at entry and takes the ordinary path when the running program disagrees.
 //!
-//! @ref LLP 0024#10-closed-world-region-layouts-2026-12-13 — predicted slots and constants, checked at entry
+//! @ref LLP 0024#11-typed-tier-2026-12-12 — predicted slots and constants, checked at entry
 
 use crate::analyze::{DecodedOp, FuncAnalysis};
 use ibex_bc::ModuleView;

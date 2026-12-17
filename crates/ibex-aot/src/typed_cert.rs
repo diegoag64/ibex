@@ -9,7 +9,7 @@
 //! direct SMI arithmetic/comparisons, and direct certified-array indexing; otherwise it falls
 //! back cleanly to the guarded typed tier.
 //!
-//! @ref LLP 0024#21-round-28 — closed-world graph certification for typed roots
+//! @ref LLP 0024#114-certified-graphs — closed-world graph certification for typed roots
 
 use crate::analyze::{DecodedOp::*, FuncAnalysis, op_use_def};
 use crate::closed_world::{ANY, name};

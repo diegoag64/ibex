@@ -1,7 +1,7 @@
 //! Cells no closure has captured yet. Until one does, only this activation can read or write
 //! the cell, so the typed tier keeps its value in a C local (`c<r>`, pending while `p<r>`) and
 //! writes it to the cell when a closure captures it or the function leaves typed code.
-//! @ref LLP 0024#24-private-cells-2026-12-13 — loop variables a later closure captures
+//! @ref LLP 0024#115-closures-and-arguments — loop variables a later closure captures
 
 use crate::analyze::{DecodedOp, DecodedOp::*, FuncAnalysis, op_use_def};
 use std::fmt::Write as _;

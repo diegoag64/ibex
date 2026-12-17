@@ -2,7 +2,7 @@
 //! C functions that call each other directly. Registers are C locals in heap format, fields are
 //! read and written at the offsets the constructors imply, and stores go straight to the heap.
 //! Nothing is logged or undone: when a check fails the function writes its registers into the
-//! frame it would have had, every caller does the same on the way out, and the interpreter
+//! frame it would have had, every caller does the same on the way out, and ordinary code
 //! retries the instruction.
 //!
 //! @ref LLP 0024#11-typed-tier-2026-12-12 — typed bodies, entry validation and deopt

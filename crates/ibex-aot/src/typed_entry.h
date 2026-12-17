@@ -1,4 +1,4 @@
-/* @ref LLP 0024#11-typed-tier-2026-12-12 — how the ordinary code of a function reaches its graph.
+/* @ref LLP 0024#111-entry — how the ordinary code of a function reaches its graph.
    A refill of fuel at a loop shows that the function does long loops. The word is the initializer of
    the function, which AOT code leaves unused. It only affects speed: every path has the same effects,
    fuel and stack limit. */
