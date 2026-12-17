@@ -293,8 +293,8 @@ fn selective_super_calls_match_interpreted_fuel_and_pauses() {
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), expected);
         let (spent, pauses) = parse_fuel_from_stderr(&stderr);
         assert_eq!(spent, fuel, "grant {grant}");
-        if grant > 0 {
-            assert_eq!(pauses, Some(fuel / grant), "grant {grant}");
+        if let Some(expected_pauses) = fuel.checked_div(grant) {
+            assert_eq!(pauses, Some(expected_pauses), "grant {grant}");
         }
     }
 }
