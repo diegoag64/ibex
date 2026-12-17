@@ -13,7 +13,7 @@ The original interpreter is `e4126815`, the baseline in the earlier M6 studies. 
 | Pixel 10a, Android 16, ordinary build | 1.267× (1.235–1.303) | 1.302× (1.285–1.321) | 1.028× (1.004–1.054) |
 | M6 mini E, iOS 27.3 Simulator, ordinary build | 1.420× (1.413–1.426) | 1.456× (1.445–1.468) | 1.026× (1.020–1.032) |
 
-Ratios measure application throughput. A ratio of 1.500× means a workload takes two-thirds as long. The table uses normal OS scheduling. The Macs ran 12 paired rounds on macOS and eight on iOS Simulator. Both phones ran eight. Both the Android ordinary executable and the NDK phone-trained executable rebuilt on integrated main had the same SHA-256 as their respective timed candidates. The M6 profile-guided build matched the earlier packaged Mac release within the paired interval.
+Ratios measure application throughput. A ratio of 1.500× means a workload takes two-thirds as long. The table uses normal OS scheduling. The Macs ran 12 paired rounds on macOS and eight on iOS Simulator. Both phones ran eight. Both the Android ordinary executable and the NDK phone-trained executable rebuilt on integrated main had the same SHA-256 as their respective timed candidates. The M6 rebuild reused the earlier training profiles. Rust reported eight changed control-flow hashes and skipped those functions’ stale counters. The rebuilt executable matched the previously packaged Mac release within the paired interval.
 
 ## Compiler and training comparisons
 
@@ -53,6 +53,8 @@ Both phones reported thermal status zero throughout these final repeats. Battery
 | LLVM 23 C, simulator training | Original interpreter | 1.516× (1.501–1.535) |
 | LLVM 23 C, simulator training | New ordinary build | 1.050× (1.035–1.064) |
 
+Using the common ordinary build to link the initial and target-trained studies gives 1.077× throughput relative to the ordinary release at the start (95% interval 1.061–1.093). This estimate resamples the paired rounds independently in each study. A supplemental direct comparison collected two of eight planned rounds before concurrent JIT benchmarks occupied the M6 minis. Its two completed blocks are archived separately and excluded from the scores.
+
 The simulator executes the ARM64 iOS Simulator binary on the Mac's CPU. We also cross-compiled the ARM64 device executable with a minimum iOS version of 16. An iOS 26.5 Simulator installed the ordinary benchmark app and an iOS 27.3 Simulator installed the combined LLVM 23 app. Each launched and checked all 13 bundled workloads through the normal app launch path. Physical iPhone timing requires a provisioned development device and is still open.
 
 ## Dispatch experiments
@@ -69,7 +71,7 @@ Each sample came from a fresh process. The harness shuffled the applications per
 
 Every measured process checked its iteration count, aggregate result and complete output sequence. The harness also required equal fuel for all variants running the same bytecode. Both physical phones passed the 83 conformance cases, 107 Test262 core cases and five real-library cases with both the ordinary and the combined LLVM 23 release. The ordinary build passed these suites on iOS 26.5 Simulator and the combined build passed on iOS 27.3 Simulator. The 83 conformance and five library cases also passed with GC stress. All 166 JIT-less VM unit tests passed normally and under GC stress. The three C ABI parity tests passed. Separate numerical checks included signed zero, NaNs, every binary64 exponent, fractional values, getters, captures and mutation during iteration.
 
-At `9db9a57c`, after concurrent JIT work landed, the preprocessed JIT-less dispatcher matched `48d021bc` on Android, macOS and both iOS targets. The raw data includes the benchmark inputs' hashes, execution orders, checks, thermal readings, executable and profile hashes, and each experimental build. [Paired measurements and validation](results-jitless-arm-mobile.json)
+At `9db9a57c`, after concurrent JIT work landed, the preprocessed JIT-less dispatcher matched `48d021bc` on Android, macOS and both iOS targets. A clean Android rebuild from `8913a872` with the packaged profiles and documented compiler flags reproduced the downloadable executable byte for byte. The extracted host compiler and runtime compiled and executed a fresh program on the Pixel 10a. The raw data includes the benchmark inputs' hashes, execution orders, checks, thermal readings, executable and profile hashes, and each experimental build. [Paired measurements and validation](results-jitless-arm-mobile.json)
 
 ### Rebuilding the Android profile
 
