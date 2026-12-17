@@ -319,11 +319,13 @@ fn pass8_standalone_child_kill_spawnsync_pipes_and_tty_restore() {
     use std::time::Instant;
 
     // 1. Killing an inherited-stdio child from a timer MUST NOT wait for natural exit!
+    //    The child outlives the bound by 12s, so compile and VM setup on a loaded runner
+    //    cannot pass for a blocked kill (a 2s child with a 1.2s bound did: 1338ms on CI).
     let t0 = Instant::now();
     let kill_out = run_cli_js(
         r#"
 const { spawn } = globalThis.__ibex_node_modules["node:child_process"];
-const child = spawn("/bin/sleep", ["2"], { stdio: "inherit" });
+const child = spawn("/bin/sleep", ["20"], { stdio: "inherit" });
 let killRes = false;
 let exited = false;
 child.on("exit", () => { exited = true; });
@@ -336,8 +338,8 @@ setTimeout(() => {
     let elapsed_ms = t0.elapsed().as_millis();
     assert_eq!(kill_out, "true", "child.kill() must return true");
     assert!(
-        elapsed_ms < 1200,
-        "child.kill() with inherited stdio blocked for {elapsed_ms}ms (must cancel before 2s natural exit)"
+        elapsed_ms < 8000,
+        "child.kill() with inherited stdio blocked for {elapsed_ms}ms (must cancel before 20s natural exit)"
     );
 
     // 2. Piped spawnSync streaming > pipe buffer (256 KiB) through /bin/cat MUST NOT deadlock!
