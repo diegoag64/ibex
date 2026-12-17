@@ -93,22 +93,20 @@ mod typed_helpers;
 use typed_helpers::{hot_slot, load_shape};
 
 impl<'a> Plan<'_, 'a> {
-    /// The typed C function for `fa`, or `None` when an instruction on a path that can return
-    /// has no typed form.
-    /// The typed C function for `fa`. Class facts flow across labels: each pass emits code from
-    /// the facts the previous pass proved on every edge into a label, starting from none, so
-    /// every pass is sound and a loop checks an object once per iteration, not once per block.
-    /// @ref LLP 0024#18-facts-across-blocks-2026-12-13 — ascending must-analysis over typed bodies
+    /// Recompute facts until the assumptions at each label match every incoming
+    /// edge. A bounded fallback avoids unbounded compilation on large graphs.
     pub(crate) fn body(&self, fa: &FuncAnalysis, cert: Option<&CertPlan>) -> Option<Body> {
         let mut ins = Flow::new();
-        for _ in 0..4 {
+        for _ in 0..=fa.label_pcs.len().min(15) + 1 {
             let (b, outs) = self.body_pass(fa, &ins, cert)?;
             if outs == ins {
                 return Some(b);
             }
             ins = outs;
         }
-        self.body_pass(fa, &ins, cert).map(|r| r.0)
+        // A disappearing field load can also remove its shape refresh.
+        // On non-convergence, publish only facts local to a block.
+        self.body_pass(fa, &Flow::new(), cert).map(|r| r.0)
     }
 
     fn body_pass(&self, fa: &FuncAnalysis, ins: &Flow<'a>, cert: Option<&CertPlan>) -> Option<(Body, Flow<'a>)> {
@@ -253,7 +251,7 @@ impl<'a> Plan<'_, 'a> {
                 st.bools.clear();
                 st.arrs.clear();
                 st.root_arr.clear();
-                if let Some(inc) = ins.get(&pc) {
+                if pc != 0 && let Some(inc) = ins.get(&pc) {
                     st.facts.extend(&inc.facts);
                     st.ents.extend(&inc.ents);
                     st.fields.extend(&inc.fields);
@@ -533,7 +531,7 @@ impl<'a> Plan<'_, 'a> {
                     fields.clear();
                     let argc = args.len();
                     let deep = if self.cyclic.contains(&cf) { format!("if(fp>=ty_top)goto D{pc};") } else { String::new() };
-                    if !self.is_var_id(cf) && argc <= 3 {
+                    if !self.is_var_id(cf) {
                         let arg = |j: usize| args.get(j).map_or_else(|| "SV_UNDEFINED".to_owned(), |r| format!("r{r}"));
                         let args_s = format!("{},{},{}", arg(0), arg(1), arg(2));
                         return Some(format!(
@@ -562,7 +560,7 @@ impl<'a> Plan<'_, 'a> {
                 let guess = self.guesses.get(&(id, pos)).copied().filter(|g| self.closures.contains(g));
                 if let Some(g) = guess {
                     b.callees.insert(g);
-                    if !self.is_var_id(g) && argc <= 3 {
+                    if !self.is_var_id(g) {
                         let arg = |j: usize| args.get(j).map_or_else(|| "SV_UNDEFINED".to_owned(), |r| format!("r{r}"));
                         let args_s = format!("{},{},{}", arg(0), arg(1), arg(2));
                         // @ref LLP 0024#25-self-tail-calls-2026-12-13 — a bounded run of them is a loop
@@ -585,6 +583,9 @@ impl<'a> Plan<'_, 'a> {
                     i.len
                 ))
             };
+            let mut new_global = None;
+            let mut new_ctor = None;
+            let mut new_function = None;
             let line = match i.op {
                 TypeOf { dst, src } => (|| {
                     let (LoadStr { dst: k, sid }, cmp) = (fa.insts.get(pos + 1)?.op, fa.insts.get(pos + 2)?.op) else { return None };
@@ -911,9 +912,9 @@ impl<'a> Plan<'_, 'a> {
                     None => match self.classes.iter().position(|c| c.path[0] == atom).filter(|_| callee_only(fa, pos, dst)) {
                         Some(c) => {
                             b.classes |= 1 << c;
-                            globs.insert(dst, c);
+                            new_global = Some((dst, c));
                             if self.classes[c].path.len() == 1 {
-                                ctors.insert(dst, c);
+                                new_ctor = Some((dst, c));
                             }
                             Some(format!("r{dst}=255u|2u<<8|{c}u<<10;"))
                         }
@@ -922,7 +923,7 @@ impl<'a> Plan<'_, 'a> {
                             b.globals.insert(atom);
                             match name(self.view, u32::from(atom)).and_then(|g| self.gfuns.get(g)) {
                                 Some(&f) if self.plain.contains(&f) && callee_only(fa, pos, dst) => {
-                                    funs.insert(dst, (k, f));
+                                    new_function = Some((dst, (k, f)));
                                     Some(format!("r{dst}=255u|3u<<8|{k}u<<10;"))
                                 }
                                 _ => Some(format!("{{uint32_t gc_=ty_gc[{k}];if(__builtin_expect(!gc_,0))goto D{pc};uint32_t x=rd_u32(cage+gc_+ty_go[{k}]);if(__builtin_expect(x==SV_EMPTY,0))goto D{pc};r{dst}=x;}}")),
@@ -1012,7 +1013,7 @@ impl<'a> Plan<'_, 'a> {
                             return None;
                         }
                         b.classes |= 1 << c;
-                        ctors.insert(dst, c);
+                        new_ctor = Some((dst, c));
                         return Some(format!("r{dst}=255u|1u<<8|{c}u<<10;"));
                     }
                     if let Some(at) = callee_site(fa, pos, dst, obj) {
@@ -1224,14 +1225,16 @@ impl<'a> Plan<'_, 'a> {
                 st.ents.clear();
             }
             let (g, k) = (copy.and_then(|src| globs.get(&src).copied()), copy.and_then(|src| ctors.get(&src).copied()));
-            let placeholder = typed && line.contains("=255u|") && matches!(i.op, GetGlobalById { .. } | GetById { .. });
             let fcopy = copy.and_then(|src| funs.get(&src).copied());
             let lccopy = copy.and_then(|src| lclos.get(&src).copied());
-            if !placeholder {
-                globs.retain(|r, _| !defs.contains(*r));
-                ctors.retain(|r, _| !defs.contains(*r));
-                funs.retain(|r, _| !defs.contains(*r));
-            }
+            // The same temporary can hold a method, constructor or ordinary
+            // function in successive statements. Replace all three facts.
+            globs.retain(|r, _| !defs.contains(*r));
+            ctors.retain(|r, _| !defs.contains(*r));
+            funs.retain(|r, _| !defs.contains(*r));
+            globs.extend(new_global);
+            ctors.extend(new_ctor);
+            funs.extend(new_function);
             lclos.retain(|r, _| !defs.contains(*r));
             if let (Mov { dst, .. }, Some(f)) = (i.op, fcopy) {
                 funs.insert(dst, f);

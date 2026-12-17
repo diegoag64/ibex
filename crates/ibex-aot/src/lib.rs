@@ -1285,3 +1285,6 @@ fn link_standalone_frameworks(cmd: &mut Command, rt_lib: &Path) {
 
 #[cfg(test)]
 mod aot_inline_and_selective_tests;
+
+#[cfg(test)]
+mod typed_flow_tests;

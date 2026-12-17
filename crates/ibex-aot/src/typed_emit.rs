@@ -841,7 +841,7 @@ pub(crate) fn callee_site(fa: &FuncAnalysis, pos: usize, dst: u8, obj: u8) -> Op
     use crate::analyze::{DecodedOp::*, op_use_def};
     for (j, i) in fa.insts.iter().enumerate().skip(pos + 1) {
         let (uses, defs) = op_use_def(i.op, fa.meta.num_regs);
-        if fa.label_pcs.contains(&i.pc) || defs.contains(obj) {
+        if i.op.jump_target().is_some() || fa.label_pcs.contains(&i.pc) || defs.contains(obj) {
             return None;
         }
         if uses.contains(dst) || defs.contains(dst) {
@@ -857,7 +857,7 @@ pub(crate) fn callee_only(fa: &FuncAnalysis, pos: usize, dst: u8) -> bool {
     use crate::analyze::{DecodedOp::*, op_use_def};
     for (j, i) in fa.insts.iter().enumerate().skip(pos + 1) {
         let (uses, defs) = op_use_def(i.op, fa.meta.num_regs);
-        if fa.label_pcs.contains(&i.pc) {
+        if i.op.jump_target().is_some() || fa.label_pcs.contains(&i.pc) {
             return false;
         }
         if uses.contains(dst) {
@@ -897,6 +897,8 @@ pub(crate) fn preds(fa: &FuncAnalysis) -> Vec<Vec<usize>> {
 
 pub(crate) fn global_def(fa: &FuncAnalysis, preds: &[Vec<usize>], at: usize, reg: u8) -> Option<u16> {
     use crate::analyze::{DecodedOp::*, op_use_def};
+    // Instruction zero also has the external entry as a predecessor.
+    if at == 0 { return None; }
     let (mut todo, mut seen, mut atom) = (preds[at].clone(), BTreeSet::new(), None);
     while let Some(i) = todo.pop() {
         if !seen.insert(i) {
