@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, compact collection of four-slot records and numeric arrays on macOS ARM64 changed process CPU by **−6.48% on Splay** and **−2.02% on EarleyBoyer**. Across all eight fixed inputs the change was −0.81%. Across the 13 applications it was +0.077% including the repeat. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Measurements](#compact-minor-collection-on-two-m6-minis)
+
 On December 17, 2026, inlining cached global reads on macOS ARM64 changed process CPU time by **−0.32% on RayTrace**, −0.205% across all eight fixed inputs and −0.055% across 13 applications. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Results and repeats](#cached-global-reads-on-two-m6-minis)
 
 On December 17, 2026, direct field comparisons on macOS ARM64 reduced CPU time by **1.555% on DeltaBlue** and by **0.35% across the eight fixed inputs**. RayTrace used 0.57% more CPU. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Results and repeats](#field-comparisons-on-two-m6-minis)
@@ -3058,10 +3060,85 @@ The table reports process CPU including startup except for the last row, which u
 
 To check the [RayTrace regression](../issues/20261217-raytrace-uses-more-cpu-after-arm64.md), we rotated three builds through all positions in 15 fresh rounds per mini. Relative to the executable from before field comparisons (`56762a7a`), the control changed CPU time by +0.26% (−0.036% to +0.54%) and the new build by **−0.21% (−0.82% to +0.23%)**. The gain over the control held on both machines. Against the older build, D measured +0.32% and F measured −1.00%.
 
-We repeated [Splay](../issues/20261217-splay-uses-more-cpu-after-inlining.md) and the 13 applications with 48 fresh pairs per mini. A trial on D that also handled numeric equality after a zero load recovered Splay but raised application CPU time by 0.18% against the control. We left it out.
+We repeated [Splay](../issues/closed/20261217-splay-uses-more-cpu-after-inlining.md) and the 13 applications with 48 fresh pairs per mini. A trial on D that also handled numeric equality after a zero load recovered Splay but raised application CPU time by 0.18% against the control. We left it out.
 
 Application execution time stayed flat overall. Across the two paired batches, the [shop page and position feed](../issues/20261217-shop-page-and-position-feed-slow.md) changed by +0.59% (+0.23% to +0.90%) and +0.22% (+0.071% to +0.32%) respectively. Both still beat Bun and Node in the separate comparison.
 
 Two generated scripts produced 3,600 identical output lines in the control JIT, the selected JIT with and without GC stress, the selected interpreter, Bun and Node. The two JIT builds and the selected interpreter also matched fuel and partial output across 19 fuel budgets and a deadline run on each mini.
 
 [Measurement data](results-js-engines-m6-jit.json) under `arm64GlobalChain` include samples, binary hashes, prototype results, compilation counts and correctness checks.
+
+## Compact minor collection on two M6 minis
+
+**December 17, 2026.** [2596474d](https://github.com/expo/ibex/commit/2596474d37e4520cbe0a5a1f206b29589ffcdd32) enables the four-slot record scanner on macOS ARM64 without the x86 prefetch instructions. The compact array scanner on this target also copies the entire backing allocation for packed doubles and advances past its pointer-free contents. The control is [e0e586fe](https://github.com/expo/ibex/commit/e0e586fe387489b2836e4737800bc9365a539c61). Both minis rebuilt the final release and reproduced the measured executable byte for byte.
+
+| Workload | Paired change (95% interval) | Separate repeat (95% interval) |
+| --- | ---: | ---: |
+| All eight fixed inputs | −0.81% (−0.92% to −0.52%) | — |
+| Splay | −6.48% (−6.73% to −6.16%) | −6.77% (−6.88% to −6.58%) |
+| EarleyBoyer | −2.02% (−2.10% to −1.81%) | — |
+| Richards | +0.37% (+0.030% to +0.70%) | +0.17% (−0.12% to +0.375%) |
+| RayTrace | +0.15% (−0.36% to +0.83%) | +0.39% (+0.062% to +0.78%) |
+| RegExp | +0.30% (+0.067% to +0.56%) | +0.20% (+0.073% to +0.42%) |
+| NavierStokes | +0.45% (−0.41% to +1.13%) | +0.49% (+0.35% to +0.62%) |
+| All 13 applications | +0.084% (+0.018% to +0.13%) | +0.074% (+0.035% to +0.12%) |
+| Execution inside 13 applications | +0.001% (−0.004% to +0.54%) | +0.002% (−0.005% to +0.54%) |
+
+The first run used 8 pairs per fixed workload and 48 per application on each mini. Each binary ran first once in every two rounds. Changes are medians of the ratios of process CPU times for the same work, with 95% bootstrap intervals over complete rounds. Only the last row uses the in-app timer. We checked fuel and output on all 2,752 timed launches. We repeated Richards and RayTrace with 12 pairs per mini, RegExp and NavierStokes with 36, and the applications with 64. Across the two application batches, CPU changed by +0.077% (+0.043% to +0.11%) and in-app time by +0.002% (−0.001% to +0.54%).
+
+The [four fixed workloads that used more CPU](../issues/20261217-arm64-compact-collection-increases-cpu-on.md) were NavierStokes (+0.48%), RegExp (+0.21%), RayTrace (+0.35%) and Richards (+0.30%) when combining their first and repeat runs. Inside the applications, the shop page took 0.61% longer and the access log took 0.21% longer. The position feed was 0.34% faster.
+
+We checked the [earlier Splay slowdown](../issues/closed/20261217-splay-uses-more-cpu-after-inlining.md) in 36 rounds per mini, rotating three builds so each ran first 12 times. Relative to the build before global reads were inlined (`9b43470e`), Splay CPU changed by −6.28% (−6.47% to −6.07%). All three builds consumed 8,197,471 fuel. The following diagnostic used six runs per build and mini with `--stats`. The last column sets `IBEX_GC_NO_RECORD_SCAN=1` on the selected binary. The number of minor collections stayed at 108 for Splay and 293 for EarleyBoyer.
+
+| Median time in minor GC (ms) | Control | Selected | Selected with record scan off |
+| --- | ---: | ---: | ---: |
+| Splay | 68.16 | 54.05 | 59.74 |
+| EarleyBoyer | 58.19 | 34.81 | 59.66 |
+
+We also tried the double-array change on Linux x86-64 on 450b. Application CPU rose by 0.48% and the interval for the eight fixed workloads included zero. We limited the change to macOS ARM64. On 450b the final Linux release executable matched the control byte for byte.
+
+### Engine comparison after the collector change
+
+D and F each rotated Ibex JIT, [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.1](https://nodejs.org/dist/index.json) through three V8-v7 runs. E ran exploratory trials only because of concurrent simulator work. Higher V8-v7 scores are better. Bold entries beat both peers. The last column uses the fixed bytecode comparison with the control, where lower CPU time is better.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 8,571.5 | 103,772 | 90,149 | +0.37% |
+| DeltaBlue | 13,422 | 155,268.5 | 221,759.5 | −0.44% |
+| Crypto | 43,635 | 168,931.5 | 121,256.5 | −0.082% |
+| RayTrace | 33,172 | 355,898 | 244,677 | +0.15% |
+| EarleyBoyer | 24,947 | 176,440.5 | 214,827 | −2.02% |
+| RegExp | **49,329.5** | 44,206.5 | 28,818 | +0.30% |
+| Splay | 28,306 | 71,809.5 | 48,740 | −6.48% |
+| NavierStokes | **107,515.5** | 76,201 | 88,729 | +0.45% |
+| Score | 29,806.5 | 119,419.5 | 106,650 | — |
+
+### Application timings with compact minor collection
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.1645** | 9.8675 | 27.9906 | 0.00% |
+| react-dom-ssr | 16 | 9 | 12 | 20.0517 | 18.0353 | 35.0767 | +0.096% |
+| edge-api-hono | **2** | 3 | 3 | **4.2066** | 8.343 | 21.9621 | +0.49% |
+| graphql-engine | 21 | 14 | 14.5 | 25.2845 | 24.8455 | 38.9234 | −0.014% |
+| search-etl-minisearch | 22 | 15 | 19 | 24.2238 | 20.5355 | 39.3495 | +0.16% |
+| css-linter-postcss | 15 | 7 | 7 | 17.1807 | 13.2189 | 27.8521 | +0.15% |
+| prettier-format-js | 52 | 29.5 | 28 | 57.9216 | 41.9484 | 54.62 | +0.009% |
+| async-sse-pipeline | 2.5 | 2 | 3 | **4.5731** | 7.1785 | 21.5123 | −0.077% |
+| protocols-msgpack-xml-csv | 28 | 13 | 15 | 31.2255 | 19.7789 | 36.0472 | +0.044% |
+| spatial-delaunay-rbush | 19 | 9 | 10.5 | 20.6738 | 14.7407 | 29.9787 | +0.15% |
+| exact3-shop-page | **0.154** | 0.1565 | 0.2325 | **4.0645** | 8.0345 | 22.7065 | +0.26% |
+| server-access-log | **0.329** | 0.338 | 0.538 | **6.3605** | 10.159 | 26.512 | +0.078% |
+| server-position-feed | **0.526** | 0.5435 | 0.634 | **8.0915** | 12.0065 | 27.327 | −0.19% |
+
+Each mini ran 48 samples per standalone application and 36 per additional application. The table uses the median of the two host medians for applications and the median of six scores per engine for V8-v7. Ibex won 6/13 whole-process comparisons. We repeated the three additional applications with 72 samples per mini and changed engine order.
+
+| 72-sample repeat | Ibex JIT (ms) | Bun (ms) | Node (ms) |
+| --- | ---: | ---: | ---: |
+| exact3-shop-page | 0.1535 | 0.1575 | 0.2315 |
+| server-access-log | 0.3285 | 0.3380 | 0.5400 |
+| server-position-feed | 0.5245 | 0.5375 | 0.6020 |
+
+The [data](results-js-engines-m6-jit.json) under `arm64CompactScan` include hashes, per-host timings, run order, load, the Linux check and the discarded trials. Both minis passed heap, VM and compiler tests and Clippy. Ibex matched Node and Bun on 3,600 generated lines covering shared arrays, holes, mixed records, coercion and throwing getters. The control JIT, selected interpreter and selected JIT agreed on fuel and partial output for 19 fuel limits and a deadline run per mini.
