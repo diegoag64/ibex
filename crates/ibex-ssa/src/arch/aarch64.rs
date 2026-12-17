@@ -714,7 +714,17 @@ impl<'a> Arm64Emitter<'a> {
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::GuardPackedDoubleArr { val, deopt } if packed_doubles() => {
-                self.guard_packed(dst, *val, *deopt);
+                self.guard_packed(dst, *val, *deopt, false);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardObjectEq { a, b, neq, deopt } => self.object_eq(dst, *a, *b, *neq, *deopt),
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardPackedValuesArr { val, deopt } => {
+                self.guard_packed(dst, *val, *deopt, true);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadPackedValuesElem { arr, idx, deopt } => {
+                self.packed_value(dst, *arr, *idx, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::LoadPackedDoubleElem { arr, idx, deopt } if packed_doubles() => {
@@ -806,29 +816,31 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *val);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    // @ref LLP 0032.001#2.3 — an exact overflow capacity also bounds inline slots.
+                    const { assert!(VAL_PTAG_MASK == 0xffff << 48) }
+                    a.lsr_x_imm(X_SCR2, X_SCR0, 48);
+                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT >> 48);
+                    a.cmp_w(X_SCR2, X_SCR1);
                     a.b_cond(ArmCond::Ne, dlbl);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
-                    a.ldr_w(X_SCR1, X_SCR2, 0);
-                    a.mov_imm64(X_SCR3, 0xFF);
-                    a.and_w(X_SCR3, X_SCR1, X_SCR3);
-                    a.cmp_w_imm(X_SCR3, CELL_OBJECT as u32);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
+                    a.ldrb_w(X_SCR1, X_SCR2, 0);
+                    a.cmp_w_imm(X_SCR1, CELL_OBJECT as u32);
                     a.b_cond(ArmCond::Ne, dlbl);
-                    a.lsr_w_imm(X_SCR1, X_SCR1, 16);
-                    if let Some(&cap) = self.hir.overflow_caps.get(shape_id) {
-                        a.mov_imm64(X_SCR3, u64::from(cap));
-                        a.cmp_w(X_SCR1, X_SCR3);
-                        a.b_cond(ArmCond::Ne, dlbl);
+                    let exact = self.hir.overflow_caps.get(shape_id).copied();
+                    if exact.is_some() || *min_inline_cap != 0 {
+                        a.ldr_w(X_SCR1, X_SCR2, 0);
+                        a.lsr_w_imm(X_SCR1, X_SCR1, 16);
+                        if let Some(cap) = exact {
+                            if cap < u32::from(*min_inline_cap) { a.b(dlbl); }
+                            a.cmp_w_const(X_SCR1, X_SCR3, cap);
+                            a.b_cond(ArmCond::Ne, dlbl);
+                        } else {
+                            a.cmp_w_const(X_SCR1, X_SCR3, u32::from(*min_inline_cap));
+                            a.b_cond(ArmCond::Cc, dlbl);
+                        }
                     }
-                    a.cmp_w_imm(X_SCR1, *min_inline_cap as u32);
-                    a.b_cond(ArmCond::Cc, dlbl);
                     a.ldr_w(X_SCR1, X_SCR2, 4);
-                    a.mov_imm64(X_SCR3, *shape_id as u64);
-                    a.cmp_w(X_SCR1, X_SCR3);
+                    a.cmp_w_const(X_SCR1, X_SCR3, *shape_id);
                     a.b_cond(ArmCond::Ne, dlbl);
                 }
                 self.store_gp(dst, X_SCR0);

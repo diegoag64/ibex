@@ -226,6 +226,15 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x6B00_001F | (rm << 16) | (rn << 5));
     }
 
+    pub fn cmp_w_const(&mut self, rn: u32, tmp: u32, n: u32) {
+        if n < 4096 {
+            self.cmp_w_imm(rn, n);
+        } else {
+            self.mov_imm64(tmp, u64::from(n));
+            self.cmp_w(rn, tmp);
+        }
+    }
+
     pub fn cmp_w_imm(&mut self, rn: u32, imm12: u32) {
         debug_assert!(imm12 < 4096);
         self.ins(0x7100_001F | (imm12 << 10) | (rn << 5));

@@ -20,6 +20,33 @@ fn string_or_bigint(a: &mut Arm64Asm<'_>) {
 }
 
 impl Arm64Emitter<'_> {
+    // @ref LLP 0032.003#2.1 — coercion resumes at the comparison after the read.
+    pub(super) fn object_eq(&mut self, dst: ValId, lhs: ValId, rhs: ValId, neq: bool, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        let compare = self.buf.new_label();
+        self.load_gp(X_SCR0, lhs);
+        self.load_gp(X_SCR1, rhs);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        const { assert!(VAL_PTAG_MASK == 0xffff << 48) }
+        a.mov_imm64(X_SCR3, VAL_PTAG_OBJECT >> 48);
+        a.lsr_x_imm(X_SCR2, X_SCR0, 48);
+        a.cmp_w(X_SCR2, X_SCR3);
+        a.b_cond(ArmCond::Ne, miss);
+        a.lsr_x_imm(X_SCR2, X_SCR1, 48);
+        a.cmp_w(X_SCR2, X_SCR3);
+        a.b_cond(ArmCond::Eq, compare);
+        a.mov_imm64(X_SCR2, VAL_ETAG_NULL);
+        a.cmp_x(X_SCR1, X_SCR2);
+        a.b_cond(ArmCond::Eq, compare);
+        a.mov_imm64(X_SCR2, VAL_ETAG_UNDEFINED);
+        a.cmp_x(X_SCR1, X_SCR2);
+        a.b_cond(ArmCond::Ne, miss);
+        a.buf.bind(compare);
+        a.cmp_x(X_SCR0, X_SCR1);
+        a.cset_w(X_SCR0, if neq { ArmCond::Ne } else { ArmCond::Eq });
+        self.store_gp(dst, X_SCR0);
+    }
+
     // Both operands are live in x1 and x2 until the helper call.
     pub(super) fn direct_eq(&mut self, lhs: ValId, rhs: ValId, negate: bool) -> bool {
         let ops = [&self.hir.inst(lhs).op, &self.hir.inst(rhs).op];
