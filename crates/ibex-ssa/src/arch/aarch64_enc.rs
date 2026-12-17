@@ -41,6 +41,23 @@ pub enum ArmCond {
     Le = 0xD, // signed <=
 }
 
+pub(super) enum RegPair {
+    Gp(u32, u32),
+    Fp(u32, u32),
+}
+
+impl RegPair {
+    // STP [sp, #imm]. The signed offset counts eight-byte words.
+    fn stack_store(self, offset: u32) -> u32 {
+        debug_assert!(offset <= 504 && offset.is_multiple_of(8));
+        let (op, x, y) = match self {
+            Self::Gp(x, y) => (0xa900_0000, x, y),
+            Self::Fp(x, y) => (0x6d00_0000, x, y),
+        };
+        op | ((offset / 8) << 15) | (y << 10) | (X_SP << 5) | x
+    }
+}
+
 pub struct Arm64Asm<'a> {
     pub buf: &'a mut CodeBuf,
 }
@@ -343,14 +360,12 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0xA8C0_0000 | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1);
     }
 
-    pub fn stp_d_pre(&mut self, dt1: u32, dt2: u32, rn: u32, imm7_bytes: i32) {
-        let imm7 = ((imm7_bytes >> 3) as u32) & 0x7F;
-        self.ins(0x6D80_0000 | (imm7 << 15) | (dt2 << 10) | (rn << 5) | dt1);
+    pub(super) fn save_pair(&mut self, pair: RegPair, offset: u32) {
+        self.ins(pair.stack_store(offset));
     }
 
-    pub fn ldp_d_post(&mut self, dt1: u32, dt2: u32, rn: u32, imm7_bytes: i32) {
-        let imm7 = ((imm7_bytes >> 3) as u32) & 0x7F;
-        self.ins(0x6CC0_0000 | (imm7 << 15) | (dt2 << 10) | (rn << 5) | dt1);
+    pub(super) fn restore_pair(&mut self, pair: RegPair, offset: u32) {
+        self.ins(pair.stack_store(offset) | (1 << 22)); // LDP
     }
 
     pub fn b(&mut self, target: Label) {

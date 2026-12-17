@@ -1,9 +1,11 @@
 //! @ref LLP 0029#3.2 — AArch64 fuel, resume maps and interpreter exits.
 use super::*;
+use crate::arch::aarch64_enc::RegPair;
 
 // A guard, a fuel check and a cold operation can share a recovery map
 // but only a guard failure should count towards evicting compiled code.
-pub(super) type ExitLabels = [Option<Label>; ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP as usize + 1];
+pub(super) type ExitLabels =
+    [Option<Label>; ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP as usize + 1];
 
 // @ref LLP 0029#3.3 — the entry, early root overflow and every later
 // exit must agree on the same aligned callee-save area.
@@ -33,22 +35,50 @@ impl SavedPairs {
             .filter_map(move |(i, &[x, y])| (used & (3 << (2 * i)) != 0).then_some((x, y)))
     }
 
-    pub(super) fn push(self, a: &mut Arm64Asm<'_>) {
-        for (x, y) in Self::pairs(&ALLOC_GP[1..], self.gp) {
-            a.stp_x_pre(x, y, X_SP, -16);
-        }
-        for (x, y) in Self::pairs(&ALLOC_FP, self.fp) {
-            a.stp_d_pre(x, y, X_SP, -16);
+    fn registers(self) -> impl DoubleEndedIterator<Item = RegPair> {
+        [
+            RegPair::Gp(X_FP_REG, X_LR),
+            RegPair::Gp(X_VM, X_FP),
+            RegPair::Gp(X_CAGE, X_ROOTS),
+            RegPair::Gp(X_OUT, ALLOC_GP[0]),
+        ]
+        .into_iter()
+        .chain(Self::pairs(&ALLOC_GP[1..], self.gp).map(|(x, y)| RegPair::Gp(x, y)))
+        .chain(Self::pairs(&ALLOC_FP, self.fp).map(|(x, y)| RegPair::Fp(x, y)))
+    }
+
+    // The highest pair starts 16 bytes below the incoming SP. Reserve
+    // spills separately when that offset won't fit in STP/LDP.
+    fn layout(self, spills: u32) -> (u32, u32) {
+        let saves = 16 * self.registers().count() as u32;
+        if saves + spills <= 512 {
+            (saves + spills, 0)
+        } else {
+            (saves, spills)
         }
     }
 
-    pub(super) fn pop(self, a: &mut Arm64Asm<'_>) {
-        for (x, y) in Self::pairs(&ALLOC_FP, self.fp).rev() {
-            a.ldp_d_post(x, y, X_SP, 16);
+    pub(super) fn enter(self, a: &mut Arm64Asm<'_>, spills: u32) {
+        let (size, extra) = self.layout(spills);
+        a.sub_x_imm(X_SP, X_SP, size);
+        for (i, pair) in self.registers().enumerate() {
+            a.save_pair(pair, size - (i as u32 + 1) * 16);
         }
-        for (x, y) in Self::pairs(&ALLOC_GP[1..], self.gp).rev() {
-            a.ldp_x_post(x, y, X_SP, 16);
+        a.add_x_imm(X_FP_REG, X_SP, size - 16);
+        if extra != 0 {
+            a.sub_x_imm(X_SP, X_SP, extra);
         }
+    }
+
+    pub(super) fn leave(self, a: &mut Arm64Asm<'_>, spills: u32) {
+        let (size, extra) = self.layout(spills);
+        if extra != 0 {
+            a.add_x_imm(X_SP, X_SP, extra);
+        }
+        for (i, pair) in self.registers().rev().enumerate() {
+            a.restore_pair(pair, spills - extra + i as u32 * 16);
+        }
+        a.add_x_imm(X_SP, X_SP, size);
     }
 }
 
@@ -61,12 +91,12 @@ fn each_allocated_register_pair_is_saved_once_and_restored_in_reverse() {
             .collect();
         for fp in 0u16..64 {
             let saved = SavedPairs::new(&locations, fp);
-            let mut buf = CodeBuf::new();
-            let mut a = Arm64Asm::new(&mut buf);
-            saved.push(&mut a);
-            saved.pop(&mut a);
-            let bytes = buf.cur_buf();
-            let mut expected = Vec::new();
+            let mut expected = vec![
+                (false, 29, 30),
+                (false, 19, 20),
+                (false, 21, 22),
+                (false, 23, 24),
+            ];
             for (mask, x, y) in [(0b00110, 25, 26), (0b11000, 27, 28)] {
                 if gp & mask != 0 {
                     expected.push((false, x, y));
@@ -77,24 +107,113 @@ fn each_allocated_register_pair_is_saved_once_and_restored_in_reverse() {
                     expected.push((true, x, y));
                 }
             }
-            assert_eq!(bytes.len(), expected.len() * 8);
-            let mut words = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(u32::from_le_bytes);
-            for (double, x, y) in expected {
-                let operands = x | (X_SP << 5) | (y << 10);
-                // STP [sp, #-16]! and LDP [sp], #16 in the respective register class.
-                let (push, pop) = if double {
-                    (0x6dbf_0000, 0x6cc1_0000)
-                } else {
-                    (0xa9bf_0000, 0xa8c1_0000)
-                };
-                assert_eq!(words.next(), Some(push | operands));
-                assert_eq!(words.next_back(), Some(pop | operands));
+            let bytes = 16 * expected.len() as u32;
+            for spills in [32, 512 - bytes, 528 - bytes, 4080] {
+                let mut buf = CodeBuf::new();
+                let mut a = Arm64Asm::new(&mut buf);
+                saved.enter(&mut a, spills);
+                saved.leave(&mut a, spills);
+                let mut words = buf
+                    .cur_buf()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes);
+                let split = bytes + spills > 512;
+                let size = if split { bytes } else { bytes + spills };
+                assert_eq!(words.next(), Some(0xd100_03ff | (size << 10)));
+                assert_eq!(words.next_back(), Some(0x9100_03ff | (size << 10)));
+                for (i, &(double, x, y)) in expected.iter().enumerate() {
+                    let offset = size - 16 * (1 + i as u32);
+                    let operands = x | (31 << 5) | (y << 10) | ((offset / 8) << 15);
+                    let (push, pop) = if double {
+                        (0x6d00_0000, 0x6d40_0000)
+                    } else {
+                        (0xa900_0000, 0xa940_0000)
+                    };
+                    assert_eq!(words.next(), Some(push | operands));
+                    assert_eq!(words.next_back(), Some(pop | operands));
+                }
+                assert_eq!(words.next(), Some(0x9100_03fd | ((size - 16) << 10)));
+                if split {
+                    assert_eq!(words.next(), Some(0xd100_03ff | (spills << 10)));
+                    assert_eq!(words.next(), Some(0x9100_03ff | (spills << 10)));
+                }
+                assert_eq!(words.next(), None);
             }
+        }
+    }
+}
+
+#[test]
+fn keep_root_and_spill_stores_and_reload_across_jumps_and_calls() {
+    use crate::hir::ValueType;
+    use crate::lir::{NUM_ALLOC_FP_ARM64, allocate_registers_for_target};
+
+    let disabled = std::env::var_os("IBEX_JIT_NO_REG_FORWARD").is_some();
+    for fp in [false, true] {
+        for (jump, call) in [(false, false), (true, false), (false, true)] {
+            let mut hir = HirFunction::new(0, 1, 0);
+            let bb = hir.new_block(0);
+            let number = ValueType::UNBOXED_F64;
+            let (ty, op, loc, store, load) = if fp {
+                // STR / LDR d0, [sp, #16]
+                (
+                    number,
+                    HirOp::ConstF64(2.5f64.to_bits()),
+                    Loc::FpStack(0),
+                    0xfd00_0be0u32,
+                    0xfd40_0be0u32,
+                )
+            } else {
+                // STR / LDR x9, [x22]
+                (
+                    ValueType::ANY_TAGGED,
+                    HirOp::ConstTagged(VAL_ETAG_UNDEFINED),
+                    Loc::RootSlot(0),
+                    0xf900_02c9,
+                    0xf940_02c9,
+                )
+            };
+            let v = hir.emit(bb, 0, ty, op);
+            if call {
+                let x = hir.emit(bb, 0, number, HirOp::ConstF64(3.0f64.to_bits()));
+                hir.emit(
+                    bb,
+                    0,
+                    number,
+                    HirOp::F64Bin {
+                        op: NumBinOp::Mod,
+                        a: x,
+                        b: x,
+                    },
+                );
+            }
+            let end = if jump {
+                let target = hir.new_block(1);
+                hir.blocks[0].term = Terminator::Jump {
+                    target,
+                    args: vec![],
+                    is_backedge: false,
+                };
+                target
+            } else {
+                bb
+            };
+            hir.blocks[end.0 as usize].term = Terminator::Return(v);
+            let mut lir = allocate_registers_for_target(&hir, false, NUM_ALLOC_FP_ARM64);
+            lir.val_loc[v.0 as usize] = loc;
+            lir.num_root_slots = u16::from(!fp);
+            lir.num_fp_stack = u16::from(fp);
+            let code = emit_aarch64(&hir, &lir, false).unwrap();
+            let words = code.bytes[..code.hot_len].as_chunks::<4>().0;
+            assert!(words.contains(&store.to_le_bytes()));
+            assert_eq!(
+                words.contains(&load.to_le_bytes()),
+                disabled || jump || call,
+                "fp={fp} jump={jump} call={call}"
+            );
         }
     }
 }

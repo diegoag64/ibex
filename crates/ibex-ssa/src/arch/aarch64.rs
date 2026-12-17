@@ -66,6 +66,12 @@ thread_local! {
     static EQ_EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Clone, Copy)]
+enum StoreSource {
+    Gp(u32),
+    Fp(u32),
+}
+
 struct Arm64Emitter<'a> {
     hir: &'a HirFunction,
     lir: &'a LirFunction,
@@ -74,6 +80,8 @@ struct Arm64Emitter<'a> {
     deopt_stubs: Vec<exit::ExitLabels>,
     frame_bytes: u32,
     saved: exit::SavedPairs,
+    forward_loads: bool,
+    last_store: Option<(ValId, StoreSource, (usize, usize))>,
     use_jscvt: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     cold_calls: bool,
@@ -107,6 +115,8 @@ pub fn emit_aarch64(
         deopt_stubs: vec![exit::ExitLabels::default(); hir.deopts.len()],
         frame_bytes,
         saved: exit::SavedPairs::new(&lir.val_loc, lir.used_fp_mask),
+        forward_loads: std::env::var_os("IBEX_JIT_NO_REG_FORWARD").is_none(),
+        last_store: None,
         use_jscvt,
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         boxes_first: super::prefer_boxed_fields(hir),
@@ -189,16 +199,7 @@ impl<'a> Arm64Emitter<'a> {
         let nroots = self.lir.num_root_slots as u32;
         let frame_bytes = self.frame_bytes;
         let mut a = Arm64Asm::new(&mut self.buf);
-        // The pinned output pointer shares its pair with the first allocated register.
-        a.stp_x_pre(X_FP_REG, X_LR, X_SP, -16);
-        a.add_x_imm(X_FP_REG, X_SP, 0); // mov x29, sp (ORR uses XZR for reg 31!)
-        a.stp_x_pre(19, 20, X_SP, -16);
-        a.stp_x_pre(21, 22, X_SP, -16);
-        a.stp_x_pre(X_OUT, ALLOC_GP[0], X_SP, -16);
-        self.saved.push(&mut a);
-        if frame_bytes > 0 {
-            a.sub_x_imm(X_SP, X_SP, frame_bytes);
-        }
+        self.saved.enter(&mut a, frame_bytes);
         a.mov_x(X_VM, 0);
         a.mov_x(X_FP, 1);
         a.mov_x(X_OUT, 2);
@@ -248,14 +249,7 @@ impl<'a> Arm64Emitter<'a> {
 
     fn restore_frame(&mut self) {
         let mut a = Arm64Asm::new(&mut self.buf);
-        if self.frame_bytes > 0 {
-            a.add_x_imm(X_SP, X_SP, self.frame_bytes);
-        }
-        self.saved.pop(&mut a);
-        a.ldp_x_post(X_OUT, ALLOC_GP[0], X_SP, 16);
-        a.ldp_x_post(21, 22, X_SP, 16);
-        a.ldp_x_post(19, 20, X_SP, 16);
-        a.ldp_x_post(X_FP_REG, X_LR, X_SP, 16);
+        self.saved.leave(&mut a, self.frame_bytes);
         a.ret();
     }
 
@@ -278,7 +272,19 @@ impl<'a> Arm64Emitter<'a> {
         a.ldr_w(X_SCR0, X_SCR0, base as u32 + 4 * u32::from(slot));
     }
 
+    // @ref LLP 0032.002#2.2 — always store the value, including any traced root.
+    // A call changes the offset. A bound label changes the cursor even at the same offset.
+    fn adjacent_store(&self, v: ValId) -> Option<StoreSource> {
+        let (stored, src, cursor) = self.last_store?;
+        (v == stored && self.buf.active == Section::Hot && cursor == self.buf.hot_cursor())
+            .then_some(src)
+    }
+
     fn load_gp(&mut self, dst: u32, v: ValId) {
+        if let Some(StoreSource::Gp(src)) = self.adjacent_store(v) {
+            Arm64Asm::new(&mut self.buf).mov_x(dst, src);
+            return;
+        }
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as u32;
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -302,11 +308,19 @@ impl<'a> Arm64Emitter<'a> {
             Loc::IntStack(s) => a.str_x(src, X_SP, 16 + (s as u32) * 8),
             Loc::FpReg(r) => a.fmov_d_x(ALLOC_FP[r as usize], src),
             Loc::FpStack(s) => a.str_x(src, X_SP, 16 + (nis + s as u32) * 8),
-            Loc::RematUpval(_) | Loc::None => {}
+            Loc::RematUpval(_) | Loc::None => return,
+        }
+        // A large store offset may have used X_TMP to form the address.
+        if self.forward_loads && self.buf.active == Section::Hot && src != X_TMP {
+            self.last_store = Some((v, StoreSource::Gp(src), self.buf.hot_cursor()));
         }
     }
 
     fn load_fp(&mut self, dst: u32, v: ValId) {
+        if let Some(StoreSource::Fp(src)) = self.adjacent_store(v) {
+            Arm64Asm::new(&mut self.buf).fmov_d(dst, src);
+            return;
+        }
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as u32;
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -330,7 +344,10 @@ impl<'a> Arm64Emitter<'a> {
             Loc::GpReg(r) => a.fmov_x_d(ALLOC_GP[r as usize], src),
             Loc::RootSlot(s) => a.str_d(src, X_ROOTS, (s as u32) * 8),
             Loc::IntStack(s) => a.str_d(src, X_SP, 16 + (s as u32) * 8),
-            Loc::RematUpval(_) | Loc::None => {}
+            Loc::RematUpval(_) | Loc::None => return,
+        }
+        if self.forward_loads && self.buf.active == Section::Hot {
+            self.last_store = Some((v, StoreSource::Fp(src), self.buf.hot_cursor()));
         }
     }
 
