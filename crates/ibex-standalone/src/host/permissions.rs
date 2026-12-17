@@ -52,7 +52,57 @@ pub(super) fn guard(
         http2_ops::CONNECT => "net.connect",
         _ => return None,
     };
-    Some(Err(denied(vm, permission, "")))
+    // @ref LLP 0019.006#3-private-denial-reports — identify the request without
+    // collecting the result or coercing a guest object.
+    let target = if p.distinct_report() {
+        match op {
+            OP_CHDIR => "chdir",
+            OP_SIGNAL_WATCH => "signalWatch",
+            OP_STDIN_SET_RAW_MODE => "setRawMode",
+            OP_TUI_INVALIDATE => "tuiInvalidate",
+            OP_RSS => "rss",
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            os_ops::QUERY => {
+                let key = args
+                    .first()
+                    .filter(|v| v.is_string())
+                    .map(|v| vm.format_value_inert(*v));
+                match key.as_deref() {
+                    Some(
+                        name @ ("getPriority"
+                        | "setPriority"
+                        | "type"
+                        | "release"
+                        | "version"
+                        | "machine"
+                        | "hostname"
+                        | "cpuUsage"
+                        | "threadCpuUsage"
+                        | "resourceUsage"
+                        | "totalmem"
+                        | "freemem"
+                        | "availableMemory"
+                        | "constrainedMemory"
+                        | "uptime"
+                        | "networkInterfaces"
+                        | "sharedObjects"
+                        | "userLimits"
+                        | "glibcVersionRuntime"
+                        | "cpus"
+                        | "userInfo"
+                        | "loadavg"),
+                    ) => {
+                        return Some(Err(denied(vm, permission, name)));
+                    }
+                    _ => "",
+                }
+            }
+            _ => "",
+        }
+    } else {
+        ""
+    };
+    Some(Err(denied(vm, permission, target)))
 }
 
 #[cfg(feature = "net")]

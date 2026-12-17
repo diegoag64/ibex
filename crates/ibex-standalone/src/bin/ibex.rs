@@ -73,6 +73,7 @@ Authority (put these first or immediately after run or build):
   --allow-fetch=https://HOST Fetch from an HTTPS origin
   --grants=FILE              Load a version 1 policy instead of individual flags
   --grant-report-fd=N        Write denial events to a private launcher descriptor
+  --grant-report-distinct-fd=N  Group repeated denials on a private descriptor
   --package FILE             Run embedded bytecode without executing the stub
 
 Run Options:

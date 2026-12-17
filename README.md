@@ -94,6 +94,10 @@ Unix with descriptor-relative file access. On Linux they require `openat2`.
 For repeated runs, select a [versioned policy](./llp/0019.004-standalone-node-capabilities.rfc.md#3-who-can-grant)
 with `--grants=FILE`. To see caught denials, use
 `ibex --grant-report-fd=3 app.cjs 3>../denials.jsonl` with a private destination.
+For noisy applications, use `--grant-report-distinct-fd=3` instead. It
+groups repeated requests and reserves space for late file denials. Read
+through EOF even after a group reports truncation. See
+[how to draft and review a narrow policy](./llp/0019.006-supervised-node-grants.rfc.md#2-how-an-agent-authors-a-policy).
 Treat reported requests as untrusted input. Review them against the job.
 These controls do not isolate native code or limit CPU or memory.
 

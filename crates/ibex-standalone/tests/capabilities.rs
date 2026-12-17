@@ -83,6 +83,142 @@ input.then(rows=>fs.promises.writeFile('report.txt',String(rows.split('\n').redu
     );
 }
 
+// @ref LLP 0019.006#4-acceptance — preserve late requests without expanding authority.
+#[test]
+fn distinct_reports_reserve_space_for_other_denials() {
+    let dir = tempdir().unwrap();
+    write(&dir, "sibling", "untouched");
+    write(
+        &dir,
+        "app.cjs",
+        r#"
+const fs = require('fs'), assert = require('assert/strict');
+const denied = fn => assert.throws(fn, {code:'ERR_ACCESS_DENIED'});
+denied(() => fs.readFileSync('early'));
+for (let i=0; i<330; i++) {
+  assert.equal(process.env.IBEX_HIDDEN, undefined);
+  assert.equal(process.env['PROBE_'+i], undefined);
+}
+denied(() => fs.readFileSync('sibling'));
+denied(() => fs.readFileSync('sibling'));
+denied(() => fs.readFileSync('a@b'));
+denied(() => fs.readFileSync('a@c'));
+denied(() => fs.readFileSync('input?secret'));
+denied(() => fs.readFileSync('x'.repeat(400)));
+for (let i=0; i<330; i++) denied(() => fs.readFileSync('missing'+i));
+denied(() => fs.writeFileSync('sibling', 'bad'));
+denied(() => process.chdir('..'));
+if (process.platform === 'linux' || process.platform === 'darwin')
+  denied(() => require('os').hostname());
+console.log("done");
+"#,
+    );
+    let run = |option: &str| {
+        ok(Command::new("/bin/sh")
+            .current_dir(dir.path())
+            .env("IBEX_HIDDEN", "private-value")
+            .args([
+                "-c",
+                r#"exec "$1" "$2" app.cjs 3>events"#,
+                "sh",
+                env!("CARGO_BIN_EXE_ibex"),
+                option,
+            ])
+            .output()
+            .unwrap());
+        let report = fs::read_to_string(dir.path().join("events")).unwrap();
+        assert!(
+            !report.contains("private-value")
+                && !report.contains("secret")
+                && !report.contains('@')
+        );
+        report
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let events = run("--grant-report-distinct-fd=3");
+    let count = |op: &str, target: &str| {
+        events
+            .iter()
+            .filter(|e| e["op"] == op && e["target"] == target)
+            .count()
+    };
+    assert_eq!(count("env.read", "IBEX_HIDDEN"), 1);
+    assert_eq!(count("fs.read", "sibling"), 1);
+    assert_eq!(count("fs.write", "sibling"), 1);
+    assert_eq!(count("process.control", "chdir"), 1);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert_eq!(count("os.query", "hostname"), 1);
+    assert_eq!(count("fs.read", "[redacted]"), 1);
+    assert_eq!(count("fs.read", "input"), 1);
+    assert_eq!(count("fs.read", &"x".repeat(384)), 1);
+    assert_eq!(events.iter().filter(|e| e["lossy"] == true).count(), 3);
+    let dropped: Vec<_> = events
+        .iter()
+        .filter(|e| e["event"] == "truncated")
+        .map(|e| e["group"].as_str().unwrap())
+        .collect();
+    assert_eq!(dropped, ["env.read", "fs.read"]);
+    assert!(events.len() <= 256 + dropped.len());
+    let legacy = run("--grant-report-fd=3");
+    assert_eq!(legacy.len(), 257);
+    assert_eq!(
+        legacy.last().unwrap(),
+        &serde_json::json!({"event":"truncated"})
+    );
+    assert!(
+        legacy
+            .iter()
+            .filter(|e| e["target"] == "IBEX_HIDDEN")
+            .count()
+            > 1
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("sibling")).unwrap(),
+        "untouched"
+    );
+    assert!(
+        !launch(&dir)
+            .args([
+                "--grant-report-fd=3",
+                "--grant-report-distinct-fd=3",
+                "app.cjs"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn distinct_reports_share_the_worker_budget() {
+    let d = tempdir().unwrap();
+    write(
+        &d,
+        "worker.cjs",
+        r#"
+void process.env.SAME;
+new (require('worker_threads').Worker)('void process.env.SAME; void process.env.WORKER_ONLY', {eval:true,execArgv:[]});
+"#,
+    );
+    ok(Command::new("/bin/sh")
+        .current_dir(d.path())
+        .args([
+            "-c",
+            r#"exec "$1" --allow-worker --grant-report-distinct-fd=3 worker.cjs 3>events"#,
+            "sh",
+            env!("CARGO_BIN_EXE_ibex"),
+        ])
+        .output()
+        .unwrap());
+    let report = fs::read_to_string(d.path().join("events")).unwrap();
+    assert_eq!(report.matches("SAME").count(), 1);
+    assert_eq!(report.matches("WORKER_ONLY").count(), 1);
+}
+
 #[test]
 fn launch_boundary_and_policy_files() {
     let d = tempdir().unwrap();
