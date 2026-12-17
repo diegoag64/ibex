@@ -28,6 +28,7 @@ pub mod diagnostics;
 pub mod es2024_ops;
 pub mod es2024_wave;
 mod es2024_wave2;
+pub mod es2025_core;
 pub mod fast_host;
 pub mod fast_host_desc;
 pub mod fast_host_str;
@@ -49,6 +50,7 @@ pub mod interrupt;
 #[cfg(feature = "intl")]
 pub mod intl_bridge;
 pub mod intrinsics;
+pub mod iter_helpers;
 pub mod iter_ops;
 pub mod jit_exit;
 pub mod jit_rt;
@@ -75,6 +77,7 @@ pub mod regexp_js;
 pub mod regexp_parse;
 pub mod regexp_unicode;
 pub mod root;
+pub mod set_es2025;
 pub mod shape;
 pub mod simd;
 #[cfg(all(feature = "laser-vm-simd", not(miri)))]
@@ -448,6 +451,7 @@ pub mod typed_array_es2024;
 pub mod typed_array_methods;
 #[cfg(feature = "shared-memory")]
 pub mod typed_array_shared;
+pub mod uint8_encoding;
 pub mod verified_module;
 pub mod verify_hooks;
 pub mod vm;

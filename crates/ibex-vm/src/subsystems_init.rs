@@ -9,8 +9,8 @@ use crate::intrinsics::{def_method, def_non_enum_val, def_prop_attrs};
 use crate::object::{alloc_array_buffer, alloc_native_fn, alloc_object_with_proto, get_prop_result};
 use crate::string::heap_string_to_rust;
 use crate::subsystems::{
-    CollectionsHooks, DateHooks, JsonHooks, PromiseHooks, RegExpHooks, TypedArrayHooks,
-    UriCloneHooks, define_getter, typed_array_kind_from_u16,
+    CollectionsHooks, DateHooks, IteratorHelpersHooks, JsonHooks, PromiseHooks, RegExpHooks,
+    TypedArrayHooks, UriCloneHooks, define_getter, typed_array_kind_from_u16,
 };
 use crate::vm::{BoundCallback, Vm};
 use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayCell, TypedArrayKind};
@@ -308,6 +308,7 @@ fn init_regexp_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let rc = vm.roots.intrinsics.regexp_ctor;
     def_non_enum_val(vm, rp, "constructor", Value::from_object(rc))?;
     define_getter(vm, vm.roots.intrinsics.regexp_ctor, &sym_species_k, BuiltinId::ReturnThisSpecies)?;
+    def_method(vm, vm.roots.intrinsics.regexp_ctor, "escape", BuiltinId::RegExpEscape)?;
     let v = Value::from_object(vm.roots.intrinsics.regexp_ctor);
     def_non_enum_val(vm, vm.roots.intrinsics.global_obj, "RegExp", v)?;
     let _ = crate::regexp_es2024::ensure_regexp_string_iter_proto(vm).map_err(|_| OutOfMemory)?;
@@ -352,6 +353,7 @@ fn call_regexp_subsys(
         BuiltinId::RegExpStickyGetter => crate::es2024_wave::builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_Y),
         BuiltinId::RegExpUnicodeGetter => crate::es2024_wave::builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_U),
         BuiltinId::RegExpHasIndicesGetter => crate::es2024_wave::builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_D),
+        BuiltinId::RegExpEscape => crate::es2025_core::builtin_regexp_escape(vm, args),
         _ => Err(vm.make_type_error("unsupported RegExp builtin")),
     }
 }
@@ -397,7 +399,7 @@ fn init_typed_array_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.array_buffer_proto = alloc_object_with_proto(vm, op, 4)?;
     let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.uint8_array_proto = alloc_object_with_proto(vm, op, 4)?;
+    vm.roots.intrinsics.uint8_array_proto = alloc_object_with_proto(vm, op, 8)?;
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.int32_array_proto = alloc_object_with_proto(vm, op, 4)?;
     let op = vm.roots.intrinsics.object_proto;
@@ -543,6 +545,25 @@ fn init_typed_array_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
         def_prop_attrs(vm, p, "BYTES_PER_ELEMENT", Value::from_f64(bpe), false, false, false)?;
         let c = if is_u8 { vm.roots.intrinsics.uint8_array_ctor } else if is_i32 { vm.roots.intrinsics.int32_array_ctor } else { vm.roots.intrinsics.float64_array_ctor };
         def_non_enum_val(vm, vm.roots.intrinsics.global_obj, name, Value::from_object(c))?;
+        if is_u8 {
+            // ES2025 / Stage-4 Uint8Array base64 & hex methods (installed strictly on Uint8Array & Uint8Array.prototype)
+            for (mname, op) in [
+                ("fromBase64", crate::uint8_encoding::U8_OP_FROM_BASE64),
+                ("fromHex", crate::uint8_encoding::U8_OP_FROM_HEX),
+            ] {
+                let f = alloc_native_fn(vm, BuiltinId::Uint8EncodingOp as u32, mname, op)?;
+                def_non_enum_val(vm, vm.roots.intrinsics.uint8_array_ctor, mname, Value::from_object(f))?;
+            }
+            for (mname, op) in [
+                ("toBase64", crate::uint8_encoding::U8_OP_TO_BASE64),
+                ("setFromBase64", crate::uint8_encoding::U8_OP_SET_FROM_BASE64),
+                ("toHex", crate::uint8_encoding::U8_OP_TO_HEX),
+                ("setFromHex", crate::uint8_encoding::U8_OP_SET_FROM_HEX),
+            ] {
+                let f = alloc_native_fn(vm, BuiltinId::Uint8EncodingOp as u32, mname, op)?;
+                def_non_enum_val(vm, vm.roots.intrinsics.uint8_array_proto, mname, Value::from_object(f))?;
+            }
+        }
         let c = if is_u8 { vm.roots.intrinsics.uint8_array_ctor } else if is_i32 { vm.roots.intrinsics.int32_array_ctor } else { vm.roots.intrinsics.float64_array_ctor };
         let c_props = unsafe { (*(vm.heap.ptr_to_raw(c) as *const ibex_heap::NativeFnCell)).props };
         if !c_props.is_null() {
@@ -699,6 +720,9 @@ fn call_typed_array_subsys(
             let _ = crate::typed_array::require_typed_array(vm, this, "values")?;
             crate::iter_ops::make_iterator_obj(vm, crate::vm::IterKind::ArrayValues, this)
                 .map_err(|_| vm.make_range_error("Out of memory"))
+        }
+        BuiltinId::Uint8EncodingOp => {
+            crate::uint8_encoding::builtin_uint8_encoding(vm, bound_cap, this, args)
         }
         BuiltinId::TypedArrayKeys => {
             let _ = crate::typed_array::require_typed_array(vm, this, "keys")?;
@@ -861,7 +885,7 @@ fn init_collections_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.map_proto = alloc_object_with_proto(vm, op, 12)?;
     let op = vm.roots.intrinsics.object_proto;
-    vm.roots.intrinsics.set_proto = alloc_object_with_proto(vm, op, 12)?;
+    vm.roots.intrinsics.set_proto = alloc_object_with_proto(vm, op, 20)?;
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.weakmap_proto = alloc_object_with_proto(vm, op, 8)?;
     let op = vm.roots.intrinsics.object_proto;
@@ -907,6 +931,18 @@ fn init_collections_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("entries", BuiltinId::SetEntries),
     ] {
         def_method(vm, vm.roots.intrinsics.set_proto, n, id)?;
+    }
+    for (n, op) in [
+        ("union", crate::set_es2025::SET_OP_UNION),
+        ("intersection", crate::set_es2025::SET_OP_INTERSECTION),
+        ("difference", crate::set_es2025::SET_OP_DIFFERENCE),
+        ("symmetricDifference", crate::set_es2025::SET_OP_SYMMETRIC_DIFFERENCE),
+        ("isSubsetOf", crate::set_es2025::SET_OP_IS_SUBSET_OF),
+        ("isSupersetOf", crate::set_es2025::SET_OP_IS_SUPERSET_OF),
+        ("isDisjointFrom", crate::set_es2025::SET_OP_IS_DISJOINT_FROM),
+    ] {
+        let f = alloc_native_fn(vm, BuiltinId::SetEs2025Op as u32, n, op)?;
+        def_non_enum_val(vm, vm.roots.intrinsics.set_proto, n, Value::from_object(f))?;
     }
     let a_vals = vm.roots.atoms.intern("values");
     let set_vals =
@@ -968,7 +1004,7 @@ fn call_collections_subsys(
     id: BuiltinId,
     this: Value,
     args: &[Value],
-    _bound_cap: u32,
+    bound_cap: u32,
 ) -> Result<Value, Value> {
     match id {
         BuiltinId::MapCtor => crate::collections::builtin_map_ctor(vm, args),
@@ -996,6 +1032,7 @@ fn call_collections_subsys(
         BuiltinId::SetSizeGetter => {
             crate::es2024_wave::builtin_collection_size_getter(vm, this, CellKind::Set)
         }
+        BuiltinId::SetEs2025Op => crate::set_es2025::builtin_set_es2025(vm, bound_cap, this, args),
         BuiltinId::WeakMapCtor => crate::collections::builtin_weakmap_ctor(vm, args),
         BuiltinId::WeakMapGet => crate::collections::builtin_weakmap_method(vm, this, args, 0),
         BuiltinId::WeakMapSet => crate::collections::builtin_weakmap_method(vm, this, args, 1),
@@ -1044,6 +1081,7 @@ fn init_promise_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("allSettled", BuiltinId::PromiseAllSettled),
         ("any", BuiltinId::PromiseAny),
         ("withResolvers", BuiltinId::PromiseWithResolvers),
+        ("try", BuiltinId::PromiseTry),
     ] {
         def_method(vm, vm.roots.intrinsics.promise_ctor, n, id)?;
     }
@@ -1076,6 +1114,7 @@ fn call_promise_subsys(
         BuiltinId::PromiseAllSettled => crate::promise_es2024::builtin_promise_combinator_es2024(vm, this, 2, args),
         BuiltinId::PromiseAny => crate::promise_es2024::builtin_promise_combinator_es2024(vm, this, 3, args),
         BuiltinId::PromiseWithResolvers => crate::promise_es2024::builtin_promise_with_resolvers_es2024(vm, this),
+        BuiltinId::PromiseTry => crate::promise_es2024::builtin_promise_try(vm, this, args),
         BuiltinId::PromiseThen => crate::promise_es2024::builtin_promise_then_es2024(vm, this, args),
         BuiltinId::PromiseCatch => crate::promise_es2024::builtin_promise_catch_es2024(vm, this, args),
         BuiltinId::PromiseFinally => {
@@ -1266,4 +1305,31 @@ fn init_uri_clone_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
 pub static URI_CLONE_HOOKS: UriCloneHooks = UriCloneHooks {
     init: init_uri_clone_subsys,
     call_builtin: crate::builtins_extra::dispatch_uri_or_clone,
+};
+
+// ---------------------------------------------------------------------------
+// 8. ES2025 Iterator & Iterator Helpers subsystem
+// ---------------------------------------------------------------------------
+
+fn call_iterator_helpers_subsys(
+    vm: &mut Vm,
+    id: BuiltinId,
+    this: Value,
+    args: &[Value],
+    bound_cap: u32,
+) -> Result<Value, Value> {
+    match id {
+        BuiltinId::IteratorCtor => {
+            Err(vm.make_type_error("Abstract class Iterator not directly constructable"))
+        }
+        BuiltinId::IteratorHelperOp => {
+            crate::iter_helpers::builtin_iterator_helper_op(vm, bound_cap, this, args)
+        }
+        _ => Err(vm.make_type_error("unsupported IteratorHelpers builtin")),
+    }
+}
+
+pub static ITERATOR_HELPERS_HOOKS: IteratorHelpersHooks = IteratorHelpersHooks {
+    init: crate::iter_helpers::init_iterator_helpers_subsys,
+    call_builtin: call_iterator_helpers_subsys,
 };

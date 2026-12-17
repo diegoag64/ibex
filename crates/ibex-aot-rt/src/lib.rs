@@ -7,12 +7,12 @@
 
 use ibex_vm::abi::IbexAotFn;
 use ibex_vm::subsystems::{
-    CollectionsHooks, DateHooks, JsonHooks, PromiseHooks, RegExpHooks, SubsystemHooks,
-    TypedArrayHooks, UriCloneHooks,
+    CollectionsHooks, DateHooks, IteratorHelpersHooks, JsonHooks, PromiseHooks, RegExpHooks,
+    SubsystemHooks, TypedArrayHooks, UriCloneHooks,
 };
 use ibex_vm::subsystems_init::{
-    COLLECTIONS_HOOKS, DATE_HOOKS, JSON_HOOKS, PROMISE_HOOKS, REGEXP_HOOKS, TYPED_ARRAY_HOOKS,
-    URI_CLONE_HOOKS,
+    COLLECTIONS_HOOKS, DATE_HOOKS, ITERATOR_HELPERS_HOOKS, JSON_HOOKS, PROMISE_HOOKS, REGEXP_HOOKS,
+    TYPED_ARRAY_HOOKS, URI_CLONE_HOOKS,
 };
 use ibex_vm::{aot_rt, compact_slow, slow};
 
@@ -116,6 +116,11 @@ pub extern "C" fn ibex_subsys_promise() -> *const PromiseHooks {
 #[unsafe(no_mangle)]
 pub extern "C" fn ibex_subsys_uri_clone() -> *const UriCloneHooks {
     &URI_CLONE_HOOKS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_subsys_iterator_helpers() -> *const IteratorHelpersHooks {
+    &ITERATOR_HELPERS_HOOKS
 }
 
 unsafe extern "C" {

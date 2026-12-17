@@ -647,7 +647,8 @@ fn call_builtin_inner(
         | BuiltinId::TypedArrayFindLast
         | BuiltinId::TypedArrayFindLastIndex
         | BuiltinId::TypedArrayReduce
-        | BuiltinId::TypedArrayReduceRight => {
+        | BuiltinId::TypedArrayReduceRight
+        | BuiltinId::Uint8EncodingOp => {
             let Some(h) = vm.subsystems.typed_array else {
                 return Err(vm.make_type_error("TypedArray subsystem not linked"));
             };
@@ -669,7 +670,8 @@ fn call_builtin_inner(
         | BuiltinId::StringMatch
         | BuiltinId::StringMatchAll
         | BuiltinId::StringSearch
-        | BuiltinId::RegExpLitTest => {
+        | BuiltinId::RegExpLitTest
+        | BuiltinId::RegExpEscape => {
             let Some(h) = vm.subsystems.regexp else {
                 return Err(vm.make_type_error("RegExp subsystem not linked"));
             };
@@ -690,6 +692,7 @@ fn call_builtin_inner(
         | BuiltinId::PromiseAllSettled
         | BuiltinId::PromiseAny
         | BuiltinId::PromiseWithResolvers
+        | BuiltinId::PromiseTry
         | BuiltinId::PromiseThen
         | BuiltinId::PromiseCatch
         | BuiltinId::PromiseFinally
@@ -721,6 +724,7 @@ fn call_builtin_inner(
         | BuiltinId::SetForEach
         | BuiltinId::SetValues
         | BuiltinId::SetEntries
+        | BuiltinId::SetEs2025Op
         | BuiltinId::WeakMapCtor
         | BuiltinId::WeakMapGet
         | BuiltinId::WeakMapSet
@@ -787,6 +791,13 @@ fn call_builtin_inner(
         BuiltinId::IterRest => crate::compact_slow::builtin_iter_rest(vm, args),
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
+        }
+        BuiltinId::ErrorIsError => crate::es2025_core::builtin_error_is_error(vm, args),
+        BuiltinId::IteratorCtor | BuiltinId::IteratorHelperOp => {
+            let Some(h) = vm.subsystems.iterator_helpers else {
+                return Err(vm.make_type_error("IteratorHelpers subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this_val, args, bound_cap)
         }
         BuiltinId::ObjectProtoLegacyAccessorOp => {
             crate::object_es2024::builtin_object_legacy_accessor_op(vm, bound_cap, this_val, args)

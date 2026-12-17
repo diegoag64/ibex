@@ -1042,8 +1042,15 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                     }
                     pre_proto_root = Some(vm.push_root(p_val));
                 }
-                let r = if bid == BuiltinId::ObjectCtor && vm.root_at(r_nt) != vm.root_at(saved) {
-                    alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
+                let r = if (bid == BuiltinId::ObjectCtor || bid == BuiltinId::IteratorCtor)
+                    && vm.root_at(r_nt) != vm.root_at(saved)
+                {
+                    let def_proto = if bid == BuiltinId::IteratorCtor {
+                        vm.roots.intrinsics.base_iter_proto
+                    } else {
+                        vm.roots.intrinsics.object_proto
+                    };
+                    alloc_object_with_proto(vm, def_proto, 4)
                         .map(Value::from_object)
                         .map_err(|_| vm.make_range_error("Out of memory"))
                 } else if bid == BuiltinId::DateCtor {

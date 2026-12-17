@@ -46,7 +46,8 @@ pub fn ensure_base_iterator_proto(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory>
         return Ok(vm.roots.intrinsics.base_iter_proto);
     }
     let op = vm.roots.intrinsics.object_proto;
-    let base = alloc_object_with_proto(vm, op, 2)?;
+    let base_cap = if vm.subsystems.iterator_helpers.is_some() { 20 } else { 4 };
+    let base = alloc_object_with_proto(vm, op, base_cap)?;
     let r_base = vm.push_root(Value::from_object(base));
     let self_fn = alloc_native_fn(vm, BuiltinId::ReturnThis as u32, "[Symbol.iterator]", 0)?;
     let sym_iter_k = symbol_to_prop_key(SYM_ITERATOR);
@@ -60,12 +61,15 @@ pub fn ensure_base_iterator_proto(vm: &mut Vm) -> Result<HeapPtr32, OutOfMemory>
         true,
     )?;
     let base_live = vm.root_at(r_base).as_ptr().unwrap();
-    mark_as_prototype_chain(vm, base_live);
-    if vm.locked_down {
-        crate::object::freeze_intrinsic(vm, base_live);
-    }
     vm.roots.intrinsics.base_iter_proto = base_live;
     vm.pop_roots(r_base);
+    // Defer `mark_as_prototype_chain` until after optional `init_iterator_helpers_subsys` so
+    // installing Iterator.prototype helpers during init_intrinsics doesn't trigger ~18 spurious
+    // `proto_epoch` bumps (`init_iterator_intrinsics` marks the chain once all methods are installed).
+    if vm.locked_down {
+        mark_as_prototype_chain(vm, base_live);
+        crate::object::freeze_intrinsic(vm, base_live);
+    }
     Ok(base_live)
 }
 

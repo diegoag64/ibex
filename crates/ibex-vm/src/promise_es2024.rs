@@ -156,6 +156,51 @@ pub fn new_promise_capability(vm: &mut Vm, ctor: Value) -> Result<PromiseCap, Va
     })
 }
 
+/// `Promise.try(callback, ...args)`: call first, then `PromiseResolve` or reject a new capability.
+///
+/// @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — Promise.try
+pub fn builtin_promise_try(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    if !this_val.is_object() {
+        return Err(vm.make_type_error("Promise.try called on non-object"));
+    }
+    let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_val);
+    let h_cb = scope.root(cb);
+    let h_rest = scope.root_slice(rest);
+    // The callback runs before any capability exists: a normal result goes through
+    // PromiseResolve (so a promise of this constructor is returned unwrapped), and
+    // only an abrupt one allocates a capability to reject.
+    let cb_live = scope.get(h_cb);
+    let live_rest = scope
+        .try_slice_to_scratch(h_rest)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let call_res = scope.vm().call_value(cb_live, Value::UNDEFINED, live_rest.as_slice());
+    live_rest.release(&mut scope.vm().heap);
+    match call_res {
+        Ok(val) => {
+            let c = scope.get(h_this);
+            builtin_promise_resolve_es2024(scope.vm(), c, &[val])
+        }
+        Err(err) => {
+            if scope.vm_ref().state.status != crate::abi::DISPATCH_THROW
+                && scope.vm_ref().state.status != crate::abi::DISPATCH_OK
+            {
+                return Err(err);
+            }
+            clear_vm_throw(scope.vm());
+            let h_err = scope.root(err);
+            let c = scope.get(h_this);
+            let cap = new_promise_capability(scope.vm(), c)?;
+            let h_p = scope.root(cap.promise);
+            let err_live = scope.get(h_err);
+            scope.vm().call_value(cap.reject, Value::UNDEFINED, &[err_live])?;
+            Ok(scope.get(h_p))
+        }
+    }
+}
+
 /// Fast check: `val` is a plain `PromiseCell` with unmodified prototype and no own properties.
 #[inline(always)]
 fn is_plain_promise_cell(vm: &Vm, val: Value) -> bool {

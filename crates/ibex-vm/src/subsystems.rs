@@ -11,8 +11,8 @@ use crate::builtins::BuiltinId;
 use crate::object::{alloc_native_fn, get_prop_result};
 use crate::promise::DrainStepOutcome;
 use crate::subsystems_init::{
-    COLLECTIONS_HOOKS, DATE_HOOKS, JSON_HOOKS, PROMISE_HOOKS, REGEXP_HOOKS, TYPED_ARRAY_HOOKS,
-    URI_CLONE_HOOKS,
+    COLLECTIONS_HOOKS, DATE_HOOKS, ITERATOR_HELPERS_HOOKS, JSON_HOOKS, PROMISE_HOOKS, REGEXP_HOOKS,
+    TYPED_ARRAY_HOOKS, URI_CLONE_HOOKS,
 };
 use crate::vm::{Vm, VmConfig, VmError};
 use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayCell, TypedArrayKind};
@@ -374,7 +374,16 @@ pub struct UriCloneHooks {
     pub call_builtin: fn(&mut Vm, BuiltinId, &[Value]) -> Result<Value, Value>,
 }
 
-/// Optional ES2024 subsystem hook table passed to [`Vm::new_with_subsystems`].
+/// Optional ES2025 `Iterator` & `%IteratorPrototype%` helpers hook table (`LLP 0034` §2.1).
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct IteratorHelpersHooks {
+    pub init: fn(&mut Vm) -> Result<(), OutOfMemory>,
+    pub call_builtin: BuiltinDispatchFn,
+}
+
+/// Optional ES2024/ES2025 subsystem hook table passed to [`Vm::new_with_subsystems`].
+/// Must stay in exact field lockstep with `IbexSubsystemHooks` in `crates/ibex-aot/src/lib.rs`.
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct SubsystemHooks {
@@ -385,10 +394,11 @@ pub struct SubsystemHooks {
     pub collections: Option<&'static CollectionsHooks>,
     pub promise: Option<&'static PromiseHooks>,
     pub uri_clone: Option<&'static UriCloneHooks>,
+    pub iterator_helpers: Option<&'static IteratorHelpersHooks>,
 }
 
 impl SubsystemHooks {
-    /// Full ES2024 runtime (default for `Vm::new`, `ibex3`, `ibex`, `ibex-seam`).
+    /// Full ES2024/ES2025 runtime (default for `Vm::new`, `ibex3`, `ibex`, `ibex-seam`).
     pub const fn all() -> Self {
         Self {
             json: Some(&JSON_HOOKS),
@@ -398,6 +408,7 @@ impl SubsystemHooks {
             collections: Some(&COLLECTIONS_HOOKS),
             promise: Some(&PROMISE_HOOKS),
             uri_clone: Some(&URI_CLONE_HOOKS),
+            iterator_helpers: Some(&ITERATOR_HELPERS_HOOKS),
         }
     }
 
@@ -411,6 +422,7 @@ impl SubsystemHooks {
             collections: None,
             promise: None,
             uri_clone: None,
+            iterator_helpers: None,
         }
     }
 }

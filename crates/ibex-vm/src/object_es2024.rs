@@ -1372,7 +1372,10 @@ pub fn construct_native_builtin(
     if bid == BuiltinId::StringCtor && live_args.first().is_some_and(|v| v.is_symbol()) {
         return Err(vm.make_type_error("Cannot convert a Symbol value to a string"));
     }
-    let res = if bid == BuiltinId::ObjectCtor && live_this.is_object() {
+    let res = if (bid == BuiltinId::ObjectCtor || bid == BuiltinId::IteratorCtor)
+        && live_this.is_object()
+    {
+        // @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — super() in class Sub extends Iterator returns pre-allocated subclass this
         return Ok(live_this);
     } else if bid == BuiltinId::RegExpCtor {
         let p = live_args.first().copied().unwrap_or(Value::UNDEFINED);

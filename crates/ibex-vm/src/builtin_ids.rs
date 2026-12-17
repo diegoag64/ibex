@@ -489,6 +489,14 @@ pub enum BuiltinId {
     ObjectProtoLegacyAccessorOp = 576,
     PromiseResolveDirect = 577,
     PromiseRejectDirect = 578,
+    /// @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — ES2025 core built-in IDs
+    SetEs2025Op = 579,
+    PromiseTry = 580,
+    ErrorIsError = 581,
+    RegExpEscape = 582,
+    Uint8EncodingOp = 583,
+    IteratorCtor = 584,
+    IteratorHelperOp = 585,
 }
 
 impl BuiltinId {
@@ -957,6 +965,13 @@ impl BuiltinId {
             576 => Self::ObjectProtoLegacyAccessorOp,
             577 => Self::PromiseResolveDirect,
             578 => Self::PromiseRejectDirect,
+            579 => Self::SetEs2025Op,
+            580 => Self::PromiseTry,
+            581 => Self::ErrorIsError,
+            582 => Self::RegExpEscape,
+            583 => Self::Uint8EncodingOp,
+            584 => Self::IteratorCtor,
+            585 => Self::IteratorHelperOp,
             _ => Self::Noop,
         }
     }
@@ -985,6 +1000,10 @@ impl BuiltinId {
             | Self::ObjectProtoIsPrototypeOf
             | Self::PromiseResolveDirect
             | Self::PromiseRejectDirect
+            | Self::SetEs2025Op
+            | Self::PromiseTry
+            | Self::ErrorIsError
+            | Self::RegExpEscape
             | Self::FunctionCall
             | Self::FunctionBind
             | Self::ArrayCtor
@@ -1309,6 +1328,7 @@ impl BuiltinId {
             | Self::WeakRefCtor
             | Self::ProxyCtor
             | Self::DateCtor
+            | Self::IteratorCtor
             | Self::BoundCallback
             | Self::InvokeHostCap => true,
             Self::InvokeExternalNative => (bound_cap & 0x8000) == 0,
@@ -1346,6 +1366,7 @@ impl BuiltinId {
                 | Self::WeakRefCtor
                 | Self::ProxyCtor
                 | Self::PromiseCtor
+                | Self::IteratorCtor
         )
     }
 }

@@ -1335,6 +1335,17 @@ pub fn fn_implicit_prop(vm: &mut Vm, ptr: HeapPtr32, kind: CellKind, atom: u32) 
                 1
             } else if b == crate::builtin_ids::BuiltinId::ObjectProtoLegacyAccessorOp {
                 if bcap < 2 { 2 } else { 1 }
+            } else if b == crate::builtin_ids::BuiltinId::Uint8EncodingOp {
+                if matches!(
+                    bcap,
+                    crate::uint8_encoding::U8_OP_TO_BASE64 | crate::uint8_encoding::U8_OP_TO_HEX
+                ) {
+                    0
+                } else {
+                    1
+                }
+            } else if b == crate::builtin_ids::BuiltinId::IteratorHelperOp {
+                crate::iter_helpers::iter_helper_op_length(bcap)
             } else {
                 b.spec_length()
             };

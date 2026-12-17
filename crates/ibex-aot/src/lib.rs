@@ -365,7 +365,7 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
             let req = trim::analyze_required_subsystems(&prep.view);
             let _ = writeln!(
                 out,
-                "typedef struct {{ const void *json; const void *date; const void *regexp; const void *typed_array; const void *collections; const void *promise; const void *uri_clone; }} IbexSubsystemHooks;"
+                "typedef struct {{ const void *json; const void *date; const void *regexp; const void *typed_array; const void *collections; const void *promise; const void *uri_clone; const void *iterator_helpers; }} IbexSubsystemHooks;"
             );
             if req.json {
                 let _ = writeln!(out, "extern const void *ibex_subsys_json(void);");
@@ -388,6 +388,9 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
             if req.uri_clone {
                 let _ = writeln!(out, "extern const void *ibex_subsys_uri_clone(void);");
             }
+            if req.iterator_helpers {
+                let _ = writeln!(out, "extern const void *ibex_subsys_iterator_helpers(void);");
+            }
             let _ = writeln!(
                 out,
                 "extern int32_t ibex_aot_main_trimmed(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const IbexAotFn *fns_ptr, size_t num_fns, const IbexSubsystemHooks *hooks);"
@@ -395,7 +398,7 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
             let _ = writeln!(out, "int main(void) {{");
             let _ = writeln!(
                 out,
-                "    IbexSubsystemHooks hooks = {{ {}, {}, {}, {}, {}, {}, {} }};",
+                "    IbexSubsystemHooks hooks = {{ {}, {}, {}, {}, {}, {}, {}, {} }};",
                 if req.json { "ibex_subsys_json()" } else { "NULL" },
                 if req.date { "ibex_subsys_date()" } else { "NULL" },
                 if req.regexp { "ibex_subsys_regexp()" } else { "NULL" },
@@ -403,6 +406,7 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
                 if req.collections { "ibex_subsys_collections()" } else { "NULL" },
                 if req.promise { "ibex_subsys_promise()" } else { "NULL" },
                 if req.uri_clone { "ibex_subsys_uri_clone()" } else { "NULL" },
+                if req.iterator_helpers { "ibex_subsys_iterator_helpers()" } else { "NULL" },
             );
             let _ = writeln!(
                 out,

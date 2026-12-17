@@ -184,9 +184,18 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
             )?;
         }
         vm.pop_roots(r_tf);
-        // ES2024 §27.5.1: %GeneratorPrototype% inherits from %IteratorPrototype% (which owns [Symbol.iterator] = ReturnThis).
-        let base_iter = crate::iter_ops::ensure_base_iterator_proto(vm)?;
-        let gen_proto = alloc_object_with_proto(vm, base_iter, 8)?;
+        // ES2024/ES2025 %GeneratorPrototype% inherits from %IteratorPrototype% (base_iter_proto).
+        // Populate Iterator helpers onto base_iter_proto BEFORE allocating gen_proto (which marks
+        // base_iter_proto with SHAPE_FLAG_IS_PROTO) so installing those 14 methods causes 0 proto_epoch bumps!
+        // @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — %GeneratorPrototype% inherits %IteratorPrototype%
+        let base_ip = crate::iter_ops::ensure_base_iterator_proto(vm)?;
+        let r_base_ip = vm.push_root(Value::from_object(base_ip));
+        if let Some(h) = vm.subsystems.iterator_helpers {
+            (h.init)(vm)?;
+        }
+        let base_ip_live = vm.root_at(r_base_ip).as_ptr().unwrap();
+        vm.pop_roots(r_base_ip);
+        let gen_proto = alloc_object_with_proto(vm, base_ip_live, 8)?;
         let r_gp = vm.push_root(Value::from_object(gen_proto));
         for m in ["next", "return", "throw"] {
             let f = alloc_native_fn(vm, BuiltinId::GeneratorProtoMethod as u32, m, 0)?;
@@ -538,6 +547,7 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
             0 => {
                 vm.roots.intrinsics.error_ctor = ctor;
                 def_method(vm, ctor, "captureStackTrace", BuiltinId::ErrorCaptureStackTrace)?;
+                def_method(vm, vm.roots.intrinsics.error_ctor, "isError", BuiltinId::ErrorIsError)?;
             }
             1 => vm.roots.intrinsics.type_error_ctor = ctor,
             2 => vm.roots.intrinsics.range_error_ctor = ctor,

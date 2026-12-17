@@ -18,6 +18,7 @@ pub struct RequiredSubsystems {
     pub collections: bool,
     pub promise: bool,
     pub uri_clone: bool,
+    pub iterator_helpers: bool,
 }
 
 impl RequiredSubsystems {
@@ -30,6 +31,7 @@ impl RequiredSubsystems {
             collections: true,
             promise: true,
             uri_clone: true,
+            iterator_helpers: true,
         }
     }
 
@@ -42,6 +44,7 @@ impl RequiredSubsystems {
             collections: false,
             promise: false,
             uri_clone: false,
+            iterator_helpers: false,
         }
     }
 }
@@ -103,6 +106,26 @@ const URI_CLONE_TRIGGER_STRINGS: &[&str] = &[
     "structuredClone",
 ];
 
+/// Sound trigger strings for ES2025 `Iterator` & `%IteratorPrototype%` helpers (`LLP 0034` §2.1).
+/// Covers all 11 helper names plus `Iterator` and `from` so no trimmed build can miss a reachable helper.
+///
+/// @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — sound IteratorHelpers trim triggers
+const ITERATOR_HELPERS_TRIGGER_STRINGS: &[&str] = &[
+    "Iterator",
+    "from",
+    "map",
+    "filter",
+    "take",
+    "drop",
+    "flatMap",
+    "reduce",
+    "toArray",
+    "forEach",
+    "some",
+    "every",
+    "find",
+];
+
 /// Conservatively compute which optional ES2024 subsystems an `.ibc` module can reach.
 pub fn analyze_required_subsystems(view: &ModuleView<'_>) -> RequiredSubsystems {
     let mut req = RequiredSubsystems::none();
@@ -140,6 +163,9 @@ pub fn analyze_required_subsystems(view: &ModuleView<'_>) -> RequiredSubsystems 
         }
         if URI_CLONE_TRIGGER_STRINGS.contains(&s) {
             req.uri_clone = true;
+        }
+        if ITERATOR_HELPERS_TRIGGER_STRINGS.contains(&s) {
+            req.iterator_helpers = true;
         }
     }
 
@@ -242,6 +268,7 @@ mod tests {
                 && !req.collections
                 && !req.promise
                 && !req.uri_clone
+                && !req.iterator_helpers
         );
 
         let bytes2 = single_fn_module(&["globalThis"], 0);
@@ -261,6 +288,11 @@ mod tests {
 
         let b_uri = single_fn_module(&["encodeURIComponent"], 0);
         let r_uri = analyze_required_subsystems(&verify_module_header(&b_uri).unwrap());
-        assert!(r_uri.uri_clone && !r_uri.promise && !r_uri.collections);
+        assert!(r_uri.uri_clone && !r_uri.promise && !r_uri.collections && !r_uri.iterator_helpers);
+
+        // Sound trigger check: `[1,2].values().reduce(...)` mentions `"reduce"` and must enable iterator_helpers!
+        let b_ih = single_fn_module(&["values", "reduce"], 0);
+        let r_ih = analyze_required_subsystems(&verify_module_header(&b_ih).unwrap());
+        assert!(r_ih.iterator_helpers && !r_ih.json && !r_ih.promise);
     }
 }
