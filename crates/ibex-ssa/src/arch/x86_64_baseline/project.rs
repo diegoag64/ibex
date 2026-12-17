@@ -1084,8 +1084,9 @@ fn shared_integer_literals_survive_gc_and_snapshot_as_private_arrays() {
     let enabled = ["SHARED_LITERALS", "PACKED_BATCH", "OLD_BATCH", "RECORD_BATCH",
         "RECORD_TREE", "RECORD_BASE", "TEMPLATE_TWO", "LITERAL_SMIS", "REPEAT_CONCAT", "ZERO_PREFIX"]
         .iter().all(|flag| std::env::var_os(format!("IBEX_JIT_NO_{flag}")).is_none());
+    let original = ["a", "b"].map(|name| storage(&mut vm, name).0);
     if !vm.heap.gc_stress && enabled {
-        assert_eq!(storage(&mut vm, "a").0, ElementsKind::SharedSmis as u16);
+        assert_eq!(original[0], ElementsKind::SharedSmis as u16);
         assert_eq!(storage(&mut vm, "a"), storage(&mut vm, "b"));
         assert_eq!(storage(&mut vm, "a"), storage(&mut vm, "c"));
     }
@@ -1096,9 +1097,23 @@ fn shared_integer_literals_survive_gc_and_snapshot_as_private_arrays() {
     assert_ne!(storage(&mut vm, "a").1, storage(&mut vm, "c").1);
     let bytes = save_snapshot(&mut vm).unwrap();
     let mut copy = restore_snapshot(&bytes, config()).unwrap();
+    // @ref LLP 0032.003#2.3 — only shared backing needs to detach.
+    // Under GC stress a scalar allocation can already own private doubles.
+    let expected = original.map(|kind| {
+        if kind == ElementsKind::SharedSmis as u16 {
+            ElementsKind::PackedValues as u16
+        } else {
+            assert!(kind == ElementsKind::PackedDouble as u16 || kind == ElementsKind::PackedValues as u16);
+            kind
+        }
+    });
     for engine in [&mut vm, &mut copy] {
-        assert_eq!(storage(engine, "a").0, ElementsKind::PackedValues as u16);
-        assert_ne!(storage(engine, "a").1, storage(engine, "b").1);
+        let [a, b] = ["a", "b"].map(|name| storage(engine, name));
+        assert_eq!([a.0, b.0], expected);
+        assert_ne!(a.1, b.1);
+        let c = storage(engine, "c");
+        assert_ne!(a.1, c.1);
+        assert_ne!(b.1, c.1);
         assert_eq!(engine.call_global("check", &[]).unwrap(), Value::TRUE);
     }
 }
