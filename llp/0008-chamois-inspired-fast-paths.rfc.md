@@ -71,9 +71,12 @@ Split `crates/ibex-vm/src/json.rs` (currently 1,400 lines) cleanly at its natura
 7. **Out-of-line `StringInline` parse stack buffer (`builtins.rs`):**
    - For `StringInline` 1-byte ASCII inputs (`<= 4 KiB`), copy bytes into an out-of-line `#[inline(never)]` `MaybeUninit<[u8; 4096]>` helper (`parse_inline_ascii_json`) instead of heap-allocating a fresh `String` on every `JSON.parse` call.
 
-The compact JSON writer keeps its integer path. For other finite numbers it
-writes the shortest ECMAScript decimal directly from a stack buffer into the
-output. Runtime number-to-string conversion (`format_js_f64`), compiler numeric
+The compact JSON writer handles integers first. For positive fractions below
+100 it tries one decimal place and writes those digits only if dividing the
+candidate integer by ten recovers the input exactly. That representation is
+shortest because integers already returned. Other finite numbers, including
+the adjacent floating-point values, use the shortest ECMAScript decimal from
+a stack buffer. Runtime number-to-string conversion (`format_js_f64`), compiler numeric
 property keys, and the JSON writer share the same
 stack-allocated `zmij_ecma` formatter, matching `Number::toString` ties-to-even
 rounding on exact midpoints. `Number.prototype.toExponential()` with omitted

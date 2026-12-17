@@ -141,6 +141,42 @@ mod wave17_tests {
     }
 
     #[test]
+    fn short_decimals_and_native_calls_check_inputs_and_live_methods() {
+        let src = r#"
+            let effects=0;
+            const key = {valueOf(){ effects++; return "3.75"; }};
+            function read(value) { return Number(value); }
+            function fixed(n,d) { return n.toFixed(d); }
+            function has(text, part) { return text.includes(part); }
+            function find(text, part) { return text.indexOf(part); }
+            let ok = true;
+            for(let i=0;i<32;i++) {
+                ok = ok && read("7.50") === 7.5 && read("123456.78") === 123456.78
+                    && read("000000.09") === 0.09 && read("999999.99") === 999999.99
+                    && read("0.00") === 0 && read("1234567.89") === 1234567.89
+                    && 1/read("-0.00") === -Infinity && read(" 1.99") === 1.99
+                    && Number.isNaN(read("1a.20")) && Number.isNaN(read("1.2/"))
+                    && Number.isNaN(read("/.12")) && Number.isNaN(read("7..5"))
+                    && fixed(1.005,2) === "1.00" && fixed(1.125,2) === "1.13"
+                    && fixed(-0.001,2) === "-0.00" && fixed(99.999,2) === "100.00"
+                    && has("x€a", "€") && find("abc", "bc") === 1 && find("a","") === 0;
+            }
+            ok = ok && read(key) === 3.75 && effects === 1;
+            const saved=Number;
+            Number=()=>17;
+            ok = ok && read("7.50") === 17;
+            saved.prototype.toFixed=function(d){return d+10;};
+            String.prototype.includes=()=>false;
+            String.prototype.indexOf=()=>10;
+            ok = ok && fixed(1.125,2) === 12 && !has("abc","a") && find("abc","a") === 10;
+            globalThis.__out = ok ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            assert_eq!(run_vm(src, stress).as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
     fn wave16_protocols_builtins_global_regexp_concat_oob_and_push_grow() {
         let src = r#"
             // OP_ARRAY_PUSH nursery growth (PackedDouble -> PackedValues + >64 elems)

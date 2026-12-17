@@ -652,8 +652,19 @@
             TRY_UNARY_PREDICATE(ip + OP_LEN_CALL1);
             new_regs[0] = regs[ip[3]];
         });
+        /* @ref LLP 0007.018#2.3 — only the original numeric conversion on a string. */
+        uint64_t arg = regs[ip[3]];
+        if ((callee_v & PTAG_MASK) == PTAG_OBJECT && (arg & PTAG_MASK) == PTAG_STRING) {
+            uint64_t header, result;
+            memcpy(&header, cage + (uint32_t)callee_v, 8);
+            if ((uint8_t)header == CELL_NATIVE_FN && (uint32_t)(header >> 32) == BID_NUMBER_CTOR &&
+                try_short_decimal(vm, arg, &result)) {
+                regs[dst] = result;
+                NEXT_AT(ip + OP_LEN_CALL1);
+            }
+        }
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
-        slow_abuf[0] = regs[ip[3]]; slow_args = slow_abuf; slow_argc = 1u;
+        slow_abuf[0] = arg; slow_args = slow_abuf; slow_argc = 1u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL1;
         goto L_call_native_slow;
     }

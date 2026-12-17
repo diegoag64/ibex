@@ -27,7 +27,7 @@ extern int ibex_try_array_push_fast(VmState *vm, uint8_t *cage, uint64_t slow_th
 extern int ibex_try_array_slice_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 
 /* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — shared 1-arg 1-byte String.prototype.indexOf/includes fast path */
-static inline int ibex_try_str_indexof_1_inline(
+int ibex_try_str_indexof_1(
     const uint8_t *cage, uint32_t bid, uint64_t tv, uint64_t a0, uint64_t *out_res
 ) {
     if ((tv & PTAG_MASK) != PTAG_STRING || (a0 & PTAG_MASK) != PTAG_STRING) return 0;
@@ -439,7 +439,7 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
                 }
             }
         }
-    } break; case BID_STRING_INCLUDES: case BID_STRING_INDEX_OF: if (slow_argc == 1u && ibex_try_str_indexof_1_inline(cage, bid, slow_this, slow_args[0], out_res)) return 1; if ((slow_argc == 1u || slow_argc == 2u)
+    } break; case BID_STRING_INCLUDES: case BID_STRING_INDEX_OF: if (slow_argc == 1u && ibex_try_str_indexof_1(cage, bid, slow_this, slow_args[0], out_res)) return 1; if ((slow_argc == 1u || slow_argc == 2u)
         && (slow_this & PTAG_MASK) == PTAG_STRING
         && (slow_args[0] & PTAG_MASK) == PTAG_STRING
         && (slow_argc == 1u || slow_args[1] < FIRST_TAG_BITS || slow_args[1] == ETAG_UNDEFINED)) {
@@ -1221,7 +1221,7 @@ int ibex_try_call_native_or_cap_fast(
     }
     if ((nbid == BID_STRING_INDEX_OF || nbid == BID_STRING_INCLUDES) && argc == 1u) {
         /* @ref LLP 0007.008#2-aot-inline-getbyval-cell_array--1-arg-stringprototypeindexofincludes — top-level 1-arg indexOf/includes */
-        if (ibex_try_str_indexof_1_inline(cage, nbid, tv, args[0], out_res)) return 1;
+        if (ibex_try_str_indexof_1(cage, nbid, tv, args[0], out_res)) return 1;
     }
     if ((nbid >= BID_DATAVIEW_GET_INT8 && nbid <= BID_DATAVIEW_GET_FLOAT64) || (nbid >= BID_DATAVIEW_SET_INT8 && nbid <= BID_DATAVIEW_SET_FLOAT64)) {
         return ibex_try_call_dataview_fast(vm, cage, nbid, tv, args, argc, out_res);

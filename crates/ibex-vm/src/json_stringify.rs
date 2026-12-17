@@ -618,6 +618,25 @@ pub(super) fn write_number_fast(out: &mut Vec<u8>, n: f64) {
         }
     }
     if n.is_finite() {
+        // @ref LLP 0008#1.2 — integers already returned. One decimal
+        // place is shortest only when it recovers the original number.
+        if n > 0.0 && n < 100.0 {
+            let scaled = (n * 10.0 + 0.5) as u32;
+            if f64::from(scaled) / 10.0 == n {
+                let digits = [
+                    b'0' + (scaled / 100) as u8,
+                    b'0' + (scaled / 10 % 10) as u8,
+                    b'.',
+                    b'0' + (scaled % 10) as u8,
+                ];
+                if scaled < 100 {
+                    out.extend_from_slice(&digits[1..]);
+                } else {
+                    out.extend_from_slice(&digits);
+                }
+                return;
+            }
+        }
         out.extend_from_slice(zmij_ecma::Buffer::new().format_finite(n).as_bytes());
     } else {
         out.extend_from_slice(b"null");
@@ -886,6 +905,21 @@ use json_stringify_obj::{stringify_object_fast, stringify_prop_general};
 mod tests {
     use super::*;
     use crate::vm::VmConfig;
+
+    #[test]
+    fn tenths_and_adjacent_values_match_the_shortest_formatter() {
+        let mut buf = zmij_ecma::Buffer::new();
+        let mut output = Vec::new();
+        for i in 0..=1000 {
+            let tenth = f64::from(i) / 10.0;
+            for n in [tenth.next_down(), tenth, tenth.next_up(), -tenth] {
+                output.clear();
+                write_number_fast(&mut output, n);
+                let expected = if n == 0.0 { "0" } else { buf.format_finite(n) };
+                assert_eq!(output, expected.as_bytes(), "{n:?}");
+            }
+        }
+    }
 
     #[test]
     fn short_plain_ascii_checks_every_byte_including_overlap() {

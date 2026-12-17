@@ -1124,6 +1124,20 @@ L_call_prop1_body: {
                         }
                     }
                 }
+            } else if (nbid == BID_STRING_INCLUDES || nbid == BID_STRING_INDEX_OF) {
+                uint64_t result;
+                /* @ref LLP 0007.009#2 — the property resolved to the native one-argument search. */
+                if (ibex_try_str_indexof_1(cage, nbid, ov, a0, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ret_ip);
+                }
+            } else if (nbid == BID_NUMBER_TO_FIXED) {
+                uint64_t result;
+                /* @ref LLP 0007.019#2.5 — reuse the guarded numeric formatter. */
+                if (ibex_try_call_w16_fast(vm, cage, nbid, ov, &a0, 1u, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ret_ip);
+                }
             } else if (nbid == BID_MAP_GET || nbid == BID_MAP_HAS || nbid == BID_SET_HAS) {
                 /* @ref LLP 0032.004#2.2 — the live property already resolved to this native function */
                 uint64_t res;

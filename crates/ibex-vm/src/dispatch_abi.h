@@ -488,6 +488,7 @@ extern int ibex_try_regexp_w22_fast(const VmState *vm, const RegExpFastEntry *fe
 extern int ibex_try_iter_rest_fast(VmState *vm, uint8_t *cage, uint64_t iter_v, uint64_t next_v, uint64_t *out_val);
 extern int ibex_try_array_unshift_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_coll_clear_fast(const VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, uint64_t *out_res);
+extern int ibex_try_str_indexof_1(const uint8_t *cage, uint32_t bid, uint64_t tv, uint64_t a0, uint64_t *out_res);
 extern int ibex_try_call_w16_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t this_val, const uint64_t *args, uint32_t argc, uint64_t *out_res);
 extern int ibex_try_put_add_overflow(VmState *vm, uint8_t *cage, uint32_t obj_off, uint8_t *obj, uint32_t icap, uint32_t rsl, uint32_t new_sh, uint64_t vv);
 extern const uint8_t *ibex_try_put_add_chain(VmState *vm, uint8_t *cage, const uint64_t *regs, const Pic4 *ics, uint8_t obj_r, uint32_t obj_off, uint32_t icap, uint32_t cur_sh, const uint8_t *nip);
