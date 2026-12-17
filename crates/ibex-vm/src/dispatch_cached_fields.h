@@ -113,3 +113,102 @@ IBEX_ALWAYS_INLINE int try_leaf_getter(uint8_t *cage, uint64_t callee, uint64_t 
     return 1;
 }
 #endif
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0007.019#2.2 — only follow present own data slots. All
+ * temporaries stay private until the last check succeeds. */
+IBEX_ALWAYS_INLINE uint32_t field_object(uint8_t *cage, uint32_t receiver, const Pic4 *ic) {
+    uint8_t *slot = own_inline_slot(cage + receiver, ic);
+    if (!slot) return 0;
+    uint32_t sv;
+    memcpy(&sv, slot, 4);
+    return (sv & STAG_MASK) == STAG_OBJECT ? sv : 0;
+}
+
+/* @ref LLP 0007.019#2.2 — the only equality here is between two
+ * small integers. Any other input could require a coercion or a call. */
+IBEX_ALWAYS_INLINE int try_field_choice(
+    const VmState *vm, uint8_t *cage, const Pic4 *ics, uint32_t receiver, uint64_t *out
+) {
+    uint8_t *left = own_inline_slot(cage + receiver, ics);
+    if (!left) return 0;
+    uint32_t lhs, rhs, sv;
+    memcpy(&lhs, left, 4);
+    if ((lhs & STAG_MASK) != STAG_SMI) return 0;
+    uint64_t owner;
+    if (!inline_pic_get_own_props(cage, vm->global_obj, ics + 1, &owner) ||
+        (owner & PTAG_MASK) != PTAG_OBJECT) return 0;
+    uint8_t *right = own_inline_slot(cage + (uint32_t)owner, ics + 2);
+    if (!right) return 0;
+    memcpy(&rhs, right, 4);
+    if ((rhs & STAG_MASK) != STAG_SMI) return 0;
+    uint8_t *result = own_inline_slot(cage + receiver, ics + (lhs == rhs ? 3 : 4));
+    if (!result) return 0;
+    memcpy(&sv, result, 4);
+    if (sv == SV_EMPTY) return 0;
+    *out = unpack_sv(cage, sv);
+    return 1;
+}
+
+static __attribute__((noinline)) uint32_t try_field_read(
+    const VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t id,
+    uint64_t receiver, uint32_t argc, uint64_t arg, uint32_t budget,
+    const CallFrame *pending, const uint64_t *base, uint64_t *out
+) {
+    if (budget <= 1u || (receiver & PTAG_MASK) != PTAG_OBJECT || argc != f->num_params ||
+        f->aot_fn || !vm->jit_fns || vm->jit_depth >= IBEX_AOT_MAX_DEPTH ||
+        vm->jit_fns[id] || vm->jit_hotness[id] != 0xffffu) return 0;
+    if (f->init_kind == FIELD_CHOICE) {
+        return try_field_choice(vm, cage, f->ics, (uint32_t)receiver, out);
+    }
+    uint32_t off = field_object(cage, (uint32_t)receiver, f->ics);
+    if (!off) return 0;
+    uint32_t ticks = 1;
+    if (f->init_kind == FORWARD_ARRAY_READ) {
+        /* Re-resolve the method before bypassing either frame. The second
+         * closure must also have completed warmup and have stack space. */
+        uint64_t callee;
+        if (budget <= 2u || pending + 1 >= vm->frames_end || cage[off] != CELL_OBJECT ||
+            !inline_pic_get_obj(vm, cage, PTAG_OBJECT | off, f->ics + 1, &callee)) return 0;
+        uint32_t child = forwarded_closure_id(vm, callee);
+        if (child == UINT32_MAX) return 0;
+        const FuncExecMeta *g = vm->funcs + child;
+        if (g->init_kind != FIELD_ARRAY_READ || g->num_params != argc ||
+            !g->code || g->aot_fn || vm->jit_fns[child] || vm->jit_hotness[child] != 0xffffu ||
+            vm->reg_stack_end - base < f->num_regs + g->num_regs) return 0;
+        off = field_object(cage, off, g->ics);
+        if (!off) return 0;
+        ticks = 2;
+    }
+    uint8_t *arr = cage + off;
+    uint64_t hdr;
+    memcpy(&hdr, arr, 8);
+    if ((uint8_t)hdr != CELL_ARRAY) return 0;
+    uint32_t len = (uint32_t)(hdr >> 32);
+    if (argc == 0) {
+        *out = f64_to_u64((double)len);
+        return ticks;
+    }
+    uint32_t i, store, initialized;
+    if (arg >= UINT64_C(0x41e0000000000000) || !decode_nonnegative_index(u64_to_f64(arg), &i) ||
+        i >= len || ((uint32_t)hdr & FLAG_ARRAY_HAS_INDEX_PROPS)) return 0;
+    memcpy(&store, arr + 12, 4);
+    if (!store) return 0;
+    const uint8_t *data = cage + store;
+    memcpy(&initialized, data + OFF_SVA_LEN, 4);
+    if (i >= initialized) return 0;
+    uint16_t kind = (uint16_t)(hdr >> 16);
+    if (kind == 0) {
+        double value;
+        memcpy(&value, data + OFF_SVA_SLOTS + (size_t)i * 8, 8);
+        *out = f64_to_u64(value);
+    } else {
+        if (kind > 2) return 0;
+        uint32_t sv;
+        memcpy(&sv, data + OFF_SVA_SLOTS + (size_t)i * 4, 4);
+        if (sv == SV_EMPTY) return 0;
+        *out = unpack_sv(cage, sv);
+    }
+    return ticks;
+}
+#endif

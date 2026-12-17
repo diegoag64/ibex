@@ -975,6 +975,19 @@ L_new_closure1_body: {
 #define TRY_READ_PROBE() ((void)0)
 #endif
 
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0007.019#2.2 — after the ordinary closure and stack checks. */
+#define TRY_FIELD_READ(argc_, arg_) do { \
+    if ((uint32_t)(_fm->init_kind - FIELD_ARRAY_READ) <= FIELD_CHOICE - FIELD_ARRAY_READ) { \
+        uint32_t ticks = try_field_read(vm, cage, _fm, _fn_id, ov, argc_, arg_, budget, \
+                                         _nxt, new_regs, regs + dst); \
+        if (ticks) { budget -= ticks; NEXT_AT(ret_ip); } \
+    } \
+} while (0)
+#else
+#define TRY_FIELD_READ(argc_, arg_) ((void)0)
+#endif
+
 L_call_prop0_body: {
     uint8_t dst = ip[1];
     uint64_t ov = regs[ip[2]], callee_v = ETAG_UNDEFINED;
@@ -993,6 +1006,7 @@ L_call_prop0_body: {
     uint8_t step_len = OP_LENGTHS[*ip];
     const uint8_t *ret_ip = ip + step_len;
     TRY_CALL_CLOSURE(callee_v, ov, ret_ip, dst, step_len, 0u, 0, {
+        TRY_FIELD_READ(0u, ETAG_UNDEFINED);
         TRY_READ_PROBE();
     });
     if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT && (ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
@@ -1050,6 +1064,7 @@ L_call_prop1_body: {
     uint8_t step_len = OP_LENGTHS[*ip];
     const uint8_t *ret_ip = ip + step_len;
     TRY_CALL_CLOSURE(callee_v, ov, ret_ip, dst, step_len, 1u, 0, {
+        TRY_FIELD_READ(1u, a0);
         new_regs[0] = a0;
     });
     if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
@@ -1138,6 +1153,8 @@ L_call_prop1_body: {
     slow_dst = dst; slow_ret_ip = ret_ip;
     goto L_call_native_slow;
 }
+
+#undef TRY_FIELD_READ
 
 L_call_prop2_body: {
     uint8_t dst = ip[1], a0_r = ip[3], a1_r = ip[4];

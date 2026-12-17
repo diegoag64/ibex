@@ -1015,3 +1015,93 @@ fn captured_array_and_receiver_getters_preserve_fuel_and_ordinary_lookup() {
         }
     }
 }
+
+#[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn field_reads_preserve_call_pauses_and_observable_lookups() {
+    // @ref LLP 0007.019#2.2 — exercise the same sites before and after each replacement.
+    let src = r#"
+        var mode = {value: 1}, hits = 0;
+        function List(a) { this.data = a; }
+        List.prototype.size = function() { return this.data.length; };
+        List.prototype.at = function(i) { return this.data[i]; };
+        function Wrapper(x) { this.list = x; this.k = 1; this.a = 3; this.b = 4; }
+        Wrapper.prototype.size = function() { return this.list.size(); };
+        Wrapper.prototype.at = function(i) { return this.list.at(i); };
+        Wrapper.prototype.pick = function() { return this.k == mode.value ? this.a : this.b; };
+        var list = new List([1.5, 2, 3]), w = new Wrapper(list);
+        for (var t = 0; t < 12; ++t) {
+            w.k = t & 1;
+            if (w.pick() !== (w.k ? 3 : 4) || w.size() !== 3 || w.at(0) !== 1.5) throw 1;
+        }
+        var a = list.data;
+        a[0] = w;
+        if (w.at(0) !== w || w.at(3) !== undefined || w.at(-1) !== undefined) throw 2;
+        delete a[1];
+        if (w.at(1) !== undefined) throw 3;
+        Object.defineProperty(a, "1", {get() { ++hits; return 7; }});
+        if (w.at(1) !== 7 || hits !== 1) throw 4;
+        w.k = {valueOf() { ++hits; return 1; }};
+        if (w.pick() !== 3 || hits !== 2) throw 5;
+        w.k = 1;
+        mode = {value: 2};
+        if (w.pick() !== 4) throw 6;
+        Object.defineProperty(w, "b", {get() { ++hits; return 9; }});
+        if (w.pick() !== 9 || hits !== 3) throw 7;
+        List.prototype.at = function(i) { return i + 10; };
+        if (w.at(1) !== 11) throw 8;
+        Object.defineProperty(list, "data", {get() { ++hits; throw 42; }});
+        try { w.size(); throw 9; } catch (e) { if (e !== 42) throw 10; }
+        globalThis.answer = hits;
+    "#;
+    let code = ibex_compile::compile_source(
+        src,
+        &ibex_compile::CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for step in [1, 2, 3, 7, u64::MAX] {
+        let run = |classify| {
+            let mut vm = Vm::new(VmConfig {
+                lockdown: false,
+                fuel_budget: step,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            if classify {
+                vm.jit_hotness_threshold = 2;
+                vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
+            }
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut stops = Vec::new();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                stops.push(vm.fuel_spent());
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(4.0));
+            if classify {
+                let plans = |kind| {
+                    vm.modules[0]
+                        .funcs
+                        .iter()
+                        .filter(|f| f.pad0 == kind)
+                        .count()
+                };
+                if std::env::var_os("IBEX_JIT_NO_FIELD_ARRAY").is_none() {
+                    assert_eq!(plans(17), 2);
+                    if std::env::var_os("IBEX_JIT_NO_FORWARD_ARRAY").is_none() {
+                        assert_eq!(plans(18), 2);
+                    }
+                }
+                if std::env::var_os("IBEX_JIT_NO_FIELD_CHOICE").is_none() {
+                    assert_eq!(plans(19), 1);
+                }
+            }
+            (stops, vm.fuel_spent())
+        };
+        assert_eq!(run(true), run(false));
+    }
+}

@@ -24,6 +24,59 @@ const PARENT_CALL: u8 = 12;
 const RETURN_APPEND: u8 = 13;
 const UNARY_PREDICATE: u8 = 14;
 
+// @ref LLP 0007.019#2.2 — calling either body with the wrong arity,
+// or fetching an accessor in place of a data field, requires a real frame.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const FIELD_ARRAY_READ: u8 = 17;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const FORWARD_ARRAY_READ: u8 = 18;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const FIELD_CHOICE: u8 = 19;
+
+// @ref LLP 0007.019#2.2 — both arms use the original receiver, and
+// the comparison must still see the first read after the global lookup.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn field_choice(ins: &[DecodedInst]) -> bool {
+    let [load, field, global, member, eq, branch, yes, jump, no, ret] = ins else { return false };
+    let LoadThis(this) = load.op else { return false };
+    let GetById { dst: lhs, obj, ic: 0, .. } = field.op else { return false };
+    let GetGlobalById { dst: owner, ic: 1, .. } = global.op else { return false };
+    let GetById { dst: rhs, obj: from, ic: 2, .. } = member.op else { return false };
+    let (Eq { dst, a, b } | StrictEq { dst, a, b }) = eq.op else { return false };
+    let Ret(out) = ret.op else { return false };
+    let arm = |ins: &DecodedInst, cache| {
+        matches!(ins.op, GetById { dst, obj, ic, .. } if ic == cache && obj == this && dst == out)
+    };
+    obj == this && from == owner && lhs == a && rhs == b
+        && ![lhs, owner, rhs, dst].contains(&this) && lhs != owner && lhs != rhs
+        && matches!(branch.op, JFalse { cond, target } if cond == dst && target == no.pc)
+        && matches!(jump.op, Jmp { target } if target == ret.pc)
+        && arm(yes, 3) && arm(no, 4)
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn array_read(ins: &[DecodedInst], params: u16, caches: u16) -> Option<u8> {
+    let [load, field, read, ret] = ins else { return None };
+    let LoadThis(this) = load.op else { return None };
+    let GetById { dst: value, obj, ic: 0, .. } = field.op else { return None };
+    let Ret(out) = ret.op else { return None };
+    // An indexed read or forwarding call still needs the original argument.
+    if obj != this || (params == 1 && (this == 0 || value == 0)) {
+        return None;
+    }
+    let (kind, base, result) = match (params, caches, &read.op) {
+        (0, 1, GetLength { dst, obj }) | (1, 1, GetByVal { dst, obj, key: 0 }) => {
+            (FIELD_ARRAY_READ, obj, dst)
+        }
+        (0, 2, CallProp0 { dst, obj, ic: 1, .. })
+        | (1, 2, CallProp1 { dst, obj, a0: 0, ic: 1, .. }) => {
+            (FORWARD_ARRAY_READ, obj, dst)
+        }
+        _ => return None,
+    };
+    (*base == value && *result == out).then_some(kind)
+}
+
 // @ref LLP 0007.019#2.2 — no effects other than the two potentially
 // observable operations. Both have to hit the ordinary read-only caches.
 fn unary_predicate(ins: &[DecodedInst]) -> Option<u32> {
@@ -83,6 +136,26 @@ pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
     let Some(op) = code.first().and_then(|b| Opcode::from_u8(*b)) else {
         return;
     };
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    if op == Opcode::LoadThis && code.len() <= 16 && f.flags == 0 && f.num_upvalues == 0
+        && f.num_params <= 1 && f.num_ics <= 2
+        && let Ok(ins) = decode_all(code)
+        && let Some(kind) = array_read(&ins, f.num_params, f.num_ics)
+        && std::env::var_os("IBEX_JIT_NO_FIELD_ARRAY").is_none()
+        && (kind != FORWARD_ARRAY_READ || std::env::var_os("IBEX_JIT_NO_FORWARD_ARRAY").is_none())
+    {
+        f.pad0 = kind;
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    if op == Opcode::LoadThis && f.flags == 0 && f.num_upvalues == 0
+        && f.num_params == 0 && f.num_ics == 5 && code.len() <= 48
+        && decode_all(code).is_ok_and(|ins| field_choice(&ins))
+        && std::env::var_os("IBEX_JIT_NO_FIELD_CHOICE").is_none()
+    {
+        f.pad0 = FIELD_CHOICE;
+        return;
+    }
     let plan = match op {
         Opcode::GetGlobalById8 | Opcode::GetGlobalById | Opcode::JNullish8 | Opcode::JNullish
             if f.num_ics == 1 && f.num_params == 1 && f.num_upvalues == 0 && f.flags == 0 =>
@@ -1354,5 +1427,45 @@ fn parent_method_needs_private_writes_and_a_preserved_receiver() {
         let mut bad = code;
         bad[offset] = register;
         assert_eq!(check(&bad), None, "byte {offset}");
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn field_reads_need_the_original_inputs_and_both_return_paths() {
+    use Opcode as Op;
+    let indexed = [
+        Op::LoadThis as u8, 3,
+        Op::GetById8 as u8, 2, 3, 0, 0,
+        Op::GetByVal as u8, 1, 2, 0,
+        Op::Ret as u8, 1,
+    ];
+    let check = |code: &[u8]| array_read(&decode_all(code).unwrap(), 1, 1);
+    assert_eq!(check(&indexed), Some(FIELD_ARRAY_READ));
+    for (offset, register) in [(1, 0), (3, 0), (4, 0), (9, 3), (10, 2), (12, 3)] {
+        let mut bad = indexed;
+        bad[offset] = register;
+        assert_eq!(check(&bad), None, "byte {offset}");
+    }
+    let choice = [
+        Op::LoadThis as u8, 4,
+        Op::GetById8 as u8, 1, 4, 0, 0,
+        Op::GetGlobalById8 as u8, 3, 1, 1,
+        Op::GetById8 as u8, 2, 3, 2, 2,
+        Op::Eq as u8, 1, 1, 2,
+        Op::JFalse8 as u8, 1, 10,
+        Op::GetById8 as u8, 0, 4, 3, 3,
+        Op::Jmp8 as u8, 7,
+        Op::GetById8 as u8, 0, 4, 4, 4,
+        Op::Ret as u8, 0,
+    ];
+    assert!(field_choice(&decode_all(&choice).unwrap()));
+    for (offset, value) in [
+        (3, 4), (8, 1), (12, 1), (12, 4), (15, 1), (17, 4), (21, 2),
+        (22, 3), (24, 2), (25, 1), (29, 2), (31, 2), (32, 1), (36, 4),
+    ] {
+        let mut bad = choice;
+        bad[offset] = value;
+        assert!(!field_choice(&decode_all(&bad).unwrap()), "byte {offset}");
     }
 }
