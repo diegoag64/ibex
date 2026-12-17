@@ -28,6 +28,8 @@ use ibex_vm::jit_rt::JitHelperId;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod packed;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+pub(crate) mod regexp;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod call;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod indexed;

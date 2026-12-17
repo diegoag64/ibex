@@ -24,7 +24,6 @@ pub(super) mod pop;
 pub(super) use pop::wrapper as pop_wrapper;
 pub(crate) mod project;
 pub(super) mod ranges;
-mod regexp;
 mod reverse;
 pub(crate) mod reverse_lookup;
 pub(super) use reverse::{push_one, push_value};
@@ -464,6 +463,35 @@ fn emit(mut baseline: Baseline<'_>, id: u32, scan: Scan<'_>) -> Option<CompiledC
 
 type Region = (u32, CompiledCode);
 
+fn compile_regexp(
+    vm: &Vm,
+    module: u32,
+    id: u32,
+    code: &[DecodedInst],
+    sampled_pc: Option<u32>,
+    view: ModuleView<'_>,
+) -> Option<Vec<Option<Region>>> {
+    crate::arch::regexp_scan::select(code, sampled_pc, view, |scan| {
+        let mut baseline = Baseline::new(vm, module, view);
+        baseline.prologue(false, false);
+        let mut a = X64Asm::new(&mut baseline.buf);
+        let miss = resume_at(&mut a, baseline.done, scan.header as usize);
+        a.mov_rr(Gpr::Rdi, R_VM);
+        a.mov_rr(Gpr::Rsi, R_FP);
+        a.mov_ri64(Gpr::Rdx, scan.layout);
+        a.mov_ri32(Gpr::Rcx, scan.call as i32);
+        a.mov_ri32(Gpr::R8, scan.names as i32);
+        a.mov_ri32(Gpr::R9, scan.outputs as i32);
+        a.mov_rm64(SCR0, R_VM, VM_OFF_JIT_HELPERS as i32);
+        a.mov_rm64(SCR0, SCR0, JitHelperId::RegExpScan as i32 * 8);
+        a.call_r(SCR0);
+        a.test32_rr(SCR0, SCR0);
+        a.jcc(Cc::E, miss);
+        a.mov_ri32(SCR0, scan.test as i32);
+        baseline.finish(id)
+    })
+}
+
 pub(crate) fn compile(
     vm: &Vm,
     module: u32,
@@ -485,7 +513,7 @@ pub(crate) fn compile(
         return Some(reductions.into());
     }
     if meta.exc_count == 0
-        && let Some(scans) = regexp::compile(vm, module, id, code, sampled_pc, view)
+        && let Some(scans) = compile_regexp(vm, module, id, code, sampled_pc, view)
     {
         return Some(scans);
     }
@@ -593,74 +621,10 @@ fn compile_loop(
 
 #[cfg(test)]
 pub(super) mod tests {
+    pub(crate) use crate::arch::region_tests::{compare, compare_at_threshold, compare_refill};
     use crate::{CompileConfig, driver_jit::install_runtime_jit};
     use ibex_compile::{CompileOptions, compile_source};
-    use ibex_vm::{RunOutcome, Vm, VmConfig};
-    use std::sync::{Arc, Mutex};
-
-    pub(super) fn compare(src: &str, retired: bool) {
-        compare_at_threshold(src, retired, 2);
-    }
-
-    pub(super) fn compare_at_threshold(src: &str, retired: bool, threshold: u16) {
-        compare_refill(src, Some(retired), threshold, 0);
-    }
-
-    pub fn compare_refill(src: &str, retired: Option<bool>, threshold: u16, min_refill: u64) {
-        let bc = compile_source(src, &CompileOptions::default()).unwrap();
-        for step in [1, 7, 17, u64::MAX] {
-            let run = |jit, stress| {
-                let mut vm = Vm::new(VmConfig {
-                    lockdown: false,
-                    fuel_budget: step,
-                    ..VmConfig::default()
-                })
-                .unwrap();
-                let lines = Arc::new(Mutex::new(Vec::new()));
-                let log = lines.clone();
-                vm.print_sink = Some(Box::new(move |s| log.lock().unwrap().push(s.to_owned())));
-                if jit {
-                    vm.heap.gc_stress = stress;
-                    vm.state.gc_stress = u32::from(stress);
-                    install_runtime_jit(&mut vm, CompileConfig::default(), threshold);
-                }
-                let mut outcome = vm.run_module_stepped(bc.clone()).unwrap();
-                let mut fuel = Vec::new();
-                while matches!(outcome, RunOutcome::OutOfFuel) {
-                    assert_eq!(vm.state.jit_depth, 0);
-                    assert!(fuel.len() < 500);
-                    fuel.push(vm.fuel_spent());
-                    outcome = vm.resume_with_fuel(step.max(min_refill)).unwrap();
-                }
-                assert!(matches!(outcome, RunOutcome::Completed(_)));
-                assert_eq!(vm.state.jit_depth, 0);
-                fuel.push(vm.fuel_spent());
-                if jit && step == u64::MAX && let Some(retired) = retired {
-                    let table = vm.modules[0].jit_loops.as_ref().expect("compiled scan");
-                    let entry = table.iter().find(|region| region.header != 0).unwrap();
-                    assert_eq!(entry.entry.is_none(), retired);
-                    if retired {
-                        assert_eq!(entry.misses, 8);
-                    }
-                    vm.activate_module(u32::MAX);
-                    assert!(vm.state.jit_loops.is_null());
-                    vm.activate_module(0);
-                    assert!(!vm.state.jit_loops.is_null());
-                    let mut reset = vm.jit_lifecycle_hook.take().unwrap();
-                    reset(&mut vm, true);
-                    assert!(vm.state.jit_loops.is_null());
-                    assert!(vm.modules[0].jit_loops.is_none());
-                }
-                let output = lines.lock().unwrap().clone();
-                assert!(!output.is_empty());
-                (output, fuel)
-            };
-            let expected = run(false, false);
-            for stress in [false, true] {
-                assert_eq!(run(true, stress), expected, "step={step} stress={stress}");
-            }
-        }
-    }
+    use ibex_vm::{Vm, VmConfig};
 
     #[test]
     fn predicate_chains_charge_only_the_reached_calls() {
