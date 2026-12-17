@@ -36,7 +36,7 @@ fn write_plain_container(
     match plain_container(vm, ptr, ctx) {
         Some(PlainContainer::Array(header)) => {
             out.push(b'[');
-            if write_packed_doubles(vm, ptr, header, out) {
+            if write_packed_doubles(vm, ptr, header, out, Some(ctx)) {
                 out.push(b']');
                 return true;
             }
@@ -100,9 +100,53 @@ fn write_plain_container(
     true
 }
 
+// @ref LLP 0007.011#2.1 — repeated pairs can share their decimal spellings
+// even when the arrays are freshly allocated. Check both live values.
+fn write_pair(vm: &Vm, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>, pair: [f64; 2]) {
+    let bits = pair.map(f64::to_bits);
+    let table = &vm.caches.json_pairs;
+    let hash = (bits[0] ^ bits[1].rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let width = table.len().ilog2();
+    let first = &table[(hash >> (64 - width)) as usize];
+    let mut slot = first;
+    let mut saved = first.get();
+    if saved.len != 0 && saved.bits != bits {
+        // Prefer an empty alternative. On two misses in occupied slots
+        // replace the primary, leaving the alternative available for reuse.
+        let other = &table[((hash << width) >> (64 - width)) as usize];
+        saved = other.get();
+        if saved.len == 0 {
+            slot = other;
+        }
+    }
+    if saved.len != 0 && saved.bits == bits {
+        ctx.pair_misses = 0;
+        let end = out.len() + usize::from(saved.len);
+        out.extend_from_slice(&saved.text);
+        out.truncate(end);
+        return;
+    }
+    ctx.pair_misses += 1;
+    let start = out.len();
+    write_number_fast(out, pair[0]);
+    out.push(b',');
+    write_number_fast(out, pair[1]);
+    let written = &out[start..];
+    let mut entry = crate::abi::JsonPair::EMPTY;
+    if written.len() <= entry.text.len() {
+        entry.bits = bits;
+        entry.len = written.len() as u8;
+        entry.text[..written.len()].copy_from_slice(written);
+        slot.set(entry);
+        ctx.wrote_pair = true;
+    }
+}
+
 // A dense double array cannot invoke indexed getters. Require the complete
 // logical length so that holes still go through ordinary property lookup.
-fn write_packed_doubles(vm: &Vm, ptr: HeapPtr32, hdr: CellHeader, out: &mut Vec<u8>) -> bool {
+fn write_packed_doubles(
+    vm: &Vm, ptr: HeapPtr32, hdr: CellHeader, out: &mut Vec<u8>, plain: Option<&mut FastStringifyCtx>,
+) -> bool {
     if hdr.aux() != ibex_heap::ElementsKind::PackedDouble as u16 {
         return false;
     }
@@ -115,6 +159,24 @@ fn write_packed_doubles(vm: &Vm, ptr: HeapPtr32, hdr: CellHeader, out: &mut Vec<
         return false;
     }
     let values = unsafe { data.add(1) as *const f64 };
+    if hdr.extra == 2 {
+        // SAFETY: the length and initialized backing store both cover two doubles.
+        let pair = unsafe { *values.cast::<[f64; 2]>() };
+        if let Some(ctx) = plain {
+            // Avoid faulting in the table for isolated pairs. A stream of
+            // distinct values goes back to direct formatting for this walk.
+            if ctx.pair_warmup != 0 {
+                ctx.pair_warmup -= 1;
+            } else if ctx.pair_misses < 64 {
+                write_pair(vm, ctx, out, pair);
+                return true;
+            }
+        }
+        write_number_fast(out, pair[0]);
+        out.push(b',');
+        write_number_fast(out, pair[1]);
+        return true;
+    }
     for i in 0..hdr.extra as usize {
         if i > 0 {
             out.push(b',');
@@ -226,7 +288,7 @@ pub(super) fn stringify_object_fast(
             let res: Result<bool, Value> = (|| {
                 out.push(b'[');
                 let len = hdr.extra as usize;
-                if !write_packed_doubles(scope.vm_ref(), ptr, hdr, out) {
+                if !write_packed_doubles(scope.vm_ref(), ptr, hdr, out, None) {
                     for i in 0..len {
                         if i > 0 {
                             out.push(b',');
@@ -718,4 +780,35 @@ pub(super) fn stringify_prop_general(
     ctx.indent = stepback;
     ctx.visiting_roots.pop();
     res
+}
+
+#[test]
+fn numeric_pairs_compare_both_words_and_reuse_only_complete_spellings() {
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    let atom = vm.roots.atoms.intern("toJSON");
+    let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
+    let mut out = vec![];
+    // Both changes cancel before the multiplication, sharing both probe indices.
+    let colliding = |i: u64| [
+        f64::from_bits(1.25f64.to_bits() ^ (i << 17)),
+        f64::from_bits(4.0f64.to_bits() ^ i),
+    ];
+    for pair in [
+        [0.0, 0.0], [-0.0, 0.0], [f64::NAN, f64::NEG_INFINITY],
+        [f64::MAX, -f64::MAX], [-1.25, 4.0], [1.25, -4.0],
+        colliding(0), colliding(1), colliding(0), colliding(2), colliding(1),
+    ] {
+        let mut expected = vec![];
+        write_number_fast(&mut expected, pair[0]);
+        expected.push(b',');
+        write_number_fast(&mut expected, pair[1]);
+        for _ in 0..2 {
+            out.clear();
+            write_pair(&vm, &mut ctx, &mut out, pair);
+            assert_eq!(out, expected);
+        }
+        if expected.len() <= crate::abi::JsonPair::EMPTY.text.len() {
+            assert_eq!(ctx.pair_misses, 0);
+        }
+    }
 }

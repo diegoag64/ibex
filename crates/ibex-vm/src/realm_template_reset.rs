@@ -879,6 +879,9 @@ impl crate::abi::VmCaches {
         if dirty & 4096 != 0 {
             self.json_pred.fill(crate::abi::JsonKeyPredEntry::default());
         }
+        if dirty & crate::abi::JsonPair::DIRTY != 0 {
+            self.json_pairs.fill(core::cell::Cell::new(crate::abi::JsonPair::EMPTY));
+        }
     }
 
     // @ref LLP 0007.017#2.3 — each shape bucket records the tables and
