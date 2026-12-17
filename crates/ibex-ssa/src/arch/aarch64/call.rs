@@ -148,17 +148,35 @@ impl Arm64Emitter<'_> {
         for i in 0..argc {
             a.str_x(i, BASE, i * 8);
         }
-        let fill = a.buf.new_label();
+        let scalar = a.buf.new_label();
         let filled = a.buf.new_label();
         a.add_x_imm(2, BASE, argc * 8);
         a.cmp_x(2, END);
         a.b_cond(ArmCond::Eq, filled);
         a.mov_imm64(0, VAL_ETAG_UNDEFINED);
-        a.buf.bind(fill);
+        if std::env::var_os("IBEX_JIT_NO_ARM_FILL").is_none() {
+            // @ref LLP 0032.002#2.2 — cover the first four unused registers,
+            // then work backwards in fours. Only the first group can overlap.
+            a.cmp_w_imm(COUNT, argc + 4);
+            a.b_cond(ArmCond::Cc, scalar);
+            a.stp_x_pre(0, 0, 2, 0);
+            a.stp_x_pre(0, 0, 2, 16);
+            a.add_x_imm(2, 2, 16);
+            a.cmp_x(2, END);
+            a.b_cond(ArmCond::Eq, filled);
+            let wide = a.buf.new_label();
+            a.buf.bind(wide);
+            a.stp_x_pre(0, 0, END, -16);
+            a.stp_x_pre(0, 0, END, -16);
+            a.cmp_x(2, END);
+            a.b_cond(ArmCond::Cc, wide);
+            a.b(filled);
+        }
+        a.buf.bind(scalar);
         a.str_x(0, 2, 0);
         a.add_x_imm(2, 2, 8);
         a.cmp_x(2, END);
-        a.b_cond(ArmCond::Cc, fill);
+        a.b_cond(ArmCond::Cc, scalar);
         a.buf.bind(filled);
 
         // Match compact_call_frame, including a zero call_len and the

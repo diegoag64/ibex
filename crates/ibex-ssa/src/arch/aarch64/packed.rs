@@ -1076,6 +1076,35 @@ mod tests {
     }
 
     #[test]
+    fn installed_calls_clear_partial_groups_without_overwriting_arguments() {
+        // The three-argument call leaves a box where the next call needs
+        // undefined. Vary the frame size while reusing the same stack range.
+        for missing in [1, 2, 3, 4, 5, 6, 7, 8, 9, 17] {
+            let params = (0..missing).map(|i| format!(",p{i}")).collect::<String>();
+            let src = format!(r#"
+                function take(a,b{params}) {{
+                    var sum=b;
+                    for(var k=0;k<8;k++) sum+=k;
+                    return p0===undefined ? sum+a : sum+p0.value;
+                }}
+                function change(a,op,n,box) {{
+                    for(var k=0;k<2;k++) a[k]=a[k]+0.5;
+                    var x=op(a[0],n,box);
+                    return x+op(a[1],n)+box.value;
+                }}
+                var a=[0.25,1.25], s=0;
+                for(var i=0;i<32;i++) s+=change(a,take,i,{{value:i*3}});
+                print(s,a[0],a[1]);
+            "#);
+            for step in [7, u64::MAX] {
+                let expected = run(&src, step, false);
+                let actual = run(&src, step, true);
+                assert_eq!(expected, actual, "missing {missing}, step {step}");
+            }
+        }
+    }
+
+    #[test]
     fn installed_calls_reload_the_target_and_keep_its_receiver_across_refills() {
         let src = r#"
           function A(n) { this.n=n; }
