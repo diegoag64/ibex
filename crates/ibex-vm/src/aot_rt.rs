@@ -610,7 +610,7 @@ mod tests {
 
     #[test]
     fn android_c_main_arguments_preserve_boundaries_and_ignore_argv_zero() {
-        let args = decode_android_cmdline(b"my app\0--fuel\01\0\0a b\0").unwrap();
+        let args = decode_android_cmdline(b"my app\0--fuel\x001\0\0a b\0").unwrap();
         assert_eq!(args, ["--fuel", "1", "", "a b"]);
         assert!(decode_android_cmdline(b"app\0").unwrap().is_empty());
         assert!(decode_android_cmdline(b"\xff\0--print-fuel\0").is_ok());
