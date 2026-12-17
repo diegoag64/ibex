@@ -96,7 +96,9 @@ Every new built-in group lives behind an optional subsystem hook so `--aot-size`
   - `Iterator.prototype.drop` uses `IteratorStep` and never reads `value` of dropped results.
   - `Promise.try` follows the current text: call `callback` first, then `PromiseResolve(ctor, result)`, or reject a new capability on an abrupt completion.
   - `Uint8Array.prototype.setFromBase64` writes the chunks decoded before a `SyntaxError`.
-- **Binary size (default `--release`, `target/release/ibex3`):** `3,253,072 → 3,335,728 B` (`+80.7 KiB`, `+2.5%`). This exceeds the `<= +45 KiB` cap in §3 and was accepted on landing; `release-size` was not re-measured on `main`.
+- **Binary size (default `--release`, `target/release/ibex3`):** `3,253,072 → 3,335,728 B` (`+80.7 KiB`, `+2.5%`). This exceeds the `<= +45 KiB` cap in §3 and was accepted on landing.
+- **Binary size (`--profile release-size`, `target/release-size/ibex3`):** `2,102,512 → 2,152,304 B` (`+48.6 KiB`, `+2.4%`), measured on `c0838cd2~1` and `c0838cd2`. Also above the `+45 KiB` cap, by `3.6 KiB`.
+- **`--aot-size` dead-stripping (same two commits, `ibex3c --aot-size`):** an arithmetic loop that uses none of the pack is `2,334,008 → 2,334,000 B`, so a program that does not use the pack pays nothing. A generator pipeline using `map` / `filter` / `take` / `reduce` links to `2,417,456 B`, `81.5 KiB` more than the arithmetic binary.
 - **Cold boot (`empty.ibc --print-boot-ms`, 200 interleaved runs each, two sessions):** median `+6 µs` both times (`0.205 → 0.211 ms`, `0.215 → 0.221 ms`; `+2.8%` to `+2.9%`).
 - **Layout-sensitive test:** `object_alloc_spread_fastpaths::regexp_ctor_cache_four_way_parity_gc_and_low_misses` bounds `BID_REGEXP_LIT_TEST` slow calls. `regexp_ctor_cache` hashes string heap addresses, and the extra boot allocations shift them (`23 → 54`); padding the test script with 0–11 unrelated strings moves the count between `8` and `55` on the same build. The bound moved from `< 50` to `< 100`; a Rust/C hash mismatch sends all 288 calls slow.
 
