@@ -177,3 +177,7 @@ A failed guard resumes ordinary AOT at the failing instruction. Earlier
 writes remain committed. Clear cached receiver headers before entering the
 copy, since a miss may skip their producers. Debit each completed backedge
 and leave the final fuel unit to ordinary code for pause and refill.
+
+## Android standalone arguments
+
+The generated C main and SSA object entry can reach the static AOT runtime without Rust initializing its process arguments on Android. The standalone entry uses the Rust host arguments when available. Otherwise it reads the kernel’s NUL-delimited process argument vector from `/proc/self/cmdline` before starting the VM. It skips the program name, preserves empty arguments and whitespace, and rejects unreadable or malformed arguments. The full and trimmed packages share the existing CLI parser and fuel checks.

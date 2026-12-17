@@ -210,6 +210,43 @@ struct AotCliArgs {
     cfg: VmConfig,
 }
 
+/// @ref LLP 0004#android-standalone-arguments — Android native packages start in C.
+#[cfg(target_os = "android")]
+fn android_cli_args() -> std::io::Result<Vec<String>> {
+    // Rust hosts initialize std's argv. Generated C and SSA entry points can
+    // reach the static runtime without that startup hook.
+    let mut args = std::env::args_os();
+    if args.next().is_some() {
+        return args
+            .map(|arg| {
+                arg.into_string().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 argument")
+                })
+            })
+            .collect();
+    }
+    decode_android_cmdline(&std::fs::read("/proc/self/cmdline")?)
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn decode_android_cmdline(bytes: &[u8]) -> std::io::Result<Vec<String>> {
+    let bytes = bytes.strip_suffix(&[0]).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unterminated process arguments",
+        )
+    })?;
+    bytes
+        .split(|&b| b == 0)
+        .skip(1)
+        .map(|arg| {
+            std::str::from_utf8(arg)
+                .map(str::to_owned)
+                .map_err(std::io::Error::other)
+        })
+        .collect()
+}
+
 fn parse_aot_cli_args(args: &[String]) -> Result<AotCliArgs, String> {
     let mut print_result = false;
     let mut print_fuel = false;
@@ -391,6 +428,15 @@ unsafe fn aot_main_impl(
         unsafe { core::slice::from_raw_parts(fns_ptr, num_fns) }
     };
 
+    #[cfg(target_os = "android")]
+    let raw_args = match android_cli_args() {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("ibex3-aot: cannot read process arguments: {error}");
+            return 2;
+        }
+    };
+    #[cfg(not(target_os = "android"))]
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_aot_cli_args(&raw_args) {
         Ok(c) => c,
@@ -561,6 +607,17 @@ pub unsafe extern "C" fn ibex_aot_dispatch_interpreted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_c_main_arguments_preserve_boundaries_and_ignore_argv_zero() {
+        let args = decode_android_cmdline(b"my app\0--fuel\01\0\0a b\0").unwrap();
+        assert_eq!(args, ["--fuel", "1", "", "a b"]);
+        assert!(decode_android_cmdline(b"app\0").unwrap().is_empty());
+        assert!(decode_android_cmdline(b"\xff\0--print-fuel\0").is_ok());
+        assert!(decode_android_cmdline(b"app\0\xff\0").is_err());
+        assert!(decode_android_cmdline(b"app\0--fuel").is_err());
+        assert!(decode_android_cmdline(b"").is_err());
+    }
 
     #[test]
     fn parse_aot_cli_rejects_zero_step_fuel_and_accepts_positive() {
