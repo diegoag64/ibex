@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, inlining cached global reads on macOS ARM64 changed process CPU time by **−0.32% on RayTrace**, −0.205% across all eight fixed inputs and −0.055% across 13 applications. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Results and repeats](#cached-global-reads-on-two-m6-minis)
+
 On December 17, 2026, direct field comparisons on macOS ARM64 reduced CPU time by **1.555% on DeltaBlue** and by **0.35% across the eight fixed inputs**. RayTrace used 0.57% more CPU. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Results and repeats](#field-comparisons-on-two-m6-minis)
 
 On December 17, 2026, shorter compiled calls on macOS ARM64 reduced CPU time by **0.77% across the eight fixed inputs** and by **3.08% on Richards**. Application CPU rose 0.072%. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Results and repeats](#compiled-closure-calls-on-two-m6-minis)
@@ -2989,3 +2991,77 @@ Across all 13 applications, the in-app timer changed by −0.27% (−0.55% to +0
 Two generated scripts produced 3,600 identical output lines in the control JIT, the selected JIT with the shortcut enabled and disabled, the selected interpreter, Bun and Node. Ibex also matched fuel and partial output across 19 fuel budgets and a deadline run on each mini.
 
 [Measurement data](results-js-engines-m6-jit.json) under `arm64FieldComparisons` include the per-run measurements, binary hashes, prototype results, compilation counts and correctness checks.
+
+## Cached global reads on two M6 minis
+
+[65b9a5a7](https://github.com/expo/ibex/commit/65b9a5a7567f2f245d2bec0128d589b96c548f6b) inlines the loop that follows a global load through a chain of cached object properties. This removes a helper call in the macOS ARM64 interpreter when built with JIT support. The shape and slot checks are unchanged. A miss still resumes at the first unread property.
+
+After integrating the AOT change in [4a09d6a8](https://github.com/expo/ibex/commit/4a09d6a81c21f7f782cda2fe02dc2227c7de0dbd), we rebuilt the control on D and the new version on F. Both matched the measured executables byte for byte.
+
+On M6 minis D and F, Ibex beat [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.1](https://nodejs.org/dist/v26.15.1/) on 2/8 V8-v7 tests, 4/13 application execution times and 6/13 whole-process times. E ran three additional prototypes during exploration. Concurrent work there ruled it out for the comparison.
+
+V8-v7 scores are medians of six runs per engine. Higher is better. Each engine took each position once on each mini. Application figures are medians of the two machine medians, with 48 samples per standalone application and 36 per additional application. The last column compares process CPU against [9b43470e](https://github.com/expo/ibex/commit/9b43470ec2ed3dd2d0615e1a203e8913b37cf510) in a separate experiment using identical bytecode and fixed work. Negative values mean less CPU time.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 8,594.5 | 103,189.5 | 89,819 | −0.27% |
+| DeltaBlue | 13,419 | 155,681.5 | 225,660.5 | −0.064% |
+| Crypto | 43,448.5 | 168,662.5 | 121,172.5 | +0.057% |
+| RayTrace | 33,246 | 354,011 | 250,338 | −0.32% |
+| EarleyBoyer | 25,095 | 176,190.5 | 212,760 | −0.23% |
+| RegExp | **49,508** | 43,955 | 28,818 | −0.014% |
+| Splay | 26,973.5 | 71,801 | 48,642 | +0.34% |
+| NavierStokes | **108,277.5** | 76,350 | 88,698.5 | −0.086% |
+| Score | 29,673.5 | 119,243 | 106,096 | — |
+
+### Application timings with inline global reads
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4.25 | 9 | **8.1967** | 9.8665 | 27.7987 | −0.55% |
+| react-dom-ssr | 16 | 9 | 12 | 20.0563 | 18.0727 | 35.0874 | −0.063% |
+| edge-api-hono | **2** | 3 | 3 | **4.1768** | 8.3574 | 21.76 | +0.34% |
+| graphql-engine | 21 | 14 | 14 | 25.2742 | 24.8496 | 38.6123 | +0.032% |
+| search-etl-minisearch | 22 | 15 | 19 | 24.2161 | 20.5677 | 39.404 | −0.31% |
+| css-linter-postcss | 15 | 7 | 7 | 17.2688 | 13.409 | 28.1866 | −0.099% |
+| prettier-format-js | 52 | 30 | 28 | 57.8681 | 41.8591 | 54.74 | +0.008% |
+| async-sse-pipeline | 3 | 2 | 2.5 | **4.6548** | 7.2032 | 21.6187 | −0.14% |
+| protocols-msgpack-xml-csv | 28 | 13 | 14.5 | 31.16 | 19.7163 | 35.9249 | +0.011% |
+| spatial-delaunay-rbush | 19 | 9 | 10.5 | 20.6894 | 14.7814 | 29.9682 | +0.007% |
+| exact3-shop-page | **0.1515** | 0.154 | 0.2315 | **4.0585** | 7.9845 | 22.4895 | +0.30% |
+| server-access-log | **0.326** | 0.338 | 0.538 | **6.382** | 10.0605 | 26.1975 | −0.28% |
+| server-position-feed | **0.525** | 0.5375 | 0.6015 | **8.079** | 11.9345 | 27.048 | +0.29% |
+
+We changed the engine order and doubled the sample count on three short applications. Ibex won 3/3 on the repeat. The headline counts use the original comparison.
+
+| Repeat with 72 samples | Ibex JIT (ms) | Bun (ms) | Node (ms) |
+| --- | ---: | ---: | ---: |
+| exact3-shop-page | 0.1520 | 0.1575 | 0.2310 |
+| server-access-log | 0.3285 | 0.3365 | 0.5380 |
+| server-position-feed | 0.5250 | 0.5380 | 0.5995 |
+
+### Checking the earlier RayTrace regression
+
+Each mini ran eight paired rounds per fixed input and 48 per application. The two builds alternated first position for each input within pairs of rounds. All 2,752 timed launches matched the expected output and fuel. One-minute load on F peaked at 5.26 during its first pairing. We retained that run separately and repeated the entire pairing with a fresh seed. Peak load across the retained comparisons was 3.50.
+
+| Workload | Paired change (95% interval) | Separate repeat (95% interval) |
+| --- | ---: | ---: |
+| All eight fixed inputs | −0.205% (−0.33% to −0.072%) | — |
+| RayTrace | −0.32% (−1.00% to −0.12%) | −0.69% (−0.87% to −0.43%) |
+| Splay | +0.34% (+0.11% to +0.66%) | +0.39% (+0.31% to +0.535%) |
+| All 13 applications | −0.055% (−0.11% to −0.021%) | +0.003% (−0.063% to +0.059%) |
+| In-app time for 13 applications | −0.002% (−0.54% to +0.002%) | +0.001% (−0.002% to +0.004%) |
+
+The table reports process CPU including startup except for the last row, which uses the application timer. Each estimate is the median change across complete rounds, with a 95% bootstrap interval from 4,000 resamples. Intervals describe individual comparisons across these two hosts without adjustment for multiple comparisons.
+
+To check the [RayTrace regression](../issues/20261217-raytrace-uses-more-cpu-after-arm64.md), we rotated three builds through all positions in 15 fresh rounds per mini. Relative to the executable from before field comparisons (`56762a7a`), the control changed CPU time by +0.26% (−0.036% to +0.54%) and the new build by **−0.21% (−0.82% to +0.23%)**. The gain over the control held on both machines. Against the older build, D measured +0.32% and F measured −1.00%.
+
+We repeated [Splay](../issues/20261217-splay-uses-more-cpu-after-inlining.md) and the 13 applications with 48 fresh pairs per mini. A trial on D that also handled numeric equality after a zero load recovered Splay but raised application CPU time by 0.18% against the control. We left it out.
+
+Application execution time stayed flat overall. Across the two paired batches, the [shop page and position feed](../issues/20261217-shop-page-and-position-feed-slow.md) changed by +0.59% (+0.23% to +0.90%) and +0.22% (+0.071% to +0.32%) respectively. Both still beat Bun and Node in the separate comparison.
+
+Two generated scripts produced 3,600 identical output lines in the control JIT, the selected JIT with and without GC stress, the selected interpreter, Bun and Node. The two JIT builds and the selected interpreter also matched fuel and partial output across 19 fuel budgets and a deadline run on each mini.
+
+[Measurement data](results-js-engines-m6-jit.json) under `arm64GlobalChain` include samples, binary hashes, prototype results, compilation counts and correctness checks.

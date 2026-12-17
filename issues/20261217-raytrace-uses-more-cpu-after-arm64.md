@@ -10,3 +10,5 @@ On M6 minis D and F, the macOS ARM64 release build at `0562ef8b` used 0.57% more
 Use the fixed V8-v7 RayTrace input with 500 calls to `renderScene()` and run `ibex3 --jit --no-lockdown --max-heap-mb 512 --print-fuel fixed-ray.ibc`. Check for 113424049 fuel and empty stdout. Rotate the control, new build and disabled variant through each position, then compare process CPU time within each round. The [measurement data](../bench/results-js-engines-m6-jit.json) under `arm64FieldComparisons.sensitivity` record hashes, samples and order.
 
 Check any fix on DeltaBlue and the 13 applications as well. Both improved on the two machines.
+
+On December 17, `65b9a5a7` reduced RayTrace CPU by 0.69% relative to `9b43470e` in 15 fresh three-way rounds per mini. Relative to `56762a7a`, the change was −0.21% (95% interval −0.82% to +0.23%). D measured +0.32% and F measured −1.00%. The pooled comparison no longer shows a clear slowdown. The difference between hosts and the original cause remain unresolved. See `arm64GlobalChain.rayTraceComparison` in the same data file.
