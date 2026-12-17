@@ -43,7 +43,7 @@ mod x86_64_distance;
 #[cfg(feature = "jit")]
 mod x86_64_ring;
 #[cfg(feature = "jit")]
-mod x86_64_stencil;
+mod stencil;
 #[cfg(feature = "jit")]
 mod x86_64_interval;
 mod x86_64_slots;

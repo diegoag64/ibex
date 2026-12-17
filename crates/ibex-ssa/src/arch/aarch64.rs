@@ -28,6 +28,10 @@ use ibex_vm::jit_rt::JitHelperId;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod packed;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod stencil;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod bilinear;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 pub(crate) mod regexp;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod call;
@@ -567,6 +571,15 @@ impl<'a> Arm64Emitter<'a> {
                 self.emit_epilogue_return_w0();
             }
             Terminator::Jump { target, args, .. } => {
+                #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+                {
+                    self.try_bilinear(bi);
+                    if let Some(s) = super::stencil::select(self.hir, bi)
+                        && std::env::var_os("IBEX_JIT_NO_STENCIL").is_none()
+                    {
+                        self.emit_stencil(&s);
+                    }
+                }
                 self.emit_edge_moves(target.0 as usize, &args);
                 let tlbl = self.bb_labels[target.0 as usize];
                 Arm64Asm::new(&mut self.buf).b(tlbl);

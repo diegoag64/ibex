@@ -1,7 +1,7 @@
 //! Interleave consecutive rows of packed-double stencil sweeps.
 //! @ref LLP 0032.003#2.2 — preflight the rectangle, preserve both dependencies at each cell.
-#[cfg(all(unix, target_arch = "x86_64"))]
-mod bilinear;
+#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(super) mod bilinear;
 
 use super::Label;
 use super::x86_64::{ALLOC_FP, ALLOC_GP, F_SCR0, F_SCR1, OFF_TMP_OUT, R_VM, X64Emitter};
@@ -11,10 +11,10 @@ use crate::abi::{DA_OFF_DATA, DA_OFF_LEN, VM_OFF_FUEL_BUDGET_LEFT};
 use crate::hir::{
     CmpOp, HirBlock, HirFunction, HirInst, HirOp::*, IntBinOp, NumBinOp, Terminator, ValId,
 };
-use crate::lir::Loc;
+use crate::lir::{LirFunction, Loc};
 
 #[derive(Clone, Copy)]
-enum Input {
+pub(super) enum Input {
     Right,
     Above,
     Below,
@@ -23,7 +23,7 @@ enum Input {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Stride {
+pub(super) enum Stride {
     Cell(u8),
     Number(ValId),
 }
@@ -32,16 +32,16 @@ pub(super) struct Stencil {
     head: usize,
     inner: usize,
     pub(super) exit: usize,
-    next: ValId,
-    stride: Stride,
-    width: ValId,
-    height: ValId,
-    above: ValId,
-    first: ValId,
-    below: ValId,
-    src: ValId,
-    dst: ValId,
-    ops: Vec<(NumBinOp, Input)>,
+    pub(super) next: ValId,
+    pub(super) stride: Stride,
+    pub(super) width: ValId,
+    pub(super) height: ValId,
+    pub(super) above: ValId,
+    pub(super) first: ValId,
+    pub(super) below: ValId,
+    pub(super) src: ValId,
+    pub(super) dst: ValId,
+    pub(super) ops: Vec<(NumBinOp, Input)>,
 }
 
 fn compare(h: &HirFunction, b: &HirBlock) -> Option<(ValId, ValId, usize, usize)> {
@@ -308,42 +308,56 @@ pub(super) fn select(h: &HirFunction, bi: usize) -> Option<Stencil> {
     })
 }
 
+// Before the edge moves, all inputs must still be readable. The only
+// new value needed outside the completed rows is the next row counter.
+pub(super) fn checked_coefficients(
+    s: &Stencil,
+    hir: &HirFunction,
+    lir: &LirFunction,
+) -> Option<Vec<ValId>> {
+    let inputs = &lir.block_live_in[s.head];
+    let live_in = &lir.block_live_in[s.inner];
+    let loc = |v: ValId| lir.val_loc[v.0 as usize];
+    let fp = |v| matches!(loc(v), Loc::FpReg(_) | Loc::FpStack(_));
+    let gp = |v| matches!(loc(v), Loc::GpReg(_) | Loc::IntStack(_));
+    let invariant = |v| inputs.contains(&v) && live_in.contains(&v) && fp(v);
+    let escapes = |v: &ValId| !inputs.contains(v) && *v != s.next;
+    let coefficients = s
+        .ops
+        .iter()
+        .filter_map(|&(_, rhs)| match rhs {
+            Input::Invariant(v) => Some(v),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if lir.block_live_in[s.exit].iter().any(escapes)
+        || !inputs.contains(&s.height)
+        || (!inputs.contains(&s.width) && captured_number(hir, s.width).is_none())
+        || ![s.width, s.height, s.next]
+            .into_iter()
+            .all(|v| fp(v) && live_in.contains(&v))
+        || ![s.src, s.dst]
+            .into_iter()
+            .all(|v| gp(v) && live_in.contains(&v))
+        || ![s.above, s.first, s.below].into_iter().all(gp)
+        || !coefficients.iter().copied().all(invariant)
+    {
+        return None;
+    }
+    if let Stride::Number(v) = s.stride
+        && !invariant(v)
+    {
+        return None;
+    }
+    Some(coefficients)
+}
+
 impl X64Emitter<'_> {
     pub(super) fn emit_stencil(&mut self, s: Stencil, exit: Label) {
-        let inputs = &self.lir.block_live_in[s.head];
-        let live_in = &self.lir.block_live_in[s.inner];
+        let Some(coefficients) = checked_coefficients(&s, self.hir, self.lir) else {
+            return;
+        };
         let loc = |v: ValId| self.lir.val_loc[v.0 as usize];
-        let fp = |v| matches!(loc(v), Loc::FpReg(_) | Loc::FpStack(_));
-        let gp = |v| matches!(loc(v), Loc::GpReg(_) | Loc::IntStack(_));
-        let invariant = |v| inputs.contains(&v) && live_in.contains(&v) && fp(v);
-        let escapes = |v: &ValId| !inputs.contains(v) && *v != s.next;
-        let coefficients = s
-            .ops
-            .iter()
-            .filter_map(|&(_, rhs)| match rhs {
-                Input::Invariant(v) => Some(v),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if self.lir.block_live_in[s.exit].iter().any(escapes)
-            || !inputs.contains(&s.height)
-            || (!inputs.contains(&s.width) && captured_number(self.hir, s.width).is_none())
-            || ![s.width, s.height, s.next]
-                .into_iter()
-                .all(|v| fp(v) && live_in.contains(&v))
-            || ![s.src, s.dst]
-                .into_iter()
-                .all(|v| gp(v) && live_in.contains(&v))
-            || ![s.above, s.first, s.below].into_iter().all(gp)
-            || !coefficients.iter().copied().all(invariant)
-        {
-            return;
-        }
-        if let Stride::Number(v) = s.stride
-            && !invariant(v)
-        {
-            return;
-        }
         let lanes = ALLOC_FP
             .iter()
             .copied()
@@ -522,10 +536,17 @@ impl X64Emitter<'_> {
         let mut a = X64Asm::new(&mut self.buf);
         a.jmp(exit);
         a.buf.bind(slow);
+        #[cfg(test)]
+        EMITTED.set(true);
     }
 }
 
-#[cfg(all(test, unix, target_arch = "x86_64"))]
+#[cfg(test)]
+thread_local! {
+    pub(super) static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn stencil_respects_order_halos_aliasing_and_fuel_pauses() {
     // At width six a budget of 83 fits at most two groups. Compare every
@@ -571,12 +592,23 @@ fn stencil_respects_order_halos_aliasing_and_fuel_pauses() {
         "a.length=37;",
         "pitch=5;",
         "rows=3;",
+        "rows=4;",
+        "rows=7;",
+        "rows=8;",
+        "rows=8.5;cols=1;",
+        "rows=8;cols=6;b.length=71;",
+        "a[9]=Infinity;a[10]=-Infinity;",
         "cols=4.5;",
         "a[23]=NaN; b[12]=Infinity;",
         "weight=-0; b[9]=-0;",
     ] {
+        EMITTED.set(false);
         crate::slots::check_storage_case(&src.replace("CHANGE", change), 1.0, |h| {
             (0..h.blocks.len()).any(|bi| select(h, bi).is_some())
         });
+        assert_eq!(
+            EMITTED.get(),
+            std::env::var_os("IBEX_JIT_NO_STENCIL").is_none()
+        );
     }
 }

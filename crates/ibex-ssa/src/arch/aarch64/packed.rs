@@ -59,6 +59,11 @@ impl Arm64Emitter<'_> {
 
     pub(super) fn guard_seed(&mut self, dst: ValId, val: ValId, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
+        self.exact_seed(val, miss);
+        self.store_gp(dst, X_SCR0);
+    }
+
+    pub(super) fn exact_seed(&mut self, val: ValId, miss: Label) {
         self.load_fp(D_SCR0, val);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.fcvtzs_x_d(X_SCR0, D_SCR0);
@@ -72,7 +77,6 @@ impl Arm64Emitter<'_> {
         a.mov_imm64(X_SCR1, i32::MAX as u64);
         a.cmp_w(X_SCR0, X_SCR1);
         a.b_cond(ArmCond::Eq, miss);
-        self.store_gp(dst, X_SCR0);
     }
 
     pub(super) fn packed_element(

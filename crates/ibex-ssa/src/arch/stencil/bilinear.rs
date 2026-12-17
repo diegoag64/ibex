@@ -1,6 +1,8 @@
 //! @ref LLP 0032.003#2.2 — preflight a row of clamped bilinear samples.
 use super::*;
+#[cfg(target_arch = "x86_64")]
 use crate::arch::x86_64_enc::Xmm::*;
+#[cfg(target_arch = "x86_64")]
 use crate::arch::x86_64_mem::canonical_bits;
 use NumBinOp::{Add, Mul, Sub};
 
@@ -19,12 +21,12 @@ struct Axis {
     high: ValId,
 }
 
-struct Row {
+pub(in crate::arch) struct Row {
     header: usize,
-    exit: usize,
-    start: ValId,
-    width: ValId,
-    pitch: Stride,
+    pub(in crate::arch) exit: usize,
+    pub(in crate::arch) start: ValId,
+    pub(in crate::arch) width: ValId,
+    pub(in crate::arch) pitch: Stride,
     x: Axis,
     y: Axis,
     src: ValId,
@@ -356,45 +358,68 @@ fn select(h: &HirFunction, bi: usize) -> Option<Row> {
     })
 }
 
+impl Row {
+    #[cfg(target_arch = "aarch64")]
+    pub(in crate::arch) fn y_origin(&self) -> ValId {
+        self.y.origin
+    }
+
+    pub(in crate::arch) fn arrays(&self) -> [ValId; 4] {
+        [self.x.field, self.y.field, self.src, self.dst]
+    }
+
+    pub(in crate::arch) fn pairs(&self) -> [ValId; 6] {
+        [
+            self.x.scale,
+            self.y.scale,
+            self.x.low,
+            self.y.low,
+            self.x.high,
+            self.y.high,
+        ]
+    }
+}
+
+pub(in crate::arch) fn checked(hir: &HirFunction, lir: &LirFunction, bi: usize) -> Option<Row> {
+    let row = select(hir, bi)?;
+    if std::env::var_os("IBEX_JIT_NO_BILINEAR").is_some() {
+        return None;
+    }
+    let inputs = &lir.block_live_in[row.header];
+    let outputs = &lir.block_live_in[row.exit];
+    let loc = |v: ValId| lir.val_loc[v.0 as usize];
+    let fp = |v| matches!(loc(v), Loc::FpReg(_) | Loc::FpStack(_));
+    let gp = |v| matches!(loc(v), Loc::GpReg(_) | Loc::IntStack(_));
+    let arrays = row.arrays();
+    let pairs = row.pairs();
+    // The initial position is still live as an edge argument. All
+    // other inputs and every value visible at exit must be invariant.
+    if !fp(row.start)
+        || outputs.iter().any(|v| !inputs.contains(v))
+        || matches!(row.pitch, Stride::Number(v) if !fp(v) || !inputs.contains(&v))
+        || !pairs
+            .into_iter()
+            .chain([row.width, row.y.origin])
+            .all(|v| fp(v) && inputs.contains(&v))
+        || !arrays.into_iter().all(|v| {
+            gp(v) && inputs.contains(&v) && matches!(hir.inst(v).op, GuardDoubleStorage { .. })
+        })
+    {
+        return None;
+    }
+    Some(row)
+}
+
+#[cfg(target_arch = "x86_64")]
 impl X64Emitter<'_> {
     pub(in crate::arch) fn try_bilinear(&mut self, bi: usize) {
-        let Some(row) = select(self.hir, bi) else {
+        let Some(row) = checked(self.hir, self.lir, bi) else {
             return;
         };
-        if std::env::var_os("IBEX_JIT_NO_BILINEAR").is_some() {
-            return;
-        }
-        let inputs = &self.lir.block_live_in[row.header];
+        let arrays = row.arrays();
+        let pairs = row.pairs();
         let outputs = &self.lir.block_live_in[row.exit];
         let loc = |v: ValId| self.lir.val_loc[v.0 as usize];
-        let fp = |v| matches!(loc(v), Loc::FpReg(_) | Loc::FpStack(_));
-        let gp = |v| matches!(loc(v), Loc::GpReg(_) | Loc::IntStack(_));
-        let arrays = [row.x.field, row.y.field, row.src, row.dst];
-        let pairs = [
-            row.x.scale,
-            row.y.scale,
-            row.x.low,
-            row.y.low,
-            row.x.high,
-            row.y.high,
-        ];
-        // The initial position is still live as an edge argument. All
-        // other inputs and every value visible at exit must be invariant.
-        if !fp(row.start)
-            || outputs.iter().any(|v| !inputs.contains(v))
-            || matches!(row.pitch, Stride::Number(v) if !fp(v) || !inputs.contains(&v))
-            || !pairs
-                .into_iter()
-                .chain([row.width, row.y.origin])
-                .all(|v| fp(v) && inputs.contains(&v))
-            || !arrays.into_iter().all(|v| {
-                gp(v)
-                    && inputs.contains(&v)
-                    && matches!(self.hir.inst(v).op, GuardDoubleStorage { .. })
-            })
-        {
-            return;
-        }
         let (gp_mask, fp_mask) = crate::lir::caller_save_masks(outputs.iter().copied().map(loc));
         let miss = self.buf.new_label();
         let top = self.buf.new_label();
@@ -505,6 +530,7 @@ impl X64Emitter<'_> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn emit_sample(a: &mut X64Asm<'_>) {
     let data = DA_OFF_DATA as i32;
     a.add_ri32(Rdx, 1);
@@ -556,7 +582,7 @@ fn emit_sample(a: &mut X64Asm<'_>) {
 }
 
 #[cfg(test)]
-thread_local! { static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { pub(in crate::arch) static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 #[test]
 fn bilinear_rows_match_scalar_samples_and_fuel_pauses() {

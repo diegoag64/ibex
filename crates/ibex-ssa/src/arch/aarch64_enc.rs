@@ -118,6 +118,10 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x0B00_0000 | (rm << 16) | (rn << 5) | rd);
     }
 
+    pub fn sub_x(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0xCB00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
     pub fn sub_w(&mut self, rd: u32, rn: u32, rm: u32) {
         self.ins(0x4B00_0000 | (rm << 16) | (rn << 5) | rd);
     }
@@ -125,6 +129,10 @@ impl<'a> Arm64Asm<'a> {
     pub fn sub_w_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
         debug_assert!(imm12 < 4096);
         self.ins(0x5100_0000 | (imm12 << 10) | (rn << 5) | rd);
+    }
+
+    pub fn madd_x(&mut self, rd: u32, rn: u32, rm: u32, ra: u32) {
+        self.ins(0x9B00_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd);
     }
 
     pub fn mul_w(&mut self, rd: u32, rn: u32, rm: u32) {
@@ -269,6 +277,14 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0xFD40_0000 | ((byte_off >> 3) << 10) | (rn << 5) | dt);
     }
 
+    pub fn ldp_d(&mut self, dt: u32, dt2: u32, rn: u32) {
+        self.ins(0x6D40_0000 | (dt2 << 10) | (rn << 5) | dt);
+    }
+
+    pub fn ldr_d_reg(&mut self, dt: u32, rn: u32, rm: u32) {
+        self.ins(0xFC60_6800 | (rm << 16) | (rn << 5) | dt);
+    }
+
     pub fn str_d(&mut self, dt: u32, rn: u32, byte_off: u32) {
         debug_assert!(byte_off < 32768 && (byte_off & 7) == 0);
         self.ins(0xFD00_0000 | ((byte_off >> 3) << 10) | (rn << 5) | dt);
@@ -379,6 +395,10 @@ impl<'a> Arm64Asm<'a> {
     pub fn fmax_d(&mut self, dd: u32, dn: u32, dm: u32) {
         // IEEE-754 FMAX (propagates NaN, +0.0 > -0.0 — matches JS Math.max!)
         self.ins(0x1E60_4800 | (dm << 16) | (dn << 5) | dd);
+    }
+
+    pub fn fcsel_d(&mut self, dd: u32, dn: u32, dm: u32, cond: ArmCond) {
+        self.ins(0x1E60_0C00 | (dm << 16) | ((cond as u32) << 12) | (dn << 5) | dd);
     }
 
     pub fn fcmp_d(&mut self, dn: u32, dm: u32) {
