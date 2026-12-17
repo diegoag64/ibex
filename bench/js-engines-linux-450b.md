@@ -8,6 +8,18 @@ The integrated JIT delivered **1.007× (0.991–1.025)** the throughput of main 
 
 The eight-round follow-up included the Linux heap change that landed during the shootout. At main `ea7f7dde`, the JIT delivered **1.33×** interpreter throughput across all 17 workloads and 1.47× on the original 13 applications. Merging the RayTrace branch with that revision (`f21025df`) gave **0.999× (0.997–1.002)** that main revision’s JIT throughput on the 17 workloads and **1.012× (0.976–1.040)** its RayTrace score across eight additional rotations pinned to CPU 1, the original branch’s RayTrace setting. [Linux heap change](https://github.com/expo/ibex/commit/ea7f7dde74d46ac4cd4b86bc2de24141abddfb29)
 
+## JIT Map key scans on current Linux
+
+The 450b ran the Map string-key change at `abfc3bd7` across all 17 workloads. Both JIT executables matched the hashes in the [Map key measurements](../llp/0032.009-jit-measurements-from-stage53.research.md#49-byte-rows-and-string-key-scans-on-the-450b-2026-12-17). The portable JIT-less executable and the bytecode matched the preceding shootout.
+
+| Throughput comparison | 13 applications | All 17 workloads |
+| --- | ---: | ---: |
+| Default JIT / portable JIT-less | 1.436× (1.425–1.446) | 1.291× (1.283–1.298) |
+| BOLT JIT / portable JIT-less | 1.456× (1.443–1.465) | 1.310× (1.299–1.318) |
+| BOLT JIT / default JIT | 1.014× (1.006–1.024) | 1.015× (1.006–1.024) |
+
+Each workload used all six launch orders twice over 12 rounds. Both hardware threads were at least 95% idle before each round. All 612 launches matched their checksum, output sequence and iteration count. Parentheses give paired 95% intervals. [Timings and executable hashes](results-js-engines-linux-450b-followup.json)
+
 ## Bounded JSON parsing and short field serialization
 
 The candidate parses a short flat ASCII JSON object in one nursery reservation and writes a short JSON field name and string value together. The control uses Linux runtime code on main at `5a0daa82`. The JIT-less comparison ran all three interpreters on the 13 applications. Current and candidate interpreters also ran the four library workloads. The separate JIT comparison covered all 17. Both series ran 12 paired rounds, with both hardware threads on the selected core at least 95% idle before every round.
