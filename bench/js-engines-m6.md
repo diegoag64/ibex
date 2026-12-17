@@ -420,7 +420,7 @@ We repeated the two changes together on D, E and F. The three minis used matchin
 | E | −1.88% (−1.92% to −1.81%) | −3.71% | +0.98% | −0.10% |
 | F | −1.88% (−1.96% to −1.73%) | −3.71% | +0.91% | −0.07% |
 
-Grouping moves saved more application CPU time but increased fixed-work DeltaBlue CPU time by 4.0–5.3% on all three minis in a separate repeat. The selected build keeps individual moves. The value decoding trial improved applications on E but did not get a full V8-v7 comparison. The wider range of compiled calls reduced the application gain on F. Across the 12 fixed-work pairs, the median reduction in summed CPU time was 0.21%. All three host intervals included zero. EarleyBoyer and RegExp used less CPU on every host and Richards used more.
+Grouping moves saved more application CPU time but increased fixed-work DeltaBlue CPU time by 4.0–5.3% on all three minis in a separate repeat. The selected build keeps individual moves. We tested the value decoding change on fixed V8-v7 work in the follow-up below. The wider range of compiled calls reduced the application gain on F. Across the 12 fixed-work pairs, the median reduction in summed CPU time was 0.21%. All three host intervals included zero. EarleyBoyer and RegExp used less CPU on every host and Richards used more.
 
 ### Reproducing the comparison
 
@@ -431,3 +431,25 @@ All three hosts were Mac18,5 with 32 GiB of RAM, 12 cores and macOS 27.3. We use
 - The control reported native compilations in six of 13 apps and all eight fixed V8-v7 workloads during an untimed check. It compiled no functions for either React app, Hono, async SSE or the three smaller apps. The fixed V8-v7 inputs match the [450b bytecode hashes](results-js-engines-linux-450b-jit.json). Every paired run checked the fuel total against the control. All 14,148 measured Ibex launches in the four paired experiments passed their checks. The selected executable passed 83 conformance tests, five library suites and 107 active Test262-core cases in both modes. We repeated conformance and library tests under GC stress. A separate mixed-read test compared getter counts, prototype and proxy reads, missing fields and fuel exhaustion.
 
 [Scores, local medians, hashes, compiler diagnostics and paired process samples](results-js-engines-m6-jit.json) · [Linux x86-64 results on the 450b](js-engines-linux-450b.md)
+
+### Follow-up on compilation thresholds and value decoding
+
+This time the control was the [selected release](https://github.com/expo/ibex/commit/f802e24c5933cc7e79bfafe45d23a514e65eb771) with adaptive compilation. Figures show the median change in summed process CPU time across the 13 apps and the eight fixed V8-v7 workloads. Each cell names its mini. A dash means we only tested applications.
+
+| Change from the selected build | Apps | Fixed V8-v7 |
+| --- | ---: | ---: |
+| Fixed threshold of 8 calls | D +1.14% | — |
+| Fixed threshold of 32 calls | D +0.69% | — |
+| Fixed threshold of 128 calls | D +0.66% | — |
+| Fixed threshold of 512 calls | D −0.16% | F +2.00% |
+| Disable startup backoff | F +0.72% | — |
+| Disable broad backoff | F +0.20% | — |
+| Disable reset on loop entry | F −0.13% | — |
+| Run with JIT disabled | F −0.07% | D +63.80% |
+| Add direct object tag and integer NaN checks | E −0.18% | E −0.47% |
+
+The adaptive policy starts at 32 calls. A fixed threshold of 32 also disables adaptive scheduling. Waiting 512 calls gave a small overall application gain, but Hono used 3.05% more CPU time and NavierStokes used 59.83% more. The release keeps adaptive scheduling.
+
+On E, the extra value decoding changes saved less than 0.2% on applications. Crypto and RegExp took 0.47% and 0.60% more CPU time respectively. We left this variant out of the release.
+
+D and F each ran 25 application rounds and two fixed-work rounds. E ran 36 application rounds and four fixed-work rounds. All 4,314 process results matched the control’s fuel totals and expected outputs. The fixed-work checks had too few rounds to distinguish small effects. [Process CPU samples and configuration flags](results-js-engines-m6-jit.json) are under `thresholdFollowup`.
