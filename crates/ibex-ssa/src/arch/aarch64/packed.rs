@@ -1007,6 +1007,56 @@ mod tests {
     }
 
     #[test]
+    fn compact_calls_reset_missing_arguments_on_return_throw_and_resume() {
+        let src = r#"
+          function take(a,b,c) {
+            var sum=b;
+            for(var k=0;k<8;k++) sum+=k;
+            if (b===47) throw a;
+            return c===undefined ? sum : sum+c.value;
+          }
+          function change(a,op,n,box) {
+            for(var k=0;k<2;k++) a[k]=a[k]+0.5;
+            var x=op(a[0],n,box);
+            return x+op(a[1],n)+box.value;
+          }
+          var a=[0.25,1.25], s=0;
+          for(var j=0;j<68;j++) {
+            try { s+=change(a,take,j,{value:j*3}); } catch(e) { s-=e; }
+          }
+          print(s,a[0],a[1]);
+        "#;
+        let expect_compiled = packed_doubles()
+            && [
+                "IBEX_JIT_NO_DOUBLE_STORES",
+                "IBEX_JIT_NO_ARM_COLD",
+                "IBEX_JIT_NO_ARM_CALL",
+            ]
+            .iter()
+            .all(|key| std::env::var_os(key).is_none());
+        for step in [1, 7, 19, 53, u64::MAX] {
+            call::CALL_ARITIES.set(0);
+            let actual = run_checked(src, step, true, |vm| {
+                if expect_compiled && step == u64::MAX {
+                    // Alternating arities can retire an entry before the final iteration.
+                    let module = &vm.modules[0];
+                    for (id, name) in [(1, "take"), (2, "change")] {
+                        assert!(
+                            module.jit_fns[id].is_some() || module.jit_evictions[id] > 0,
+                            "{name} did not compile"
+                        );
+                    }
+                }
+            });
+            assert_eq!(run(src, step, false), actual, "step {step}");
+        }
+        if expect_compiled {
+            let expected = (1 << 2) | (1 << 3);
+            assert_eq!(call::CALL_ARITIES.get() & expected, expected);
+        }
+    }
+
+    #[test]
     fn caller_keeps_live_roots_and_stack_arguments_across_nested_pauses() {
         let src = r#"
           var hits=0;

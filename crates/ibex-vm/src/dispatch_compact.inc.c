@@ -1,3 +1,31 @@
+IBEX_ALWAYS_INLINE void compact_call_frame(
+    VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t post_pc,
+    uint64_t cv, uint64_t tv, uint64_t *nr, uint32_t cfid, uint16_t fregs,
+    uint8_t dst, uint32_t argc
+) {
+    CallFrame *nxt = fp + 1;
+    nxt->saved_ip = fm->code + post_pc;
+    nxt->saved_regs = fp->regs;
+    nxt->saved_ics = fm->ics;
+    nxt->regs = nr;
+    nxt->closure = cv;
+    nxt->this_val = tv;
+    uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
+    memcpy(&nxt->fn_id, &fmeta, 8);
+    nxt->argc = argc;
+    nxt->mod_id = vm->cur_module_id;
+}
+
+IBEX_ALWAYS_INLINE void compact_copy_args(uint64_t *nr, const uint64_t *args, uint32_t argc) {
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    if (argc >= 1u) nr[0] = args[0];
+    if (argc >= 2u) nr[1] = args[1];
+    for (uint32_t i = 2; i < argc; i++) nr[i] = args[i];
+#else
+    for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
+#endif
+}
+
 IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
     VmState *vm,
     CallFrame *fp,
@@ -64,19 +92,10 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                             if (argc >= 1u) nr[0] = a0;
                             if (argc >= 2u) nr[1] = a1;
                         } else {
-                            for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
+                            compact_copy_args(nr, args, argc);
                         }
                         aot_fill_undef_fast(nr, argc, nregs);
-                        nxt->saved_ip = fm->code + post_pc;
-                        nxt->saved_regs = fp->regs;
-                        nxt->saved_ics = fm->ics;
-                        nxt->regs = nr;
-                        nxt->closure = cv;
-                        nxt->this_val = tv;
-                        uint64_t fmeta = (uint64_t)cfid | ((uint64_t)fregs << 32) | ((uint64_t)dst << 48);
-                        memcpy(&nxt->fn_id, &fmeta, 8);
-                        nxt->argc = argc;
-                        nxt->mod_id = vm->cur_module_id;
+                        compact_call_frame(vm, fp, fm, post_pc, cv, tv, nr, cfid, fregs, dst, argc);
                         return aot_enter_compact_frame(vm, fp, fm, pc, nxt, cfm, out_ret);
                     }
                 }
@@ -150,6 +169,17 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
     return vm->status;
 }
 
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+static __attribute__((noinline)) int32_t compact_call_general(
+    VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint32_t pc, uint32_t post_pc,
+    uint64_t cv, uint64_t tv, const uint64_t *args, uint32_t argc, uint8_t dst, uint64_t *out_ret
+) {
+    return aot_compact_call_finish(
+        vm, fp, fm, pc, post_pc, cv, tv, ETAG_UNDEFINED, ETAG_UNDEFINED, args, argc, dst, 0, 1, out_ret
+    );
+}
+#endif
+
 int32_t ibex_jit_compact_call_noleaf(
     VmState *vm,
     CallFrame *fp,
@@ -163,9 +193,47 @@ int32_t ibex_jit_compact_call_noleaf(
     uint8_t dst,
     uint64_t *out_ret
 ) {
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    /* @ref LLP 0032.002#2.2 — no safepoint between checking the live entry
+     * and publishing a fully initialized frame. Leave refill to general entry. */
+    if ((cv & PTAG_MASK) != PTAG_OBJECT) goto general;
+    const uint8_t *cl = vm->cage_base + (uint32_t)cv;
+    uint64_t header;
+    memcpy(&header, cl, 8);
+    uint32_t cfid = (uint32_t)(header >> 32);
+    if ((uint8_t)header != CELL_CLOSURE || cfid >= vm->num_funcs) goto general;
+    uint32_t mod;
+    memcpy(&mod, cl + 20, 4);
+    if (mod != vm->cur_module_id || !vm->jit_fns) goto general;
+    FuncExecMeta *cfm = &vm->funcs[cfid];
+    IbexAotFn jf = vm->jit_fns[cfid];
+    CallFrame *nxt = fp + 1;
+    uint64_t *nr = fp->regs + fp->num_regs;
+    uint16_t nregs = cfm->num_regs;
+    if (__builtin_expect(!jf || !cfm->code || cfm->aot_fn || (cfm->flags & FUNC_FLAG_CLASS_CTOR)
+        || vm->fuel_budget_left <= 1u || vm->jit_depth >= IBEX_AOT_MAX_DEPTH
+        || vm->aot_depth >= IBEX_AOT_MAX_DEPTH || nxt >= vm->frames_end
+        || argc > nregs || (size_t)(vm->reg_stack_end - nr) < nregs, 0)) goto general;
+
+    compact_copy_args(nr, args, argc);
+    fill_undef_regs(nr, argc, nregs);
+    compact_call_frame(vm, fp, fm, post_pc, cv, tv, nr, cfid, nregs, dst, argc);
+    vm->cur_ip = fm->code + pc;
+    vm->fp = nxt;
+    --vm->fuel_budget_left;
+    vm->jit_depth++;
+    int32_t rc = jf(vm, nxt, out_ret);
+    vm->jit_depth--;
+    if (rc != DISPATCH_BUDGET) vm->fp = fp;
+    return rc;
+
+general:
+    return compact_call_general(vm, fp, fm, pc, post_pc, cv, tv, args, argc, dst, out_ret);
+#else
     return aot_compact_call_finish(
         vm, fp, fm, pc, post_pc, cv, tv, ETAG_UNDEFINED, ETAG_UNDEFINED, args, argc, dst, 0, 1, out_ret
     );
+#endif
 }
 
 int32_t ibex_jit_compact_call_reg_noleaf(
@@ -299,7 +367,7 @@ int32_t ibex_aot_compact_parent(
                                 }
                             }
 #endif
-                            for (uint32_t i = 0; i < argc; i++) nr[i] = args[i];
+                            compact_copy_args(nr, args, argc);
                             aot_fill_undef_fast(nr, argc, nregs);
                             nxt->saved_ip = fm->code + post_pc;
                             nxt->saved_regs = fp->regs;

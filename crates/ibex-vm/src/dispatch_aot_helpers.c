@@ -253,6 +253,12 @@ static __attribute__((always_inline)) inline void aot_fill_undef_fast(uint64_t *
     uint32_t n = to - from;
     uint64_t *p = dst + from;
     uint64_t u = ETAG_UNDEFINED;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    if (n <= 8u) {
+        fill_undef_regs(dst, from, to);
+        return;
+    }
+#endif
     while (n >= 8u) {
         p[0] = u; p[1] = u; p[2] = u; p[3] = u;
         p[4] = u; p[5] = u; p[6] = u; p[7] = u;
