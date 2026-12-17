@@ -24,3 +24,9 @@ The median change in total time measured inside the applications was +0.002%. Th
 Both RegExp diagnostics on F compiled function 8 with 1,760 hot bytes, 2,724 far bytes and 11 separate loop regions. Neither build compiled any functions for the SSE or Hono tests. These observations leave the cause open. Compare interpreter and native code layout, keeping the corrected fuel charges for methods that write named fields.
 
 Build both releases with `cargo build --release --locked -p ibex-cli --bin ibex3 --features jit`. Alternate first position within pairs of rounds and use identical bytecode with `--jit --print-fuel`. Add `--no-lockdown --max-heap-mb 512` for the fixed inputs. Check the output and fuel on every run. Compare CPU time per process separately from the application's timer. The [data](../bench/results-js-engines-m6-jit.json) under `arm64IndexedMethods.phases.matched` and `arm64IndexedMethods.followup` include both batches. Exclude the five-way follow-up on E because other work raised its load.
+
+## December 18 recheck
+
+D and F compared `6555eabd` with the original `2e49b5f4` executable, using ten pairs per fixed input and 48 per application on each machine. RegExp used 2.296% less CPU (−2.451% to −1.908%), Richards 3.586% less (−3.723% to −3.367%) and RayTrace 1.701% less (−2.063% to −1.522%). Total application CPU fell 0.141% (−0.180% to −0.093%). The shop page’s internal time fell 0.606% (−1.073% to −0.120%).
+
+Keep this open for GraphQL (+0.611% CPU, +0.454% to +0.755%) and React DOM SSR (+0.167% CPU, +0.085% to +0.307%). The position feed’s internal time also rose 0.139% (+0.016% to +0.321%). See `arm64DirectEntry.earlierComparison` in the same data file and the [comparison with the immediate predecessor](20261217-earleyboyer-splay-and-graphql-use-more.md).
