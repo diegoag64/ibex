@@ -278,6 +278,34 @@ fn method_graph_without_checks_follows_types_to_the_end() {
 }
 
 #[test]
+fn method_graph_compiles_calls_that_never_find_their_method() {
+    check_graph("graph_wrong_class", &(unused() + r#"
+        function A(v) { this.v = v; }
+        A.prototype.only = function() { return this.v; };
+        function B(w) { this.w = w; }
+        B.prototype.other = function() { return this.w; };
+        function pass(o) { return o.other(); }
+        function loop(n) { var t = 0; while (n > 0) { n = n - 1; t = t + pass(new A(n)); } return t; }
+        function R(x, y) { this.n = 0; this.s = 0; this.x = x; this.y = y; }
+        R.prototype.run = function() {
+            while (this.n < 30) {
+                this.n = this.n + 1;
+                this.s = this.s + this.x[0].only();
+                if (this.n > 20) this.y = this.x;
+                this.s = this.s + this.y[0].other();
+            }
+            return this.s;
+        };
+        console.log(loop(0));
+        for (var k = 0; k < 2; k++) {
+            try { console.log(loop(3)); } catch (e) { console.log(String(e)); }
+            var r = new R([new A(1)], [new B(2)]);
+            try { console.log(r.run()); } catch (e) { console.log(String(e), r.n, r.s); }
+        }
+    "#), 0, 3);
+}
+
+#[test]
 fn method_graph_without_checks_sees_stores_through_another_name() {
     check_graph("graph_array_alias", &(unused() + r#"
         function R() { this.n = 0; this.arr = [,,,,]; this.arr[0] = 1; this.arr[1] = 2; this.q = null; this.d = true; this.s = 0; }

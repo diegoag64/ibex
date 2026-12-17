@@ -1391,10 +1391,15 @@ pub(crate) fn helpers(
         }
         plan.ret_facts = next_ret;
         plan.param_facts = next_param;
-        bodies = all_ids(&plan.owner, &plan.plain, &plan.closures)
+        // The facts can show that a call finds no method and always throws. Go on without them then.
+        let Some(next) = all_ids(&plan.owner, &plan.plain, &plan.closures)
             .into_iter()
-            .map(|id| (id, plan.body(all[id as usize].as_ref().unwrap(), None).expect("typed in the last pass")))
-            .collect();
+            .map(|id| Some((id, plan.body(all[id as usize].as_ref().unwrap(), None)?)))
+            .collect()
+        else {
+            break;
+        };
+        bodies = next;
     }
     if !converged {
         plan.ret_facts.clear();
@@ -1425,17 +1430,11 @@ pub(crate) fn helpers(
         .collect();
     let (roots, live) = affordable(&plan, &bodies, &copies, roots, 30_000 + ordinary() / 2);
     let cert = infer_cert(view, &all, &plan, &bodies, &roots);
-    let cbodies: BTreeMap<u32, Body> = cert
-        .as_ref()
-        .map(|cp| {
-            cp.tree
-                .iter()
-                .map(|&id| (id, plan.body(all[id as usize].as_ref().unwrap(), Some(cp)).expect("certified in tree")))
-                .collect()
-        })
-        .unwrap_or_default();
-    let cert = cert.as_ref().filter(|_| !cbodies.values().any(|b| b.unproven));
-    emit(prefix, &copies, view, &all, &plan, &bodies, roots, live, cert.map(|cp| (cp, &cbodies)))
+    let cbodies: Option<BTreeMap<u32, Body>> = cert.as_ref().and_then(|cp| {
+        let body = |&id: &u32| Some((id, plan.body(all[id as usize].as_ref().unwrap(), Some(cp)).filter(|b| !b.unproven)?));
+        cp.tree.iter().map(body).collect()
+    });
+    emit(prefix, &copies, view, &all, &plan, &bodies, roots, live, cert.as_ref().zip(cbodies.as_ref()))
 }
 
 /// The roots whose call trees fit into `left` bytes of C. Measured with Clang: next to a byte of
