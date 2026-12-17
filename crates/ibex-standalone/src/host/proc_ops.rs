@@ -160,6 +160,7 @@ pub const OP_COLLECTION: u16 = 168;
 pub const OP_VALUE_KIND: u16 = 175;
 pub const OP_IS_EXTERNAL: u16 = 176;
 pub const OP_TIME_ZONE: u16 = 178;
+pub const OP_ENV_NAMES_EQUAL: u16 = 179;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
 #[cfg(unix)]
@@ -749,6 +750,26 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             let name = args.first().filter(|v| v.is_string()).map(|&v| vm.format_value(v));
             super::time_zone::update(vm, name.as_deref());
             Ok(Value::UNDEFINED)
+        }
+        OP_ENV_NAMES_EQUAL => {
+            let [a, b, ..] = args else {
+                return Ok(Value::from_bool(false));
+            };
+            let a = to_string_val(vm, *a)?;
+            let b = to_string_val(vm, *b)?;
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+                let a: Vec<_> = a.encode_utf16().collect();
+                let b: Vec<_> = b.encode_utf16().collect();
+                // Both buffers live through the call and lengths count UTF-16 units.
+                let order = unsafe {
+                    CompareStringOrdinal(a.as_ptr(), a.len() as i32, b.as_ptr(), b.len() as i32, 1)
+                };
+                Ok(Value::from_bool(order == CSTR_EQUAL))
+            }
+            #[cfg(not(windows))]
+            Ok(Value::from_bool(a == b))
         }
         OP_GET_ENV_PAIRS => {
             let mut pairs = Vec::new();

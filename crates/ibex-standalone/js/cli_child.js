@@ -17,7 +17,12 @@ export function init(host, handle, validators) {
   function packEnvPairs(envObj) {
     if (!envObj || typeof envObj !== "object") return null;
     const out = [];
-    for (const k in envObj) {
+    const names = [];
+    for (const k in envObj) names.push(k);
+    const windows = proc.platform === "win32";
+    if (windows) names.sort();
+    for (const k of names) {
+      if (windows && out.some((key,i) => !(i % 2) && handle._ctx.envNamesEqual(key,k))) continue;
       const value = envObj[k];
       if (value !== undefined) { out.push(k); out.push(String(value)); }
     }

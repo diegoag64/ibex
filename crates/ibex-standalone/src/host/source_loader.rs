@@ -98,7 +98,7 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
     let entry = if crate::capabilities::restricted() {
         std::path::absolute(entry)
     } else {
-        entry.canonicalize()
+        dunce::canonicalize(entry)
     }
     .or_else(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {

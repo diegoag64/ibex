@@ -931,13 +931,24 @@ export function init(host, standalone, buffers, createEvents) {
 
   // --- process (with live streaming stdin, real TTY size, refreshed osInfo) ---
   // @ref LLP 0019#102-implemented--measured-results-2026-12-06-macos-arm64 — drive entries are private and environment names follow the runtime platform.
+  // JS uppercasing merges distinct Windows names such as sharp S and SS.
+  const asciiName = /^[\x00-\x7f]*$/;
+  function envNamesEqual(a,b) {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    if (asciiName.test(a) && asciiName.test(b)) return a.toUpperCase() === b.toUpperCase();
+    return host.envNamesEqual(a,b);
+  }
   const envKey = key => typeof key === "string" && osInfo.platform === "win32"
-    ? Object.getOwnPropertyNames(envObj).find(k => k.toUpperCase() === key.toUpperCase()) ?? key : key;
+    ? Object.getOwnPropertyNames(envObj).find(k => envNamesEqual(k,key)) ?? key : key;
   function rememberDrive(key,value) {
     Object.defineProperty(envObj,envKey(key),{value,writable:true,configurable:true});
   }
   function expandDrivePath(path) {
     if (osInfo.platform !== "win32" || !/^[a-z]:(?![\\/])/i.test(path)) return path;
+    // Keep active-drive names relative for VFS lookup. Windows resolves
+    // them against the current directory when the disk operation runs.
+    if (host.cwd().slice(0,2).toUpperCase() === path.slice(0,2).toUpperCase()) return path;
     const base = envObj[envKey("=" + path.slice(0,2))];
     return base ? base + (base.endsWith("\\") ? "" : "\\") + path.slice(2) : path;
   }
@@ -1445,7 +1456,7 @@ export function init(host, standalone, buffers, createEvents) {
     refreshRuntime, getExitCode, drainTicks, onEntryException, watchEntry,
     _ctx: {
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
-      getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone, envHandler, expandDrivePath,
+      getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone, envHandler, expandDrivePath, envNamesEqual,
       bindBuiltin, syncBuiltinESMExports,
       untransferable: buffers.attach(host, proc, modules, () => handle._ctx.pendingDeprecation),
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.

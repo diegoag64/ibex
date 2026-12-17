@@ -987,6 +987,7 @@ fn install_cli_host_inner(
     let mut ops: Vec<(&str, u16)> = vec![
         ("getArgv", proc_ops::OP_GET_ARGV),
         ("getEnvPairs", proc_ops::OP_GET_ENV_PAIRS),
+        ("envNamesEqual", proc_ops::OP_ENV_NAMES_EQUAL),
         ("setTimeZone", proc_ops::OP_TIME_ZONE),
         ("cwd", proc_ops::OP_CWD),
         ("chdir", proc_ops::OP_CHDIR),

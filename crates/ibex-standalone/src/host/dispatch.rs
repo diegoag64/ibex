@@ -26,7 +26,7 @@ pub(super) fn dispatch_cli_host(
         1..=9 | 22..=23 | 29..=35 | 45..=46 | 48
         | proc_ops::OP_INSPECT | proc_ops::OP_INSPECT_HOOK | proc_ops::OP_NATIVE_ERROR
         | proc_ops::OP_IS_PROXY | proc_ops::OP_COLLECTION
-        | proc_ops::OP_VALUE_KIND | proc_ops::OP_IS_EXTERNAL | proc_ops::OP_TIME_ZONE
+        | proc_ops::OP_VALUE_KIND | proc_ops::OP_IS_EXTERNAL | proc_ops::OP_TIME_ZONE | proc_ops::OP_ENV_NAMES_EQUAL
         | proc_ops::OP_CALL_SITES | proc_ops::OP_ASYNC_CONTEXT
         | proc_ops::OP_HEAP_STATS | proc_ops::OP_VIEW_NAMES | proc_ops::OP_RSS => {
             proc_ops::dispatch_proc(vm, args, op)

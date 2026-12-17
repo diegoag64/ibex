@@ -319,6 +319,7 @@ const path = modules["node:path"];
 const url = modules["node:url"];
 proc.chdir("F:\\src");
 proc.chdir("sub");
+if (modules["node:fs"].readFileSync("f:file","utf8") !== "f:file") throw Error("expanded before VFS");
 proc.chdir("C:\\work");
 try { proc.chdir("F:\\missing"); } catch {}
 if (path.resolve("F:file") !== "F:\\src\\sub\\file") throw Error(path.resolve("F:file"));

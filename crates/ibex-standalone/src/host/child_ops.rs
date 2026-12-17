@@ -363,6 +363,13 @@ fn launch(vm: &mut Vm, args: &[Value], sync: bool) -> Result<Value, Value> {
     if !cwd.is_empty() {
         command.current_dir(cwd);
     }
+    // @ref LLP 0019#102-implemented--measured-results-2026-12-06-macos-arm64 — preserve explicit SystemRoot spelling.
+    #[cfg(windows)]
+    if !env.chunks_exact(2).any(|p| p[0].eq_ignore_ascii_case("SystemRoot"))
+        && let Some(root) = std::env::var_os("SystemRoot")
+    {
+        command.env("SystemRoot", root);
+    }
     for [key, value] in env.as_chunks::<2>().0 {
         command.env(key, value);
     }

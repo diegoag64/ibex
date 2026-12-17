@@ -61,6 +61,9 @@ fn create_junction(target: &str, link: &str) -> io::Result<()> {
 }
 
 pub(super) enum Descriptor {
+    #[cfg(windows)]
+    Disk(Mutex<File>),
+    #[cfg(not(windows))]
     Disk(File),
     Asset {
         vfs: Arc<EmbeddedVfs>,
@@ -121,7 +124,24 @@ fn timespecs(times: [f64; 2]) -> [libc::timespec; 2] {
     })
 }
 
+// Windows seek_read/seek_write also move the shared file pointer. The
+// descriptor lock covers the operation and restoration, even on failure.
+#[cfg(windows)]
+fn positioned(mut file: &File, op: impl FnOnce(&File) -> io::Result<usize>) -> io::Result<usize> {
+    use std::io::{Seek, SeekFrom};
+    let position = file.stream_position()?;
+    let result = op(file);
+    file.seek(SeekFrom::Start(position))?;
+    result
+}
+
 impl Descriptor {
+    fn disk(file: File) -> Self {
+        #[cfg(windows)]
+        let file = Mutex::new(file);
+        Self::Disk(file)
+    }
+
     fn run(&self, op: FileOp) -> io::Result<Output> {
         if let Self::Asset { vfs, path, cursor } = self {
             let bytes = vfs.read_file(path).ok_or_else(bad_fd)?;
@@ -144,6 +164,10 @@ impl Descriptor {
         let Self::Disk(file) = self else {
             unreachable!()
         };
+        #[cfg(windows)]
+        let guard = file.lock().unwrap();
+        #[cfg(windows)]
+        let file = &*guard;
         let mut file = file;
         match op {
             FileOp::Stat(big) => return file.metadata().map(|meta| Output::Stat(meta, big)),
@@ -172,7 +196,7 @@ impl Descriptor {
                     #[cfg(unix)]
                     Some(pos) => std::os::unix::fs::FileExt::read_at(file, &mut bytes, pos)?,
                     #[cfg(windows)]
-                    Some(pos) => std::os::windows::fs::FileExt::seek_read(file, &mut bytes, pos)?,
+                    Some(pos) => positioned(file, |f| std::os::windows::fs::FileExt::seek_read(f, &mut bytes, pos))?,
                     #[cfg(not(any(unix, windows)))]
                     Some(_) => return Err(io::ErrorKind::Unsupported.into()),
                 };
@@ -185,7 +209,7 @@ impl Descriptor {
                     #[cfg(unix)]
                     Some(pos) => std::os::unix::fs::FileExt::write_at(file, &bytes, pos)?,
                     #[cfg(windows)]
-                    Some(pos) => std::os::windows::fs::FileExt::seek_write(file, &bytes, pos)?,
+                    Some(pos) => positioned(file, |f| std::os::windows::fs::FileExt::seek_write(f, &bytes, pos))?,
                     #[cfg(not(any(unix, windows)))]
                     Some(_) => return Err(io::ErrorKind::Unsupported.into()),
                 };
@@ -428,12 +452,12 @@ impl Operation {
             _ if vfs.shadows(path) => Err(p.deny("fs.mount", path)),
             Open(flags, mode) => p
                 .open(path, flags, mode)
-                .map(|f| Output::File(self::Descriptor::Disk(f))),
+                .map(|f| Output::File(self::Descriptor::disk(f))),
             ReadFile(text, flags) => {
-                self::Descriptor::Disk(p.open(path, flags, 0o666)?).run(FileOp::ReadAll(text))
+                self::Descriptor::disk(p.open(path, flags, 0o666)?).run(FileOp::ReadAll(text))
             }
             WriteFile(bytes, flags, mode) => {
-                self::Descriptor::Disk(p.open(path, flags, mode)?).run(FileOp::WriteAll(bytes))
+                self::Descriptor::disk(p.open(path, flags, mode)?).run(FileOp::WriteAll(bytes))
             }
             Exists => match read() {
                 Ok(_) => Ok(Output::Exists(true)),
@@ -480,7 +504,7 @@ impl Operation {
                         cursor: Mutex::new(0),
                     }));
                 }
-                return Ok(Output::File(Descriptor::Disk(open(path, flags, mode)?)));
+                return Ok(Output::File(Descriptor::disk(open(path, flags, mode)?)));
             }
             Self::ReadStdin(allowed) => {
                 let mut bytes = Vec::new();
@@ -499,12 +523,12 @@ impl Operation {
                 }
                 let file = open(path, flags, 0o666)?;
                 *syscall = "read";
-                return Descriptor::Disk(file).run(FileOp::ReadAll(text));
+                return Descriptor::disk(file).run(FileOp::ReadAll(text));
             }
             Self::WriteFile(bytes, flags, mode) => {
                 let file = open(path, flags, mode)?;
                 *syscall = "write";
-                return Descriptor::Disk(file).run(FileOp::WriteAll(bytes));
+                return Descriptor::disk(file).run(FileOp::WriteAll(bytes));
             }
             Self::Exists => {
                 return Ok(Output::Exists(vfs.exists(path) || Path::new(path).exists()));

@@ -898,7 +898,7 @@ throw err;"#
         };
 
         let resolved_path = if resolver.options().symlinks {
-            fs::canonicalize(resolution.path()).unwrap_or_else(|_| resolution.path().to_path_buf())
+            dunce::canonicalize(resolution.path()).unwrap_or_else(|_| resolution.path().to_path_buf())
         } else {
             resolution.path().to_path_buf()
         };

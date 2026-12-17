@@ -42,7 +42,7 @@ fn windows_archive_runs_and_builds_without_a_toolchain() {
         ibex_standalone::stubs_fetch::host_target_name(),
         "windows-x64"
     );
-    assert_eq!(run(&cli, &["answer.ts"]).trim(), "42");
+    assert_eq!(run(&cli, &["--allow-all", "answer.ts"]).trim(), "42");
     run(&cli, &["build", "answer.ts", "--bundler", "native"]);
     let installed = td.path().join(".ibex/stubs/windows-x64");
     std::fs::create_dir_all(&installed).unwrap();

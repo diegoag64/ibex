@@ -956,6 +956,8 @@ pub(super) fn error_value(vm: &mut Vm, syscall: &str, err: &io::Error) -> Value 
         _ if err.raw_os_error() == Some(libc::ENOTSOCK) => "ENOTSOCK",
         #[cfg(unix)]
         _ if err.raw_os_error() == Some(libc::EMSGSIZE) => "EMSGSIZE",
+        #[cfg(windows)]
+        _ if err.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) => "EMSGSIZE",
         #[cfg(unix)]
         _ if err.raw_os_error() == Some(libc::EAFNOSUPPORT) => "EAFNOSUPPORT",
         #[cfg(unix)]

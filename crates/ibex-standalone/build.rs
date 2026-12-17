@@ -38,6 +38,12 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     println!("cargo:rerun-if-changed=build.rs");
 
+    // Reserve room for debug spread-call frames to reach the VM recursion
+    // guard on MSVC. Only the stack reserve changes, not its initial commit.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
+
     // @ref LLP 0019.003#61-native-addons — keep just the C ABI visible to dlopen in the source CLI.
     if env::var_os("CARGO_FEATURE_NODE_API").is_some() {
         let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

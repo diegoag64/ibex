@@ -72,6 +72,7 @@ path = "src/bin/ibex.rs"
 required-features = ["builder"]
 
 [dependencies]
+dunce = "1"
 brotlic-sys = { version = "0.2.5", optional = true }
 zstd-safe = { version = "8.4.0", default-features = false, features = ["std", "zstdmt"], optional = true }
 zlib-rs = { version = "0.6.9", default-features = false, features = ["std"], optional = true }
@@ -153,7 +154,7 @@ aws-lc-sys = { version = "0.48", optional = true, default-features = false, feat
 [target.'cfg(windows)'.dependencies]
 junction = { version = "2.1", default-features = false }
 tempfile = { version = "3", default-features = false }
-windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Threading"] }
 # @ref LLP 0019.003#32-binary-data — opt into RustCrypto's runtime
 # dispatch to Arm SHA instructions in standalone crypto builds.
 [target.'cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))'.dependencies]
