@@ -184,7 +184,7 @@ Each function is emitted twice. The lean copy compares only small integers inlin
 
 ### 11.4 Certified graphs
 
-A root method without parameters that allocates nothing, calls no closure and reads no mutable global can get a third copy without shape checks or write barriers. `typed_cert.rs` infers one type for every field, parameter and return value that its tree uses. At entry, a walk over at most 64 reachable objects checks every field, every array and that all objects are in the same generation. If the walk fails, the guarded copy runs.
+A root method without parameters that allocates nothing, calls no closure and reads no mutable global can get a third copy without shape checks or write barriers. `typed_cert.rs` infers one type for every field, parameter and return value that its tree uses. At entry, a walk over at most 64 reachable objects checks every field, every array, with one element class for each array, and that all objects are in the same generation. If the walk fails, the guarded copy runs.
 
 ### 11.5 Closures and arguments
 
@@ -196,7 +196,7 @@ A rest array or `arguments` that only serves `.length` and element reads stays o
 
 A failed check writes the live registers into the frame that ordinary code would have, with the position of the failing instruction. Callers write their frames with the position after the call. Nothing is undone, because completed stores and fuel charges are final. Each function of the graph has a cold copy of its ordinary code that can start at any of those positions. The frames finish there, innermost first, at the native depth they have in ordinary AOT. At its first back edge a cold copy moves on to a second copy, which has the ordinary caches and starts at loop headers. A pause for fuel leaves the same frames for the next slice.
 
-The stack limit counts every activation, also a closure that calls itself last, so `RangeError` comes at the same call as in ordinary code. An earlier version turned such calls into jumps and missed the limit.
+The stack limit counts every activation, also a closure that calls itself last, so `RangeError` comes at the same call as in ordinary code. Only calls that can recurse check the limit, and they leave room for the longest chain of other calls. An earlier version turned such calls into jumps and missed the limit.
 
 ### 11.7 Compile time
 

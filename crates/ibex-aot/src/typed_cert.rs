@@ -1048,7 +1048,7 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv) {{
     const uint8_t *cage = vm->cage_base;
     uint32_t young = vm->nursery_start, span = vm->nursery_size;
     uint32_t q_obj[64], arr_f[32], arr_s[32], arr_a[32];
-    uint8_t q_cls[64];
+    uint8_t q_cls[64], arr_c[32];
     uint32_t n_vis = 0u, head = 0u, n_af = 0u, n_as = 0u, n_aa = 0u, seen_cls = 0u, root_cnt = 0u;
     int all_young = 1, all_old = 1;
     #define TYC_IS_YOUNG(v_) ((((v_)&7u)<=STAG_BOXED_DOUBLE||((v_)&7u)==STAG_CELL)&&((v_)&~7u)!=0u&&(((v_)&~7u)-young)<span)
@@ -1114,6 +1114,7 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv) {{
             }} else if (kind == 5u) {{
                 if ((v & 7u) != STAG_OBJECT || !v) return 0;
                 unsigned ai_ = 0u; while (ai_ < n_af && arr_f[ai_] != v) ai_++;
+                if (ai_ < n_af && arr_c[ai_] != arg) return 0;
                 if (ai_ == n_af) {{
                     if (n_af >= 32u) return 0;
                     const uint8_t *p = cage + v;
@@ -1127,7 +1128,7 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv) {{
                         if (ev == SV_EMPTY) return 0;
                         if (ev != SV_NULL) TYC_PUSH_FIXED(ev, arg);
                     }}
-                    arr_f[n_af++] = v;
+                    arr_c[n_af] = (uint8_t)arg; arr_f[n_af++] = v;
                 }}
             }} else if (kind == 6u) {{
                 if ((v & 7u) != STAG_OBJECT || !v) return 0;

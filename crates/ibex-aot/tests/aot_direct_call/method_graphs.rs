@@ -143,6 +143,27 @@ fn method_graph_without_checks_reads_the_method_before_its_argument() {
 }
 
 #[test]
+fn method_graph_without_checks_knows_every_class_of_an_array() {
+    let source = r#"
+        function A(v) { this.v = v; }
+        A.prototype.a = function() { return this.v; };
+        function B(v) { this.v = v; }
+        B.prototype.b = function() { return this.v + 100; };
+        function R(x, y) { this.x = x; this.y = y; this.i = 0; }
+        R.prototype.run = function() {
+            var s = 0;
+            while (this.i < 300) { s = s + this.x[0].a(); s = s + this.y[0].b(); this.i = this.i + 1; }
+            return s;
+        };
+        var a = [new A(3)], b = [new B(4)];
+        for (var k = 0; k < 3; k++) console.log(new R(a, b).run());
+        try { console.log(new R(a, a).run()); } catch (e) { console.log(e.name); }
+    "#;
+    assert!(ibex_aot::emit_c_module(&compile_script(source)).unwrap().contains(" TyRet tycr_"));
+    check_graph("graph_shared_array", source, 3, 1);
+}
+
+#[test]
 fn method_graph_never_stores_to_a_prototype() {
     check_graph("graph_prototype", r#"
         function B() { this.step = null; }
@@ -294,14 +315,14 @@ fn method_graph_exits_keep_the_recursion_limit() {
         function dive(n) { return n > 0 ? 1 + dive(n - 1) : 0; }
         var r = new Runner(new Cell(0)), depth, at;
         r.c.set = function(x) { this.v = x == at ? dive(depth) : x; };
-        // One of these calls is the first in the graph, so a resumed frame makes it.
-        for (at = 60; at < 70; at++) {
+        // The graph leaves at the first call, so a resumed frame makes it.
+        for (at = 1; at < 4; at++) {
             for (depth = 245; depth < 257; depth++) {
                 r.i = 0;
                 try { r.run(80); } catch (e) { console.log(at, depth); }
             }
         }
-    "#, 0, 120);
+    "#, 0, 36);
 }
 
 // @ref LLP 0024#11-typed-tier-2026-12-12 — every shard carries the graph, one carries each exit

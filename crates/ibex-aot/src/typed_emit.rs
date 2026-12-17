@@ -268,6 +268,18 @@ static CallFrame *ty_top;
         f = plan.classes.iter().flat_map(|c| c.fields.iter().map(|f| format!("{},", f.1))).collect::<String>(),
         fo = list_or(offsets.iter().map(|o| o.to_string()).collect(), "0"),
     );
+    // The longest chain of calls that cannot recurse. Every pass settles at least one more level.
+    let mut chain: BTreeMap<u32, usize> = BTreeMap::new();
+    loop {
+        let mut changed = false;
+        for id in live.iter().filter(|&id| !plan.cyclic.contains(id)) {
+            let n = 1 + bodies[id].callees.iter().filter_map(|c| chain.get(c)).max().copied().unwrap_or(0);
+            changed |= chain.insert(*id, n) != Some(n);
+        }
+        if !changed { break; }
+    }
+    // An entry has room for 64 frames. With more than 60 bodies, every call checks the limit.
+    let _ = writeln!(out, "enum {{ TY_CHAIN={} }};\n_Static_assert(TY_CHAIN<=60,\"room for an entry\");", chain.values().max().unwrap_or(&0));
     let collect_deps = |tree: &BTreeSet<u32>| -> BTreeSet<usize> {
         let mut deps: BTreeSet<usize> = tree
             .iter()

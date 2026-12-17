@@ -430,3 +430,19 @@ fn calls_in_tail_position_count_towards_the_stack_limit() {
         &["run", "tailImpl"],
     );
 }
+
+#[test]
+fn helpers_below_a_recursion_count_towards_the_stack_limit() {
+    compare(
+        "helper_chain",
+        r#"
+        var hits=0;
+        function last(){hits++;return 1}
+        function second(){hits++;return last()}
+        function first(){hits++;return second()}
+        function descend(n){var s=0;while(n>0){s=descend(n-1)+1;n=0}if(s>0)return s;return first()}
+        for(var i=248;i<=257;i++){hits=0;try {print(i,descend(i),hits)} catch(e){print(i,e.name,hits)}}
+    "#,
+        &["descend", "first", "second", "last"],
+    );
+}

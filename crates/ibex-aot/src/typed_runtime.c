@@ -569,7 +569,8 @@ IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, 
     if (rf < lim) lim = rf;
     if (rr < lim) lim = rr;
     if (ra < lim) lim = ra;
-    ty_top = fp + (lim - 1u);
+    /* Only calls that can recurse look at the limit, so leave room for the others below them. */
+    ty_top = fp + (lim - 1u - TY_CHAIN);
     const uint8_t *cage = vm->cage_base, *g = cage + vm->global_obj;
     uint64_t h; memcpy(&h, g, 8);
     int fresh = 0;
