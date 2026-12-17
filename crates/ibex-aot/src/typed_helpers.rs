@@ -44,6 +44,17 @@ impl<'a> Plan<'_, 'a> {
         }
     }
 
+    /// C condition: the object in `reg`, an instance of one of several known classes, is one of `c`.
+    /// Its shape decides. A class caches one header, and instances can differ in inline capacity.
+    pub(super) fn has_shape(&self, reg: u8, c: usize) -> String {
+        if self.fixed(c) {
+            let s = if self.use_ctx { format!("ctx->s[{c}]") } else { format!("S{c}") };
+            format!("(uint32_t)(q{reg}>>32)==(uint32_t)({s}>>32)")
+        } else {
+            format!("ty_ec[ty_map[(uint32_t)(q{reg}>>32)]]=={}u", c + 1)
+        }
+    }
+
     /// Instances of class `c` all have one shape: no field is added after construction.
     pub(crate) fn fixed(&self, c: usize) -> bool {
         self.classes[c].fields.len() == self.classes[c].base && self.classes[c].defaults.is_empty()
@@ -60,7 +71,7 @@ impl<'a> Plan<'_, 'a> {
         let (_, mut e) = vals.pop().unwrap();
         for (c, v) in vals.into_iter().rev() {
             if v != e {
-                e = format!("({}?{v}:{e})", self.is(reg, c));
+                e = format!("({}?{v}:{e})", self.has_shape(reg, c));
             }
         }
         e

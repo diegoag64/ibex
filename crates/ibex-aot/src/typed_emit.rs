@@ -137,7 +137,6 @@ fn emit(
         }
     }
     let globals: BTreeSet<u16> = live.iter().flat_map(|id| bodies[id].globals.iter().copied()).collect();
-    let insts = live.iter().fold(0, |m, id| m | bodies[id].insts);
     let mut gtab: Vec<(u16, u32, u8)> = vec![(0, 0, 255); plan.gidx.len()];
     for (&sid, &k) in &plan.gidx {
         let n = name(view, u32::from(sid));
@@ -159,7 +158,7 @@ fn emit(
         .flat_map(|(c, class)| class.methods.values().filter(|m| live.contains(&m.1)).map(move |m| (c, m.0, m.1)))
         .collect();
     // Dependency indices in the generated tables are uint16_t.
-    if nc * 6 + gtab.len() + methods.len() + defaults.len() > usize::from(u16::MAX)
+    if nc * 7 + gtab.len() + methods.len() + defaults.len() > usize::from(u16::MAX)
         || view.header.num_functions > u32::from(u16::MAX)
     {
         return Graph::default();
@@ -176,7 +175,6 @@ fn emit(
 /* @ref LLP 0024#11-typed-tier-2026-12-12 — typed bodies, entry validation and deopt */
 typedef struct {{ uint32_t v, st, b, pad; }} TyRet;
 enum {{ TY_NC={nc}, TY_NG={ng}, TY_NM={nm}, TY_NF={nf}, TY_ND={nd}, TY_NX={nx} }};
-#define TY_INST {insts}u
 /* Kind of each global after the class ones: 1 constant, 2 function, 3 variable, 255 unused. */
 static const uint8_t ty_gkind[TY_NG+1]={{{gkind}}};
 #define TY_USED {used}u
@@ -211,7 +209,7 @@ static TyStat ty_stat[{nroots}], *ty_cur = ty_stat;
 static uint32_t ty_gc[TY_NG+1], ty_go[TY_NG+1];
 /* Witnesses: every heap word the last full check relied on and the value it had. A root's
    entry rereads only the ones its call tree depends on (`ty_dep_<fn>`). */
-enum {{ TY_NW=TY_NG+5*TY_NC+TY_NM+TY_ND+1 }};
+enum {{ TY_NW=TY_NG+6*TY_NC+TY_NM+TY_ND+1 }};
 static uint32_t ty_wa[TY_NW], ty_wv[TY_NW], ty_gobj, ty_gov, ty_prslot[TY_NC+1];
 static uint64_t ty_prkey[TY_NC+1];
 static int ty_ok;
@@ -293,14 +291,14 @@ static CallFrame *ty_top;
             let n = class.fields.iter().skip(class.base).filter(|f| class.defaults.contains(f.0)).count();
             if tree.iter().any(|f| (bodies[f].classes | bodies[f].news | bodies[f].insts) >> c & 1 == 1) {
                 deps.insert(c);
-                deps.extend((usize::from(class.path.len() == 1)..5).map(|j| ng + 5 * c + j));
-                deps.extend((0..n).map(|j| ng + 5 * nc + nm + d + j));
+                deps.extend((if class.path.len() == 1 { 1..5 } else { 0..6 }).map(|j| ng + 6 * c + j));
+                deps.extend((0..n).map(|j| ng + 6 * nc + nm + d + j));
             }
             if used >> c & 1 == 1 {
                 d += n;
             }
         }
-        deps.extend(methods.iter().enumerate().filter(|(_, m)| tree.contains(&m.2)).map(|(k, _)| ng + 5 * nc + k));
+        deps.extend(methods.iter().enumerate().filter(|(_, m)| tree.contains(&m.2)).map(|(k, _)| ng + 6 * nc + k));
         deps
     };
     if any_dyn {
@@ -1436,7 +1434,8 @@ pub(crate) fn helpers(
                 .collect()
         })
         .unwrap_or_default();
-    emit(prefix, &copies, view, &all, &plan, &bodies, roots, live, cert.as_ref().map(|cp| (cp, &cbodies)))
+    let cert = cert.as_ref().filter(|_| !cbodies.values().any(|b| b.unproven));
+    emit(prefix, &copies, view, &all, &plan, &bodies, roots, live, cert.map(|cp| (cp, &cbodies)))
 }
 
 /// The roots whose call trees fit into `left` bytes of C. Measured with Clang: next to a byte of

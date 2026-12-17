@@ -229,7 +229,7 @@ impl<'a> Types<'a> {
     /// Run `flow` over every function until the tables stop growing.
     pub(crate) fn infer(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>], classes: &[Class<'a>]) -> Self {
         let mut types = Types::default();
-        for _ in 0..16 {
+        loop {
             types.changed = false;
             for fa in all.iter().flatten() {
                 types.flow(view, all, classes, fa);
@@ -269,7 +269,8 @@ impl<'a> Types<'a> {
         };
         let mut at: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
         let mut out = vec![vec![ANY; n]; fa.insts.len()];
-        for _ in 0..3 {
+        loop {
+            let before = at.clone();
             // Register types, and for a register just read from a field, that field.
             let mut cur = Some((entry.clone(), vec![None; n]));
             for (idx, inst) in fa.insts.iter().enumerate() {
@@ -416,6 +417,7 @@ impl<'a> Types<'a> {
                 );
                 cur = (!ends).then_some((s, from));
             }
+            if at == before { break; }
         }
         out
     }

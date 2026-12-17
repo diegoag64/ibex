@@ -11,7 +11,7 @@ use crate::analyze::{DecodedOp::*, FuncAnalysis, op_use_def};
 use crate::closed_world::{ANY, Class, name};
 use crate::typed_cert::{
     CertPlan, FieldSpec, apply_spec, cert_cmp_cond, cert_get_val, cert_get_val_root,
-    cert_put_smi_val, cert_truthy_cond,
+    cert_put_smi_val, cert_truthy_cond, holds,
 };
 use crate::typed_emit::{
     Flow, FlowState, NULL_BIT, NULLISH, Src, UNDEF_BIT, VarargInfo, bits, callee_only,
@@ -85,6 +85,8 @@ pub(crate) struct Body {
     pub(crate) ret_fact: Option<u32>,
     /// Argument class facts observed at every direct typed call site inside this body.
     pub(crate) call_args: Vec<(u32, Vec<Option<u32>>)>,
+    /// Certified code only: some value may not fit the spec of the place it goes to.
+    pub(crate) unproven: bool,
 }
 
 #[path = "typed_helpers.rs"]
@@ -97,7 +99,9 @@ impl<'a> Plan<'_, 'a> {
     pub(crate) fn body(&self, fa: &FuncAnalysis, cert: Option<&CertPlan>) -> Option<Body> {
         let mut ins = Flow::new();
         for _ in 0..=fa.label_pcs.len().min(15) + 1 {
-            let (b, outs) = self.body_pass(fa, &ins, cert)?;
+            // Certified code must carry what the specs say around loops. Its first pass believes the
+            // edges seen so far, and later passes drop what the others do not confirm.
+            let (b, outs) = self.body_pass(fa, &ins, cert, cert.is_some() && ins.is_empty())?;
             if outs == ins {
                 return Some(b);
             }
@@ -105,12 +109,12 @@ impl<'a> Plan<'_, 'a> {
         }
         // A disappearing field load can also remove its shape refresh.
         // On non-convergence, publish only facts local to a block.
-        self.body_pass(fa, &Flow::new(), cert).map(|r| r.0)
+        self.body_pass(fa, &Flow::new(), cert, false).map(|r| r.0)
     }
 
-    fn body_pass(&self, fa: &FuncAnalysis, ins: &Flow<'a>, cert: Option<&CertPlan>) -> Option<(Body, Flow<'a>)> {
+    fn body_pass(&self, fa: &FuncAnalysis, ins: &Flow<'a>, cert: Option<&CertPlan>, first: bool) -> Option<(Body, Flow<'a>)> {
         let (id, n) = (fa.fn_id, fa.meta.num_regs);
-        let (mut outs, mut falls) = (Flow::new(), false);
+        let (mut outs, mut falls, mut unseen) = (Flow::new(), false, false);
         let own = self.owner.get(&id).copied();
         let va = self.varargs.get(&id);
         let is_var = self.is_var_abi(id, fa);
@@ -249,7 +253,7 @@ impl<'a> Plan<'_, 'a> {
         for (pos, i) in fa.insts.iter().enumerate() {
             let pc = i.pc;
             if fa.label_pcs.contains(&pc) {
-                if falls {
+                if falls && !unseen {
                     meet(&mut outs, pc, &st, cert.is_some());
                 }
                 st.facts.retain(|r, _| this.contains(r));
@@ -260,7 +264,10 @@ impl<'a> Plan<'_, 'a> {
                 st.bools.clear();
                 st.arrs.clear();
                 st.root_arr.clear();
-                if pc != 0 && let Some(inc) = ins.get(&pc) {
+                let inc = if first { outs.get(&pc) } else { ins.get(&pc) };
+                // Only a backedge leads here. It says what holds, so claim nothing onwards yet.
+                unseen = first && pc != 0 && inc.is_none();
+                if pc != 0 && let Some(inc) = inc {
                     st.facts.extend(&inc.facts);
                     st.ents.extend(&inc.ents);
                     st.fields.extend(&inc.fields);
@@ -331,6 +338,9 @@ impl<'a> Plan<'_, 'a> {
                 let arg = |k: usize| args.get(k).map_or_else(|| "SV_UNDEFINED".to_owned(), |r| format!("r{r}"));
                 let args_s = format!("{},{},{}", arg(0), arg(1), arg(2));
                 let arg_facts: Vec<Option<u32>> = args.iter().map(|r| st.facts.get(r).copied().filter(|&m| single_fixed_or_null(&self.classes, m))).collect();
+                let args_hold = |st: &FlowState<'a>, m: u32| cert.is_none_or(|cp| {
+                    bits(m).all(|c| cp.param_specs[&fid(c)].iter().enumerate().all(|(k, &sp)| args.get(k).map_or(sp == FieldSpec::Any, |&r| holds(st, r, sp))))
+                });
                 let mut live = fa.live_after[pos];
                 live.remove(dst);
                 let live_s = boxes(live);
@@ -344,6 +354,7 @@ impl<'a> Plan<'_, 'a> {
                         Some(km) => km & cands,
                         None => cands,
                     };
+                    b.unproven |= !args_hold(st, m);
                     for c in bits(m) {
                         let f = fid(c);
                         b.callees.insert(f);
@@ -387,6 +398,8 @@ impl<'a> Plan<'_, 'a> {
                         };
                         let cmp_c = if use_sid {
                             if self.use_ctx { format!("sid_==(uint32_t)(ctx->s[{c}]>>32)") } else { format!("sid_==(uint32_t)(S{c}>>32)") }
+                        } else if known_m.is_some() {
+                            self.has_shape(recv, c)
                         } else {
                             self.is(recv, c)
                         };
@@ -431,6 +444,7 @@ impl<'a> Plan<'_, 'a> {
                     ));
                 }
                 let m = self.receiver(pre, &mut st.facts, &mut st.no_q, &mut b.classes, recv, cands, pc)?;
+                b.unproven |= !args_hold(st, m);
                 for c in bits(m) {
                     let f = fid(c);
                     b.callees.insert(f);
@@ -488,6 +502,7 @@ impl<'a> Plan<'_, 'a> {
                         return Some(format!("goto D{pc};"));
                     }
                     b.callees.insert(f);
+                    b.unproven |= cert.is_some_and(|cp| cp.param_specs[&f].iter().any(|&sp| sp != FieldSpec::Any));
                     let arg_facts: Vec<Option<u32>> = args.iter().map(|r| facts.get(r).copied().filter(|&m| single_fixed_or_null(&self.classes, m))).collect();
                     b.call_args.push((f, arg_facts));
                     if let Some(&rm) = self.ret_facts.get(&f)
@@ -613,7 +628,7 @@ impl<'a> Plan<'_, 'a> {
                         return None;
                     }
                     let test = match name(self.view, sid)? {
-                        b"number" => format!("((r{src}&7u)==STAG_SMI||(r{src}&7u)==STAG_BOXED_DOUBLE||sv_is_fraction(r{src}))"),
+                        b"number" => format!("((r{src}&7u)==STAG_SMI||(r{src}&7u)==STAG_BOXED_DOUBLE)"),
                         b"string" => format!("((r{src}&7u)==STAG_STRING)"),
                         b"boolean" => format!("(r{src}==SV_TRUE||r{src}==SV_FALSE)"),
                         b"undefined" => format!("(r{src}==SV_UNDEFINED)"),
@@ -753,7 +768,7 @@ impl<'a> Plan<'_, 'a> {
                 JTypeOf { src, tag, target } => {
                     let cond = if tag & 0x7f == 3 {
                         let neg = if tag & 0x80 != 0 { "!" } else { "" };
-                        format!("{neg}((r{src}&7u)==STAG_SMI||(r{src}&7u)==STAG_BOXED_DOUBLE||sv_is_fraction(r{src}))")
+                        format!("{neg}((r{src}&7u)==STAG_SMI||(r{src}&7u)==STAG_BOXED_DOUBLE)")
                     } else {
                         format!("inline_typeof_matches(vm,cage,unpack_sv(cage,r{src}),{tag}u)")
                     };
@@ -804,12 +819,14 @@ impl<'a> Plan<'_, 'a> {
                             }
                         }
                     }
+                    b.unproven |= cert.is_some_and(|cp| !holds(&st, r, cp.ret_spec[&id]));
                     Some(format!("return (TyRet){{r{r},0u,budget,0u}};"))
                 }
                 RetUndef => {
                     if !ret_poison {
                         b.ret_fact = Some(b.ret_fact.unwrap_or(0) | UNDEF_BIT);
                     }
+                    b.unproven |= cert.is_some_and(|cp| cp.ret_spec[&id] != FieldSpec::Any);
                     Some("return (TyRet){SV_UNDEFINED,0u,budget,0u};".into())
                 }
                 GetLength { dst, obj } if va.is_some_and(|v| v.va_regs.contains(&obj)) => {
@@ -836,6 +853,7 @@ impl<'a> Plan<'_, 'a> {
                     if cert.is_some() && st.arrs.get(&obj) == Some(&None) && st.smis.contains(&val) {
                         cert_put_smi_val(obj, &format!("r{key}"), st.smis.contains(&key), val, pc)
                     } else {
+                        b.unproven |= cert.is_some_and(CertPlan::types_arrays);
                         format!("if(!ty_put_index(vm,cage,r{obj},r{key},r{val}))goto D{pc};")
                     },
                 ),
@@ -861,6 +879,7 @@ impl<'a> Plan<'_, 'a> {
                     if cert.is_some() && st.arrs.get(&obj) == Some(&None) && st.smis.contains(&val) {
                         cert_put_smi_val(obj, &format!("{k}u"), true, val, pc)
                     } else {
+                        b.unproven |= cert.is_some_and(CertPlan::types_arrays);
                         format!("if(!ty_put_index(vm,cage,r{obj},{k}u,r{val}))goto D{pc};")
                     }
                 }),
@@ -1078,6 +1097,11 @@ impl<'a> Plan<'_, 'a> {
                 }),
                 PutById { obj, val, atom, .. } => name(self.view, u32::from(atom)).and_then(|nm| {
                     let m = self.receiver(&mut pre, &mut st.facts, &mut st.no_q, &mut b.classes, obj, narrow(obj, self.mask(|c| self.slot(c, nm).is_some())), pc)?;
+                    // The element address of an array in the root is cached for the whole run.
+                    b.unproven |= cert.is_some_and(|cp| bits(m).any(|c| {
+                        let sp = cp.specs[c][self.slot(c, nm).unwrap()];
+                        !holds(&st, val, sp) || (cp.root_nf > 0 && c == cp.root_cls && matches!(sp, FieldSpec::ArrOfFixed(_)))
+                    }));
                     let barrier = if cert.is_some() || plain.contains(&val) || young.contains(&obj) {
                         String::new()
                     } else if this.contains(&obj) {
@@ -1359,7 +1383,7 @@ impl<'a> Plan<'_, 'a> {
                     JStrictNeq { a, b: y, .. } if st.facts.get(&a) == Some(&NULL_BIT) => strip(&mut tst.facts, y, NULL_BIT),
                     _ => {}
                 }
-                meet(&mut outs, target, &tst, cert.is_some());
+                if !unseen { meet(&mut outs, target, &tst, cert.is_some()); }
             }
             match i.op {
                 JNullish { cond, .. } => strip(&mut st.facts, cond, NULLISH),
@@ -1384,6 +1408,7 @@ impl<'a> Plan<'_, 'a> {
             }
             falls = !matches!(i.op, Jmp { .. } | Jmp32 { .. } | Ret(_) | RetUndef | Throw(_));
         }
+        b.unproven |= falls && cert.is_some_and(|cp| cp.ret_spec[&id] != FieldSpec::Any);
         if falls && !ret_poison {
             b.ret_fact = Some(b.ret_fact.unwrap_or(0) | UNDEF_BIT);
         }

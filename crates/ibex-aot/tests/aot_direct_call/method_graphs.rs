@@ -164,6 +164,137 @@ fn method_graph_without_checks_knows_every_class_of_an_array() {
 }
 
 #[test]
+fn method_graph_tells_classes_apart_by_shape_and_not_by_capacity() {
+    check_graph("graph_capacity", r#"
+        function A(x) { this.x = x; }
+        A.prototype.foo = function() { this.x = this.x + 1; return 1; };
+        function B(x) { this.x = x; }
+        B.prototype.foo = function() { this.x = this.x + 1; return 64; };
+        function Run() { this.n = 0; }
+        Run.prototype.go = function(o, p, m) {
+            var r = 0;
+            while (this.n < m) { this.n = this.n + 1; r = r + o.foo(); r = r + p.foo(); r = r + o.foo(); }
+            return r;
+        };
+        // The first instances of a class have more room for fields than later ones.
+        var early = new A(1), b = new B(1), late = null;
+        for (var i = 0; i < 200; i++) { late = new A(i); b = new B(i); }
+        function t(o, p) { var r = new Run(); console.log(r.go(o, p, 10), o.x, p.x); }
+        t(early, b); t(b, early); t(early, late); t(late, early); t(b, late); t(early, b); t(late, b);
+    "#, 7, 0);
+}
+
+#[test]
+fn method_graph_notices_a_nested_constructor_that_moved() {
+    check_graph("graph_nested", r#"
+        function set(o, k, f) { o[k] = f; }
+        function G() {}
+        G.a = 0; G.b = 1; G.c = 2; G.d = 3; G.e = 4; G.f = 5; G.g = 6; G.h = 7; G.i = 8;
+        G.j = 0; G.k = 1; G.l = 2; G.m = 3; G.n = 4; G.o = 5; G.p = 6; G.q = 7; G.r = 8;
+        G.N = function(v) { this.v = v; };
+        G.N.prototype.get = function() { return this.v; };
+        function Other(v) { this.v = 7; }
+        set(Other.prototype, 'get', function() { return 1000; });
+        new Other(1).get();
+        function R() { this.n = 0; this.last = null; }
+        R.prototype.run = function(m) {
+            var s = 0;
+            while (this.n < m) { this.n = this.n + 1; var o = new G.N(this.n); this.last = o; s = s + o.get(); }
+            return s;
+        };
+        function go() { var r = new R(); console.log(r.run(100), r.last.constructor === G.N); }
+        go(); go();
+        // Later entries trust addresses only once nothing moves any more.
+        var keep; for (var i = 0; i < 150000; i++) keep = [keep && 1, i];
+        go(); go();
+        for (var i = 0; i < 40; i++) set(G, 'u' + i, i);
+        set(G, 'N', Other);
+        go(); go();
+    "#, 3, 1);
+}
+
+/// `source`, which must get a copy without checks.
+fn certified(source: &str) -> &str {
+    assert!(ibex_aot::emit_c_module(&compile_script(source)).unwrap().contains(" TyRet tycr_"));
+    source
+}
+
+#[test]
+fn method_graph_without_checks_knows_every_object_it_can_reach() {
+    // `cur` holds null or one of two classes, which no spec describes.
+    check_graph("graph_untyped_field", certified(&(unused() + r#"
+        function A(x) { this.x = x; this.hits = 0; }
+        A.prototype.step = function() { this.hits = this.hits + 1; return this.x + 1; };
+        function B(y) { this.y = y; }
+        B.prototype.step = function() { return this.y + 1; };
+        function R(a, b) { this.n = 0; this.s = 0; this.a = a; this.b = b; this.cur = null; }
+        R.prototype.run = function() {
+            while (this.n < 60) {
+                this.n = this.n + 1;
+                if (this.cur !== null) this.s = this.s + this.cur.step();
+                if ((this.n & 1) == 0) this.cur = this.a; else this.cur = this.b;
+            }
+            return this.s;
+        };
+        function t(x) { var r = new R(new A(1), new B(1)); r.cur = new A(x); console.log(r.run()); }
+        t(1); t(2); t(1.5); t(0.25); t(1);
+    "#)), 3, 2);
+}
+
+#[test]
+fn method_graph_without_checks_follows_types_to_the_end() {
+    // The type of `x` is known only after eight rounds of the loop.
+    check_graph("graph_long_loop_facts", r#"
+        function R() { this.n = 0; this.x = 1; this.s = 0; }
+        R.prototype.peek = function() { return this.x; };
+        R.prototype.run = function() {
+            var a = 1, b = 1, c = 1, d = 1, e = 1, f = 1, g = 1, h = 1;
+            while (this.n < 60) {
+                this.n = this.n + 1; this.x = a;
+                a = b; b = c; c = d; d = e; e = f; f = g; g = h; h = true;
+                this.s = this.s + this.peek();
+            }
+            return this.s;
+        };
+        for (var k = 0; k < 2; k++) { var r = new R(); console.log(r.run(), r.x); }
+    "#, 0, 2);
+    // Here it arrives through 25 returns.
+    let chain: String = (0..24).map(|k| format!("R.prototype.g{k} = function() {{ return this.g{}(); }};\n", k + 1)).collect();
+    check_graph("graph_long_call_facts", &format!(r#"
+        function R() {{ this.n = 0; this.x = 1; this.s = 0; this.f = true; }}
+        {chain}
+        R.prototype.g24 = function() {{ return this.f; }};
+        R.prototype.peek = function() {{ return this.x; }};
+        R.prototype.run = function() {{
+            while (this.n < 60) {{
+                this.n = this.n + 1; this.x = 2;
+                if (this.n == 30) this.x = this.g0();
+                this.s = this.s + this.peek();
+            }}
+            return this.s;
+        }};
+        for (var k = 0; k < 2; k++) {{ var r = new R(); console.log(r.run(), r.x); }}
+    "#), 0, 2);
+}
+
+#[test]
+fn method_graph_without_checks_sees_stores_through_another_name() {
+    check_graph("graph_array_alias", &(unused() + r#"
+        function R() { this.n = 0; this.arr = [,,,,]; this.arr[0] = 1; this.arr[1] = 2; this.q = null; this.d = true; this.s = 0; }
+        R.prototype.put = function() { this.q[0] = this.d; return 0; };
+        R.prototype.run = function() {
+            while (this.n < 60) {
+                this.n = this.n + 1;
+                this.s = this.s + this.arr[this.n & 1];
+                if (this.n == 30) { this.q = this.arr; this.put(); }
+            }
+            return this.s;
+        };
+        for (var i = 0; i < 3; i++) { var r = new R(); console.log(r.run(), r.arr[0]); }
+    "#), 0, 3);
+}
+
+#[test]
 fn method_graph_never_stores_to_a_prototype() {
     check_graph("graph_prototype", r#"
         function B() { this.step = null; }

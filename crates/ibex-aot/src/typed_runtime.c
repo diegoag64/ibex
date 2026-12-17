@@ -7,8 +7,6 @@ extern uint32_t ibex_aot_ty_child(VmState *vm, uint32_t shape, uint32_t sid) IBE
 extern uint32_t ibex_aot_ty_atoms(VmState *vm, const uint16_t *sids, uint32_t n) IBEX_COLD;
 extern uint32_t ibex_aot_ty_addable(VmState *vm, uint32_t proto, uint32_t sid) IBEX_COLD;
 extern void ibex_aot_ty_fix_varargs(VmState *vm, void *fixes, uint32_t *count) IBEX_COLD;
-/* Slots on this branch hold no unit fractions. */
-#define sv_is_fraction(sv) 0
 IBEX_ALWAYS_INLINE const InstanceOfEntry *instanceof_entry(const VmState *vm, uint32_t shape) {
     return &vm->instanceof_cache[(shape * 2654435761u) & 63u];
 }
@@ -328,20 +326,13 @@ IBEX_ALWAYS_INLINE int ty_num(const uint8_t *cage, uint32_t v, double *d) {
     return 1;
 }
 static TY_COLD uint32_t ty_cmp_slow(const uint8_t *cage, uint32_t a, uint32_t b, int op) {
-    /* Fractions (bit 31 and tag 7) order like their low 31 bits. */
-    if (sv_is_fraction(a) & sv_is_fraction(b)) {
-        a &= 0x7fffffffu; b &= 0x7fffffffu;
-        return op == 0 ? a < b : op == 1 ? a <= b : op == 2 ? a > b : a >= b;
-    }
     double x, y;
     if (!ty_num(cage, a, &x) || !ty_num(cage, b, &y)) return 2u;
     return op == 0 ? x < y : op == 1 ? x <= y : op == 2 ? x > y : x >= y;
 }
-/* The general functions compare small integers and fractions (bit 31 and tag 7, ordered like
-   their low 31 bits) inline; integer code runs the lean copies and never gets here. */
+/* The general functions compare small integers inline; integer code runs the lean copies and never gets here. */
 #define TY_CMP(name, OP, K) IBEX_ALWAYS_INLINE uint32_t name(const uint8_t *cage, uint32_t a, uint32_t b) { \
     if (((a & 7u) == STAG_SMI) & ((b & 7u) == STAG_SMI)) return ty_int(a) OP ty_int(b); \
-    if (sv_is_fraction(a) & sv_is_fraction(b)) return (a & 0x7fffffffu) OP (b & 0x7fffffffu); \
     return ty_cmp_slow(cage, a, b, K); }
 TY_CMP(ty_lt, <, 0) TY_CMP(ty_le, <=, 1) TY_CMP(ty_gt, >, 2) TY_CMP(ty_ge, >=, 3)
 /* `==` (strict 0) or `===` (strict 1): 0 or 1, or 2 when coercion or string contents decide. */
@@ -376,9 +367,8 @@ IBEX_ALWAYS_INLINE uint32_t ty_eq(VmState *vm, const uint8_t *cage, int strict, 
     uint32_t ta = a & 7u, tb = b & 7u;
     if (ta == tb && (ta == STAG_SMI || ta == STAG_OBJECT)) return a == b;
     if (a == b && (ta == 7u || ta == STAG_STRING)) return 1u;
-    if (sv_is_fraction(a) & sv_is_fraction(b)) return a == b;
     if (strict) {
-        /* Non-fraction immediates (null, undefined, true, false) only strictly equal themselves. */
+        /* Immediates (null, undefined, true, false) only strictly equal themselves. */
         if ((a & 0x80000007u) == 7u || (b & 0x80000007u) == 7u) return a == b;
         /* An object or a string is never strictly equal to a value with another tag. */
         if (ta != tb && (ta <= STAG_STRING || tb <= STAG_STRING)) return 0u;
@@ -411,9 +401,6 @@ static TY_COLD uint32_t ty_closure(VmState *vm, uint32_t fid) {
     }
     return 0;
 }
-/* Check that the program still is what the typed code was compiled against: constants hold
-   their values and every class still has the module's functions on its prototype. Nothing
-   typed code does can change any of that, so one check per entry covers the whole call tree. */
 /* Address of own slot `slot` of object obj (inline or overflow), 0 when out of range. */
 static uint32_t ty_where(const uint8_t *cage, uint32_t obj, uint32_t slot) {
     uint32_t cap = (uint16_t)(rd_u32(cage + obj) >> 16);
@@ -423,6 +410,9 @@ static uint32_t ty_where(const uint8_t *cage, uint32_t obj, uint32_t slot) {
     return ov + OFF_SVA_SLOTS + 4u * (slot - cap);
 }
 #define TY_W(i, addr) do { uint32_t a_ = (addr); if (a_) { ty_wa[i] = a_; ty_wv[i] = rd_u32(cage + a_); } } while (0)
+/* Check that the program still is what the typed code was compiled against: constants hold
+   their values and every class still has the module's functions on its prototype. Nothing
+   typed code does can change any of that, so one check per entry covers the whole call tree. */
 static TY_COLD int ty_enter(VmState *vm, CallFrame *fp) {
     uint8_t *cage = vm->cage_base;
     ty_ok = 0;
@@ -488,10 +478,15 @@ static TY_COLD int ty_enter(VmState *vm, CallFrame *fp) {
         }
         const uint8_t *p = cage + pv; uint64_t ph; memcpy(&ph, p, 8);
         int fresh = ph >> 16 != ty_pkey[c];
-        unsigned w = TY_NG + 5u * c;
+        unsigned w = TY_NG + 6u * c;
         uint32_t cl = ty_ctor(vm, c), props = rd_u32(cage + cl + OFF_CL_PROPS);
         uint64_t prh; memcpy(&prh, cage + props, 8);
-        if (ty_nsid[c]) TY_W(w, ty_where(cage, rd_u32(cage + rd_u32(cage + ty_wa[c]) + OFF_CL_PROPS), ty_nslot[c]));
+        if (ty_nsid[c]) {
+            /* The slot moves when its object gets more properties, which changes the shape. */
+            uint32_t np = rd_u32(cage + rd_u32(cage + ty_wa[c]) + OFF_CL_PROPS);
+            TY_W(w, ty_where(cage, np, ty_nslot[c]));
+            TY_W(w + 5u, np + OFF_HDR_EXTRA);
+        }
         TY_W(w + 1u, props + OFF_HDR_EXTRA);
         if (prh >> 16 != ty_prkey[c]) { ty_prslot[c] = ibex_aot_own_slot(vm, props, ty_psid[c]); ty_prkey[c] = prh >> 16; }
         TY_W(w + 2u, ty_where(cage, props, ty_prslot[c]));
@@ -504,12 +499,12 @@ static TY_COLD int ty_enter(VmState *vm, CallFrame *fp) {
             if (!inline_read_own_sv(cage, p, (uint16_t)(ph>>16), ty_mslot[k], &sv) || (sv & STAG_MASK) != STAG_OBJECT || !sv) continue;
             const uint8_t *m = cage + sv;
             if (*m != CELL_CLOSURE || rd_u32(m+4) != ty_m[k].fid || rd_u32(m+20) != vm->cur_module_id) continue;
-            TY_W(TY_NG + 5u * TY_NC + k, ty_where(cage, pv, ty_mslot[k]));
+            TY_W(TY_NG + 6u * TY_NC + k, ty_where(cage, pv, ty_mslot[k]));
         }
         for (; d < TY_ND && ty_dk[d].cls == c; d++) {
             if (fresh) ty_dslot[d] = ibex_aot_own_slot(vm, pv, ty_dk[d].sid);
             if (!inline_read_own_sv(cage, p, (uint16_t)(ph>>16), ty_dslot[d], &ty_pd[c][ty_dk[d].k])) continue;
-            TY_W(TY_NG + 5u * TY_NC + TY_NM + d, ty_where(cage, pv, ty_dslot[d]));
+            TY_W(TY_NG + 6u * TY_NC + TY_NM + d, ty_where(cage, pv, ty_dslot[d]));
         }
         if (fresh) { ty_pkey[c] = ph >> 16; ty_s[c] = TY_NONE; }
         if (pv != ty_xpv[c]) {
@@ -640,7 +635,6 @@ static TY_COLD int ty_learn(VmState *vm, uint32_t v, uint64_t q, uint32_t mask) 
     return 0;
 }
 static TY_COLD void ty_barrier(VmState *vm, uint32_t obj, uint32_t val) { check_write_barrier(vm, vm->cage_base, obj, val); }
-/* A register holding 255|fid<<8 stands for the method closure a call was about to use. */
 /* Slot of field k in object v of family class c (255 when absent), or 254 when typed code
    cannot tell. */
 static TY_COLD uint32_t ty_slot(VmState *vm, uint32_t v, unsigned c, unsigned k);
@@ -732,7 +726,7 @@ static TY_COLD uint32_t ty_inst_dyn(VmState *vm, const uint8_t *cage, uint32_t v
 /* Typed code keeps placeholders for values entry already checked: 255|kind<<8|id<<10 is a
    method closure (kind 0, function id), a constructor (1, class) or a class's global (2). */
 static TY_COLD uint64_t ty_box(VmState *vm, const uint8_t *cage, uint32_t sv) {
-    if ((sv & 0x800000ffu) != 255u) return unpack_sv(cage, sv);  /* fractions set bit 31 */
+    if ((sv & 0x800000ffu) != 255u) return unpack_sv(cage, sv);
     uint32_t id = sv >> 10, x = 0;
     if (((sv >> 8) & 3u) == 0u) return PTAG_OBJECT | ty_closure(vm, id);
     if (((sv >> 8) & 3u) == 1u) return PTAG_OBJECT | ty_ctor(vm, id);
