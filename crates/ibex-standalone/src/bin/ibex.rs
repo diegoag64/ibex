@@ -122,7 +122,7 @@ Run Options:
   --no-web                   Disable Web Fetch globals
 
 Build Options:
-  -o, --outfile <path>       Output binary path (default: ./<stem>)
+  -o, --outfile <path>       Output binary path (default: ./<stem>, .exe for Windows)
   --no-emit                  Validate, resolve, and compile without packaging or writing output
   --json                     Emit structured JSON build/check report to stdout
   --aot[=speed|size]         Compile via GNU C11 AOT (auto-selects hot loops on large bundles)
@@ -225,7 +225,7 @@ enum CliCommand {
     Stubs(Vec<String>),
 }
 
-fn derive_default_build_output(entry: &Path) -> Result<PathBuf, String> {
+fn derive_default_build_output(entry: &Path, target: &str) -> Result<PathBuf, String> {
     let raw_stem = entry
         .file_stem()
         .and_then(|s| s.to_str())
@@ -241,7 +241,9 @@ fn derive_default_build_output(entry: &Path) -> Result<PathBuf, String> {
     } else {
         raw_stem
     };
-    let derived = PathBuf::from(name);
+    // @ref LLP 0022#2-settled-design — the output follows the selected target.
+    let derived = if target == "windows-x64" { PathBuf::from(format!("{name}.exe")) }
+        else { PathBuf::from(name) };
     if derived == entry {
         return Err(format!(
             "refusing to overwrite input file {}; specify -o <out-bin>",
@@ -638,7 +640,7 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
     } else {
         match output {
             Some(p) => Some(p),
-            None => Some(derive_default_build_output(&entry)?),
+            None => Some(derive_default_build_output(&entry, target.as_deref().unwrap_or_else(|| host_target_name()))?),
         }
     };
     Ok(CliCommand::Build(Box::new(BuildOpts {

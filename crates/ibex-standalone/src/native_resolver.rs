@@ -1098,7 +1098,7 @@ pub(crate) fn compile_graph(
     let entry_canon = if matches!(mode, GraphMode::Hooks(_) | GraphMode::Runtime { .. }) {
         entry.to_path_buf()
     } else {
-        fs::canonicalize(entry)
+        dunce::canonicalize(entry)
             .map_err(|e| NativeCompileError::from(format!("cannot resolve entry {}: {e}", entry.display())))?
     };
     let entry_id = entry_canon.to_string_lossy().into_owned();

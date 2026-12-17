@@ -61,14 +61,20 @@ fn parses_eval_print_and_stdin_run_modes() {
 #[test]
 fn derives_default_build_outputs_and_parses_build_flags() {
     assert_eq!(
-        derive_default_build_output(Path::new("src/mytool.ts")).unwrap(),
+        derive_default_build_output(Path::new("src/mytool.ts"), "linux-x64").unwrap(),
         PathBuf::from("mytool")
     );
     assert_eq!(
-        derive_default_build_output(Path::new("packages/demo/index.ts")).unwrap(),
+        derive_default_build_output(Path::new("packages/demo/index.ts"), "linux-x64").unwrap(),
         PathBuf::from("demo")
     );
-    assert!(derive_default_build_output(Path::new("app")).is_err());
+    assert!(derive_default_build_output(Path::new("app"), "linux-x64").is_err());
+
+    for (entry, expected) in [("src/a.b.ts", "a.b.exe"), ("demo/index.ts", "demo.exe")] {
+        let CliCommand::Build(opts) = parse_cli(&s(&["build", "--target", "windows-x64", entry])).unwrap()
+            else { panic!("expected build") };
+        assert_eq!(opts.output, Some(PathBuf::from(expected)));
+    }
 
     match parse_cli(&s(&["build", "--aot=size", "--json", "src/app.ts"])).unwrap() {
         CliCommand::Build(opts) => {
@@ -76,7 +82,8 @@ fn derives_default_build_outputs_and_parses_build_flags() {
             assert!(opts.aot_size);
             assert!(opts.json);
             assert!(!opts.no_emit);
-            assert_eq!(opts.output, Some(PathBuf::from("app")));
+            let name = if host_target_name() == "windows-x64" { "app.exe" } else { "app" };
+            assert_eq!(opts.output, Some(PathBuf::from(name)));
         }
         other => panic!("expected Build, got {other:?}"),
     }

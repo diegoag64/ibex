@@ -636,7 +636,7 @@ impl Operation {
                     return Ok(Output::Path(key));
                 }
                 return Ok(Output::Path(
-                    fs::canonicalize(path)?.to_string_lossy().into_owned(),
+                    dunce::canonicalize(path)?.to_string_lossy().into_owned(),
                 ));
             }
             Self::Rename => fs::rename(path, dest)?,
