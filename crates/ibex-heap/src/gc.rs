@@ -18,8 +18,8 @@ use crate::ept::{EPT_KIND_STRING, ExternalPointerTable};
 pub use crate::external::{ExternalBacking, ExternalPayload};
 pub use crate::gc_telemetry::scan_cell_pointers;
 use crate::gc_telemetry::{
-    HeapStats, PauseTelemetry, PromotedCallbacks, collapse_iter_obj_before_scan,
-    resolve_tombstone_chain, resolve_weak_refs_after_major, scan_cell_pointers_with,
+    HeapStats, PauseTelemetry, PromotedCallbacks, resolve_weak_refs_after_major,
+    scan_cell_pointers_with,
 };
 use crate::live_cell_index::LiveCellIndex;
 use core::cell::RefCell;
@@ -1153,7 +1153,8 @@ impl Heap {
         // Retarget native Map/Set cursors before anything is copied, so no retired entries survive.
         roots.visit_native_cursors(&mut |entries, idx| {
             if !entries.is_null() {
-                (*entries, *idx) = unsafe { resolve_tombstone_chain(base, *entries, *idx) };
+                let resolve = crate::gc_tombstone::resolve_tombstone_chain_compressing;
+                (*entries, *idx) = unsafe { resolve(base, *entries, *idx, &mut |_, _| {}) };
             }
         });
         roots.begin_major_gc();
@@ -1176,7 +1177,9 @@ impl Heap {
                 }
             }
             let cell_sz = unsafe { cell_byte_size(p) };
-            let is_iter = unsafe { collapse_iter_obj_before_scan(base, HeapPtr32::new(tscan)) };
+            let is_iter = unsafe {
+                crate::gc_tombstone::collapse_iter_obj_before_scan(base, HeapPtr32::new(tscan))
+            };
             let mut evac = MajorEvac::new(self, &mut status);
             unsafe { scan_cell_pointers_with(base, HeapPtr32::new(tscan), &mut evac) };
             if hdr.kind() == Some(CellKind::Object) {

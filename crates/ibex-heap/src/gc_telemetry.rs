@@ -4,11 +4,10 @@
 //! @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — GC pause telemetry & WeakRef clearing
 
 use crate::cell::{
-    ArrayBufferCell, ArrayCell, CellHeader, CellKind, ClosureCell, CollectionCell, FLAG_ENTRIES_TOMBSTONE, FLAG_MARKED,
+    ArrayBufferCell, ArrayCell, CellHeader, CellKind, ClosureCell, CollectionCell, FLAG_MARKED,
     FLAG_NF_BOUND_PTR, FLAG_WEAK_ENTRIES,
     NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell, SmallValueArrayCell,
-    StringSliceCell, TOMBSTONE_KIND_CLEAR, TOMBSTONE_KIND_COMPACT, TOMBSTONE_KIND_GROW,
-    TypedArrayCell, UpvalCell, WeakRefCell,
+    StringSliceCell, TypedArrayCell, UpvalCell, WeakRefCell,
 };
 use crate::gc::TEMPLATE_END;
 use ibex_value::{HeapPtr32, SmallValue, Value};
@@ -86,11 +85,12 @@ pub trait RootVisitor {
     /// ES2025 `Set` methods). Major GC re-points each past retired entries before evacuation.
     ///
     /// @ref LLP 0036#22-native-cursors — pre-evacuation cursor collapse
-    fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+    /// Required, with no default: a root set that forgot its cursors would leave them stale.
+    fn visit_native_cursors(&mut self, f: &mut dyn FnMut(&mut HeapPtr32, &mut u32));
     /// Invoke `f` with the post-evacuation `HeapPtr32` of every collection currently referenced by
     /// an active native cursor (`forEach` / ES2025 `Set` op) so major GC never clears its
     /// `FLAG_COLL_HAS_ITER` bit.
-    fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
+    fn for_each_active_cursor_col(&self, f: &mut dyn FnMut(HeapPtr32));
     fn on_live_native_fn(
         &mut self,
         _builtin_id: u32,
@@ -123,135 +123,6 @@ impl PromotedCallbacks<'_> {
             nf.bound_cap = remap[nf.bound_cap as usize - start];
         }
     }
-}
-
-/// Follow a chain of `FLAG_ENTRIES_TOMBSTONE` `SmallValueArray` cells starting at `(entries, idx)`
-/// (following GC forwarding pointers if any hop was already evacuated during major GC) and return
-/// the collapsed `(final_entries, remapped_idx)` in entry-index space.
-///
-/// The walk has no hop bound. A retired cell only ever forwards to the cell that replaced it, so
-/// a chain is acyclic (snapshot restore rejects a cyclic one), and a dormant iterator over a
-/// small churning collection can sit thousands of hops behind before a major GC collapses it.
-///
-/// # Safety
-/// `cage_base` must point to a valid live cage where `entries` and any chained cells reside.
-///
-/// @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — SMI occupancy bitmap cursor forwarding
-pub unsafe fn resolve_tombstone_chain(
-    cage_base: *const u8,
-    mut entries: HeapPtr32,
-    mut idx: u32,
-) -> (HeapPtr32, u32) {
-    while !entries.is_null() {
-        let mut p = unsafe { cage_base.add(entries.offset() as usize) };
-        let mut hdr = unsafe { *(p as *const CellHeader) };
-        while hdr.is_forwarded() {
-            let Some(fwd) = HeapPtr32::try_new(hdr.extra) else {
-                return (entries, idx);
-            };
-            entries = fwd;
-            p = unsafe { cage_base.add(entries.offset() as usize) };
-            hdr = unsafe { *(p as *const CellHeader) };
-        }
-        if hdr.kind() != Some(CellKind::SmallValueArray)
-            || (hdr.flags() & FLAG_ENTRIES_TOMBSTONE) == 0
-        {
-            break;
-        }
-        let arr = unsafe { &*(p as *const SmallValueArrayCell) };
-        let len = (arr.len as usize).min(hdr.extra as usize);
-        if len < 1 {
-            break;
-        }
-        let slots = unsafe {
-            core::slice::from_raw_parts(
-                p.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
-                len,
-            )
-        };
-        let next_sv = slots[0];
-        let Some(next_ptr) = next_sv.as_ptr() else {
-            break;
-        };
-        match arr.pad {
-            TOMBSTONE_KIND_COMPACT => {
-                // Count set bits in `0..idx` across 28-bit SMI bitmap words in `slots[1..len]`.
-                let mut rem = idx;
-                let mut kept = 0u32;
-                for &word_sv in &slots[1..len] {
-                    if rem == 0 {
-                        break;
-                    }
-                    let bits = word_sv.as_smi().unwrap_or(0) as u32 & 0x0FFF_FFFF;
-                    if rem >= 28 {
-                        kept += bits.count_ones();
-                        rem -= 28;
-                    } else {
-                        let mask = (1u32 << rem) - 1;
-                        kept += (bits & mask).count_ones();
-                        rem = 0;
-                    }
-                }
-                idx = kept;
-            }
-            TOMBSTONE_KIND_GROW => {
-                // 1:1 identity grow: entry index unchanged.
-            }
-            TOMBSTONE_KIND_CLEAR => {
-                idx = 0;
-            }
-            _ => break,
-        }
-        entries = next_ptr;
-    }
-    (entries, idx)
-}
-
-/// Pre-evacuation collapse for a built-in Map/Set iterator: if `slots[3]` points to a
-/// `FLAG_ENTRIES_TOMBSTONE` array (or chain), advance `(slots[3], slots[1])` to the final live
-/// `entries` array before `slots[3]` is evacuated, so no retired entries cell is copied.
-///
-/// Returns whether `slots[3]` holds a cell pointer. Every iterator that holds an entries cell
-/// does (LLP 0036 §2.1), so the collector finds iterators by layout and needs no shape table.
-/// A plain object with an accessor pair there also matches. Only a retired entries array is
-/// ever rewritten, and only an iterator can point at one, so such an object is never written.
-///
-/// # Safety
-/// `obj_ptr` must be a valid cell in `cage_base`.
-pub(crate) unsafe fn collapse_iter_obj_before_scan(cage_base: *mut u8, obj_ptr: HeapPtr32) -> bool {
-    let p = unsafe { cage_base.add(obj_ptr.offset() as usize) };
-    let hdr = unsafe { *(p as *const CellHeader) };
-    if hdr.kind() != Some(CellKind::Object) || hdr.aux() < 4 {
-        return false;
-    }
-    let slots = unsafe {
-        core::slice::from_raw_parts_mut(
-            p.add(core::mem::size_of::<ObjectCell>()) as *mut SmallValue,
-            4,
-        )
-    };
-    let s3 = slots[3];
-    if s3.tag() != ibex_value::STAG_CELL {
-        return false;
-    }
-    let Some(ent_ptr) = s3.as_ptr().filter(|p| !p.is_null()) else {
-        return false;
-    };
-    let ent_hdr = unsafe { *(cage_base.add(ent_ptr.offset() as usize) as *const CellHeader) };
-    if ent_hdr.is_forwarded()
-        || ent_hdr.kind() != Some(CellKind::SmallValueArray)
-        || (ent_hdr.flags() & FLAG_ENTRIES_TOMBSTONE) == 0
-    {
-        // Live entries, or another object's cell: the scan forwards it like any other slot.
-        return true;
-    }
-    let idx = slots[1].as_smi().unwrap_or(0).max(0) as u32;
-    let (final_ent, new_idx) = unsafe { resolve_tombstone_chain(cage_base, ent_ptr, idx) };
-    slots[3] = SmallValue::from_cell(final_ent);
-    if let Some(smi) = SmallValue::from_smi(new_idx as i32) {
-        slots[1] = smi;
-    }
-    true
 }
 
 /// Number of fixed log2 microsecond histogram buckets for GC pause telemetry.

@@ -226,7 +226,6 @@
 #define OFF_COLL_PROTO              8u
 #define OFF_COLL_ENTRIES            12u
 #define OFF_COLL_PROPS              16u
-#define OFF_COLL_CLEAR_EPOCH        20u
 #define OFF_COLL_HT                 24u
 #define OFF_COLL_PAD                28u
 #define SIZE_COLLECTION_CELL        32u

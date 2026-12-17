@@ -222,7 +222,7 @@ impl Heap {
                         // Retarget a Map/Set iterator past retired entries before they are copied.
                         is_iter = cap >= 4
                             && unsafe {
-                                crate::gc_telemetry::collapse_iter_obj_before_scan(base, HeapPtr32::new(off))
+                                crate::gc_tombstone::collapse_iter_obj_before_scan(base, HeapPtr32::new(off))
                             };
                     }
                     unsafe { crate::gc_telemetry::scan_object_slots(p, cap, &mut evac) };

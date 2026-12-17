@@ -10,6 +10,7 @@ pub mod ept_core;
 pub mod external;
 pub mod gc;
 pub mod gc_telemetry;
+mod gc_tombstone;
 pub(crate) mod live_cell_index;
 #[cfg(feature = "shared-memory")]
 pub mod shared_mem;
@@ -42,9 +43,8 @@ pub use gc::{
     DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, Heap, HeapLayout, HostArena,
     LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, SlotVisitor, TEMPLATE_END,
 };
-pub use gc_telemetry::{
-    GC_HIST_BUCKETS, HeapStats, pause_bucket_index, resolve_tombstone_chain, scan_cell_pointers,
-};
+pub use gc_telemetry::{GC_HIST_BUCKETS, HeapStats, pause_bucket_index, scan_cell_pointers};
+pub use gc_tombstone::{resolve_tombstone_chain, resolve_tombstone_chain_compressing};
 
 #[cfg(test)]
 mod tests {
@@ -55,6 +55,8 @@ mod tests {
 
     pub(super) struct VecRoots(pub(super) Vec<Value>);
     impl RootVisitor for VecRoots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor) {
             for v in &mut self.0 {
                 visitor.visit_value(v);
@@ -564,7 +566,7 @@ mod tests {
             (*wc).proto = HeapPtr32::NULL;
             (*wc).entries = entries;
             (*wc).props = HeapPtr32::NULL;
-            (*wc).clear_epoch = 0;
+            (*wc).reserved = 0;
             (*wc).hash_table = HeapPtr32::NULL;
             (*wc).pad = 0;
         }

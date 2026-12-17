@@ -109,7 +109,7 @@ pub fn alloc_collection(
         (*c).proto = proto_live;
         (*c).entries = entries_live;
         (*c).props = HeapPtr32::NULL;
-        (*c).clear_epoch = 0;
+        (*c).reserved = 0;
         (*c).hash_table = HeapPtr32::NULL;
         (*c).pad = 0;
         (*c).pad = 0;
@@ -175,10 +175,11 @@ pub(crate) fn mark_collection_iterated(vm: &mut Vm, col_ptr: HeapPtr32) {
     }
 }
 
-/// Resolve a `(cur_entries, entry_idx)` cursor for `col_ptr`, walking any tombstone chain.
+/// Resolve a `(cur_entries, entry_idx)` cursor for `col_ptr`, walking any tombstone chain and
+/// shortening a long one for the cursors still behind it. Never allocates on the heap.
 #[inline]
 pub(crate) fn resolve_entries_cursor(
-    vm: &Vm,
+    vm: &mut Vm,
     col_ptr: HeapPtr32,
     cur_entries: HeapPtr32,
     entry_idx: u32,
@@ -196,13 +197,16 @@ pub(crate) fn resolve_entries_cursor(
         }
         return (col_entries, 0);
     }
-    let (resolved, new_idx) =
-        unsafe { ibex_heap::resolve_tombstone_chain(vm.heap.cage_base(), cur_entries, entry_idx) };
-    if resolved == col_entries {
-        (col_entries, new_idx)
-    } else {
-        (col_entries, 0)
-    }
+    let heap = &mut vm.heap;
+    let base = heap.cage_base();
+    let (resolved, new_idx) = unsafe {
+        ibex_heap::resolve_tombstone_chain_compressing(base, cur_entries, entry_idx, &mut |t, fwd| {
+            heap.write_barrier_sv(t, fwd)
+        })
+    };
+    // Every array a cursor has held was retired into a chain that ends at the live one.
+    debug_assert!(resolved == col_entries, "cursor chain does not reach the collection's entries");
+    if resolved == col_entries { (col_entries, new_idx) } else { (col_entries, 0) }
 }
 
 /// Re-point a built-in Map/Set iterator object's `(slots[3], slots[1])` cursor at its
@@ -865,16 +869,20 @@ pub fn set_delete(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> bool {
 }
 
 pub fn collection_clear(vm: &mut Vm, col_ptr: HeapPtr32) -> Result<(), OutOfMemory> {
-    let has_iter = unsafe {
+    let (has_iter, old_cap) = unsafe {
         let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell);
-        matches!(c.header.kind(), Some(CellKind::Map | CellKind::Set))
+        let iterated = matches!(c.header.kind(), Some(CellKind::Map | CellKind::Set))
             && (c.header.flags() & FLAG_COLL_HAS_ITER) != 0
-            && !c.entries.is_null()
+            && !c.entries.is_null();
+        let cap = if iterated { (*(vm.heap.ptr_to_raw(c.entries) as *const CellHeader)).extra } else { 0 };
+        (iterated, cap)
     };
     if has_iter {
         let mut scope = vm.root_scope();
         let h_col = scope.root(Value::from_object(col_ptr));
-        let cap = 8u32;
+        // A small collection that is cleared and refilled keeps its capacity, as the in-place
+        // clear below does; a large one starts over small so the clear releases memory.
+        let cap = old_cap.clamp(8, 64);
         let new_entries = scope.vm().alloc_gc(sv_array_size(cap))?;
         let col_live = scope.get_ptr(h_col);
         let vm = scope.vm();
@@ -894,7 +902,6 @@ pub fn collection_clear(vm: &mut Vm, col_ptr: HeapPtr32) -> Result<(), OutOfMemo
             )
             .fill(SmallValue::EMPTY);
             (*c).header = CellHeader::new(kind, flags, 0, 0);
-            (*c).clear_epoch = (*c).clear_epoch.wrapping_add(1);
             (*c).entries = new_entries;
             (*c).hash_table = HeapPtr32::NULL;
             (*c).pad = 0;
@@ -912,7 +919,6 @@ pub fn collection_clear(vm: &mut Vm, col_ptr: HeapPtr32) -> Result<(), OutOfMemo
         let kind = (*c).header.kind().unwrap();
         let flags = (*c).header.flags();
         (*c).header = CellHeader::new(kind, flags, 0, 0);
-        (*c).clear_epoch = (*c).clear_epoch.wrapping_add(1);
         (*c).hash_table = HeapPtr32::NULL;
         (*c).pad = 0;
         let entries = (*c).entries;

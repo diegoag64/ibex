@@ -615,6 +615,9 @@ fn open_keys(
     a.jcc(Cc::A, miss);
     // @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — slot 3 pins the entries cell; a map without one opens in Rust
     a.mov_rm32(SCR0, REGS, offset(obj));
+    // Like ibex_try_coll_iter_create_fast, leave a template-region map to Rust.
+    a.cmp32_ri(SCR0, ibex_heap::TEMPLATE_END as i32);
+    a.jcc(Cc::B, miss);
     a.mov_rm32_sib(
         SCR2,
         R_CAGE,
@@ -1020,7 +1023,6 @@ fn jit_and_interpreter_agree_when_a_map_is_compacted_under_a_live_iterator() {
     let source = r#"
         function churn(node) {
             node.delete('a');
-            node.delete('bb');
             for (let j = 0; j < 20; j++) { node.set(j, j); node.delete(j); }
             node.set('zzzzz', 1);
         }
@@ -1029,7 +1031,7 @@ fn jit_and_interpreter_agree_when_a_map_is_compacted_under_a_live_iterator() {
             for (const key of node.keys()) {
                 if (typeof key !== "string") continue;
                 for (let i = 0; i < key.length; i++) seen = seen * 7 + i + key.length;
-                if (key === 'bb' && flip) churn(node);
+                if (key === 'bb' && flip) { flip = false; churn(node); }
             }
             return seen;
         }
@@ -1041,7 +1043,8 @@ fn jit_and_interpreter_agree_when_a_map_is_compacted_under_a_live_iterator() {
     for step in [5, 23, u64::MAX] {
         let run = |jit, stress| super::tests::run_probing(source, step, jit, stress, None);
         let expected = run(false, false);
-        assert!(expected.0.contains("920816619459 7291664193 3"), "{}", expected.0);
+        // 'bb' stays, so the cursor moves from pair 2 to pair 1: a stale 2 would skip 'ccc'.
+        assert!(expected.0.contains("920816619459 242593546610 4"), "{}", expected.0);
         for stress in [true, false] {
             assert_eq!(expected, run(true, stress));
         }

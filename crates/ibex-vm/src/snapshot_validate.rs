@@ -1,9 +1,6 @@
 // IBS0 snapshot pre-install structural & security validator
 // (included from `snapshot.rs` to keep every file well under the 1,500-line cap).
 
-#[path = "snapshot_validate_tombstone.rs"]
-mod tombstone;
-
 #[derive(Copy, Clone)]
 struct ValidCell {
     kind: CellKind,
@@ -359,8 +356,8 @@ fn validate_accessor_pair_sv(
         "Object.accessor_pair",
     )?;
     let pair = cells.try_get(ptr.raw(), "Object.accessor_pair")?;
-    if (pair.flags & (FLAG_WEAK_ENTRIES | ibex_heap::FLAG_ENTRIES_TOMBSTONE)) != 0 {
-        return Err(verr("IBS0 accessor pair aliases FLAG_WEAK_ENTRIES/tombstone array"));
+    if (pair.flags & FLAG_WEAK_ENTRIES) != 0 {
+        return Err(verr("IBS0 accessor pair aliases FLAG_WEAK_ENTRIES array"));
     }
     let pbuf = if pair.in_old { old_bytes } else { tpl };
     let len = rd_u32_le(pbuf, pair.slice_off + 8);
@@ -871,9 +868,6 @@ fn validate_snapshot_image(
                 let (ov_len, ov_buf, ov_off) = if !overflow.is_null() {
                     mark_non_weak(overflow.raw());
                     let oc = cells.try_get(overflow.raw(), "Object.overflow")?;
-                    if (oc.flags & ibex_heap::FLAG_ENTRIES_TOMBSTONE) != 0 {
-                        return Err(verr("IBS0 Object.overflow aliases tombstone array"));
-                    }
                     let ob = if oc.in_old { old_bytes } else { tpl };
                     (
                         rd_u32_le(ob, oc.slice_off + 8) as usize,
@@ -912,18 +906,21 @@ fn validate_snapshot_image(
                     }
                     let sv = SmallValue(rd_u32_le(buf, off + 16 + i * 4));
                     if is_iter_shape && i == 3 && sv.tag() == STAG_CELL {
-                        // @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — allow STAG_CELL entries_sv in iterator slot 3
-                        let ep = HeapPtr32::new(sv.0 & !7);
-                        validate_ptr_kind(
-                            &cells,
-                            ep,
-                            false,
-                            |k| k == CellKind::SmallValueArray,
-                            "Iterator.entries_sv",
-                        )?;
-                        let ec = cells.try_get(ep.raw(), "Iterator.entries_sv")?;
-                        if (ec.flags & FLAG_WEAK_ENTRIES) != 0 {
-                            return Err(verr("IBS0 Iterator slot 3 aliases FLAG_WEAK_ENTRIES array"));
+                        // @ref LLP 0036#23-snapshot-format — a saved cursor names its marked collection's live entries
+                        let target = SmallValue(rd_u32_le(buf, off + 16));
+                        let tc = match target.as_ptr().filter(|_| target.tag() == STAG_OBJECT) {
+                            Some(tp) => cells.try_get(tp.raw(), "Iterator.target")?,
+                            None => return Err(verr("IBS0 Iterator slot 3 cell without a target")),
+                        };
+                        let tbuf = if tc.in_old { old_bytes } else { tpl };
+                        if !matches!(tc.kind, CellKind::Map | CellKind::Set)
+                            || (tc.flags & ibex_heap::FLAG_COLL_HAS_ITER) == 0
+                            || (sv.0 & !7) == 0
+                            || rd_u32_le(tbuf, tc.slice_off + 12) != (sv.0 & !7)
+                        {
+                            return Err(verr(
+                                "IBS0 Iterator slot 3 is not its marked Map/Set target's entries",
+                            ));
                         }
                         continue;
                     }
@@ -974,9 +971,6 @@ fn validate_snapshot_image(
                 };
                 let ent_len = if !entries.is_null() {
                     let ec = cells.try_get(entries.raw(), "Collection.entries")?;
-                    if (ec.flags & ibex_heap::FLAG_ENTRIES_TOMBSTONE) != 0 {
-                        return Err(verr("IBS0 Collection.entries cannot carry FLAG_ENTRIES_TOMBSTONE"));
-                    }
                     if is_weak {
                         if (ec.flags & FLAG_WEAK_ENTRIES) == 0 {
                             return Err(verr(
@@ -1008,11 +1002,6 @@ fn validate_snapshot_image(
                     }
                     mark_non_weak(hash_table.raw());
                     let hc = cells.try_get(hash_table.raw(), "Collection.hash_table")?;
-                    if (hc.flags & ibex_heap::FLAG_ENTRIES_TOMBSTONE) != 0 {
-                        return Err(verr(
-                            "IBS0 Collection.hash_table cannot carry FLAG_ENTRIES_TOMBSTONE",
-                        ));
-                    }
                     let hbuf = if hc.in_old { old_bytes } else { tpl };
                     let hlen = rd_u32_le(hbuf, hc.slice_off + 8) as usize;
                     let occupied = rd_u32_le(hbuf, hc.slice_off + 12) as usize;
@@ -1047,8 +1036,6 @@ fn validate_snapshot_image(
     }
 
     // Second sub-pass of Pass B: validate remaining cell kinds and SmallValueArray/DictStorage slots.
-    let mut tombstones_ok: HashSet<u32> = HashSet::new();
-    let mut chain_path: HashSet<u32> = HashSet::new();
     for &(addr, ref cell) in &cells.entries {
         let buf = if cell.in_old { old_bytes } else { tpl };
         let off = cell.slice_off;
@@ -1097,10 +1084,8 @@ fn validate_snapshot_image(
                 if cell.kind == CellKind::SmallValueArray
                     && (cell.flags & ibex_heap::FLAG_ENTRIES_TOMBSTONE) != 0
                 {
-                    tombstone::validate_tombstone(
-                        &cells, tpl, old_bytes, addr, cell, &mut tombstones_ok, &mut chain_path,
-                    )?;
-                    continue;
+                    // @ref LLP 0036#23-snapshot-format — saving collapses every cursor, so no retired array is live
+                    return Err(verr("IBS0 snapshot holds a retired Map/Set entries array"));
                 }
                 let acc_slots = overflow_accessor_slots.get(&addr);
                 for i in 0..len {
@@ -1142,10 +1127,6 @@ fn validate_snapshot_image(
                 };
                 validate_ptr_kind(&cells, storage, false, ok_st, "Array.storage")?;
                 mark_non_weak(storage.raw());
-                let sc = cells.try_get(storage.raw(), "Array.storage")?;
-                if (sc.flags & ibex_heap::FLAG_ENTRIES_TOMBSTONE) != 0 {
-                    return Err(verr("IBS0 Array.storage aliases tombstone array"));
-                }
                 validate_ptr_kind(
                     &cells,
                     props,

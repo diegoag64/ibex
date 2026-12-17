@@ -395,7 +395,7 @@ pub struct CollectionCell {
     pub proto: HeapPtr32,
     pub entries: HeapPtr32, // SmallValueArray of [k, v, ...] (Map/WeakMap) or [k, ...] (Set/WeakSet)
     pub props: HeapPtr32,
-    pub clear_epoch: u32,
+    pub reserved: u32, // always 0
     pub hash_table: HeapPtr32, // Optional open-addressed SMI bucket SmallValueArray (Map/Set)
     pub pad: u32,
 }

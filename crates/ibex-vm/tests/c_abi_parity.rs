@@ -586,7 +586,6 @@ fn dispatch_cell_layout_h_offsets_and_builtin_ids_match_rust() {
         ("OFF_COLL_PROTO", offset_of!(CollectionCell, proto)),
         ("OFF_COLL_ENTRIES", offset_of!(CollectionCell, entries)),
         ("OFF_COLL_PROPS", offset_of!(CollectionCell, props)),
-        ("OFF_COLL_CLEAR_EPOCH", offset_of!(CollectionCell, clear_epoch)),
         ("OFF_COLL_HT", offset_of!(CollectionCell, hash_table)),
         ("OFF_COLL_PAD", offset_of!(CollectionCell, pad)),
         ("SIZE_COLLECTION_CELL", size_of::<CollectionCell>()),

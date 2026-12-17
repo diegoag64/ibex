@@ -448,3 +448,225 @@ fn llp0036_major_gc_leaves_objects_that_only_look_like_iterators_alone() {
         )
     );
 }
+
+#[test]
+fn llp0036_c_foreach_cursor_survives_minor_and_major_gc_while_the_collection_churns() {
+    // GC stress turns the pure-C forEach trampoline off, so its private cursor object only meets
+    // a collection when a callback allocates enough to cause one. The trampoline allocates
+    // exactly that 32-byte cursor per call, which is how the probe tells the two paths apart.
+    let src = r#"
+        const m = new Map(); const s = new Set();
+        let mode = 0, keep = [], seen = [];
+        const put = (c, k, v) => (c === m ? c.set(k, v) : c.add(k));
+        const cb = (v, k, c) => {
+            if (mode === 0) return;
+            seen.push(k);
+            for (let j = 0; j < 200; j++) keep.push(new Array(400).fill(k));
+            if (keep.length > 600) keep = [];
+            if (k < 40) {
+                c.delete(k);
+                for (let j = 0; j < 12; j++) { put(c, 1000 + k * 100 + j, j); c.delete(1000 + k * 100 + j); }
+                put(c, k + 500, v);
+            }
+            if (k === 520) { c.clear(); put(c, 7, 7); put(c, 8, 8); }
+        };
+        const fill = (c) => { c.clear(); for (let i = 0; i < 40; i++) put(c, i, i); };
+        fill(m); fill(s); // the trampoline returns early, with no cursor, for an empty collection
+        const walks = [() => m.forEach(cb), () => s.forEach(cb)]; // the same call sites for both
+        globalThis.probe = () => { mode = 0; walks[0](); walks[1](); };
+        globalThis.run = () => {
+            mode = 1;
+            const out = [];
+            [m, s].forEach((c, i) => { seen = []; keep = []; fill(c); walks[i](); out.push(seen.join(',') + ':' + c.size); });
+            mode = 0;
+            return out.join('|');
+        };
+    "#;
+    let cfg = VmConfig { max_heap_bytes: 8 * 1024 * 1024, lockdown: false, ..VmConfig::default() };
+    let mut vm = Vm::new(cfg).unwrap();
+    (vm.heap.gc_stress, vm.state.gc_stress) = (false, 0); // whatever IBEX_GC_STRESS says
+    vm.run_module(compile_source(src, &CompileOptions::default()).unwrap()).unwrap();
+    let probe_bytes = |vm: &mut Vm| {
+        let before = vm.state.nursery_ptr;
+        vm.call_global("probe", &[]).unwrap();
+        vm.state.nursery_ptr - before
+    };
+    probe_bytes(&mut vm); // the first call of a callback goes through the Rust forEach
+    assert_eq!(probe_bytes(&mut vm), 64, "one cursor object each for the Map and the Set");
+    let (minor, major) = (vm.heap.minor_gcs, vm.heap.major_gcs);
+    let out = vm.call_global("run", &[]).unwrap();
+    let seq = "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,500,501,502,503,504,505,506,507,508,509,510,511,512,513,514,515,516,517,518,519,520,7,8,507,508:2";
+    assert_eq!(vm.format_value(out), format!("{seq}|{seq}"));
+    let (minors, majors) = (vm.heap.minor_gcs - minor, vm.heap.major_gcs - major);
+    assert!(minors >= 4 && majors >= 2, "callbacks must force both kinds: {minors} minor, {majors} major");
+    assert_eq!(probe_bytes(&mut vm), 64, "still on the trampoline afterwards");
+}
+
+#[test]
+fn llp0036_iterators_match_an_insertion_log_model_under_random_churn() {
+    // The model is the specification: an append-only entry list, deletion marks an entry empty,
+    // `clear` empties every entry, and an iterator is an index into that list. A small map with
+    // parked iterators keeps them many retirements behind, so steps walk and halve chains of
+    // every kind.
+    let model = r#"
+        let seed = 12345;
+        const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+        const m = new Map();
+        const log = [];            // every entry ever added, in insertion order
+        const at = {};             // key -> index of its live entry in `log`
+        const live = [];           // keys currently in the map
+        const its = [];            // { it, i, done } pairs: engine iterator and model cursor
+        let nextKey = 0, steps = 0, bad = '';
+        const add = (k) => { at[k] = log.length; log.push({ k, alive: true }); live.push(k); m.set(k, k); };
+        const del = () => {
+            if (live.length === 0) return;
+            const j = rnd(live.length), k = live[j];
+            live[j] = live[live.length - 1]; live.pop();
+            log[at[k]].alive = false; m.delete(k);
+        };
+        const step = (c) => {
+            let want;
+            while (!c.done && c.i < log.length) { const e = log[c.i++]; if (e.alive) { want = e.k; break; } }
+            if (want === undefined) c.done = true;
+            const got = c.it.next();
+            steps++;
+            if (bad === '' && (got.done !== (want === undefined) || got.value !== want)) {
+                bad = `step ${steps}: want ${want} got ${got.done ? 'done' : got.value}`;
+            }
+        };
+        for (let op = 0; op < OPS && bad === ''; op++) {
+            const r = rnd(100);
+            if (r < 40) add(nextKey++);
+            else if (r < 78) del();
+            else if (r < 79) { for (const k of live) log[at[k]].alive = false; live.length = 0; m.clear(); }
+            else if (r < 80) { for (let j = 0; j < 30; j++) add(nextKey++); }
+            else if (r < 86) { if (its.length < 24) its.push({ it: m.keys(), i: 0, done: false }); }
+            else if (r < 96) { if (its.length) step(its[rnd(its.length)]); }
+            else if (its.length) { its[rnd(its.length)] = { it: m.keys(), i: 0, done: false }; }
+            while (live.length > 14) del();
+        }
+        for (const c of its) for (let j = 0; j < 40 && !c.done; j++) step(c);
+        return bad === '' ? `ok:${m.size === live.length}` : bad;
+    "#;
+    let src = |ops: u32| format!("const OPS = {ops};{model}");
+    assert_eq!(run_js_with_cap(&src(60_000), 8, false), "ok:true");
+    assert_eq!(run_js_with_cap(&src(60_000), 64, false), "ok:true");
+    assert_eq!(run_js_with_cap(&src(4_000), 64, true), "ok:true");
+}
+
+#[test]
+fn llp0036_many_iterators_behind_one_long_chain_cost_its_length_once() {
+    // 30,000 iterators parked at 30,000 points along one chain. Walking the chain from each
+    // would be hundreds of millions of hops; path halving keeps every walk after the first short.
+    let src = r#"
+        const ROUNDS = 30000;
+        const m = new Map();
+        for (let i = 0; i < 6; i++) m.set(i, i);
+        const its = [];
+        let next = 6;
+        // Each round deletes and re-adds, which retires the entries array every few rounds, and parks
+        // one more iterator on whatever array is live at that moment.
+        for (let r = 0; r < ROUNDS; r++) {
+            const it = m.keys(); it.next(); its.push(it);
+            m.delete(next - 6); m.set(next, next); next++;
+        }
+        let sum = 0;
+        for (const it of its) sum += it.next().value;
+        return `${its.length}:${sum}`;
+    "#;
+    let started = std::time::Instant::now();
+    assert_eq!(run_js_with_cap(src, 64, false), "30000:900000000");
+    assert_eq!(run_js_with_cap(src, 8, false), "30000:900000000");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+#[test]
+fn llp0036_integrity_levels_and_the_iterator_flag_do_not_disturb_each_other() {
+    // FLAG_COLL_HAS_ITER shares header bit 13 with FLAG_NON_EXTENSIBLE, which Map and Set keep
+    // on their property object instead. Freezing must survive the collector clearing the
+    // iterator flag, and iterating must not make a collection look non-extensible.
+    let run = |src: &str, vm: &mut Vm| {
+        vm.run_module(compile_source(src, &CompileOptions::default()).unwrap()).unwrap();
+    };
+    let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).unwrap();
+    run(
+        r#"
+        globalThis.plain = new Map([[1, 1]]);
+        globalThis.fixed = new Map([[1, 1], [2, 2], [3, 3]]);
+        globalThis.frozen = new Set([1, 2]);
+        Object.preventExtensions(fixed);
+        Object.freeze(frozen);
+        plain.keys().next(); fixed.keys().next(); frozen.values().next();
+        globalThis.during = [Object.isExtensible(plain), Object.isExtensible(fixed), Object.isFrozen(frozen)];
+        "#,
+        &mut vm,
+    );
+    vm.collect_major().unwrap(); // no iterator survives, so every flag is cleared
+    run(
+        r#"
+        plain.extra = 1;
+        fixed.delete(1);
+        for (let i = 0; i < 40; i++) { fixed.set(100 + i, i); fixed.delete(100 + i); }
+        globalThis.__out = JSON.stringify([
+            during, Object.isExtensible(plain), plain.extra, Object.isExtensible(fixed),
+            Object.isFrozen(frozen), [...fixed.keys()], [...frozen],
+        ]);
+        "#,
+        &mut vm,
+    );
+    let out = vm.get_global("__out");
+    assert_eq!(vm.format_value(out), "[[true,false,true],true,1,false,true,[2,3],[1,2]]");
+}
+
+#[test]
+fn llp0036_restore_rejects_retired_arrays_and_unmarked_or_foreign_cursors() {
+    // Saving runs a major collection, which collapses every cursor, so a genuine image holds no
+    // retired array and each saved iterator names its marked collection's live entries. An image
+    // that says otherwise would restore an iterator that later compaction leaves stale.
+    use ibex_heap::CellKind;
+    use ibex_value::{HeapPtr32, SmallValue};
+    let src = r#"
+        globalThis.a = new Map(); for (let i = 0; i < 173; i++) a.set(i, i);
+        globalThis.b = new Set(); for (let i = 0; i < 211; i++) b.add(i);
+        globalThis.it = a.keys(); it.next();
+    "#;
+    let cfg = || VmConfig { lockdown: false, ..VmConfig::default() };
+    let mut vm = Vm::new(cfg()).unwrap();
+    vm.run_module(compile_source(src, &CompileOptions::default()).unwrap()).unwrap();
+    let snap = save_snapshot(&mut vm).unwrap();
+    let restore = |mut image: Vec<u8>| {
+        let sum = ibex_vm::snapshot::snapshot_checksum(&image[16..]);
+        image[8..16].copy_from_slice(&sum.to_le_bytes());
+        restore_snapshot(&image, cfg()).map(|_| ()).map_err(|e| format!("{e:?}"))
+    };
+    restore(snap.clone()).expect("the genuine image restores");
+
+    let u32_at = |at: usize| u32::from_le_bytes(snap[at..at + 4].try_into().unwrap());
+    let only = |what: &str, hit: &dyn Fn(usize) -> bool| {
+        let all: Vec<usize> = (0..snap.len() - 16).filter(|&at| hit(at)).collect();
+        assert_eq!(all.len(), 1, "{what}: {all:?}");
+        all[0]
+    };
+    // A collection header is `kind | flags | aux << 16` and then its live count.
+    let coll = |kind: CellKind, live: u32| {
+        only("collection", &|at| snap[at] == kind as u8 && snap[at + 2..at + 4] == [0, 0] && u32_at(at + 4) == live)
+    };
+    let (a, b) = (coll(CellKind::Map, 173), coll(CellKind::Set, 211));
+    assert_eq!((snap[a + 1] & 0x20, snap[b + 1] & 0x20), (0x20, 0), "only the iterated Map is marked");
+    let cell_sv = |coll_at: usize| SmallValue::from_cell(HeapPtr32::new(u32_at(coll_at + 12))).0;
+    let cursor = only("iterator slot 3", &|at| u32_at(at) == cell_sv(a));
+    // The Map's entries array: 346 slots in use, no pad.
+    let entries = only("entries", &|at| {
+        snap[at] == CellKind::SmallValueArray as u8 && u32_at(at + 8) == 346 && u32_at(at + 12) == 0
+    });
+
+    let mut unmarked = snap.clone();
+    unmarked[a + 1] &= !0x20;
+    assert!(restore(unmarked).unwrap_err().contains("marked Map/Set target's entries"));
+    let mut foreign = snap.clone();
+    foreign[cursor..cursor + 4].copy_from_slice(&cell_sv(b).to_le_bytes());
+    assert!(restore(foreign).unwrap_err().contains("marked Map/Set target's entries"));
+    let mut retired = snap.clone();
+    retired[entries + 1] |= 0x20;
+    assert!(restore(retired).unwrap_err().contains("retired Map/Set entries array"));
+}
