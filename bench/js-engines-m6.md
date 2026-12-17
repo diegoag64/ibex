@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, the ARM64 JIT used **4.36% less CPU time** on a fixed amount of RayTrace work. [V8-v7 scores and application timings](#numeric-field-reads-on-three-m6-minis)
+
 On December 17, 2026, native string loops cut position-feed execution time by **10.08%** on three M6 minis. [V8-v7 scores and application timings](#native-string-loops-on-three-m6-minis)
 
 On December 17, 2026, the compact JSON writer cut position-feed execution time by **6.08%** on three M6 minis. [V8-v7 scores and application timings](#compact-json-output-on-three-m6-minis)
@@ -1596,3 +1598,95 @@ All 5,400 generated cases agreed across Bun, Node, the Ibex interpreter and both
 Each mini passed 242 VM tests and 145 SSA tests with JIT, both normally and under GC stress, plus 193 VM tests without JIT and ten end-to-end tests. With and without JIT, F passed 83 conformance cases, five real-library tests and 107 core Test262 cases. The conformance and real-library tests also passed under GC stress. Linux x86-64 passed 243 VM tests with JIT, 193 without, 873 SSA tests and eleven end-to-end tests. Clippy passed on all four machines.
 
 [Paired samples, engine comparisons, prototype measurements and hashes in stringHashRegions](results-js-engines-m6-jit.json)
+
+## Numeric field reads on three M6 minis
+
+[Ibex f60f874b](https://github.com/expo/ibex/commit/f60f874bfc95be59577ebdb524cbe3562b4bc8c3) with JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **2 of 8** V8-v7 workloads, **4 of 13** application execution times and **6 of 13** whole-process timings.
+
+RayTrace reads coordinates from several objects in a single calculation. The ARM64 JIT now reads a numeric field directly into a floating-point register when its only consumer needs a number. The JIT checks the slot tag and converts small integers or reads the boxed double. Other values resume JavaScript at the receiver's shape check. A write, call or fuel check prevents replay across it.
+
+### V8-v7 scores with fused numeric fields
+
+Higher scores are faster. Bold Ibex scores beat both peers. The last column in both tables compares Ibex CPU time against [main at 338f7a3f](https://github.com/expo/ibex/commit/338f7a3f480820d278f23bcba48dee48f1161d70) after the Map and Set merge. Negative changes mean less CPU time. The V8-v7 CPU comparison uses fixed iteration counts, separate from the timed scoring runs.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 5,941 | 103,724 | 90,077 | −0.36% |
+| DeltaBlue | 9,012 | 156,290 | 226,910 | −0.068% |
+| Crypto | 31,777 | 168,918 | 121,372 | −0.097% |
+| RayTrace | 31,018 | 353,197 | 246,712 | −4.36% |
+| EarleyBoyer | 23,083 | 177,197 | 206,431 | −0.094% |
+| RegExp | **49,193** | 45,322 | 28,940 | +0.34% |
+| Splay | 26,623 | 72,035 | 48,544 | −0.26% |
+| NavierStokes | **106,996** | 76,350 | 89,396 | −0.28% |
+| Score | 25,308 | 119,725 | 105,807 | — |
+
+### Application timings with fused numeric fields
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 5 | 9 | **8.363** | 10.482 | 28.552 | −0.18% |
+| react-dom-ssr | 18 | 9.5 | 12 | 21.511 | 19.019 | 35.809 | −0.14% |
+| edge-api-hono | **2** | 3 | 3 | **4.342** | 8.994 | 22.543 | −0.061% |
+| graphql-engine | 21 | 14 | 14 | 26.087 | 25.311 | 39.255 | +0.054% |
+| search-etl-minisearch | 26 | 15 | 20 | 27.74 | 21.184 | 40.74 | −0.40% |
+| css-linter-postcss | 15 | 7 | 7.5 | 17.742 | 14.071 | 29.007 | −0.69% |
+| prettier-format-js | 52 | 30 | 28 | 58.364 | 42.347 | 54.822 | +0.057% |
+| async-sse-pipeline | 3 | 2 | 3 | **4.65** | 7.315 | 21.935 | −0.16% |
+| protocols-msgpack-xml-csv | 29 | 13 | 15 | 32.21 | 20.844 | 37.204 | +0.16% |
+| spatial-delaunay-rbush | 20 | 9 | 11 | 22.076 | 15.081 | 30.608 | −0.30% |
+| exact3-shop-page | **0.156** | 0.157 | 0.234 | **4.117** | 8.066 | 22.683 | +0.018% |
+| server-access-log | **0.327** | 0.34 | 0.53 | **6.287** | 10.313 | 26.633 | −0.11% |
+| server-position-feed | **0.545** | 0.551 | 0.627 | **8.179** | 12.084 | 27.52 | +0.27% |
+
+Each V8-v7 score is the median of nine runs per engine, three per mini with rotating engine order. Application times are medians of the three machines' results. Each mini used 48 samples per standalone application and 36 for the three applications below. We repeated these three with 72 samples per mini, varying engine order across machines.
+
+| Execution time in ms | Main run, Ibex / Bun / Node | Repeat, Ibex / Bun / Node |
+| --- | ---: | ---: |
+| exact3-shop-page | 0.156 / 0.157 / 0.234 | 0.156 / 0.155 / 0.233 |
+| server-access-log | 0.327 / 0.340 / 0.530 | 0.326 / 0.337 / 0.528 |
+| server-position-feed | 0.545 / 0.551 / 0.627 | 0.544 / 0.546 / 0.623 |
+
+Ibex won the access log on all three minis in both runs. Ibex also won the position feed on D and E. Bun led on F. The shop page switched from a 0.001 ms Ibex lead to a 0.001 ms Bun lead in the repeat. Treat that result as a close call.
+
+| Fastest execution, main run / repeat | D | E | F |
+| --- | --- | --- | --- |
+| exact3-shop-page | Bun / Bun | Ibex / Ibex | Ibex / Ibex |
+| server-access-log | Ibex / Ibex | Ibex / Ibex | Ibex / Ibex |
+| server-position-feed | Ibex / Ibex | Ibex / Ibex | Bun / Bun |
+
+### Paired runs against main
+
+Each mini ran eight paired rounds for the eight fixed workloads and 48 paired rounds for the 13 applications. We varied workload order and balanced which binary ran first. Mini E waited for load to fall before starting. The highest one-minute load sampled during pairing and the three-engine comparison was below four on each 12-core mini. All 4,128 timed processes matched the expected result and fuel count. Each group change compares the sum of CPU times within a round. The table shows median changes with 95% bootstrap intervals from 4,000 resamples of complete rounds.
+
+| CPU time | Change from main (95% interval) |
+| --- | ---: |
+| RayTrace | −4.36% (−4.44% to −4.07%) |
+| Eight fixed workloads | −0.79% (−0.92% to −0.69%) |
+| Ten standalone applications | −0.080% (−0.13% to −0.015%) |
+| All 13 applications | −0.084% (−0.12% to −0.013%) |
+
+RayTrace used 4.22% less CPU on D, 4.47% less on E and 4.23% less on F. PostCSS and MiniSearch used 0.69% and 0.40% less CPU. RegExp used 0.34% more, and Prettier used 0.057% more. Position-feed execution took 0.31% longer in the paired comparison. The ten standalone applications report execution in whole milliseconds, which limits the changes their timers can resolve.
+
+### Checks with the same binary
+
+To isolate the effect of field reads, each mini also ran nine rounds of RayTrace with three settings on the same executable. We rotated the order so that each setting ran first, second and third equally often. The table compares the default with each alternative. All 81 measured processes consumed the same fuel and passed the workload's checks.
+
+| Default ARM64 JIT compared with | RayTrace CPU change (95% interval) |
+| --- | ---: |
+| Separate reads and numeric checks | −3.74% (−4.29% to −3.48%) |
+| Small integers first in every function | −0.96% (−1.33% to −0.45%) |
+
+Each mini also ran 48 more paired rounds of all 13 applications with the same executable. The default changed total CPU time by −0.063% (−0.095% to +0.014%) compared with separate reads. The position feed changed by +0.088% (−0.099% to +0.29%) in execution time and PostCSS changed by −0.048% (−0.23% to +0.14%) in CPU time. In that same comparison the protocols application used 0.13% more CPU and the spatial workload used 0.35% less. Neither PostCSS nor the position feed showed a fused read in its compiler trace. The full build comparison includes effects outside the new instructions, such as code placement.
+
+### Selection and correctness
+
+On [the earlier main](https://github.com/expo/ibex/commit/2c96a31c56d6d6f1589121c4c71d3896a2df8451), we tried three ways to order the two numeric cases. The selected version uses the x86-64 rule. A single-block function or one that constructs an object checks for a boxed double first if it has at least three eligible reads. Other functions check for a small integer first. We confined the shorter address calculations to these reads. Each mini then tested the same build against the updated control.
+
+All 5,400 generated cases agreed across Bun, Node, the Ibex interpreter and both JIT builds. The comparison checked the bit patterns of numeric results, treating all NaNs as equal. It covered negative zero, small-integer boundaries, subnormal numbers, infinities, changed fields, inherited values, throwing getters and coercions with side effects. Fuel matched across Ibex modes. The regression tests also checked resumption with small fuel grants.
+
+Each mini passed 242 VM tests and 147 SSA tests with JIT, both normally and under GC stress, plus 193 VM tests without JIT and ten end-to-end tests. With and without JIT, F passed 83 conformance cases, five real-library tests and 107 core Test262 cases. The conformance and real-library tests also passed under GC stress. Linux x86-64 passed 243 VM tests with JIT, 193 without, 874 SSA tests and eleven end-to-end tests. Clippy passed on all four machines.
+
+[Paired samples, engine comparisons, prototype measurements and hashes in arm64NumericFields](results-js-engines-m6-jit.json)
