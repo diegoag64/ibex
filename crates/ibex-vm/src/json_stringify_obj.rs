@@ -29,7 +29,20 @@ fn write_plain_container(
     parents: &mut [HeapPtr32; 32],
     depth: usize,
 ) -> bool {
-    if depth == parents.len() || parents[..depth].contains(&ptr) {
+    // @ref LLP 0007.011#2.1 — compare shallow paths without a search loop.
+    // Slots after depth may still refer to siblings in the previous branch.
+    if depth == parents.len() {
+        return false;
+    }
+    let cycle = match &parents[..depth] {
+        [] => false,
+        [a] => *a == ptr,
+        [a, b] => (*a == ptr) | (*b == ptr),
+        [a, b, c] => (*a == ptr) | (*b == ptr) | (*c == ptr),
+        [a, b, c, d] => (*a == ptr) | (*b == ptr) | (*c == ptr) | (*d == ptr),
+        path => path.contains(&ptr),
+    };
+    if cycle {
         return false;
     }
     parents[depth] = ptr;
@@ -109,16 +122,19 @@ fn write_pair(vm: &Vm, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>, pair: [f64
     let width = table.len().ilog2();
     let first = &table[(hash >> (64 - width)) as usize];
     let mut slot = first;
-    let mut saved = first.get();
-    if saved.len != 0 && saved.bits != bits {
+    // Select the source before copying its 47 bytes of text.
+    let mut probe = first;
+    let primary = first.get();
+    if primary.len != 0 && primary.bits != bits {
         // Prefer an empty alternative. On two misses in occupied slots
         // replace the primary, leaving the alternative available for reuse.
         let other = &table[((hash << width) >> (64 - width)) as usize];
-        saved = other.get();
-        if saved.len == 0 {
+        probe = other;
+        if other.get().len == 0 {
             slot = other;
         }
     }
+    let saved = probe.get();
     if saved.len != 0 && saved.bits == bits {
         ctx.pair_misses = 0;
         let end = out.len() + usize::from(saved.len);
@@ -144,6 +160,7 @@ fn write_pair(vm: &Vm, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>, pair: [f64
 
 // A dense double array cannot invoke indexed getters. Require the complete
 // logical length so that holes still go through ordinary property lookup.
+#[inline(always)]
 fn write_packed_doubles(
     vm: &Vm, ptr: HeapPtr32, hdr: CellHeader, out: &mut Vec<u8>, plain: Option<&mut FastStringifyCtx>,
 ) -> bool {

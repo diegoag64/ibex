@@ -54,6 +54,7 @@ struct CachedProp {
 }
 
 impl CachedProp {
+    #[inline(never)]
     fn write_short_text(self, key_bytes: &[u8], out: &mut Vec<u8>, first: bool, raw: &[u8]) -> bool {
         if self.prefix_len > 16 || !short_plain_ascii(raw) {
             return false;
@@ -117,6 +118,7 @@ enum CachedShape {
 }
 
 const SHAPE_INLINE_CAP: usize = 32;
+const MAX_SCRATCH_BYTES: usize = 65_536;
 
 /// Re-entrancy-safe reusable scratch buffers for `JSON.stringify` fast path.
 /// Taken on entry and cleared + restored on drop so recursive `toJSON()` calls
@@ -125,6 +127,9 @@ const SHAPE_INLINE_CAP: usize = 32;
 /// @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — zero-churn stringify scratch & inline shape cache
 #[derive(Default)]
 struct FastStringifyScratch {
+    // @ref LLP 0007.011#2.1 — a large external string takes ownership of buf.
+    // Keep only its bounded allocation size for the next compact write.
+    capacity_hint: usize,
     buf: Vec<u8>,
     key_bytes: Vec<u8>,
     entries: Vec<CachedProp>,
@@ -134,6 +139,7 @@ struct FastStringifyScratch {
 std::thread_local! {
     static STRINGIFY_SCRATCH: core::cell::RefCell<FastStringifyScratch> =
         const { core::cell::RefCell::new(FastStringifyScratch {
+            capacity_hint: 0,
             buf: Vec::new(),
             key_bytes: Vec::new(),
             entries: Vec::new(),
@@ -144,7 +150,7 @@ std::thread_local! {
 fn take_stringify_scratch() -> FastStringifyScratch {
     let mut s = STRINGIFY_SCRATCH.with(|cell| core::mem::take(&mut *cell.borrow_mut()));
     if s.buf.capacity() < 2048 {
-        s.buf.reserve(2048 - s.buf.len());
+        s.buf.reserve(s.capacity_hint.max(2048));
     }
     if s.key_bytes.capacity() < 512 {
         s.key_bytes.reserve(512 - s.key_bytes.len());
@@ -163,7 +169,7 @@ fn release_stringify_scratch(mut s: FastStringifyScratch) {
     s.key_bytes.clear();
     s.entries.clear();
     s.visiting.clear();
-    if s.buf.capacity() > 65_536 {
+    if s.buf.capacity() > MAX_SCRATCH_BYTES {
         s.buf = Vec::new();
     }
     if s.key_bytes.capacity() > 8_192 {
@@ -244,7 +250,8 @@ impl FastStringifyCtx {
             proto_chain_has_prop(vm, vm.roots.intrinsics.array_proto, self.a_to_json);
     }
 
-    #[inline]
+    // Keep cache hits in the recursive walk and shape construction out of its frame.
+    #[inline(always)]
     fn get_or_build_shape(&mut self, vm: &Vm, shape_id: u32) -> CachedShape {
         if let Some(ref mut shapes) = self.shape_overflow {
             let sid = shape_id as usize;
@@ -289,6 +296,7 @@ impl FastStringifyCtx {
         }
     }
 
+    #[inline(never)]
     fn build_shape_entry(&mut self, vm: &Vm, shape_id: u32) -> CachedShape {
         let sid = shape_id as usize;
         let sh = &vm.shapes.shapes[sid];
@@ -472,28 +480,22 @@ pub fn json_stringify_full(
                 stringify_val_fast(scope.vm(), val_live, KeyArg::Str(""), &mut buf, &mut ctx)
             };
             let all_ascii = ctx.all_ascii;
-            let key_bytes = ctx.key_bytes;
-            let entries = ctx.entries;
-            let visiting = ctx.visiting;
+            let scratch = FastStringifyScratch {
+                capacity_hint: buf.capacity().min(MAX_SCRATCH_BYTES),
+                buf: Vec::new(),
+                key_bytes: ctx.key_bytes,
+                entries: ctx.entries,
+                visiting: ctx.visiting,
+            };
             let ok = match res {
                 Ok(ok) => ok,
                 Err(e) => {
-                    release_stringify_scratch(FastStringifyScratch {
-                        buf,
-                        key_bytes,
-                        entries,
-                        visiting,
-                    });
+                    release_stringify_scratch(FastStringifyScratch { buf, ..scratch });
                     return Err(e);
                 }
             };
             if !ok {
-                release_stringify_scratch(FastStringifyScratch {
-                    buf,
-                    key_bytes,
-                    entries,
-                    visiting,
-                });
+                release_stringify_scratch(FastStringifyScratch { buf, ..scratch });
                 return Ok(None);
             }
             if buf.len() <= ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
@@ -504,20 +506,10 @@ pub fn json_stringify_full(
                     scope.vm().alloc_str(&s)
                 }
                 .map_err(|_| scope.vm().make_range_error("out of memory"));
-                release_stringify_scratch(FastStringifyScratch {
-                    buf,
-                    key_bytes,
-                    entries,
-                    visiting,
-                });
+                release_stringify_scratch(FastStringifyScratch { buf, ..scratch });
                 return Ok(Some((Vec::new(), true, Some(ptr?))));
             }
-            release_stringify_scratch(FastStringifyScratch {
-                buf: Vec::new(),
-                key_bytes,
-                entries,
-                visiting,
-            });
+            release_stringify_scratch(scratch);
             return Ok(Some((buf, all_ascii, None)));
         }
 
@@ -606,7 +598,7 @@ pub(super) fn apply_to_json(vm: &mut Vm, val: Value, key: KeyArg<'_>, a_to_json:
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 pub(super) fn write_number_fast(out: &mut Vec<u8>, n: f64) {
     if n.abs() < 1_000_000_000_000_000.0 {
         // SAFETY: the magnitude check excludes NaNs, infinities and
@@ -749,7 +741,7 @@ fn short_plain_ascii(raw: &[u8]) -> bool {
     raw.len() <= 16 && raw.iter().all(|&b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\')
 }
 
-#[inline]
+#[inline(never)]
 pub(super) fn write_string_fast(vm: &Vm, ptr: HeapPtr32, out: &mut Vec<u8>, all_ascii: &mut bool) {
     let (raw, is_tb, _, _) = unsafe { string_parts(&vm.heap, ptr) };
     if !is_tb {
@@ -967,6 +959,52 @@ mod tests {
             r#"{"lo":-268435456,"hi":268435455,"f":0.125,"zero":0,"nan":null,"inf":null,"#,
             r#""t":true,"b":false,"n":null,"str":"é\n","inner":{"a":1}}"#,
         ));
+    }
+
+    #[test]
+    fn large_output_hands_off_its_bytes_and_only_retains_a_bounded_hint() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let source = r#"
+            globalThis.big = JSON.stringify({s: "x".repeat(80000)});
+        "#;
+        vm.run_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+        STRINGIFY_SCRATCH.with(|cell| {
+            let slot = cell.borrow();
+            assert_eq!(slot.buf.capacity(), 0);
+            assert_eq!(slot.capacity_hint, MAX_SCRATCH_BYTES);
+        });
+        let mut scratch = take_stringify_scratch();
+        assert!(scratch.buf.is_empty());
+        assert!(scratch.buf.capacity() >= MAX_SCRATCH_BYTES);
+        scratch.buf.extend_from_slice(b"another result");
+        release_stringify_scratch(scratch);
+        let big = vm.get_global("big");
+        assert_eq!(vm.format_value(big), format!(r#"{{"s":"{}"}}"#, "x".repeat(80000)));
+    }
+
+    #[test]
+    fn plain_walk_rejects_cycles_at_each_shallow_depth() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let source = r#"
+            for (let depth = 1; depth <= 6; ++depth) {
+                const head = {};
+                let tail = head;
+                for (let i = 1; i < depth; ++i) {
+                    tail.next = {};
+                    tail = tail.next;
+                }
+                tail.next = head;
+                globalThis["cycle" + depth] = head;
+            }
+        "#;
+        vm.run_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+        let atom = vm.roots.atoms.intern("toJSON");
+        let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
+        for depth in 1..=6 {
+            let cycle = vm.get_global(&format!("cycle{depth}"));
+            let mut parents = [HeapPtr32::NULL; 32];
+            assert!(!json_stringify_obj::write_plain(&vm, cycle, &mut vec![], &mut ctx, &mut parents, 0));
+        }
     }
 
     #[test]

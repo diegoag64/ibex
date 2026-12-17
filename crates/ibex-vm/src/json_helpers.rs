@@ -489,8 +489,14 @@ const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
 
 #[inline]
 pub(crate) fn write_i64(out: &mut Vec<u8>, n: i64) {
-    if n == 0 {
-        out.push(b'0');
+    // @ref LLP 0007.011#2.1 — avoid the backwards digit buffer for short fields.
+    if (n as u64) < 100 {
+        if n < 10 {
+            out.push(b'0' + n as u8);
+        } else {
+            let at = n as usize * 2;
+            out.extend_from_slice(&DIGIT_PAIRS[at..at + 2]);
+        }
         return;
     }
     let mut u: u64 = if n < 0 {
