@@ -307,6 +307,9 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
     let filter = std::env::var_os("IBEX_JIT_NO_CALL_FILTER").is_none();
     let state_filter = threshold.is_none() && env_max_fn.is_none()
         && std::env::var_os("IBEX_JIT_NO_STATE_FILTER").is_none();
+    #[cfg(all(unix, target_arch = "aarch64"))]
+    let filter_retries = threshold.is_none() && env_max_fn.is_none() && env_only_fn.is_none()
+        && std::env::var_os("IBEX_JIT_NO_ARM_RETRY_FILTER").is_none();
     let length_feedback = std::env::var_os("IBEX_JIT_NO_LEN_GET").is_none();
     #[cfg(all(unix, target_arch = "x86_64"))]
     let profile_layout = std::env::var_os("IBEX_JIT_NO_PROFILE_LAYOUT").is_none();
@@ -344,7 +347,12 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             }
             let code = view.function_code(&meta)?;
             let insts = ibex_bc::decode::decode_all(code).ok()?;
-            let recompiling = !m.jit_despec_pcs.get(fn_id as usize)?.is_empty();
+            let failed = m.jit_despec_pcs.get(fn_id as usize)?;
+            let recompiling = !failed.is_empty();
+            #[cfg(all(unix, target_arch = "aarch64"))]
+            if filter_retries && recompiling && crate::build_cfg::skip_arm_retry(&insts, failed) {
+                return None;
+            }
             if length_feedback && !recompiling {
                 length = crate::snapshot::length_hint(vm, &insts, m.ics_storage.get(fn_id as usize)?);
             }

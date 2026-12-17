@@ -130,6 +130,19 @@ pub(crate) enum CallProbe {
     Loop(u32),
 }
 
+// @ref LLP 0032.002#2.4 — a generic add or call can still exit after widening.
+// Iterator loops have separate lowering for both operations.
+#[cfg(all(feature = "jit", any(test, all(unix, target_arch = "aarch64"))))]
+pub(crate) fn skip_arm_retry(code: &[DecodedInst], failed: &[u32]) -> bool {
+    use DecodedOp::*;
+    failed.iter().any(|&pc| {
+        code.binary_search_by_key(&(pc as usize), |i| i.pc).is_ok_and(|idx| {
+            matches!(code[idx].op, Add { .. } | Call { .. } | Call0 { .. }
+                | Call1 { .. } | Call2 { .. } | Call3 { .. })
+        })
+    }) && !code.iter().any(|i| matches!(i.op, IterNext { .. }))
+}
+
 // @ref LLP 0032.002#2.4 — skip SSA construction for call-heavy formatters and factories.
 #[cfg(feature = "jit")]
 pub(crate) fn call_heavy(code: &[DecodedInst], probe: CallProbe) -> bool {
