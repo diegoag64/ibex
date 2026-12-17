@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, Ibex beat both peers on **RegExp** across three M6 minis. Median V8-v7 scores were **49,417** for Ibex, **44,594** for Bun and **28,849** for Node. Ibex led on **1 of 8** V8-v7 scores, **2 of 13** in-app timings and **6 of 13** whole-process timings. [Scores and CPU costs](#regexp-scans-on-three-m6-minis)
+
 On December 17, 2026, using the assigned ARM64 floating-point registers sped up numerical code on two M6 minis and two physical Android phones. On the merged revision, M6 throughput rose 3.5% across eight fixed-work benchmarks. The measured 0.4% gain across 13 applications was within timing uncertainty. [M6 and Pixel measurements](#arm64-registers-on-m6-and-pixel)
 
 On December 17, 2026, direct comparisons and shorter constant loads reduced Ibex JIT CPU time by **0.31%** across 13 apps and **6.6%** on fixed-work NavierStokes. Ibex beat both peers on **2 of 13** in-app timings, **6 of 13** whole-process timings and **0 of 8** V8-v7 scores. [Results from three M6 minis](#direct-comparisons-and-constant-loads-on-three-m6-minis)
@@ -620,3 +622,69 @@ Each phone ran four additional pairs using the merged source and its matched con
 | --- | ---: | ---: | ---: |
 | Pixel 5 | +50.7% (+50.3% to +51.0%) | +0.9% (+0.4% to +1.4%) | +2.8% (+2.6% to +2.9%) |
 | Pixel 10a | +81.2% (+80.4% to +82.0%) | +1.7% (+1.0% to +2.3%) | +3.7% (+2.6% to +5.2%) |
+
+## RegExp scans on three M6 minis
+
+December 17, 2026. [The ARM64 JIT](https://github.com/expo/ibex/commit/b57da40a3e0396c49ccafc130562492b869d7c2a) now shares the x86-64 checks for counted loops that discard the result of a RegExp match or replacement. The VM processes consecutive eligible strings in one call. If a getter, method change or other observable operation intervenes, the interpreter resumes at the first unprocessed iteration. The control and the updated build both include the [floating-point register change](https://github.com/expo/ibex/commit/84d819a68b42a808dcffda6ca4370035112bbb03).
+
+Ibex beat both peers on RegExp in all nine rounds. Across all fixed V8-v7 workloads, the median change in summed CPU time was −0.43% (−0.68% to −0.32%). The corresponding change across the 13 applications was +0.12% (+0.07% to +0.16%). The fixed-work Richards result was +0.55% (+0.30% to +0.94%).
+
+### V8-v7 scores with RegExp scans
+
+Scores are medians of nine runs per engine, with engine order rotated across hosts and rounds. Higher scores are faster. We verified the latest stable [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) releases. Both tables show a separate comparison against the control in the last column. Negative values indicate less CPU time.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 5,200 | 103,823 | 90,010 | +0.55% |
+| DeltaBlue | 5,938 | 155,113 | 227,552 | −0.85% |
+| Crypto | 11,288 | 168,971 | 121,230 | +0.07% |
+| RayTrace | 28,387 | 354,159 | 243,900 | −0.42% |
+| EarleyBoyer | 22,722 | 175,812 | 211,803 | −0.28% |
+| RegExp | **49,417** | 44,594 | 28,849 | −19.77% |
+| Splay | 26,256 | 71,357 | 48,650 | −0.26% |
+| NavierStokes | 39,692 | 76,350 | 89,248 | −0.17% |
+| Score | 18,088 | 119,141 | 105,986 | — |
+
+### Application timings with RegExp scans
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.276** | 9.833 | 27.638 | +0.32% |
+| react-dom-ssr | 17 | 9 | 12 | 20.586 | 17.866 | 34.763 | +0.04% |
+| edge-api-hono | **2** | 3 | 3 | **4.188** | 8.291 | 21.733 | +0.20% |
+| graphql-engine | 21 | 14 | 14 | 25.832 | 24.762 | 38.678 | −0.08% |
+| search-etl-minisearch | 37 | 15 | 19 | 39.422 | 20.469 | 39.16 | +0.18% |
+| css-linter-postcss | 15 | 7 | 7 | 17.518 | 13.173 | 27.576 | +0.05% |
+| prettier-format-js | 53 | 29.5 | 28 | 58.777 | 41.889 | 54.593 | +0.20% |
+| async-sse-pipeline | 2 | 2 | 3 | **4.586** | 7.101 | 21.577 | +0.11% |
+| protocols-msgpack-xml-csv | 28 | 12.5 | 14 | 31.527 | 19.695 | 35.741 | +0.18% |
+| spatial-delaunay-rbush | 22 | 9 | 10 | 23.338 | 14.747 | 29.657 | +0.30% |
+| exact3-shop-page | 0.182 | 0.158 | 0.231 | **4.357** | 7.946 | 22.046 | +0.23% |
+| server-access-log | **0.318** | 0.337 | 0.538 | **6.271** | 10.036 | 26.038 | −0.53% |
+| server-position-feed | 0.685 | 0.535 | 0.6 | **9.613** | 11.804 | 26.545 | −0.35% |
+
+### Selecting and checking the loop entry
+
+In the first parallel test against `e374a28b`, D tried a scan only after the JIT declined to compile a sampled loop. E also tried it when the JIT declined a whole function. F tried it before whole-function compilation. All three cut fixed RegExp CPU time by about 20%. D installed ten scans. E and F installed eleven. We chose E because it covered the same loops as F and gave the normal compiler the first opportunity to handle the function.
+
+After updating the control to `84d819a6`, we rebuilt both versions separately on each mini and checked their hashes across hosts. Each host randomized workload order and alternated the order of the two executables for each workload. We measured one fresh process at a time. Each of the 4,032 timed processes matched the expected output and fuel. These medians and 95% bootstrap intervals use 48 paired application rounds and six paired fixed V8-v7 rounds per host, resampling whole rounds 4,000 times. The tables above pool the paired rounds across hosts.
+
+| Mini | Fixed RegExp CPU | Fixed V8-v7 CPU | CPU across 13 apps |
+| --- | ---: | ---: | ---: |
+| D | −19.67% (−21.28% to −19.17%) | −0.28% (−0.66% to +1.37%) | +0.14% (+0.07% to +0.19%) |
+| E | −19.86% (−20.15% to −19.61%) | −0.38% (−1.34% to −0.15%) | +0.11% (+0.04% to +0.17%) |
+| F | −19.66% (−20.38% to −18.95%) | −0.55% (−0.72% to −0.32%) | +0.10% (−0.01% to +0.17%) |
+
+On F we also ran 24 rounds of fixed RegExp with the same executable and different JIT settings. The change from the control was −20.17% (−20.37% to −20.00%) with scans enabled and −0.44% (−0.54% to −0.20%) with `IBEX_JIT_NO_REGEXP_SCAN=1`. An untimed check counted 1,608,635 individual native exec calls on the control and 873,960 after the change. Both made 855,055 individual replacement calls and charged 359,469,820 fuel.
+
+The small application change reversed in a separate 36-round test on F. The CPU change for the release was −0.45% relative to the control, and disabling all loop regions gave −0.46%. This makes the size and direction of the application effect uncertain.
+
+To check Richards separately, we ran another 12 rounds on each mini. Relative to the control, the change in CPU time was +0.67% (+0.26% to +0.90%) for the release and +0.58% (+0.29% to +0.84%) for the same binary with loop regions disabled. No scan was installed for Richards on any host.
+
+The async SSE in-app result tied Bun at 2 ms and is excluded from wins. The peer runs used the [same harnesses](#arm64-jit-dispatch-on-three-m6-minis) with 48 samples per standalone application and 36 for each of the three additional applications on each host. We report the median across hosts of each harness result.
+
+All 122 ARM64 SSA unit tests passed with and without GC stress, including nine shared scan tests. The interpreter and JIT each passed 83 conformance tests, five library suites and 107 active Test262 core cases. We repeated conformance and library checks under GC stress. Linux x86-64 passed Clippy, 868 SSA unit tests and 11 end-to-end tests. On macOS ARM64, both revisions passed 8 of 10 SSA integration tests. The same [two probes](#arm64-registers-on-m6-and-pixel) for exception and object lowering expected at least one compiled function and saw none on either revision.
+
+[Samples, hashes and all three trials in arm64RegExp](results-js-engines-m6-jit.json)
