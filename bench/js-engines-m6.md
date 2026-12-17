@@ -2,7 +2,7 @@
 
 December 16, 2026. Seven engines ran 13 project applications and four additional library workloads. Five engines also ran with their native JIT enabled. All scored timings passed an output check on every iteration.
 
-The JIT-less Ibex release at `60dbafd7` delivers **48.6–49.0% more throughput** than the original interpreter on 13 applications across three M6 minis. [Release comparison](#packed-json-fields-on-the-m6)
+The shipped JIT-less interpreter at `0f955a59` delivered **50.4–50.7% more throughput** than the original interpreter across 13 applications on three M6 minis. The final change improved throughput by 1.1–1.2% over the preceding release. [Release comparison](#allocator-json-and-interpreter-measurements)
 
 ## Interpreter and JIT throughput
 
@@ -311,3 +311,42 @@ The `60dbafd7` release uses the shared four-way property lookup and canonical pr
 The GC trials varied the default 4 MiB nursery. With the default 64 MiB heap cap, the 8 and 16 MiB requests both use an 8 MiB nursery. Across the 13 applications on an M1 Max, an 8 MiB nursery saved a median of nine minor collections per process and raised peak resident memory by 3.1 MiB.
 
 All 47,736 timed processes passed their checksum, iteration-count and output-sequence checks. [Measurements, source changes, counters and build identities](results-jitless-m6-packed-fields.json)
+
+## Allocator, JSON and interpreter measurements
+
+Each mini ran 24 paired rounds on the same 13 applications, with 48 rounds in the independent repeat. Each application used every launch order equally often. The original interpreter at `e4126815` ran bytecode from its own compiler. Throughput ratios give each application equal weight. Parentheses show 95% bootstrap intervals over complete rounds.
+
+| Comparison | Mini D | Mini E | Mini F |
+| --- | ---: | ---: | ---: |
+| mimalloc v2 / system allocator | 1.004× (1.002–1.007) | 1.004× (1.002–1.006) | 1.002× (1.001–1.004) |
+| mimalloc v3 / system allocator | 1.003× (1.000–1.005) | 1.000× (0.998–1.002) | 0.999× (0.997–1.001) |
+| jemalloc / system allocator | 1.001× (0.998–1.004) | 1.001× (0.999–1.003) | 1.000× (0.998–1.002) |
+| Parse a short JSON record in one allocation | 1.000× (0.998–1.003) | 0.998× (0.996–1.000) | 0.999× (0.995–1.001) |
+| Write the JSON field name and short text together | 1.001× (0.999–1.004) | 1.001× (0.998–1.003) | 1.003× (1.000–1.006) |
+| Current release / original interpreter | 1.484× (1.476–1.491) | 1.485× (1.478–1.489) | 1.486× (1.482–1.491) |
+| Combined JSON changes / original interpreter | 1.495× (1.489–1.499) | 1.490× (1.482–1.496) | 1.494× (1.492–1.497) |
+| Combined JSON changes and allocator / original interpreter | 1.496× (1.489–1.500) | 1.498× (1.489–1.504) | 1.500× (1.497–1.504) |
+| Compare short strings by machine words | 1.001× (0.998–1.004) | 1.002× (0.999–1.005) | 1.002× (0.998–1.005) |
+| Short string comparison and allocator / release | 1.005× (1.003–1.006) | 1.005× (1.003–1.007) | 1.004× (1.001–1.007) |
+| Short decimal parsing and paired digit formatting | 0.999× (0.997–1.001) | 1.004× (1.001–1.007) | 1.002× (0.999–1.004) |
+| Integer NaN check and early object-tag test | 1.006× (1.004–1.008) | 1.004× (1.002–1.006) | 1.005× (1.001–1.009) |
+| Direct return from numeric property comparisons | 0.989× (0.986–0.991) | 0.992× (0.989–0.995) | 0.993× (0.991–0.995) |
+| JSON and short-string changes / original interpreter | 1.497× (1.493–1.501) | 1.500× (1.495–1.504) | 1.493× (1.484–1.500) |
+| JSON, short-string and allocator changes / original interpreter | 1.503× (1.500–1.507) | 1.505× (1.502–1.507) | 1.499× (1.491–1.505) |
+| JSON, numeric and object-tag changes / original interpreter | 1.505× (1.503–1.508) | 1.507× (1.504–1.510) | 1.506× (1.503–1.509) |
+| JSON, numeric and object-tag changes with mimalloc v2 / original interpreter | 1.511× (1.508–1.514) | 1.513× (1.510–1.516) | 1.508× (1.501–1.513) |
+| Prior release / original interpreter, 48-round repeat | 1.490× (1.488–1.491) | 1.489× (1.485–1.491) | 1.488× (1.485–1.490) |
+| JSON, numeric and object-tag changes / original, 48-round repeat | 1.506× (1.503–1.509) | 1.505× (1.502–1.508) | 1.505× (1.503–1.506) |
+| JSON, numeric and object-tag changes with mimalloc v2 / original, 48-round repeat | 1.511× (1.509–1.514) | 1.510× (1.507–1.513) | 1.511× (1.509–1.513) |
+| Shipped executable / original interpreter, 24 fresh rounds | 1.504× (1.499–1.508) | 1.507× (1.504–1.511) | 1.504× (1.502–1.507) |
+| Shipped executable / prior release, same rounds | 1.011× (1.009–1.014) | 1.012× (1.010–1.014) | 1.011× (1.008–1.014) |
+
+The shipped executable uses the system allocator, the short JSON parser and writer, and two arm64 interpreter changes for NaN canonicalization and object-tag tests. Mini D’s paired 95% interval includes 1.50×. The 48-round repeat used a build with identical Mach-O section contents. The final 24 rounds directly measured the packaged executable. [Runtime change](https://github.com/expo/ibex/commit/0f955a59fd0865bdd3709f6649784428bd608688)
+
+The single-allocation parser improved access-log throughput by 4.1–5.4% across the three machines in the initial trial. Writing a short string and its field name together improved position-feed throughput by 2.7–3.3%. The combined JSON trials trained a fresh Rust profile. The short-string trials trained a fresh Clang profile. All 13 applications were held out of training.
+
+On an M1 Max, mimalloc v2 reduced median peak resident memory by about 0.8 MiB across the 13 applications and added 118,016 bytes to the macOS CLI. Each application ran four times per allocator. In 120 additional paired launches per M6 mini, the allocator added 0.07–0.10 ms to the median elapsed time of a fresh CLI process running a precompiled one-line program.
+
+Relative dispatch tables, preloading the next opcode, reserving registers for VM state, batched GC root visits, and bulk string splitting each failed to improve throughput across the three minis. Two LLVM register-allocation settings generated the same machine-code section as the control. Optimizing spill placement for size reduced throughput by about 10%.
+
+All 71,136 timed application processes passed their result-sequence, checksum and iteration-count checks. [Paired measurements, executable identities and source changes](results-jitless-m6-allocator.json)
