@@ -327,6 +327,65 @@ fn method_graph_without_checks_sees_stores_through_another_name() {
 }
 
 #[test]
+fn method_graph_sees_an_own_method_of_an_object_that_grew() {
+    check_graph("graph_own_method", &(unused() + r#"
+        function A(v) { this.v = v; }
+        A.prototype.grow = function(x) { this.late = x; return 1; };
+        A.prototype.step = function() { return this.v; };
+        function R() { this.n = 0; }
+        R.prototype.run = function(a) {
+            var s = 0;
+            while (this.n < 60) { this.n = this.n + 1; s = s + a.grow(this.n); s = s + a.step(); }
+            return s;
+        };
+        // No name in the script says that the second object has its own method.
+        var a = new A(1), b = new A(2), key = ["st", "ep"].join("");
+        a.late = 0; b.late = 0;
+        b[key] = function() { return 100; };
+        for (var k = 0; k < 3; k++) console.log(new R().run(a), new R().run(b), new R().run(new A(3)));
+    "#), 6, 3);
+}
+
+#[test]
+fn method_graph_exits_into_setters_and_length_getters() {
+    check_graph("graph_resumable", &(unused() + r#"
+        function A(v) { this.v = v; this.w = 0; }
+        A.prototype.put = function(x) { this.w = x; return this.v; };
+        function L(n) { this.length = n; }
+        function R(a, b, o, at) { this.i = 0; this.s = 0; this.a = a; this.b = b; this.o = o; this.at = at; }
+        R.prototype.inner = function(a, x) { this.s = this.s + a.put(x); return this.o.length; };
+        R.prototype.step = function(a, x) { return this.inner(a, x) + 1; };
+        R.prototype.run = function(n) {
+            while (this.i < n) {
+                this.i = this.i + 1;
+                if (this.i >= this.at) this.s = this.s + this.step(this.b, this.i);
+                else this.s = this.s + this.step(this.a, this.i);
+            }
+            return this.s;
+        };
+        function dive(n) { return n > 0 ? 1 + dive(n - 1) : 0; }
+        var calls = 0, depth = 0, bad = 0;
+        function own(o, key, value) {
+            Object.defineProperty(o, key, {
+                get: function() { calls++; if (depth) dive(depth); return value; },
+                set: function(x) { calls++; if (depth) dive(depth); if (x === bad) throw new Error("no " + x); }
+            });
+            return o;
+        }
+        function go(b, o, at, n) {
+            var r = new R(new A(1), b, o, at);
+            try { console.log(r.run(n), r.i, calls); } catch (e) { console.log(String(e), r.i, r.s, calls); }
+        }
+        for (var k = 0; k < 4; k++) {
+            go(own(new A(2), "w", 5), new L(3), 1 + 5 * k, 20);
+            go(new A(2), own(new L(3), "length", 4), 9, 20);
+        }
+        bad = 12; go(own(new A(1), "w", 5), new L(1), 4, 30); bad = 0;
+        for (depth = 246; depth < 256; depth++) go(own(new A(1), "w", 5), own(new L(2), "length", 4), 1, 3);
+    "#), 0, 19);
+}
+
+#[test]
 fn method_graph_never_stores_to_a_prototype() {
     check_graph("graph_prototype", r#"
         function B() { this.step = null; }
