@@ -45,7 +45,12 @@ fn compare(tag: &str, body: &str, calls: &[&str]) {
         "#include <stdio.h>\n{}",
         ibex_aot::emit_c_module(&ibc).unwrap()
     );
-    assert!(c.contains("#define TY_ROOT_"), "{tag}");
+    // Tiny fixtures do not necessarily refill the sampling budget.
+    let hot = c
+        .lines()
+        .find(|line| line.starts_with("#define TY_HOT("))
+        .unwrap_or_else(|| panic!("{tag} has no graph"))
+        .to_owned();
     for name in calls {
         let id = (0..view.header.num_functions)
             .find(|&id| {
@@ -63,7 +68,8 @@ fn compare(tag: &str, body: &str, calls: &[&str]) {
         }
     }
     let dir = TempDir::new(tag);
-    let ordinary = c.replace("#define TY_ROOT_", "#define SKIP_TY_ROOT_");
+    let ordinary = c.replace(&hot, "#define TY_HOT(fm) 0");
+    let c = c.replace(&hot, "#define TY_HOT(fm) 1");
     let bins = [("guarded", c), ("ordinary", ordinary)].map(|(name, code)| {
         let path = dir.path().join(name).with_extension(EXE_EXTENSION);
         let options = CompileAotOptions {
@@ -173,6 +179,7 @@ fn argument_getter_order_rest_and_resume() {
             while(n>0){t+=total(n,x)+rest(n,x);n--}
             return t;
         }
+        print(walk(5,1),effects);
         var original=Array.prototype.values;
         Object.defineProperty(Array.prototype,'values',{configurable:true,get:function(){
             effects=effects*2+3;return original;
@@ -181,7 +188,7 @@ fn argument_getter_order_rest_and_resume() {
         Object.defineProperty(Array.prototype,'values',{configurable:true,value:original});
         print(walk(4,1),walk(4,{}),effects);
     "#,
-        &["walk"],
+        &["walk", "total", "rest"],
     );
 }
 
