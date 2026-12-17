@@ -149,7 +149,9 @@ pub(crate) struct IndexedReceiver {
 
 pub(crate) fn indexed_receiver(code: &[ibex_bc::decode::DecodedInst]) -> Option<IndexedReceiver> {
     use ibex_bc::decode::DecodedOp::*;
-    if !cfg!(all(feature = "jit", unix, target_arch = "x86_64")) || code.len() > 64 {
+    if !cfg!(all(feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))
+        || code.len() > 64
+    {
         return None;
     }
     let (_, p) = code.windows(4).enumerate().find(|&(i, p)| {
@@ -159,7 +161,8 @@ pub(crate) fn indexed_receiver(code: &[ibex_bc::decode::DecodedInst]) -> Option<
             && matches!(p[2].op, JTrue { cond, .. } | JFalse { cond, .. } if cond == dst)
             && (matches!(p[3].op, CallProp0 { obj, .. } | CallProp1 { obj, .. }
                 | CallProp2 { obj, .. } if obj == value)
-                || i > 0 && matches!((code[i - 1].op, p[3].op, code.get(i + 4).map(|d| d.op)),
+                || cfg!(target_arch = "x86_64") && i > 0
+                && matches!((code[i - 1].op, p[3].op, code.get(i + 4).map(|d| d.op)),
                     (GetById { dst: s, atom, obj: base, .. }, GetById { dst: d, atom: key, obj: owner, .. },
                      Some(PutByVal { obj, val, .. })) if (s, atom, base, d, val) == (source, key, owner, obj, value))
                 && std::env::var_os("IBEX_JIT_NO_FILTER_ARRAY").is_none())

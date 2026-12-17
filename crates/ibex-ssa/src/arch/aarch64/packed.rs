@@ -882,6 +882,21 @@ mod tests {
     }
 
     #[test]
+    fn caller_does_not_pay_again_for_a_method_that_writes_a_field() {
+        let src = r#"
+          function Counter() { this.value = 0; }
+          Counter.prototype.bump = function () { this.value = this.value + 1; };
+          Counter.prototype.next = function () { this.bump(); return this.value; };
+          var c = new Counter(), total = 0;
+          for (var i = 0; i < 128; i++) total += c.next();
+          print(c.value, total);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+    }
+
+    #[test]
     fn unpaid_inline_calls_keep_their_guards_across_refills() {
         let src = r#"
           var mode={left:1};
