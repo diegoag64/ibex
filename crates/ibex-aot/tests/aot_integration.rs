@@ -167,6 +167,68 @@ fn aot_tight_loops_and_fuel_parity() {
 }
 
 #[test]
+fn aot_custom_length_getter_matches_bytecode_fuel_and_exceptions() {
+    let ibc = compile_js(
+        r#"
+        let trace = 0;
+        class Counter {
+            get length() {
+                if (++trace === 4) throw 11;
+                return this.n + trace;
+            }
+        }
+        class Plain { get length() { return this.n + 1; } }
+        function read(obj) { return obj.length; }
+        const calls = [read], plain = new Plain(), counter = new Counter();
+        plain.n = 4; counter.n = 7;
+        let sum = 0;
+        for (let i = 0; i < 8; i++) {
+            try { sum += calls[0](i % 3 ? counter : plain); }
+            catch (e) { sum += e; }
+        }
+        console.log(sum + ":" + trace);
+    "#,
+    );
+    let (expected, fuel) = run_interpreted(&ibc);
+    assert_eq!(expected.trim(), "65:5");
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let mask: Vec<_> = (0..view.header.num_functions)
+        .map(|id| {
+            let meta = view.function_meta(id).unwrap();
+            view.string_entry(meta.name_str)
+                .is_some_and(|name| name.raw == b"read")
+        })
+        .collect();
+    assert_eq!(mask.iter().filter(|&&selected| selected).count(), 1);
+    let dir = TempDir::new("length-getter");
+    let bin = dir.path().join("read").with_extension(EXE_EXTENSION);
+    compile_aot_binary_with_emit(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ..Default::default()
+        },
+        &EmitOptions {
+            compile_mask: Some(mask),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for step in [None, Some("1"), Some("3"), Some("8"), Some("53")] {
+        let mut command = Command::new(&bin);
+        if let Some(step) = step {
+            command.args(["--step-fuel", step]);
+        }
+        let output = command.arg("--print-fuel").output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), expected);
+        assert_eq!(parse_fuel_from_stderr(&stderr).0, fuel, "step {step:?}");
+    }
+}
+
+#[test]
 fn aot_stepped_osr_pause_resume_exact_fuel() {
     let rt = ensure_aot_rt_lib();
     let dir = TempDir::new("osr");
