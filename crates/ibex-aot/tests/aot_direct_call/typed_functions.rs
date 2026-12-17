@@ -18,6 +18,10 @@ print(makeList(20).x);
 // Compare the same bytecode with and without graph entry. Instrument both
 // bodies so switching to general comparisons cannot hide missing coverage.
 fn compare(tag: &str, body: &str, calls: &[&str]) {
+    compare_paths(tag, body, calls, None);
+}
+
+fn compare_paths(tag: &str, body: &str, calls: &[&str], path: Option<&str>) {
     let ibc = compile_source(
         &format!("{SETUP}\n{body}"),
         &CompileOptions {
@@ -57,6 +61,22 @@ fn compare(tag: &str, body: &str, calls: &[&str]) {
             }
         }
     }
+    if let Some(path) = path {
+        if path.starts_with("tg") {
+            c = c.replace(".general?", ".general || 1?");
+        }
+        let start = c
+            .match_indices(&format!("TyRet {path}"))
+            .find_map(|(offset, line)| {
+                let tail = &c[offset + line.len()..];
+                tail.trim_start_matches(|c: char| c.is_ascii_digit())
+                    .starts_with("(VmState * __restrict vm,")
+                    .then_some(offset)
+            })
+            .unwrap_or_else(|| panic!("missing {path}"));
+        let brace = start + c[start..].find('{').unwrap();
+        c.insert_str(brace + 1, r#"fputs("called path\n",stderr);"#);
+    }
     let dir = TempDir::new(tag);
     let ordinary = c.replace(&hot, "#define TY_HOT(fm) 0");
     let c = c.replace(&hot, "#define TY_HOT(fm) 1");
@@ -90,6 +110,14 @@ fn compare(tag: &str, body: &str, calls: &[&str]) {
             parse_fuel(&err);
         }
         if index == 0 && args.is_empty() && !stress {
+            if let Some(path) = path {
+                assert!(
+                    err.lines().any(|l| l == "called path"),
+                    "{tag} missed {path}"
+                );
+                let text = String::from_utf8_lossy(&output.stdout);
+                assert!(text.contains("254 255 255\n255 RangeError 255\n"), "{text}");
+            }
             for name in calls {
                 assert!(
                     err.lines().any(|l| l == format!("called {name}")),
@@ -354,4 +382,33 @@ fn indirect_writes_reach_static_callers() {
     "#,
         &["countChanges", "applyChange", "change"],
     );
+}
+
+#[test]
+fn dynamic_dispatch_and_unrolled_calls_preserve_the_stack_boundary() {
+    for (path, call) in [
+        ("tgi_", "descend(fn,n-1)"),
+        ("ty_dyn", "fn(fn,n-1)"),
+        ("tg_dyn", "fn(fn,n-1)"),
+    ] {
+        let body = format!(
+            r#"
+            var ticks=0;
+            function descend(fn,n){{
+                ticks++;
+                var v=0;
+                while(n>0){{v={call}; n=0;}}
+                return v+1;
+            }}
+            for(var i=253;i<=257;i++){{
+                ticks=0;
+                try {{print(i,descend(descend,i),ticks)}}
+                catch(e){{print(i,e.name,ticks)}}
+            }}
+            ticks=0;
+            try{{print(descend(descend,12000))}}catch(e){{print(e.name,ticks)}}
+        "#
+        );
+        compare_paths(path, &body, &["descend"], Some(path));
+    }
 }
