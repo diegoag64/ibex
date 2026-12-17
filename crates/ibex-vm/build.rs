@@ -57,7 +57,26 @@ fn generate_isa_header() -> String {
     out
 }
 
+// @ref LLP 0003#2 — keep names, shortcodes and lookup tables out of the runtime.
+// The Unicode 17 Basic_Emoji set also includes nine components omitted by emoji-test.
+#[cfg(feature = "intl")]
+fn emoji_strings() {
+    let mut words = std::collections::BTreeSet::new();
+    for emoji in emojis::iter() {
+        words.insert(emoji.as_str());
+        if let Some(tones) = emoji.skin_tones() {
+            words.extend(tones.map(|e| e.as_str()));
+        }
+    }
+    words.extend(["🏻", "🏼", "🏽", "🏾", "🏿", "🦰", "🦱", "🦲", "🦳"]);
+    assert_eq!(words.len(), 3953);
+    let file = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("emoji-17.txt");
+    fs::write(file, words.into_iter().collect::<Vec<_>>().join("\n")).unwrap();
+}
+
 fn main() {
+    #[cfg(feature = "intl")]
+    emoji_strings();
     println!("cargo:rerun-if-changed=src/dispatch.c");
     println!("cargo:rerun-if-changed=src/dispatch_native.c");
     println!("cargo:rerun-if-changed=src/dispatch_native_regexp.h");

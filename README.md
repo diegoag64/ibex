@@ -151,7 +151,10 @@ include separate results for source and packaged execution.
 For trusted native dependencies, add `node-api` to the Cargo feature list
 to try the [experimental Node-API loader](./llp/0019.003-node-compatibility.rfc.md#61-native-addons)
 in source mode. Native code runs with the process's full permissions.
-Only a subset of Node-API is available. Packaged executables cannot load addons.
+The loader exports the 155 stable Node-API 10 functions checked against
+Node 26.7.0. Addon behavior is still experimental. Packaged executables
+cannot load addons. Add the separate `intl` feature for applications such
+as Pi that use Unicode emoji properties of strings.
 
 To try Vite with an existing trusted project, build the standalone runner
 from this repository, then switch to the project with dependencies installed.

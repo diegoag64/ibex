@@ -692,9 +692,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 format!(
                     "{}: {}",
                     resolved.id,
-                    parsed
-                        .diagnostics
-                        .iter()
+                    parsed.diagnostics.iter()
                         .map(|d| d.clone().render_with_source_code(source).to_string())
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -702,7 +700,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 diags,
             ));
         }
-        let program: &'a Program<'a> = self.allocator.alloc(parsed.program);
+        let program = self.allocator.alloc(parsed.program);
+        if resolver.source_loader().is_some() && self.opts.limits.max_ast_depth >= 256 {
+            crate::limits::fold_string_chains(self.allocator, source, program);
+        }
+        let program: &'a Program<'a> = program;
         let built = SemanticBuilder::new()
             .with_build_nodes(true)
             .with_check_syntax_error(true)

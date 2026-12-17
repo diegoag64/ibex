@@ -49,7 +49,12 @@ The `v` flag enables Unicode code-point execution and the nested set
 grammar. Reject `uv`. Report only `unicodeSets` for `v`. Lower code-point
 intersection and subtraction to zero-width assertions followed by the
 consuming operand so matching shares the engine's step budget. Limit
-nesting to 64 sets. String-valued properties and `\q{…}` remain unsupported.
+nesting to 64 sets. Support `\q{…}` alternatives in every build. The optional `intl`
+feature adds Unicode 17 emoji properties of strings and script extensions.
+Separate single code points and empty alternatives from the sorted sequences.
+Try the longest match first, retaining shorter matches on the bounded
+backtracking stack. Reverse the sequences for lookbehind. Charge compiled
+sequence storage to the pattern cache.
 
 Instead of linking a multi-megabyte C++ regex engine (ICU/RE2/PCRE2) that would blow past our `< 1.3 MiB` binary budget:
 - Implement a compact (~600–800 lines), self-contained **bytecode NFA/backtracking RegExp engine** inspired by QuickJS `libregexp` directly in Rust:

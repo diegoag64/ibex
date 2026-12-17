@@ -180,6 +180,79 @@ pub(crate) fn check_source_limits_with_offset(
     Ok(())
 }
 
+// @ref LLP 0019.003#6-source-loader — generated language tables use hundreds of
+// string additions. Collapse only literal runs, preserving the source and spans
+// for diagnostics and function text. Never relax the actual traversal limit.
+pub(crate) fn fold_string_chains<'a>(
+    arena: &'a oxc_allocator::Allocator,
+    source: &str,
+    program: &mut oxc_ast::ast::Program<'a>,
+) {
+    use oxc_allocator::CloneIn;
+    use oxc_ast::ast::{BinaryOperator, Expression};
+    use oxc_ast_visit::{VisitMut, walk_mut};
+    use oxc_span::GetSpan;
+
+    const MIN_PARTS: usize = 128;
+    if source.len() < MIN_PARTS * 3 || source.match_indices('+').nth(MIN_PARTS - 2).is_none() {
+        return;
+    }
+    struct Fold<'a> {
+        arena: &'a oxc_allocator::Allocator,
+        depth: usize,
+    }
+    impl<'a> VisitMut<'a> for Fold<'a> {
+        fn visit_statement(&mut self, stmt: &mut oxc_ast::ast::Statement<'a>) {
+            if self.depth >= 32 {
+                return;
+            }
+            self.depth += 1;
+            walk_mut::walk_statement(self, stmt);
+            self.depth -= 1;
+        }
+
+        fn visit_expression(&mut self, expr: &mut Expression<'a>) {
+            if self.depth >= 32 {
+                return;
+            }
+            if let Expression::BinaryExpression(binary) = expr
+                && binary.operator == BinaryOperator::Addition
+            {
+                let mut parts = Vec::new();
+                let mut left = &*expr;
+                while let Expression::BinaryExpression(add) = left
+                    && add.operator == BinaryOperator::Addition
+                    && let Expression::StringLiteral(right) = &add.right
+                    && let Some(part) = right.value.as_str()
+                {
+                    parts.push(part);
+                    left = &add.left;
+                }
+                if parts.len() + 1 >= MIN_PARTS
+                    && let Expression::StringLiteral(first) = left
+                    && let Some(start) = first.value.as_str()
+                {
+                    let mut text = String::from(start);
+                    for part in parts.into_iter().rev() {
+                        text.push_str(part);
+                    }
+                    let value: &'a str = self.arena.alloc_str(&text);
+                    let mut literal = first.clone_in(self.arena);
+                    literal.span = expr.span();
+                    literal.value = value.into();
+                    literal.raw = None;
+                    *expr = Expression::StringLiteral(literal);
+                    return;
+                }
+            }
+            self.depth += 1;
+            walk_mut::walk_expression(self, expr);
+            self.depth -= 1;
+        }
+    }
+    Fold { arena, depth: 0 }.visit_program(program);
+}
+
 /// Iterative O(N) depth check over Oxc's flat `AstNodes` arena catching non-bracket nesting
 /// (e.g. deeply chained `if (...) if (...) ...` or binary operator towers) before lowering.
 #[allow(dead_code)]

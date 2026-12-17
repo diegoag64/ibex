@@ -1403,3 +1403,24 @@ fn repeated_imports_share_syntax_detected_modules() {
     }
     assert_eq!(super::run_node_fixture(&dir, "main.mjs", &[]), "true true true\n");
 }
+
+// @ref LLP 0019.003#6-source-loader — long generated literal tables need no recursive evaluation.
+#[test]
+fn generated_string_table_keeps_source_and_depth_bounds() {
+    let dir = TempDir::new("literal-chain");
+    let words = "'a\\n' + ".repeat(550);
+    fs::write(
+        dir.path().join("table.cjs"),
+        format!("function text() {{ return {words}'tail'; }}\nmodule.exports = text;"),
+    ).unwrap();
+    fs::write(dir.path().join("main.cjs"), r#"
+const text = require('./table.cjs');
+console.log(text() === 'a\n'.repeat(550) + 'tail', text.toString().includes("'a\\n' + "));
+"#).unwrap();
+    assert_eq!(run(&dir, &["main.cjs"], None), "true true\n");
+    fs::write(dir.path().join("deep.cjs"), format!("let x=1; {}x;", "x + ".repeat(550))).unwrap();
+    let bad = crate::compat::trusted(Command::new(ibex_bin())).current_dir(dir.path())
+        .arg("deep.cjs").output().unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("max_ast_depth"));
+}

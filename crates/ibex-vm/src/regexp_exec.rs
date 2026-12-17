@@ -400,6 +400,18 @@ impl ExecScratch {
 }
 
 impl ExecScratch {
+    fn branch(&mut self, pc: usize, sp: usize) -> Result<(), RegExpError> {
+        if self.bt.len() >= MAX_BT_STACK {
+            return Err(RegExpError::StackOverflow);
+        }
+        let caps_off = self.bt_caps.len();
+        let prog_off = self.bt_prog.len();
+        self.bt_caps.extend_from_slice(&self.caps);
+        self.bt_prog.extend_from_slice(&self.prog);
+        self.bt.push(BtEntry::Branch { pc, sp, caps_off, prog_off });
+        Ok(())
+    }
+
     pub(crate) fn new(num_cap_slots: usize, num_prog_slots: usize) -> Self {
         Self {
             caps: vec![UNSET; num_cap_slots],
@@ -570,6 +582,46 @@ impl CompiledRegExp {
                     } else {
                         false
                     }
+                }
+                // @ref LLP 0003#2 — try the longest word first. Save each shorter
+                // match as the continuation to use if a later term fails.
+                Op::Strings(words) => {
+                    let mut candidates = words.as_ref();
+                    let mut cursor = sp;
+                    let mut depth = 0;
+                    let mut matched = false;
+                    while !candidates.is_empty() && if reverse { cursor > 0 } else { cursor < len } {
+                        if *steps_left == 0 {
+                            return Err(RegExpError::BudgetExceeded);
+                        }
+                        *steps_left -= 1;
+                        let (mut cp, width) = if reverse {
+                            input.decode_backward(cursor, true)
+                        } else {
+                            input.decode_forward(cursor, true)
+                        };
+                        if icase {
+                            cp = crate::regexp_canon::canonicalize_cp(cp, true);
+                        }
+                        let lo = candidates.partition_point(|s| s[depth] < cp);
+                        candidates = &candidates[lo..];
+                        let hi = candidates.partition_point(|s| s[depth] == cp);
+                        candidates = &candidates[..hi];
+                        cursor = if reverse { cursor - width } else { cursor + width };
+                        depth += 1;
+                        if candidates.first().is_some_and(|word| word.len() == depth) {
+                            if matched {
+                                scratch.branch(pc + 1, sp)?;
+                            }
+                            sp = cursor;
+                            matched = true;
+                            candidates = &candidates[1..];
+                        }
+                    }
+                    if matched {
+                        pc += 1;
+                    }
+                    matched
                 }
                 Op::Class(cid) => {
                     let cc = &self.classes[*cid as usize];
@@ -1142,16 +1194,7 @@ impl CompiledRegExp {
                             continue;
                         }
                     }
-                    let caps_off = scratch.bt_caps.len();
-                    let prog_off = scratch.bt_prog.len();
-                    scratch.bt_caps.extend_from_slice(&scratch.caps);
-                    scratch.bt_prog.extend_from_slice(&scratch.prog);
-                    scratch.bt.push(BtEntry::Branch {
-                        pc: *second,
-                        sp,
-                        caps_off,
-                        prog_off,
-                    });
+                    scratch.branch(*second, sp)?;
                     pc = *first;
                     true
                 }
