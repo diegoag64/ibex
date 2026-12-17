@@ -1,6 +1,100 @@
 //! @ref LLP 0029#3.2 — AArch64 fuel, resume maps and interpreter exits.
 use super::*;
 
+// @ref LLP 0029#3.3 — the entry, early root overflow and every later
+// exit must agree on the same aligned callee-save area.
+#[derive(Clone, Copy)]
+pub(super) struct SavedPairs {
+    gp: u16,
+    fp: u16,
+}
+
+impl SavedPairs {
+    pub(super) fn new(locations: &[Loc], fp: u16) -> Self {
+        let mut gp = 0u16;
+        for &loc in locations {
+            if let Loc::GpReg(reg) = loc {
+                gp |= 1 << reg;
+            }
+        }
+        // x24 is always saved with x23. The remaining pairs start at x25.
+        Self { gp: gp >> 1, fp }
+    }
+
+    fn pairs(regs: &[u32], used: u16) -> impl DoubleEndedIterator<Item = (u32, u32)> {
+        regs.as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, &[x, y])| (used & (3 << (2 * i)) != 0).then_some((x, y)))
+    }
+
+    pub(super) fn push(self, a: &mut Arm64Asm<'_>) {
+        for (x, y) in Self::pairs(&ALLOC_GP[1..], self.gp) {
+            a.stp_x_pre(x, y, X_SP, -16);
+        }
+        for (x, y) in Self::pairs(&ALLOC_FP, self.fp) {
+            a.stp_d_pre(x, y, X_SP, -16);
+        }
+    }
+
+    pub(super) fn pop(self, a: &mut Arm64Asm<'_>) {
+        for (x, y) in Self::pairs(&ALLOC_FP, self.fp).rev() {
+            a.ldp_d_post(x, y, X_SP, 16);
+        }
+        for (x, y) in Self::pairs(&ALLOC_GP[1..], self.gp).rev() {
+            a.ldp_x_post(x, y, X_SP, 16);
+        }
+    }
+}
+
+#[test]
+fn each_allocated_register_pair_is_saved_once_and_restored_in_reverse() {
+    for gp in 0u16..32 {
+        let locations: Vec<_> = (0..5)
+            .filter(|&r| gp & (1 << r) != 0)
+            .map(Loc::GpReg)
+            .collect();
+        for fp in 0u16..64 {
+            let saved = SavedPairs::new(&locations, fp);
+            let mut buf = CodeBuf::new();
+            let mut a = Arm64Asm::new(&mut buf);
+            saved.push(&mut a);
+            saved.pop(&mut a);
+            let bytes = buf.cur_buf();
+            let mut expected = Vec::new();
+            for (mask, x, y) in [(0b00110, 25, 26), (0b11000, 27, 28)] {
+                if gp & mask != 0 {
+                    expected.push((false, x, y));
+                }
+            }
+            for (mask, x, y) in [(3, 8, 9), (12, 10, 11), (48, 12, 13)] {
+                if fp & mask != 0 {
+                    expected.push((true, x, y));
+                }
+            }
+            assert_eq!(bytes.len(), expected.len() * 8);
+            let mut words = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes);
+            for (double, x, y) in expected {
+                let operands = x | (X_SP << 5) | (y << 10);
+                // STP [sp, #-16]! and LDP [sp], #16 in the respective register class.
+                let (push, pop) = if double {
+                    (0x6dbf_0000, 0x6cc1_0000)
+                } else {
+                    (0xa9bf_0000, 0xa8c1_0000)
+                };
+                assert_eq!(words.next(), Some(push | operands));
+                assert_eq!(words.next_back(), Some(pop | operands));
+            }
+        }
+    }
+}
+
 impl Arm64Emitter<'_> {
     pub(super) fn alloc_deopt_stub(&mut self, deopt_id: u32) -> Label {
         self.exit_stub(deopt_id, ibex_vm::jit_exit::JIT_EXIT_REASON_SPEC_GUARD)

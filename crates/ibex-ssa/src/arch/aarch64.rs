@@ -71,6 +71,7 @@ struct Arm64Emitter<'a> {
     bb_labels: Vec<Label>,
     deopt_stubs: Vec<(Label, u32, u8)>,
     frame_bytes: u32,
+    saved: exit::SavedPairs,
     use_jscvt: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     cold_calls: bool,
@@ -101,6 +102,7 @@ pub fn emit_aarch64(
         bb_labels,
         deopt_stubs: Vec::new(),
         frame_bytes,
+        saved: exit::SavedPairs::new(&lir.val_loc, lir.used_fp_mask),
         use_jscvt,
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         direct_stores: slot::enabled() && !hir.insts.iter().any(|i| {
@@ -180,17 +182,13 @@ impl<'a> Arm64Emitter<'a> {
         let nroots = self.lir.num_root_slots as u32;
         let frame_bytes = self.frame_bytes;
         let mut a = Arm64Asm::new(&mut self.buf);
-        // Save frame/link + callee-saved x19..x28 + d8..d13 (16-byte aligned).
+        // The pinned output pointer shares its pair with the first allocated register.
         a.stp_x_pre(X_FP_REG, X_LR, X_SP, -16);
         a.add_x_imm(X_FP_REG, X_SP, 0); // mov x29, sp (ORR uses XZR for reg 31!)
         a.stp_x_pre(19, 20, X_SP, -16);
         a.stp_x_pre(21, 22, X_SP, -16);
-        a.stp_x_pre(23, 24, X_SP, -16);
-        a.stp_x_pre(25, 26, X_SP, -16);
-        a.stp_x_pre(27, 28, X_SP, -16);
-        a.stp_d_pre(8, 9, X_SP, -16);
-        a.stp_d_pre(10, 11, X_SP, -16);
-        a.stp_d_pre(12, 13, X_SP, -16);
+        a.stp_x_pre(X_OUT, ALLOC_GP[0], X_SP, -16);
+        self.saved.push(&mut a);
         if frame_bytes > 0 {
             a.sub_x_imm(X_SP, X_SP, frame_bytes);
         }
@@ -246,12 +244,8 @@ impl<'a> Arm64Emitter<'a> {
         if self.frame_bytes > 0 {
             a.add_x_imm(X_SP, X_SP, self.frame_bytes);
         }
-        a.ldp_d_post(12, 13, X_SP, 16);
-        a.ldp_d_post(10, 11, X_SP, 16);
-        a.ldp_d_post(8, 9, X_SP, 16);
-        a.ldp_x_post(27, 28, X_SP, 16);
-        a.ldp_x_post(25, 26, X_SP, 16);
-        a.ldp_x_post(23, 24, X_SP, 16);
+        self.saved.pop(&mut a);
+        a.ldp_x_post(X_OUT, ALLOC_GP[0], X_SP, 16);
         a.ldp_x_post(21, 22, X_SP, 16);
         a.ldp_x_post(19, 20, X_SP, 16);
         a.ldp_x_post(X_FP_REG, X_LR, X_SP, 16);
@@ -457,36 +451,31 @@ impl<'a> Arm64Emitter<'a> {
 
     fn emit_unpack_sv_scr0(&mut self) {
         let lbl_far = self.buf.new_label();
-        let lbl_not_smi = self.buf.new_label();
-        let lbl_not_obj = self.buf.new_label();
+        // @ref LLP 0032.001#2.3 — the low tag selects the high pointer bits.
+        const {
+            assert!(SV_TAG_OBJECT == 0 && SV_TAG_STRING == 1);
+            assert!(VAL_PTAG_OBJECT == (!0u64 << 49));
+            assert!(VAL_PTAG_STRING == (!1u64 << 49));
+        }
+        let non_pointer = self.buf.new_label();
         let lbl_done = self.buf.new_label();
         {
             let mut a = Arm64Asm::new(&mut self.buf);
             a.mov_imm64(X_SCR1, SV_TAG_MASK as u64);
             a.and_w(X_SCR1, X_SCR0, X_SCR1);
+            a.cmp_w_imm(X_SCR1, SV_TAG_STRING);
+            a.b_cond(ArmCond::Hi, non_pointer);
+            a.mvn_w(X_SCR2, X_SCR1);
+            a.eor_w(X_SCR0, X_SCR0, X_SCR1);
+            a.add_x_lsl(X_SCR0, X_SCR0, X_SCR2, 49);
+            a.b(lbl_done);
+
+            a.buf.bind(non_pointer);
             a.cmp_w_imm(X_SCR1, SV_TAG_SMI);
-            a.b_cond(ArmCond::Ne, lbl_not_smi);
+            a.b_cond(ArmCond::Ne, lbl_far);
             a.asr_w_imm(X_SCR0, X_SCR0, 3);
             a.scvtf_d_w(D_SCR0, X_SCR0);
             a.fmov_x_d(X_SCR0, D_SCR0);
-            a.b(lbl_done);
-
-            a.buf.bind(lbl_not_smi);
-            a.cmp_w_imm(X_SCR1, SV_TAG_OBJECT);
-            a.b_cond(ArmCond::Ne, lbl_not_obj);
-            a.mov_imm64(X_SCR2, (!7u32) as u64);
-            a.and_w(X_SCR0, X_SCR0, X_SCR2);
-            a.mov_imm64(X_SCR2, VAL_PTAG_OBJECT);
-            a.orr_x(X_SCR0, X_SCR0, X_SCR2);
-            a.b(lbl_done);
-
-            a.buf.bind(lbl_not_obj);
-            a.cmp_w_imm(X_SCR1, SV_TAG_STRING);
-            a.b_cond(ArmCond::Ne, lbl_far);
-            a.mov_imm64(X_SCR2, (!7u32) as u64);
-            a.and_w(X_SCR0, X_SCR0, X_SCR2);
-            a.mov_imm64(X_SCR2, VAL_PTAG_STRING);
-            a.orr_x(X_SCR0, X_SCR0, X_SCR2);
         }
         self.buf.set_section(Section::Far);
         self.buf.bind(lbl_far);
