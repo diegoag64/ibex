@@ -471,8 +471,13 @@ pub(super) fn emit_function_inner(
     let mut next_chunk = chunks.iter().peekable();
     let _ = crate::recursive_entry::shared_instance(out, &ctx);
     let mut run_end = 0;
+    let mut literal_end = None;
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
+        if literal_end == Some(inst_idx) {
+            let _ = writeln!(out, "literal_end_{pc}: ;");
+            literal_end = None;
+        }
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
         emit_glicm_preheader(out, &ctx.glicm_plan, inst_idx);
         emit_ta_preheader(out, &ctx.ta_plan, inst_idx);
@@ -541,6 +546,9 @@ pub(super) fn emit_function_inner(
         }
         if misses.contains(&pc) {
             let _ = writeln!(out, "ordinary_{pc}: ;");
+        }
+        if literal_end.is_none() {
+            literal_end = crate::literal::emit_group(out, fa, inst_idx);
         }
         if crate::literal::emit_branch(out, view, fa, inst_idx, false) {
             continue;

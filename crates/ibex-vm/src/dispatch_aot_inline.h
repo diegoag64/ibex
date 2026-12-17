@@ -252,4 +252,37 @@ IBEX_ALWAYS_INLINE uint32_t aot_fl_pic_probe_sv(
 #define inline_typeof_val ibex_aot_typeof
 #define inline_in_dense_array ibex_aot_in_dense_array
 
+/* @ref LLP 0004#literal-initialization-and-string-addition — copy three flat Latin-1 strings once. */
+static inline int aot_concat_three_inline(
+    VmState *vm, uint8_t *cage, uint64_t left, uint64_t right, uint32_t literal, uint64_t *result
+) {
+    if (!literal || (left & PTAG_MASK) != PTAG_STRING || (right & PTAG_MASK) != PTAG_STRING || vm->gc_stress) return 0;
+    uint32_t offsets[3] = {(uint32_t)left, (uint32_t)right, literal};
+    uint32_t lengths[3], total = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        const uint8_t *src = cage + offsets[i];
+        uint32_t meta, units, bytes;
+        memcpy(&meta, src + OFF_HDR_META, 4);
+        if ((meta & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE) return 0;
+        memcpy(&units, src + OFF_HDR_EXTRA, 4);
+        memcpy(&bytes, src + OFF_STR_INLINE_BYTE_LEN, 4);
+        if (units != bytes || units > 256u - total) return 0;
+        lengths[i] = units;
+        total += units;
+    }
+    uint32_t off = vm->nursery_ptr, size = (OFF_STR_INLINE_DATA + total + 7u) & ~7u;
+    if (off > vm->nursery_end || size > vm->nursery_end - off) return 0;
+    uint8_t *dst = cage + off;
+    uint64_t header[2] = {CELL_STRING_INLINE | ((uint64_t)total << 32), (uint64_t)total << 32};
+    memcpy(dst, header, sizeof(header));
+    dst += OFF_STR_INLINE_DATA;
+    for (unsigned i = 0; i < 3; i++) {
+        memcpy(dst, cage + offsets[i] + OFF_STR_INLINE_DATA, lengths[i]);
+        dst += lengths[i];
+    }
+    vm->nursery_ptr = off + size;
+    *result = PTAG_STRING | off;
+    return 1;
+}
+
 #endif /* IBEX_DISPATCH_AOT_INLINE_H */

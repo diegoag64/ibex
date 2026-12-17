@@ -257,6 +257,19 @@ fn assert_selected_fuel_parity(ibc: &[u8], names: &[&[u8]], cases: &[(&[&str], &
 }
 
 #[test]
+fn literal_fields_and_string_addition_preserve_layout_coercion_and_fuel() {
+    let ibc = compile_js(include_str!("fixtures/literal_initialization.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(generated.contains("&& inline_new_object_buf_prefix(vm, cage,"));
+    assert!(generated.contains("if (aot_concat_three_inline(vm, cage, r"));
+    let expected = concat!(
+        "true|[object Object]|a,b,c,constant|17|one|two|9|41|true|true|true|17|",
+        "2.25|ab!|7!|éÿ!|55296|1|258|7!|ab|7|ab"
+    );
+    assert_selected_fuel_parity(&ibc, &[b"make", b"join"], &[(&[], expected)]);
+}
+
+#[test]
 fn decimal_calls_preserve_rounding_lookup_and_fuel() {
     let ibc = compile_js(include_str!("fixtures/decimal_builtins.js"));
     let generated = ibex_aot::emit_c_module(&ibc).unwrap();

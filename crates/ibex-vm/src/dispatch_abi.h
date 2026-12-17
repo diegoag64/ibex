@@ -1364,16 +1364,15 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
     return 0;
 }
 
-IBEX_ALWAYS_INLINE int inline_new_object_buf_fast(
-    VmState *vm,
-    uint8_t *cage,
-    uint16_t tid,
-    uint64_t *out_val
+IBEX_ALWAYS_INLINE int inline_new_object_buf_prefix(
+    VmState *vm, uint8_t *cage, uint16_t tid,
+    const uint32_t *fields, uint16_t count, uint64_t *out_val
 ) {
     IBEX_ASSERT(vm != NULL && cage != NULL && out_val != NULL);
     IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
     ObjTmplEntry *te = &vm->obj_tmpls[tid];
-    if (__builtin_expect(vm->gc_stress || !te->ready || vm->nursery_ptr + te->alloc_bytes > vm->nursery_end, 0)) {
+    if (__builtin_expect(vm->gc_stress || !te->ready || count > te->inline_cap
+            || vm->nursery_ptr > vm->nursery_end || te->alloc_bytes > vm->nursery_end - vm->nursery_ptr, 0)) {
         return 0;
     }
     IBEX_ASSERT((te->alloc_bytes & 7u) == 0u);
@@ -1383,20 +1382,17 @@ IBEX_ALWAYS_INLINE int inline_new_object_buf_fast(
     uint8_t *p = cage + off;
     uint16_t icap = te->inline_cap;
     uint32_t meta = CELL_OBJECT | ((uint32_t)icap << 16);
-    uint32_t zero = 0u;
-    uint32_t proto = vm->object_proto;
     memcpy(p + OFF_HDR_META, &meta, 4);
     memcpy(p + OFF_HDR_EXTRA, &te->shape_id, 4);
-    memcpy(p + OFF_OBJ_OVERFLOW, &zero, 4);
-    memcpy(p + OFF_OBJ_PROTO, &proto, 4);
+    memset(p + OFF_OBJ_OVERFLOW, 0, 4);
+    memcpy(p + OFF_OBJ_PROTO, &vm->object_proto, 4);
     uint32_t *dslots = (uint32_t *)(p + OFF_OBJ_SLOTS);
     const uint32_t *sslots = te->slots;
-    if (__builtin_expect(icap == 4u, 1)) {
-        uint64_t w0, w1;
-        memcpy(&w0, sslots, 8);
-        memcpy(&w1, sslots + 2, 8);
-        memcpy(dslots, &w0, 8);
-        memcpy(dslots + 2, &w1, 8);
+    if (count != 0u) {
+        memcpy(dslots, fields, count * sizeof(*dslots));
+        memcpy(dslots + count, sslots + count, (icap - count) * sizeof(*dslots));
+    } else if (__builtin_expect(icap == 4u, 1)) {
+        memcpy(dslots, sslots, 4u * sizeof(*dslots));
     } else {
 #if defined(__clang__)
 #pragma clang loop vectorize(disable) unroll(disable)
@@ -1405,6 +1401,10 @@ IBEX_ALWAYS_INLINE int inline_new_object_buf_fast(
     }
     *out_val = PTAG_OBJECT | (uint64_t)off;
     return 1;
+}
+
+IBEX_ALWAYS_INLINE int inline_new_object_buf_fast(VmState *vm, uint8_t *cage, uint16_t tid, uint64_t *out_val) {
+    return inline_new_object_buf_prefix(vm, cage, tid, NULL, 0u, out_val);
 }
 
 IBEX_ALWAYS_INLINE int inline_new_array_buf_fast(
