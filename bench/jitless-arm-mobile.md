@@ -6,6 +6,8 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 The latest four-platform comparison covers the Unicode and source-loader changes and counts how many applications reach 1.67×. [Current release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
+For the spatial workload, profiling a different point set and compiling the hot functions ahead of time increased throughput on both Android phones, macOS and iOS Simulator. [Integrated spatial package measurements and budgets](#integrated-native-spatial-packages-on-arm64)
+
 We compared the original interpreter at `e4126815`, the December 17 control at `776e0640`, and the symbol and capability capture decoder at `6ae5a332`. Each platform ran the same 13 applications for 16 paired rounds. The original used bytecode from its own compiler. The two control modes and the capture build used identical bytecode from the current compiler. A ratio of 1.67× means 67% more throughput, or about 40% less elapsed time.
 
 | Platform | Capture build vs. original | Capture build vs. previous release settings | Capture build vs. freshly trained control | Apps at or above 1.67× |
@@ -285,6 +287,87 @@ The M6 numeric comparisons used mini D. Store and fixed-layout comparisons used 
 On Pixel 10a, enabling numeric sequences in the same executable gave 0.963× (0.959–0.967) in triangulation and 1.008× (1.001–1.015) in nearest-point lookup. Enabling store sequences gave 0.991× (0.987–0.996) in triangulation.
 
 All 8,712 timing processes reproduced the expected answers and deterministic fuel. Each prototype passed 195 compatibility cases and 88 GC-stress repetitions with both ordinary fixtures and fixtures recompiled with markers. A separate 168-output program matched Node and reproduced the release interpreter’s behavior at six finite fuel grants. The release keeps ordinary dispatch for both sequences.
+
+### Building the hot geometry functions ahead of time
+
+The existing C11 backend can compile a set of JavaScript functions before packaging. The spatial benchmark compared selecting nearest-point lookup, triangulation, both groups, and the existing automatic selector. Each package used identical bytecode and a common runtime archive per platform. The empty selection measures the cost of packaging the interpreter in the same executable.
+
+| Spatial workload | Pixel 10a | Pixel 5 | macOS M6 D |
+| --- | ---: | ---: | ---: |
+| Nearest-point group vs. empty package | 1.117× (1.110–1.125) | 1.120× (1.118–1.122) | 1.084× (1.077–1.090) |
+| Triangulation group vs. empty package | 1.054× (1.048–1.061) | 1.041× (1.038–1.043) | 1.087× (1.083–1.090) |
+| Both groups vs. empty package | 1.175× (1.169–1.184) | 1.178× (1.176–1.180) | 1.202× (1.193–1.208) |
+| Automatic selection vs. empty package | 0.998× (0.994–1.005) | 0.986× (0.986–0.987) | 0.983× (0.978–0.988) |
+| Current bytecode vs. original, normal scheduling | 1.128× (1.105–1.170) | 1.104× (1.080–1.126) | 1.053× (1.050–1.056) |
+| Both groups vs. original, normal scheduling | 1.323× (1.291–1.378) | 1.254× (1.174–1.317) | 1.268× (1.265–1.272) |
+| Automatic selection vs. original, normal scheduling | 1.122× (1.099–1.163) | 1.095× (1.067–1.114) | 1.039× (1.035–1.043) |
+| Profile-guided 128 KiB vs. original, normal scheduling | 1.282× (1.252–1.317) | 1.324× (1.300–1.354) | 1.241× (1.237–1.244) |
+| Profile-guided 512 KiB vs. original, normal scheduling | 1.391× (1.326–1.437) | 1.482× (1.455–1.515) | 1.395× (1.384–1.402) |
+| Profile-guided 1 MiB vs. original, normal scheduling | 1.409× (1.402–1.415) | 1.389× (1.300–1.459) | 1.428× (1.421–1.434) |
+| All profile-selected functions vs. original, normal scheduling | 1.415× (1.411–1.418) | 1.453× (1.408–1.484) | 1.432× (1.429–1.436) |
+
+Android native packages used the corrected standalone argument reader. A separate diagnostic on Pixel 10a confirmed that C received the command line while Rust saw zero arguments. On each phone the corrected package printed its fuel, exhausted a one-unit grant and rejected an invalid grant before timing. Android group comparisons pinned to CPU 7. The separate original-baseline comparison used normal scheduling. On the Pixel 10a the package selecting both groups measured 1.093× (1.075–1.106) in triangulation and 1.537× (1.517–1.555) in nearest-point lookup against the empty package. All 1,572 timing processes checked the calculation and iteration sequence. The current configurations matched the release interpreter’s fuel charge. The original revision used its own bytecode and fuel count.
+
+The profile-guided selectors used a different set of 5,100 points and a different seed for training, then ran the original 4,500-point input. The compiler consumed Ibex’s CPU profile directly with 128 KiB and 512 KiB native text budgets. The compiler measured generated text on the macOS build host and reused that function selection for Android. The budgets exclude the common runtime. The archive also records the byte size of each executable as timed.
+
+To reproduce the selection for another deployment, build the interpreter with the inspect feature. Run the training bytecode with `ibex3 --cpu-profile train.cpuprofile train.ibc`, then build the deployment source with `ibex3c app.js --aot --aot-select train.cpuprofile --aot-text-budget-kb 512 -o app`. Keep source filenames and line locations aligned between the training and deployment builds.
+
+The archive records the complete function lists, generated-code hashes, binary sizes and phase timings. These per-application packages require a native build for each deployment target. The 13-app release table above measures the ordinary bytecode interpreter.
+
+For Android, use the NDK compiler for the deployment API level. With the Android target configured as described below, the equivalent cross-build uses these commands. The recorded builds used API 26.
+
+```sh
+ibex3c app.js --emit-c app.c -o app.ibc --aot-select train.cpuprofile --aot-text-budget-kb 512
+cargo build --release -p ibex-aot-rt --target aarch64-linux-android
+"$ANDROID_CC" -std=gnu11 -O2 -ffp-contract=off -fno-fast-math -fno-unwind-tables \
+  -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -Icrates/ibex-vm/src \
+  app.c target/aarch64-linux-android/release/libibex_aot_rt.a -Wl,--gc-sections -lm -ldl -llog -o app
+```
+
+### One number guard at entry to a compiled arithmetic leaf
+
+The C11 compiler can already guard several numeric operations around a call and keep intermediate values in floating-point registers. This trial extended the guard to a straight-line arithmetic expression at function entry. It checked all live inputs before writing and used the existing slow path for coercions. The two selections kept identical function IDs with and without this change. In the 13 application bytecode files, only the spatial bundle had a matching entry expression. Its 29-operation `inCircle` predicate acquired one guard.
+
+| Spatial throughput vs. identical selection | Pixel 10a | Pixel 5 | macOS M6 D |
+| --- | ---: | ---: | ---: |
+| Explicit geometry selection | 1.022× (1.019–1.025) | 0.973× (0.897–1.043) | 1.036× (1.034–1.038) |
+| 128 KiB profile-guided selection | 1.018× (1.015–1.022) | 1.110× (1.036–1.188) | 1.034× (1.031–1.038) |
+
+The first Pixel 5 interval for the explicit selection included gains and losses. Two independent 32-round repeats used the identical executables.
+
+| Pixel 5 repeat | Explicit selection, guard vs. ordinary | 128 KiB profile selection, guard vs. ordinary |
+| --- | ---: | ---: |
+| CPU 7 | 1.020× (1.019–1.021) | 1.018× (1.017–1.019) |
+| Normal scheduling | 1.018× (0.991–1.045) | 1.010× (0.961–1.049) |
+
+Both fixed-core repeat intervals favored the guard. Neither interval from the independent normal-scheduling repeat excluded parity.
+
+The initial comparison ran 24 counterbalanced rounds per device under normal scheduling. All 288 timing processes matched the reference answers and fuel. The numerical differential covered 772 outputs, six fuel configurations, both GC modes, and optimized and UBSan builds.
+
+### Independent spatial package confirmation
+
+After timing the three larger selections, each device took the smallest budget within 1% of its fastest result into a fresh 24-round comparison. Each round included the original interpreter, the current bytecode release, the selected package, and the same profile and budget with the scalar entry guard.
+
+| Whole spatial app, normal scheduling | Selected budget | Package with guard vs. original interpreter | Package with guard vs. current bytecode | Guard vs. selected package |
+| --- | --- | ---: | ---: | ---: |
+| Pixel 10a | 1 MiB | 1.472× (1.408–1.534) | 1.419× (1.371–1.475) | 1.043× (1.002–1.089) |
+| Pixel 5 | All sampled functions | 1.474× (1.403–1.549) | 1.283× (1.229–1.323) | 1.034× (0.976–1.099) |
+| macOS M6 D | 1 MiB | 1.488× (1.484–1.492) | 1.411× (1.405–1.417) | 1.044× (1.037–1.056) |
+
+All 288 processes matched their expected results, and the current packages had identical fuel counts. This confirmation covers the spatial app. The earlier four-platform 13-app table continues to describe the bytecode release.
+
+### Integrated native spatial packages on ARM64
+
+A fresh compiler build reproduced the release bytecode for all 13 applications. The spatial packages were linked again with the integrated runtime and timed in a separate comparison. On iOS Simulator the run used the 1 MiB selection from macOS. The desktop and Android builds reproduced the selected target’s preprocessed C exactly.
+
+| Spatial app under normal scheduling | Profile text budget | Native package vs. current bytecode | Native package vs. original bytecode |
+| --- | ---: | ---: | ---: |
+| Pixel 10a | 1 MiB | 1.304× (1.301–1.307) | 1.452× (1.448–1.456) |
+| Pixel 5 | All sampled functions | 1.323× (1.301–1.342) | 1.503× (1.468–1.546) |
+| macOS M6 D | 1 MiB | 1.405× (1.397–1.411) | 1.480× (1.467–1.490) |
+| iOS Simulator on M6 E | 1 MiB | 1.422× (1.371–1.485) | 1.469× (1.421–1.521) |
+
+Each package ran the original JavaScript and passed the output, iteration and fuel checks. Each ratio compares whole-application throughput on one device. No physical iPhone was timed.
 
 ## Confirmation after the RegExp and classic-script changes
 
