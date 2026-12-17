@@ -293,6 +293,16 @@ pub enum StringByteKind {
     },
 }
 
+/// Where the emitted code of a function starts. The copies serve frames that leave a method graph.
+#[derive(PartialEq, Eq)]
+pub enum Start {
+    Entry,
+    /// At one of these PCs. A backedge moves on to the `Headers` copy.
+    Exits(BTreeSet<usize>),
+    /// At one of these loop headers.
+    Headers(BTreeSet<usize>),
+}
+
 pub struct FuncAnalysis {
     pub fn_id: u32,
     pub meta: FunctionMeta,
@@ -317,6 +327,7 @@ pub struct FuncAnalysis {
     pub live_after: Vec<RegSet>,
     /// Bytecode PC -> index in `insts`.
     pub pc_to_idx: BTreeMap<usize, usize>,
+    pub start: Start,
 }
 
 impl FuncAnalysis {
@@ -571,6 +582,7 @@ pub fn analyze_function(view: &ModuleView<'_>, fn_id: u32) -> Result<FuncAnalysi
         live_in,
         live_after,
         pc_to_idx,
+        start: Start::Entry,
     };
     fa.is_fast_leaf = crate::fast_leaf::is_fast_leaf_candidate(view, &fa);
     Ok(fa)

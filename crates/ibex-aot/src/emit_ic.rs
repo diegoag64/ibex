@@ -407,7 +407,7 @@ pub(crate) fn emit_get_by_id(
 ) {
     let prefix = ctx.prefix;
     let site = call_site(pc, len, dst, atom as usize);
-    let fb_kind = ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic));
+    let fb_kind = ctx.ic_kind(ic);
     let role = ctx.cse.roles[inst_idx];
     let _ = writeln!(out, "    {{ int _hit = 0; uint64_t _gv = ETAG_UNDEFINED;");
     // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — inline monomorphic GetById entries[0] probe
@@ -457,7 +457,7 @@ pub(crate) fn emit_put_by_id(
     live_after: RegSet,
 ) {
     let prefix = ctx.prefix;
-    let fb_kind = ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic));
+    let fb_kind = ctx.ic_kind(ic);
     let inv_mask = ctx.cse.active_slots_at[inst_idx];
     let _ = writeln!(out, "    {{ int _hit = 0;");
     if !ctx.use_ool_helpers && fb_kind != Some(IcFeedbackKind::Cold) {

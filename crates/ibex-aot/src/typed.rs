@@ -70,6 +70,8 @@ pub(crate) struct Plan<'v, 'a> {
 pub(crate) struct Body {
     pub(crate) code: String,
     pub(crate) callees: BTreeSet<u32>,
+    /// PCs at which a frame of the function can go back to ordinary code.
+    pub(crate) exits: BTreeSet<usize>,
     /// String ids of the constant globals the body folded.
     pub(crate) globals: BTreeSet<u16>,
     /// Classes some check in the body names.
@@ -278,10 +280,12 @@ impl<'a> Plan<'_, 'a> {
                 h if h & ANY == 0 && cands & h != 0 => cands & h,
                 _ => cands,
             };
-            let jump = |target: usize| {
+            let mut back = None;
+            let mut jump = |target: usize| {
                 if target > pc {
                     return format!("goto P{target};");
                 }
+                back = Some(target);
                 let live_boxes = boxes(fa.live_in_at_pc(target));
                 if let Some(need) = batch_need {
                     format!(
@@ -1123,6 +1127,11 @@ impl<'a> Plan<'_, 'a> {
             if line.contains(&format!("goto D{pc};")) {
                 deopts.insert(pc);
             }
+            // A batched backedge can leave at the loop header, and a call after it returned.
+            b.exits.extend(back.filter(|_| batch_need.is_some()));
+            if line.contains("TyRet t;") {
+                b.exits.insert(pc + i.len);
+            }
             let defs = op_use_def(i.op, n).1;
             let known = copy.and_then(|src| st.facts.get(&src).copied());
             let known_no_q = copy.is_some_and(|src| st.no_q.contains(&src));
@@ -1368,6 +1377,7 @@ impl<'a> Plan<'_, 'a> {
         }
         b.code.push_str("    return (TyRet){SV_UNDEFINED,0u,budget,0u};\n");
         if !deopts.is_empty() {
+            b.exits.extend(&deopts);
             for pc in deopts {
                 let live = boxes(fa.live_in_at_pc(pc));
                 let _ = writeln!(b.code, "D{pc}: {live}vm->cur_ip=vm->funcs[{id}].code+{pc}; goto D;");

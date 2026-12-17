@@ -12,7 +12,7 @@
 //! @ref LLP 0004#settled-decisions-post-blind-panel — GNU C11 AOT codegen
 //! @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — liveness-filtered safepoint spills
 
-use crate::analyze::{CountedLoop, DecodedOp, FuncAnalysis, RegSet, TopTest};
+use crate::analyze::{CountedLoop, DecodedOp, FuncAnalysis, RegSet, Start, TopTest};
 use crate::dataview_opt::{
     DataViewOptPlan, emit_dv_decls, emit_dv_entry_reset, emit_dv_header_guard,
     emit_dv_hoisted_call_fast, emit_dv_invalidate, emit_dv_preheader, plan_dataview_opt,
@@ -65,6 +65,7 @@ pub struct ModuleCallHints<'a> {
     pub num_leaves: &'a [(u32, u16, Option<u64>)],
     pub numeric_twins: &'a [Option<crate::direct_call::NumericTwinInfo>],
     pub selective_mode: bool,
+    pub graph_roots: BTreeSet<u32>,
 }
 
 pub(crate) use emit_call::infer_upval_fn_hints;
@@ -101,6 +102,19 @@ pub(crate) fn call_site(pc: usize, len: usize, dst: u8, x: usize) -> String {
 }
 
 impl EmitCtx<'_> {
+    /// The code from a graph exit to the next backedge runs once. It keeps its property caches and
+    /// calls out of line, where they cost the same fuel.
+    pub(crate) fn after_exit(&self) -> bool {
+        matches!(self.fa.start, Start::Exits(_))
+    }
+
+    pub(crate) fn ic_kind(&self, ic: u8) -> Option<crate::pgo_feedback::IcFeedbackKind> {
+        if self.after_exit() {
+            return Some(crate::pgo_feedback::IcFeedbackKind::Cold);
+        }
+        self.feedback.and_then(|fb| fb.ic_kind(self.fa.fn_id, ic))
+    }
+
     /// Emit a liveness-filtered spill of `regs` and the fuel count for the `ibex_aot_compact_*`
     /// helpers, which publish `vm->fp` / `vm->cur_ip` themselves.
     pub(crate) fn spill_regs(&self, out: &mut String, regs: RegSet) {
@@ -227,8 +241,37 @@ impl EmitCtx<'_> {
             "if (__builtin_expect(budget == 0u || --budget == 0u, 0)) {{ vm->fp = fp; vm->cur_ip = fm->code + {target_pc}u; budget = ibex_slow_budget(vm); if (__builtin_expect(budget == 0u, 0)) {{ "
         );
         self.spill(out, live_at_target, target_pc);
-        out.push_str(" vm->paused_regs = fp->regs; vm->paused_ics = fm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET; } }");
+        out.push_str(" vm->paused_regs = fp->regs; vm->paused_ics = fm->ics; vm->fuel_budget_left = 0u; return DISPATCH_BUDGET; }");
+        let id = self.fa.fn_id;
+        if self.fa.start == Start::Entry && self.hints.graph_roots.contains(&id) {
+            let _ = write!(out, " ty_refill(&vm->funcs[{id}u]);");
+        }
+        out.push_str(" }");
+        if self.after_exit() {
+            out.push_str(" { ");
+            self.spill(out, live_at_target, target_pc);
+            let _ = write!(out, " return {}_loop_{id}(vm, fp, out_ret); }}", self.prefix);
+        }
     }
+}
+
+/// Targets of the backedges of `fa`.
+pub(crate) fn loop_headers(fa: &FuncAnalysis) -> BTreeSet<usize> {
+    fa.insts.iter().filter_map(|i| i.op.jump_target().filter(|&t| t <= i.pc)).collect()
+}
+
+/// Does ordinary code replace a loop of `fa` with a faster one? A method graph has no such loops.
+pub(crate) fn has_special_loop(module: &crate::PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str) -> bool {
+    let mut grid = String::new();
+    for pc in &fa.cfg_label_pcs {
+        crate::loop_opt_grid::emit(&mut grid, fa, fa.pc_to_idx[pc]);
+    }
+    !fa.counted_loops.is_empty()
+        || !grid.is_empty()
+        || !crate::loop_opt::affine::plan_affine_loops(fa).is_empty()
+        || !plan_ta_opt(fa).loops.is_empty()
+        || !plan_dataview_opt(&module.view, fa, false).loops.is_empty()
+        || !loop_fast::plan(module, fa, prefix).is_empty()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -265,19 +308,30 @@ pub(super) fn emit_function_inner(
     let mut helpers = crate::loop_opt::LoopHelpers { fn_id, code: String::new() };
     let nregs = fa.meta.num_regs as usize;
     let has_handlers = !fa.handlers.is_empty();
-    let is_cold = fn_id == view.header.entry_func && !fa.has_loops && fa.meta.code_len > 512;
-    let cold_attr = if is_cold { "__attribute__((cold)) " } else { "" };
+    let is_cold = fn_id == view.header.entry_func && !fa.has_loops && fa.meta.code_len > 512
+        || matches!(fa.start, Start::Exits(_));
+    let cold_attr = match fa.start {
+        // Its only caller is the cold copy, which would otherwise absorb the loop.
+        Start::Headers(_) => "__attribute__((noinline)) ",
+        _ if is_cold => "__attribute__((cold)) ",
+        _ => "",
+    };
     let _ = writeln!(
         out,
-        "IBEX_AOT_FN_LINK {cold_attr}int32_t {prefix}_fn_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
+        "IBEX_AOT_FN_LINK {cold_attr}int32_t {prefix}_{}_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{",
+        match fa.start {
+            Start::Entry => "fn",
+            Start::Exits(_) => "resume",
+            Start::Headers(_) => "loop",
+        }
     );
-    // @ref LLP 0024#11-typed-tier-2026-12-12 — one entry check, else the ordinary body below
-    let _ = writeln!(
-        out,
-        "#ifdef TY_ROOT_{fn_id}\n    {{ int32_t _ty = ty_root_{fn_id}(vm, fp, out_ret); if (_ty != INT32_MIN) return _ty; }}\n#endif"
-    );
-
-    let frame_backed = frame_backed(view, fa);
+    if fa.start == Start::Entry && hints.graph_roots.contains(&fn_id) {
+        // @ref LLP 0024#11-typed-tier-2026-12-12 — nothing in the loops themselves looks for the graph
+        let _ = writeln!(out, "    if (__builtin_expect(TY_HOT(vm->funcs[{fn_id}u]), 0)) {{ int32_t _ty = {prefix}_ty_root_{fn_id}(vm, fp, out_ret); if (_ty != INT32_MIN) return _ty; }}");
+    }
+    let large_frame = frame_backed(view, fa);
+    // With registers in the frame, each of the many starts of this copy needs no reloads or PHIs.
+    let frame_backed = large_frame || matches!(fa.start, Start::Exits(_));
     let pgo_hot = feedback.is_some_and(|fb| {
         fb.ic_kinds
             .range((fn_id, 0)..=(fn_id, u8::MAX))
@@ -285,7 +339,7 @@ pub(super) fn emit_function_inner(
     });
     let large_unselected = !hints.selective_mode && !pgo_hot && view.header.num_functions > 96;
     let use_ool_helpers = (large_unselected && fa.meta.code_len > 128)
-        || (!fa.has_loops && (frame_backed || fa.meta.code_len > 4096))
+        || (!fa.has_loops && (large_frame || fa.meta.code_len > 4096))
         || fa.meta.code_len > 8192;
     if use_ool_helpers {
         let _ = writeln!(out, "#define inline_truthy {prefix}_ool_truthy");
@@ -369,7 +423,7 @@ pub(super) fn emit_function_inner(
         || call_count >= 10
         || fa.meta.code_len > 1536
         || (large_unselected && call_count >= 1);
-    let cse = plan_get_by_id_cse(fa, compact_ics, use_ool_helpers, feedback);
+    let cse = plan_get_by_id_cse(fa, compact_ics, use_ool_helpers || matches!(fa.start, Start::Exits(_)), feedback);
     for s in 0..cse.num_slots {
         let _ = writeln!(
             out,
@@ -419,7 +473,27 @@ pub(super) fn emit_function_inner(
         entry_upval_regs: emit_call::compute_entry_upval_regs(fa),
     };
 
-    if let Some(Some(twin)) = hints.numeric_twins.get(fn_id as usize) {
+    let starts = match &fa.start {
+        Start::Entry => &BTreeSet::new(),
+        Start::Exits(pcs) | Start::Headers(pcs) => pcs,
+    };
+    if fa.start != Start::Entry {
+        let _ = writeln!(out, "    switch (vm->cur_ip - vm->funcs[{fn_id}u].code) {{");
+        for &pc in starts {
+            let _ = write!(out, "        case {pc}: ");
+            let live = fa.live_in_at_pc(pc);
+            ctx.reload(out, live);
+            if !ctx.frame_backed {
+                // What the loop would know from the code before it.
+                for reg in live.iter().filter(|&reg| ctx.num_plan.is_num(fa.pc_to_idx[&pc], reg)) {
+                    let _ = write!(out, " if (r{reg} >= FIRST_TAG_BITS) __builtin_unreachable();");
+                }
+            }
+            let _ = writeln!(out, " goto start_{pc};");
+        }
+        out.push_str("        default: __builtin_unreachable();\n    }\n");
+    }
+    if fa.start == Start::Entry && let Some(Some(twin)) = hints.numeric_twins.get(fn_id as usize) {
         crate::direct_call::emit_numeric_twin_entry(out, twin, prefix);
     }
 
@@ -427,7 +501,7 @@ pub(super) fn emit_function_inner(
     // A straight-line scalar function has no labels, handlers or loop preheaders
     // that could enter or depend on the middle of the fallback block.
     let mut runs_left = if !frame_backed && !compact_calls && !use_ool_helpers
-        && call_count > 0 && fa.label_pcs.is_empty() && !fa.has_loops
+        && call_count > 0 && fa.label_pcs.is_empty() && !fa.has_loops && starts.is_empty()
         && fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) == 0
     {
         2
@@ -517,6 +591,10 @@ pub(super) fn emit_function_inner(
         }
         if misses.contains(&pc) {
             let _ = writeln!(out, "ordinary_{pc}: ;");
+        }
+        if starts.contains(&pc) {
+            // Every cache above is still empty here, which its users check.
+            let _ = writeln!(out, "start_{pc}: ;");
         }
         if crate::literal::emit_branch(out, view, fa, inst_idx, false) {
             continue;

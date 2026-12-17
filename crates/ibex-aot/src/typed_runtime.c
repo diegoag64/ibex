@@ -3,7 +3,6 @@
    @ref LLP 0031.020#revised-ownership-boundary — such a module never updates boxes in place. */
 #define AOT_SHARES_SLOTS 1
 extern uint32_t ibex_aot_refill_fuel(VmState *vm, uint32_t budget, uint32_t need) IBEX_COLD;
-extern int32_t ibex_aot_resume_interpreted(VmState *vm, CallFrame *entry, uint64_t *out_ret) IBEX_COLD;
 extern uint32_t ibex_aot_own_slot(VmState *vm, uint32_t obj, uint32_t sid) IBEX_COLD;
 extern uint32_t ibex_aot_ty_layout(VmState *vm, uint32_t shape, const uint16_t *sids, uint32_t n, uint8_t *out) IBEX_COLD;
 extern uint32_t ibex_aot_ty_child(VmState *vm, uint32_t shape, uint32_t sid) IBEX_COLD;
@@ -778,3 +777,28 @@ static TY_COLD TyRet ty_pause_v(VmState *vm, CallFrame *nf, uint64_t *nregs, uin
     vm->fuel_budget_left = 0u;
     return (TyRet){0u, 2u, 0u, 0u};
 }
+static int32_t ty_continue(VmState *vm, CallFrame *f, uint64_t *ret);
+/* Finish the materialized frames in ordinary code, innermost first. Each runs at the native
+   depth it would have had there, so a callee overflows the stack at the same call. */
+static TY_COLD int32_t ty_resume(VmState *vm, CallFrame *entry, uint64_t *out_ret) {
+    uint32_t depth = vm->aot_depth;
+    uint64_t ret = ETAG_UNDEFINED;
+    int32_t st;
+    for (CallFrame *f = vm->fp;; f--) {
+        vm->fp = f;
+        vm->aot_depth = depth + (uint32_t)(f - entry);
+        st = ty_continue(vm, f, &ret);
+        /* Typed functions have no handlers, so a throw leaves all of them. */
+        if (st != DISPATCH_OK || f == entry) break;
+        f->saved_regs[f->dst_reg] = ret;
+        vm->cur_ip = f->saved_ip;
+    }
+    vm->aot_depth = depth;
+    if (st == DISPATCH_OK) *out_ret = ret;
+    return st;
+}
+/* What one entry did for its method. An exit on a wrong guess, or too little work in the tier to
+   pay for the checks, makes the method wait for this many more refills at its loops. An exit for
+   memory or fuel says nothing. */
+#define TY_HOLD 16u
+static void ty_note(FuncExecMeta *fm, int hold) { if (!fm->init_kind) fm->init_data = hold ? TY_HOLD : 1u; }
