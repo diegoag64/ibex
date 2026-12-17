@@ -352,7 +352,7 @@ pub(crate) fn try_inline_proto_pure_leaf(
     }
     // @ref LLP 0032.003#2.1 — direct field reads in a collection search.
     // The index argument must survive both LoadThis and the field load.
-    if cfg!(all(unix, feature = "jit", target_arch = "x86_64")) && snap.live_realm
+    if cfg!(all(unix, feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))) && snap.live_realm
         && !hir.has_exc_handlers && meta.flags == 0 && meta.num_upvalues == 0
         && meta.num_params as usize == arg_vals.len() && hir.num_ics <= 32
         && let Some(op) = crate::build_inline_helpers::field_result(&insts, snap, callee_fn_id)

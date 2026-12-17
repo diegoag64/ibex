@@ -281,7 +281,7 @@ fn is_nested_proto_callee_supported(
         return matches!(field_result(outer, snap, outer_id),
             Some(DecodedOp::CallProp0 { .. } | DecodedOp::CallProp1 { .. }))
             && meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_GENERATOR | ibex_bc::FUNC_FLAG_ASYNC) == 0
-            && cfg!(target_arch = "x86_64")
+            && cfg!(any(target_arch = "x86_64", all(target_arch = "aarch64", unix, feature = "jit")))
             && std::env::var_os("IBEX_JIT_NO_ARRAY_ACCESSOR").is_none();
     }
     let mut cold_deopt_pc: Option<usize> = None;
@@ -1352,7 +1352,7 @@ fn repeated_bounds_recheck_method_and_storage_after_callback() {
     check_collection_case(source, 0, true);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn direct_collection_reads_compare_identity_before_coercion() {
     let source = r#"
@@ -1383,7 +1383,7 @@ fn direct_collection_reads_compare_identity_before_coercion() {
     check_collection_case(source, 1, false);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn nested_collection_methods_replay_accessors_and_charge_both_calls() {
     let src = r#"
@@ -1442,7 +1442,7 @@ fn filtered_method_receivers_preserve_coercion_getters_and_fuel() {
     check_collection_case(source, 0, false);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn check_collection_case(src: &str, entries: u8, repeated: bool) {
     use ibex_compile::{CompileOptions, compile_source};
     use ibex_vm::{RunOutcome, Vm, VmConfig};

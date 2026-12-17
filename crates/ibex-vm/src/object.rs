@@ -1044,7 +1044,7 @@ fn lookup_proto_with_getter(
 #[path = "object_put.rs"]
 mod object_put;
 pub use object_put::put_prop_with_ic;
-pub(crate) use object_put::set_property;
+pub(crate) use object_put::{reject_read_only, set_property};
 
 pub fn has_prop_by_atom(vm: &Vm, receiver: Value, atom: u32) -> bool {
     crate::object_es2024::has_prop_by_atom_impl(vm, receiver, atom)

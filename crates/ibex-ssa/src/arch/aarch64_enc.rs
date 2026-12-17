@@ -41,6 +41,23 @@ pub enum ArmCond {
     Le = 0xD, // signed <=
 }
 
+pub(super) enum RegPair {
+    Gp(u32, u32),
+    Fp(u32, u32),
+}
+
+impl RegPair {
+    // STP [sp, #imm]. The signed offset counts eight-byte words.
+    fn stack_store(self, offset: u32) -> u32 {
+        debug_assert!(offset <= 504 && offset.is_multiple_of(8));
+        let (op, x, y) = match self {
+            Self::Gp(x, y) => (0xa900_0000, x, y),
+            Self::Fp(x, y) => (0x6d00_0000, x, y),
+        };
+        op | ((offset / 8) << 15) | (y << 10) | (X_SP << 5) | x
+    }
+}
+
 pub struct Arm64Asm<'a> {
     pub buf: &'a mut CodeBuf,
 }
@@ -226,9 +243,32 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x6B00_001F | (rm << 16) | (rn << 5));
     }
 
-    pub fn cmp_w_imm(&mut self, rn: u32, imm12: u32) {
+    pub fn cmp_w_const(&mut self, rn: u32, tmp: u32, n: u32) {
+        if n < 4096 {
+            self.cmp_w_imm(rn, n);
+        } else {
+            self.mov_imm64(tmp, u64::from(n));
+            self.cmp_w(rn, tmp);
+        }
+    }
+
+    pub fn subs_w_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
         debug_assert!(imm12 < 4096);
-        self.ins(0x7100_001F | (imm12 << 10) | (rn << 5));
+        self.ins(0x7100_0000 | (imm12 << 10) | (rn << 5) | rd);
+    }
+
+    // @ref LLP 0032.001#2.3 — test equality with a negative high halfword.
+    pub fn cmp_pointer_tag(&mut self, rn: u32, tmp: u32, tag: u64) {
+        const { assert!(crate::abi::VAL_PTAG_MASK == 0xffff << 48) }
+        let magnitude = (tag.wrapping_neg() >> 48) as u32;
+        debug_assert!(tag << 16 == 0 && (1..4096).contains(&magnitude));
+        // ASR Xtmp, Xn, #48 then CMN Wtmp, #magnitude. Only Z is consumed.
+        self.ins(0x9370_FC00 | (rn << 5) | tmp);
+        self.ins(0x3100_001F | (magnitude << 10) | (tmp << 5));
+    }
+
+    pub fn cmp_w_imm(&mut self, rn: u32, imm12: u32) {
+        self.subs_w_imm(X_ZR, rn, imm12);
     }
 
     pub fn csel_w(&mut self, rd: u32, rn: u32, rm: u32, cond: ArmCond) {
@@ -320,14 +360,12 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0xA8C0_0000 | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt1);
     }
 
-    pub fn stp_d_pre(&mut self, dt1: u32, dt2: u32, rn: u32, imm7_bytes: i32) {
-        let imm7 = ((imm7_bytes >> 3) as u32) & 0x7F;
-        self.ins(0x6D80_0000 | (imm7 << 15) | (dt2 << 10) | (rn << 5) | dt1);
+    pub(super) fn save_pair(&mut self, pair: RegPair, offset: u32) {
+        self.ins(pair.stack_store(offset));
     }
 
-    pub fn ldp_d_post(&mut self, dt1: u32, dt2: u32, rn: u32, imm7_bytes: i32) {
-        let imm7 = ((imm7_bytes >> 3) as u32) & 0x7F;
-        self.ins(0x6CC0_0000 | (imm7 << 15) | (dt2 << 10) | (rn << 5) | dt1);
+    pub(super) fn restore_pair(&mut self, pair: RegPair, offset: u32) {
+        self.ins(pair.stack_store(offset) | (1 << 22)); // LDP
     }
 
     pub fn b(&mut self, target: Label) {
@@ -442,6 +480,18 @@ impl<'a> Arm64Asm<'a> {
     pub fn fcvtzs_x_d(&mut self, xd: u32, dn: u32) {
         self.ins(0x9E78_0000 | (dn << 5) | xd);
     }
+}
+
+#[test]
+fn pointer_tags_use_signed_halfword_comparisons() {
+    use crate::abi::{VAL_PTAG_OBJECT, VAL_PTAG_STRING};
+
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    a.cmp_pointer_tag(7, 12, VAL_PTAG_OBJECT);
+    a.cmp_pointer_tag(5, 13, VAL_PTAG_STRING);
+    let words = buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+    assert!(words.eq([0x9370_fcec, 0x3100_099f, 0x9370_fcad, 0x3100_11bf]));
 }
 
 #[test]

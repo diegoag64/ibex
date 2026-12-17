@@ -94,13 +94,34 @@ Unix with descriptor-relative file access. On Linux they require `openat2`.
 For repeated runs, select a [versioned policy](./llp/0019.004-standalone-node-capabilities.rfc.md#3-who-can-grant)
 with `--grants=FILE`. To see caught denials, use
 `ibex --grant-report-fd=3 app.cjs 3>../denials.jsonl` with a private destination.
+For noisy applications, use `--grant-report-distinct-fd=3` instead. It
+groups repeated requests and reserves space for late file denials. Read
+through EOF even after a group reports truncation. See
+[how to draft and review a narrow policy](./llp/0019.006-supervised-node-grants.rfc.md#2-how-an-agent-authors-a-policy).
 Treat reported requests as untrusted input. Review them against the job.
 These controls do not isolate native code or limit CPU or memory.
+
+For example, compile a single `square.ts` with an installed TypeScript 5.9.2.
+The compiler can probe for optional caches and ancestor directories.
+Check the emitted JavaScript before widening access for those probes.
+
+```sh
+ts="$PWD/node_modules/typescript"
+ibex --allow-import="$ts/" --allow-read="$ts/lib/" \
+  --allow-read=square.ts --allow-write=square.js \
+  "$ts/bin/tsc" --skipLibCheck --target es2020 --module commonjs square.ts
+```
 
 Builds and native launchers require trust. New packages run with baseline
 authority unless built with `ibex build --allow-all`. Use
 `ibex run --allow-read=sales.csv --package ./report` for a bytecode package
 that needs data selected at launch.
+
+Some servers embed JavaScript in HTML with `fn.toString()`. For those apps,
+use `ibex build --keep-function-source app.cjs` with the native bundler.
+This also works with `--aot-all`. The executable includes function bodies
+and comments, so review what you ship. The default omits that text.
+This option grants no access to source files at runtime.
 
 In compatibility mode, the native source runner can launch [child processes](./llp/0019.003-node-compatibility.rfc.md#44-child-processes)
 and run [file-based workers](./llp/0019.003-node-compatibility.rfc.md#45-worker-threads).
@@ -134,7 +155,10 @@ include separate results for source and packaged execution.
 For trusted native dependencies, add `node-api` to the Cargo feature list
 to try the [experimental Node-API loader](./llp/0019.003-node-compatibility.rfc.md#61-native-addons)
 in source mode. Native code runs with the process's full permissions.
-Only a subset of Node-API is available. Packaged executables cannot load addons.
+The loader exports the 155 stable Node-API 10 functions checked against
+Node 26.7.0. Addon behavior is still experimental. Packaged executables
+cannot load addons. Add the separate `intl` feature for applications such
+as Pi that use Unicode emoji properties of strings.
 
 To try Vite with an existing trusted project, build the standalone runner
 from this repository, then switch to the project with dependencies installed.

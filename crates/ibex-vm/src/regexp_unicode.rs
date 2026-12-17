@@ -19,6 +19,10 @@ pub enum UnicodeProperty {
     // Binary properties
     Ascii, AsciiHexDigit, Alphabetic, WhiteSpace, HexDigit, IdStart, IdContinue, JoinControl,
     ExtendedPictographic, RegionalIndicator, DefaultIgnorableCodePoint,
+    #[cfg(feature = "intl")]
+    ScriptExtensions(icu_properties::props::Script),
+    #[cfg(feature = "intl")]
+    ScriptValue(icu_properties::props::Script),
     // Scripts
     ScriptLatin, ScriptGreek, ScriptCyrillic, ScriptArabic, ScriptHebrew,
     ScriptHan, ScriptHiragana, ScriptKatakana, ScriptHangul, ScriptDevanagari, ScriptCommon,
@@ -30,6 +34,13 @@ impl UnicodeProperty {
         if let Some((key, val)) = spec.split_once('=') {
             match key {
                 "General_Category" | "gc" => Self::parse_gc(val),
+                #[cfg(feature = "intl")]
+                "Script_Extensions" | "scx" | "Script" | "sc" => {
+                    let script = icu_properties::PropertyParser::<icu_properties::props::Script>::new()
+                        .get_strict(val).ok_or_else(|| format!("Unknown Unicode Script={val} in RegExp"))?;
+                    Ok(if matches!(key, "Script" | "sc") { Self::ScriptValue(script) } else { Self::ScriptExtensions(script) })
+                }
+                #[cfg(not(feature = "intl"))]
                 "Script" | "sc" => Self::parse_script(val),
                 _ => Err(format!("Unsupported Unicode property \\p{{{spec}}} in RegExp")),
             }
@@ -96,6 +107,7 @@ impl UnicodeProperty {
         }
     }
 
+    #[cfg(not(feature = "intl"))]
     fn parse_script(val: &str) -> Result<Self, String> {
         match val {
             "Latin" | "Latn" => Ok(Self::ScriptLatin),
@@ -215,6 +227,10 @@ impl UnicodeProperty {
             Self::ExtendedPictographic => in_ranges(EXTENDED_PICTOGRAPHIC, cp),
             Self::RegionalIndicator => (0x1F1E6..=0x1F1FF).contains(&cp),
             Self::DefaultIgnorableCodePoint => in_ranges(DEFAULT_IGNORABLE_RANGES, cp),
+            #[cfg(feature = "intl")]
+            Self::ScriptExtensions(script) => icu_properties::script::ScriptWithExtensions::new().has_script32(cp, script),
+            #[cfg(feature = "intl")]
+            Self::ScriptValue(script) => icu_properties::script::ScriptWithExtensions::new().get_script_val32(cp) == script,
             Self::ScriptLatin => in_ranges(SCRIPT_LATIN, cp),
             Self::ScriptGreek => in_ranges(SCRIPT_GREEK, cp),
             Self::ScriptCyrillic => in_ranges(SCRIPT_CYRILLIC, cp),

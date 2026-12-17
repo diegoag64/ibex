@@ -27,7 +27,13 @@ impl FileSystem for SourceFs {
         let Some(p) = current() else {
             return self.0.metadata(path);
         };
-        Ok(p.load(path, true)?.0.metadata()?.into())
+        match p.load(path, true) {
+            Ok((file, _)) => Ok(file.metadata()?.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && p.module_search_prefix(path) => {
+                Ok(FileMetadata::new(false, true, false))
+            }
+            Err(e) => Err(e),
+        }
     }
     fn symlink_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
         if restricted() {

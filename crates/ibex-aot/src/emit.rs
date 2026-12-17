@@ -93,6 +93,34 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) entry_upval_regs: Option<[Option<(u8, u32)>; 256]>,
 }
 
+/// Use the preceding load as a code-size hint. The generated C checks the actual callee.
+fn decimal_call(ctx: &EmitCtx<'_>, index: usize) -> Option<(&'static str, String)> {
+    let named = |atom: u16, name: &[u8]| {
+        ctx.view.string_entry(atom.into()).is_some_and(|s| !s.is_two_byte && s.raw == name)
+    };
+    match ctx.fa.insts[index].op {
+        DecodedOp::CallProp1 { atom, a0, .. } if named(atom, b"toFixed") => {
+            Some(("BID_NUMBER_TO_FIXED", format!("try_to_fixed_two(vm, cage, _tv, r{a0}, &_nret)")))
+        }
+        DecodedOp::Call1 { callee, a0, .. } => {
+            for inst in ctx.fa.insts[index.saturating_sub(12)..index].iter().rev() {
+                if let DecodedOp::GetGlobalById { dst, atom, .. } = inst.op
+                    && dst == callee && named(atom, b"Number")
+                {
+                    return Some(("BID_NUMBER_CTOR", format!("try_short_decimal(vm, r{a0}, &_nret)")));
+                }
+                if crate::analyze::op_use_def(inst.op, ctx.fa.meta.num_regs).1.contains(callee)
+                    || ctx.fa.label_pcs.contains(&inst.pc)
+                {
+                    break;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Pack a call site for the `ibex_aot_compact_*` helpers (`AOT_SITE_*` in `dispatch_abi.h`).
 /// `x` is the argument count, the atom for `compact_get_id_slow`, or the slot for `store_slot_slow`.
 pub(crate) fn call_site(pc: usize, len: usize, dst: u8, x: usize) -> String {
@@ -503,7 +531,7 @@ pub(super) fn emit_function_inner(
     // A straight-line scalar function has no labels, handlers or loop preheaders
     // that could enter or depend on the middle of the fallback block.
     let mut runs_left = if !frame_backed && !compact_calls && !use_ool_helpers
-        && call_count > 0 && fa.label_pcs.is_empty() && !fa.has_loops && starts.is_empty()
+        && !has_handlers && fa.label_pcs.is_empty() && !fa.has_loops && starts.is_empty()
         && fa.meta.flags & (ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR) == 0
     {
         2
@@ -535,11 +563,11 @@ pub(super) fn emit_function_inner(
         let captured = matches!(counted, Some(CountedLoop::TypedNumericLoop {
             top_test: Some(TopTest::Cell { .. }), ..
         }));
-        let mut emit_loop = |out: &mut String, cl| {
-            emit_counted_loop_with_helpers(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves, Some(&mut helpers));
+        let emit_loop = |out: &mut String, cl, helpers: &mut crate::loop_opt::LoopHelpers| {
+            emit_counted_loop_with_helpers(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves, Some(helpers));
         };
         if let Some(cl) = counted && captured {
-            emit_loop(out, cl);
+            emit_loop(out, cl, &mut helpers);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
             crate::loop_opt::affine::emit_preheader_reset(out, inst_idx, plan);
@@ -556,12 +584,13 @@ pub(super) fn emit_function_inner(
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
         if fa.has_loops && counted.is_none() && fa.cfg_label_pcs.contains(&pc) {
             crate::loop_opt_grid::emit(out, fa, inst_idx);
+            crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
             crate::loop_opt::affine::emit_affine_loop(out, &ctx, inst_idx, plan);
         }
         if let Some(cl) = counted && !captured {
-            emit_loop(out, cl);
+            emit_loop(out, cl, &mut helpers);
         }
         if let Some(chunk) = next_chunk.next_if(|chunk| chunk.pc == pc) {
             if chunk.action.is_some() {
@@ -602,6 +631,7 @@ pub(super) fn emit_function_inner(
             continue;
         }
         if runs_left > 0 && inst_idx >= run_end
+            && (call_count > 0 || inst_idx == 0)
             && let Some(end) = crate::num_opt::emit_numeric_run(out, &ctx, inst_idx)
         {
             run_end = end;
@@ -1012,7 +1042,12 @@ fn emit_inst(
             let _ = writeln!(out, "    {{ const uint8_t *_lo = cage + (uint32_t)r{obj};");
             let _ = writeln!(out, "      if ((r{obj} & PTAG_MASK) == PTAG_STRING || ((r{obj} & PTAG_MASK) == PTAG_OBJECT && _lo[0] == CELL_ARRAY)) {{ uint32_t _l; memcpy(&_l, _lo + 4, 4); r{dst} = f64_to_u64((double)_l); }}");
             let _ = write!(out, "      else {{ uint64_t _lv; if (__builtin_expect(!ibex_aot_get_length(vm, cage, r{obj}, &_lv), 0)) {{ ");
-            ctx.slow_assign(out, inst_idx, pc, live_after, &format!("_lv = ibex_slow_get_length(vm, r{obj});"), "");
+            // @ref LLP 0032.003#2.1 — resolve and enter a custom length getter as a resumable JS call.
+            let site = call_site(pc, len, dst, 0);
+            ctx.spill(out, live_in, pc);
+            let _ = write!(out, " uint64_t _getter = 0; _lv = ibex_slow_get_length_dispatch(vm, r{obj}, &_getter); int32_t _cst = vm->status; ");
+            let _ = write!(out, "if (_getter && _cst == DISPATCH_OK) _cst = ibex_aot_compact_call_noleaf(vm, fp, _getter, _lv, NULL, {site}, &_lv); ");
+            ctx.check_call(out, inst_idx, pc, live_after);
             let _ = writeln!(out, " }} r{dst} = _lv; }} }}");
         }
         DecodedOp::PutOwnBySlot { obj, slot, val } => {
@@ -1094,6 +1129,13 @@ fn emit_inst(
             emit_construct(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after);
         }
         DecodedOp::CallBuiltin { dst, bid, base, argc } => {
+            if matches!(bid, 412 | 413 | 415) && argc >= 2 {
+                // @ref LLP 0004#super-constructor-calls — only an object receiver invokes the base.
+                let receiver = base + 1;
+                let _ = write!(out, "    if ((r{receiver} & PTAG_MASK) == PTAG_OBJECT) {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = writeln!(out, " return ibex_aot_finish_interpreted(vm, out_ret); }}");
+            }
             if bid == 550 && argc == 2 {
                 let b1 = base + 1;
                 let _ = write!(

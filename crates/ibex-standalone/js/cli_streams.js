@@ -3,6 +3,7 @@
 export function init(host, handle, web) {
   const ctx = handle._ctx;
   const {Buffer, proc, modules} = ctx;
+  ctx.readableStreamTee = web?.ReadableStreamTee;
   const {Blob} = modules["node:buffer"];
   if (web?.resolveObjectURL) modules["node:buffer"].resolveObjectURL = web.resolveObjectURL;
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — let adapters

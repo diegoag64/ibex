@@ -512,4 +512,80 @@ export function init(host, handle) {
     return parts.join(" ");
   }
   ctx.formatters = {utilInspect, utilFormat, formatWithOptions, stripVTControlCharacters, styleText};
+
+  // @ref LLP 0019.003#44-child-processes — libuv uses platform error numbers
+  // and stable messages. Keep synthetic DNS and stream codes out of node:os.
+  let errors;
+  function errorTable() {
+    if (errors) return errors;
+    const numbers = {
+      EAI_ADDRFAMILY:3000,EAI_AGAIN:3001,EAI_BADFLAGS:3002,EAI_BADHINTS:3013,
+      EAI_CANCELED:3003,EAI_FAIL:3004,EAI_FAMILY:3005,EAI_MEMORY:3006,
+      EAI_NODATA:3007,EAI_NONAME:3008,EAI_OVERFLOW:3009,EAI_PROTOCOL:3014,
+      EAI_SERVICE:3010,EAI_SOCKTYPE:3011,ECHARSET:4080,ENONET:4056,
+      UNKNOWN:4094,EOF:4095,EREMOTEIO:4030,EFTYPE:4028,EUNATCH:4023,
+      ...host.constants("uv"), ...host.constants("errno"),
+    };
+    const messages = {
+      E2BIG:"argument list too long", EACCES:"permission denied",
+      EADDRINUSE:"address already in use", EADDRNOTAVAIL:"address not available",
+      EAFNOSUPPORT:"address family not supported", EAGAIN:"resource temporarily unavailable",
+      EAI_ADDRFAMILY:"address family not supported", EAI_AGAIN:"temporary failure",
+      EAI_BADFLAGS:"bad ai_flags value", EAI_BADHINTS:"invalid value for hints",
+      EAI_CANCELED:"request canceled", EAI_FAIL:"permanent failure",
+      EAI_FAMILY:"ai_family not supported", EAI_MEMORY:"out of memory",
+      EAI_NODATA:"no address", EAI_NONAME:"unknown node or service",
+      EAI_OVERFLOW:"argument buffer overflow", EAI_PROTOCOL:"resolved protocol is unknown",
+      EAI_SERVICE:"service not available for socket type", EAI_SOCKTYPE:"socket type not supported",
+      EALREADY:"connection already in progress", EBADF:"bad file descriptor",
+      EBUSY:"resource busy or locked", ECANCELED:"operation canceled",
+      ECHARSET:"invalid Unicode character", ECONNABORTED:"software caused connection abort",
+      ECONNREFUSED:"connection refused", ECONNRESET:"connection reset by peer",
+      EDESTADDRREQ:"destination address required", EEXIST:"file already exists",
+      EFAULT:"bad address in system call argument", EFBIG:"file too large",
+      EHOSTUNREACH:"host is unreachable", EINTR:"interrupted system call",
+      EINVAL:"invalid argument", EIO:"i/o error", EISCONN:"socket is already connected",
+      EISDIR:"illegal operation on a directory", ELOOP:"too many symbolic links encountered",
+      EMFILE:"too many open files", EMSGSIZE:"message too long", ENAMETOOLONG:"name too long",
+      ENETDOWN:"network is down", ENETUNREACH:"network is unreachable",
+      ENFILE:"file table overflow", ENOBUFS:"no buffer space available", ENODEV:"no such device",
+      ENOENT:"no such file or directory", ENOMEM:"not enough memory", ENONET:"machine is not on the network",
+      ENOPROTOOPT:"protocol not available", ENOSPC:"no space left on device",
+      ENOSYS:"function not implemented", ENOTCONN:"socket is not connected",
+      ENOTDIR:"not a directory", ENOTEMPTY:"directory not empty",
+      ENOTSOCK:"socket operation on non-socket", ENOTSUP:"operation not supported on socket",
+      EOVERFLOW:"value too large for defined data type", EPERM:"operation not permitted",
+      EPIPE:"broken pipe", EPROTO:"protocol error", EPROTONOSUPPORT:"protocol not supported",
+      EPROTOTYPE:"protocol wrong type for socket", ERANGE:"result too large", EROFS:"read-only file system",
+      ESHUTDOWN:"cannot send after transport endpoint shutdown", ESPIPE:"invalid seek",
+      ESRCH:"no such process", ETIMEDOUT:"connection timed out", ETXTBSY:"text file is busy",
+      EXDEV:"cross-device link not permitted", UNKNOWN:"unknown error", EOF:"end of file",
+      ENXIO:"no such device or address", EMLINK:"too many links", EHOSTDOWN:"host is down",
+      EREMOTEIO:"remote I/O error", ENOTTY:"inappropriate ioctl for device",
+      EFTYPE:"inappropriate file type or format", EILSEQ:"illegal byte sequence",
+      ESOCKTNOSUPPORT:"socket type not supported", ENODATA:"no data available",
+      EUNATCH:"protocol driver not attached", ENOEXEC:"exec format error",
+    };
+    errors = new Map();
+    for (const [name,message] of Object.entries(messages)) {
+      if (numbers[name] !== undefined) errors.set(-numbers[name],[name,message]);
+    }
+    return errors;
+  }
+  function lookupError(err,index) {
+    if (typeof err !== "number") throw Object.assign(new TypeError(
+      'The "err" argument must be of type number. Received ' + utilInspect(err)), {code:"ERR_INVALID_ARG_TYPE"});
+    if (!Number.isSafeInteger(err) || err >= 0) throw Object.assign(new RangeError(
+      'The value of "err" is out of range. It must be a negative integer. Received ' + err), {code:"ERR_OUT_OF_RANGE"});
+    return errorTable().get(err)?.[index] ?? "Unknown system error " + err;
+  }
+  ctx.systemErrors = {
+    getSystemErrorName(err) { return lookupError(err,0); },
+    getSystemErrorMessage(err) { return lookupError(err,1); },
+    getSystemErrorMap() {
+      const copy = new Map();
+      for (const [n,pair] of errorTable()) copy.set(n,pair.slice());
+      return copy;
+    },
+  };
 }

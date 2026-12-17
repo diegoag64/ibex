@@ -945,7 +945,7 @@ pub(crate) fn extract_required_literal(ast: &Ast, flags: u32) -> Option<crate::r
                 })
             }
             Ast::Repeat { inner, min, max, .. } => ast_width(inner, unicode).repeat(*min, *max),
-            Ast::Backref(_) | Ast::NamedBackref(_) => Width::UNBOUNDED,
+            Ast::Strings(_) | Ast::Backref(_) | Ast::NamedBackref(_) => Width::UNBOUNDED,
         }
     }
 

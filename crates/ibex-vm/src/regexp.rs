@@ -348,6 +348,18 @@ impl CharClass {
     }
 }
 
+// Sorted by code point so a prefix narrows to a contiguous slice without allocations.
+pub(crate) type StringSet = Arc<[Box<[u32]>]>;
+
+fn set_bytes(ops: &[Op]) -> usize {
+    ops.iter().fold(0usize, |n, op| match op {
+        Op::Strings(words) => words.iter().fold(n, |bytes, word| {
+            bytes.saturating_add(size_of_val(word)).saturating_add(size_of_val(&**word))
+        }),
+        _ => n,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
     Match,
@@ -355,6 +367,7 @@ pub(crate) enum Op {
     LitBytes(Vec<u8>), // fast multi-byte ASCII literal run
     Dot,
     Class(u16),
+    Strings(StringSet),
     Digit(bool),
     Word(bool),
     Space(bool),
@@ -742,6 +755,8 @@ impl RegExpCache {
                     .capacity()
                     .saturating_mul(core::mem::size_of::<Op>()),
             )
+            .saturating_add(set_bytes(&compiled.ops))
+            .saturating_add(compiled.sub_progs.iter().fold(0usize, |n, p| n.saturating_add(set_bytes(&p.ops))))
             .saturating_add(compiled.classes.capacity().saturating_mul(64))
             .saturating_add(compiled.sub_progs.capacity().saturating_mul(48))
             .saturating_add(compiled.named_groups.capacity().saturating_mul(32))
@@ -856,6 +871,17 @@ impl Compiler {
             Ast::Empty => {}
             Ast::Lit(u) => ops.push(Op::Lit(*u)),
             Ast::Dot => ops.push(Op::Dot),
+            Ast::Strings(words) => {
+                let mut ordered = words.clone();
+                if reverse {
+                    let data = Arc::make_mut(&mut ordered);
+                    for word in data.iter_mut() {
+                        word.reverse();
+                    }
+                    data.sort_unstable();
+                }
+                ops.push(Op::Strings(ordered));
+            }
             Ast::Class(cc) => {
                 let id = self.classes.len() as u16;
                 self.classes.push(cc.clone());

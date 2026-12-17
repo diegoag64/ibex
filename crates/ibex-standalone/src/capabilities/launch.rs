@@ -175,8 +175,13 @@ impl Launch {
                     break;
                 }
                 s if s.starts_with("--grants=") && file.is_none() => file = Some(&s[9..]),
-                s if s.starts_with("--grant-report-fd=") && report.is_none() => {
-                    report = Some(&s[18..])
+                s if s.starts_with("--grant-report-fd=")
+                    || s.starts_with("--grant-report-distinct-fd=") =>
+                {
+                    if report.is_some() {
+                        return Err("choose one grant report descriptor".into());
+                    }
+                    report = s.split_once('=');
                 }
                 s if s.starts_with("--allow-") => flags.push(narrow(s)?),
                 _ => break,
@@ -187,7 +192,7 @@ impl Launch {
         if full && restricted || file.is_some() && !flags.is_empty() {
             return Err("conflicting authority options".into());
         }
-        if let Some(s) = report {
+        if let Some((option, s)) = report {
             #[cfg(unix)]
             {
                 use std::os::fd::FromRawFd;
@@ -205,10 +210,13 @@ impl Launch {
                 if unsafe { libc::fcntl(copy, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDONLY {
                     return Err("report fd is read-only".into());
                 }
-                policy.report = Some(Arc::new(Mutex::new((f, 0))));
+                policy.report = Some(Arc::new(Report::new(
+                    f,
+                    option == "--grant-report-distinct-fd",
+                )));
             }
             #[cfg(not(unix))]
-            return Err(format!("unsupported report fd {s}"));
+            return Err(format!("unsupported report fd {option}={s}"));
         }
         if let Some(p) = file {
             flags = document(&std::fs::read(p).map_err(|e| e.to_string())?)?;

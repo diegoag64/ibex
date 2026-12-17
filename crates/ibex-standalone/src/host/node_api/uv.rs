@@ -228,7 +228,7 @@ pub(in crate::host) fn pump(cli: &CliHostHandle, vm: &mut Vm) -> Result<bool, Vm
         callbacks::unwind(&mut frame);
         if let Some(err) = frame.exception {
             let err = frame.scope.get(err);
-            return Err(VmError::Thrown(frame.scope.vm().format_value(err)));
+            return Err(callback_error(frame.scope.vm(), err));
         }
     }
     if uv.entered.get() {

@@ -137,7 +137,40 @@ pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
     let mut vm_guard = unsafe { vm_from_state(state) };
-    let vm: &mut Vm = &mut vm_guard;
+    refill_budget(&mut vm_guard)
+}
+
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+pub(crate) unsafe extern "C" fn try_inline_charge(state: *mut VmState, count: u32) -> u32 {
+    let mut vm = unsafe { vm_from_state(state) };
+    inline_charge(&mut vm, count)
+}
+
+// @ref LLP 0032.000#2.3 — only cross a slice if the refill cannot pause or
+// observe an inlined frame. Otherwise dispatch must see the entire unpaid call.
+#[cfg(all(feature = "jit", any(test, all(unix, target_arch = "aarch64"))))]
+pub(crate) fn inline_charge(vm: &mut Vm, count: u32) -> u32 {
+    let left = vm.state.fuel_budget_left;
+    if left == 0
+        || left > count
+        || count > u32::from(u8::MAX)
+        || vm.state.fuel_remaining_u64 != u64::MAX
+        || vm.overdraw_slice_active
+        || vm.timed_out
+        || vm.deadline.is_some()
+        || vm.preempt_check.is_some()
+        || vm.interrupt_handle.is_some()
+        || vm.profiler.is_some()
+    {
+        return 0;
+    }
+    // Settling the old grant pays the first `left` ticks of this call.
+    const { assert!(DEFAULT_FUEL_SLICE > u8::MAX as u32) }
+    refill_budget(vm) - (count - left)
+}
+
+#[inline]
+fn refill_budget(vm: &mut Vm) -> u32 {
     vm.slow_budget_cnt += 1;
     // The previous slice just reached zero — record exact spent fuel!
     vm.state.fuel_spent = vm

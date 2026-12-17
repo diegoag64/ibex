@@ -1385,3 +1385,42 @@ new Worker(code,{eval:true,execArgv:[]}).on("message",type => {
 "#).unwrap();
     assert_eq!(run(&dir, &["--expose-gc", "workers.cjs"], None), "inherited\n");
 }
+
+// @ref LLP 0019.003#6-source-loader — Pi imports one untyped dependency
+// along multiple paths. Both paths must share its single evaluation.
+#[test]
+fn repeated_imports_share_syntax_detected_modules() {
+    let dir = TempDir::new("shared_untyped");
+    for (file, body) in [
+        ("c.js", "module.exports = {}"),
+        ("e.js", "export default {}"),
+        ("left.mjs", "import c from './c.js'; import e from './e.js'; export {c,e}"),
+        ("right.mjs", "import c from './c.js'; import e from './e.js'; export {c,e}"),
+        ("main.mjs", "import * as a from './left.mjs'; import * as b from './right.mjs';
+            console.log(a.c === b.c, a.e === b.e, a.c !== a.e)"),
+    ] {
+        fs::write(dir.path().join(file), body).unwrap();
+    }
+    assert_eq!(super::run_node_fixture(&dir, "main.mjs", &[]), "true true true\n");
+}
+
+// @ref LLP 0019.003#6-source-loader — long generated literal tables need no recursive evaluation.
+#[test]
+fn generated_string_table_keeps_source_and_depth_bounds() {
+    let dir = TempDir::new("literal-chain");
+    let words = "'a\\n' + ".repeat(550);
+    fs::write(
+        dir.path().join("table.cjs"),
+        format!("function text() {{ return {words}'tail'; }}\nmodule.exports = text;"),
+    ).unwrap();
+    fs::write(dir.path().join("main.cjs"), r#"
+const text = require('./table.cjs');
+console.log(text() === 'a\n'.repeat(550) + 'tail', text.toString().includes("'a\\n' + "));
+"#).unwrap();
+    assert_eq!(run(&dir, &["main.cjs"], None), "true true\n");
+    fs::write(dir.path().join("deep.cjs"), format!("let x=1; {}x;", "x + ".repeat(550))).unwrap();
+    let bad = crate::compat::trusted(Command::new(ibex_bin())).current_dir(dir.path())
+        .arg("deep.cjs").output().unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("max_ast_depth"));
+}

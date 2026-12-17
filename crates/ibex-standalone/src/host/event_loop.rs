@@ -93,6 +93,9 @@ struct TimerMeta {
 pub struct EventLoop {
     tx: Sender<HostEvent>,
     rx: Receiver<HostEvent>,
+    // @ref LLP 0019.003#49-performance-timeline — cumulative time blocked on the event queue.
+    pub(super) idle: Duration,
+    pub(super) loop_start_ms: Option<f64>,
     next_timer_id: u64,
     next_seq: u64,
     heap: BinaryHeap<Reverse<TimerHeapEntry>>,
@@ -173,6 +176,8 @@ impl EventLoop {
         Self {
             tx,
             rx,
+            idle: Duration::ZERO,
+            loop_start_ms: None,
             next_timer_id: 1,
             next_seq: 1,
             heap: BinaryHeap::new(),
@@ -519,7 +524,10 @@ impl EventLoop {
         });
         #[cfg(windows)]
         let timeout=self.console.limit_wait(timeout);
-        match self.rx.recv_timeout(timeout) {
+        let before = Instant::now();
+        let result = self.rx.recv_timeout(timeout);
+        self.idle += before.elapsed();
+        match result {
             Ok(ev) => Some(ev),
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => None,
         }

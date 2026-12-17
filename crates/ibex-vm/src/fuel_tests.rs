@@ -2,6 +2,58 @@ use super::*;
 use crate::vm::VmConfig;
 use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
 
+#[cfg(feature = "jit")]
+#[test]
+fn inline_charge_straddles_one_slice_without_losing_ticks() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.set_fuel_budget(u64::MAX);
+    for (count, left) in [(1, 1), (2, 1), (2, 2), (255, 7)] {
+        for spent in [0, u64::MAX - 1] {
+            vm.state.fuel_spent = spent;
+            vm.state.fuel_slice_granted = 7;
+            vm.state.fuel_budget_left = left;
+            let balance = crate::slow::inline_charge(&mut vm, count);
+            assert_eq!(balance, DEFAULT_FUEL_SLICE - (count - left));
+            vm.state.fuel_budget_left = balance;
+            vm.settle_fuel_slice();
+            assert_eq!(vm.fuel_spent(), spent.saturating_add(u64::from(7 - left + count)));
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn observed_or_finite_inline_calls_stay_unpaid() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
+    vm.state.fuel_budget_left = 1;
+    let refused = |vm: &mut Vm| {
+        let before = (vm.fuel_spent(), vm.fuel_remaining(), vm.slow_budget_cnt);
+        assert_eq!(crate::slow::inline_charge(vm, 2), 0);
+        assert_eq!(before, (vm.fuel_spent(), vm.fuel_remaining(), vm.slow_budget_cnt));
+        assert_eq!(vm.state.fuel_budget_left, 1);
+        assert_eq!(vm.state.fuel_slice_granted, DEFAULT_FUEL_SLICE);
+    };
+    for reserve in [0, 1, u64::MAX - 1] {
+        vm.set_fuel_budget(reserve);
+        refused(&mut vm);
+    }
+    vm.set_fuel_budget(u64::MAX);
+    vm.set_preempt_check(Some(Box::new(|| panic!("unexpected poll"))));
+    refused(&mut vm);
+    vm.set_preempt_check(None);
+    vm.timed_out = true;
+    refused(&mut vm);
+    vm.timed_out = false;
+    let interrupt = crate::InterruptHandle::new();
+    vm.set_interrupt_handle(Some(interrupt.clone()));
+    refused(&mut vm);
+    interrupt.request_pause();
+    refused(&mut vm);
+    interrupt.request_abort();
+    refused(&mut vm);
+}
+
 #[test]
 fn adjacent_moves_read_prior_writes_and_allow_an_interior_jump_target() {
     // @ref LLP 0001#3.4 — entering a run in the middle must preserve earlier registers.
@@ -285,6 +337,11 @@ fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
         read(s, cap, obj, s, cap, obj, s)();
         if (a !== s || b !== cap || c !== obj || d !== s ||
             e !== cap || f !== obj || g !== s) throw 1;
+        // @ref LLP 0001#3.1 — sign-extend both ends of the compact integer
+        // range in the same group as a pointer, then decode a boxed tail.
+        read(-268435456, obj, 268435455, -1, -0, 268435456, obj)();
+        if (a !== -268435456 || b !== obj || c !== 268435455 || d !== -1 ||
+            !Object.is(e, -0) || f !== 268435456 || g !== obj) throw 2;
         // A small integer and boxed number exercise the mixed capture fallback.
         read(cap, s, s, cap, s, -7, 0.125)();
         "#,
@@ -906,6 +963,36 @@ fn build_two_microtasks_module() -> Vec<u8> {
 }
 
 #[test]
+fn loaded_module_microtasks_match_bytecode_fuel_and_resumption() {
+    let bytes = build_two_microtasks_module();
+    for grant in [0, 1, 2, 8, u64::MAX] {
+        let run = |loaded| {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: grant,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            let mut outcome = if loaded {
+                vm.load_module(bytes.clone()).unwrap();
+                vm.run_loaded_module_stepped().unwrap()
+            } else {
+                vm.run_module_stepped(bytes.clone()).unwrap()
+            };
+            let mut checkpoints = Vec::new();
+            while matches!(outcome, RunOutcome::OutOfFuel) {
+                assert!(checkpoints.len() < 16);
+                checkpoints.push((vm.fuel_spent(), vm.get_global("done").as_f64()));
+                outcome = vm.resume_with_fuel(1).unwrap();
+            }
+            assert!(matches!(outcome, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
+            assert_eq!(vm.get_global("done").as_f64(), Some(2.0));
+            (checkpoints, vm.fuel_spent())
+        };
+        assert_eq!(run(true), run(false), "initial fuel {grant}");
+    }
+}
+
+#[test]
 fn microtask_fuel_pause_and_resume_never_drops_jobs() {
     let bytes = build_two_microtasks_module();
 
@@ -1025,9 +1112,12 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
         Wrapper.prototype.size = function() { return this.list.size(); };
         Wrapper.prototype.at = function(i) { return this.list.at(i); };
         Wrapper.prototype.pick = function() { return this.k == mode.value ? this.a : this.b; };
+        Wrapper.prototype.equal = function() { return this.k === mode.value; };
+        Wrapper.prototype.different = function() { return this.k != mode.value; };
         var list = new List([1.5, 2, 3]), w = new Wrapper(list);
         for (var t = 0; t < 12; ++t) {
             w.k = t & 1;
+            if (w.equal() !== (w.k === 1) || w.different() !== (w.k === 0)) throw 15;
             if (w.pick() !== (w.k ? 3 : 4) || w.size() !== 3 || w.at(0) !== 1.5) throw 1;
         }
         // Fill each branch's cache in a different order with the same four receivers.
@@ -1055,7 +1145,16 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
         if (w.pick() !== 3 || hits !== 2) throw 5;
         w.k = 1;
         mode = {value: 2};
-        if (w.pick() !== 4) throw 6;
+        if (w.pick() !== 4 || w.equal() || !w.different()) throw 6;
+        mode.value = 1;
+        if (!w.equal() || w.different()) throw 16;
+        var taps = 0;
+        w.k = {valueOf() { ++taps; return 1; }};
+        if (w.equal() || taps !== 0 || w.different() || taps !== 1) throw 18;
+        w.k = 1;
+        Object.defineProperty(mode, "value", {get() { ++taps; throw 19; }});
+        try { w.different(); throw 20; } catch (e) { if (e !== 19 || taps !== 2) throw 21; }
+        mode = {value: 2};
         Object.defineProperty(w, "b", {get() { ++hits; return 9; }});
         if (w.pick() !== 9 || hits !== 3) throw 7;
         List.prototype.at = function(i) { return i + 10; };
@@ -1103,9 +1202,63 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
                 if std::env::var_os("IBEX_JIT_NO_FIELD_CHOICE").is_none() {
                     assert_eq!(plans(19), 1);
                 }
+                if std::env::var_os("IBEX_JIT_NO_FIELD_COMPARE").is_none() {
+                    assert_eq!(plans(20), 1);
+                    assert_eq!(plans(21), 1);
+                }
             }
             (stops, vm.fuel_spent())
         };
         assert_eq!(run(true), run(false));
+    }
+}
+
+#[test]
+fn array_literals_and_iteration_resume_at_observable_reads() {
+    // @ref LLP 0001#3.4 — a failed numeric read must preserve the already filled prefix.
+    let src = r#"
+        var hits = 0, r = {x: 1.25, y: -0, z: 7}, a = [r, r], count = 0;
+        function read(o) { return [o.x, o.y, o.z]; }
+        function walk() {
+            for (var o of a) {
+                var values = read(o);
+                if (values.length !== 3 || values[0] !== 1.25 ||
+                    !Object.is(values[1], -0) || values[2] !== 7) throw 1;
+                if (++count === 1) a.push(r);
+            }
+        }
+        for (var i = 0; i < 8; ++i) walk();
+        Object.defineProperty(a, 1, {get() { ++hits; return r; }});
+        walk();
+        if (hits !== 1 || count !== 27) throw 2;
+        r.y = "changed";
+        if (read(r).join() !== "1.25,changed,7") throw 3;
+        Object.defineProperty(r, "y", {get() { ++hits; this.z = 8; return 2; }});
+        if (read(r).join() !== "1.25,2,8") throw 4;
+        Object.defineProperty(r, "z", {get() { ++hits; throw 17; }});
+        try { read(r); throw 5; } catch (e) { if (e !== 17) throw e; }
+        globalThis.answer = hits;
+    "#;
+    let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
+        .unwrap();
+    let mut total = None;
+    for stress in [false, true] {
+        for step in [1, 3, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                lockdown: false,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(4.0));
+            assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
+        }
     }
 }

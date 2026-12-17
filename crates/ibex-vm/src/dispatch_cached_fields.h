@@ -44,7 +44,12 @@ static __attribute__((noinline)) const uint8_t *unpack_fields(
 /* @ref LLP 0001#3.4 — a chain of own object reads starting at a global.
  * Keep intermediate receivers in registers for any later call or miss.
  * A closure's own slots belong to its separate properties object. */
-static __attribute__((noinline)) const uint8_t *global_chain(
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+IBEX_ALWAYS_INLINE
+#else
+static __attribute__((noinline))
+#endif
+const uint8_t *global_chain(
     uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint32_t off, uint8_t dst
 ) {
     while (*ip == OP_GET_BY_ID8 && ip[2] == dst) {
@@ -115,6 +120,70 @@ IBEX_ALWAYS_INLINE int try_leaf_getter(uint8_t *cage, uint64_t callee, uint64_t 
 #endif
 
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0001#3.4 — fill a fresh array from cached numeric fields.
+ * No getter, allocation or collection can observe the unpublished lengths. */
+IBEX_ALWAYS_INLINE const uint8_t *push_number_fields(
+    uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip,
+    uint8_t dst, uint8_t *arr, uint8_t *data, uint32_t cap
+) {
+    uint32_t n = 0;
+    while (n < cap && *ip == OP_GET_BY_ID8 && ip[1] != dst) {
+        const uint8_t *push = ip + OP_LEN_GET_BY_ID8;
+        if (*push != OP_ARRAY_PUSH || push[1] != dst || push[2] != ip[1]) break;
+        uint64_t src = regs[ip[2]];
+        if ((src & PTAG_MASK) != PTAG_OBJECT) break;
+        const uint8_t *slot = own_inline_slot(cage + (uint32_t)src, ics + ip[4]);
+        if (!slot) break;
+        uint32_t sv;
+        memcpy(&sv, slot, 4);
+        if ((sv & STAG_MASK) != STAG_BOXED_DOUBLE && (sv & STAG_MASK) != STAG_SMI) break;
+        uint64_t value = unpack_sv(cage, sv);
+        regs[ip[1]] = value;
+        memcpy(data + OFF_DA_ELEMS + (size_t)n * 8, &value, 8);
+        ++n;
+        ip = push + OP_LEN_ARRAY_PUSH;
+    }
+    memcpy(data + OFF_DA_LEN, &n, 4);
+    memcpy(arr + OFF_HDR_EXTRA, &n, 4);
+    return ip;
+}
+
+/* @ref LLP 0001#3.4 — GetLength has already published the length.
+ * Only skip a comparison known to fall through and an own object read. */
+static __attribute__((noinline)) const uint8_t *next_array_object(
+    const uint8_t *cage, uint64_t *regs, const uint8_t *ip,
+    const uint8_t *arr, uint32_t meta, uint32_t len
+) {
+    const uint8_t *test = ip + OP_LEN_GET_LENGTH;
+    if (test[1] != ip[1] || ip[1] == ip[2] || (meta & FLAG_ARRAY_HAS_INDEX_PROPS) ||
+        (meta >> 16) == 0 || (meta >> 16) > 2) return test;
+    const uint8_t *get = test + OP_LEN_JLE_N;
+    if (*get != OP_GET_BY_VAL || get[2] != ip[2] || get[3] != test[2]) return test;
+    uint64_t key = regs[test[2]];
+    uint32_t idx;
+    if (key >= UINT64_C(0x41e0000000000000) ||
+        !decode_nonnegative_index(u64_to_f64(key), &idx) || idx >= len) return test;
+    uint32_t off, count, sv;
+    memcpy(&off, arr + OFF_ARR_STORAGE, 4);
+    if (!off) return test;
+    const uint8_t *data = cage + off;
+    memcpy(&count, data + OFF_SVA_LEN, 4);
+    if (idx >= count) return test;
+    memcpy(&sv, data + OFF_SVA_SLOTS + (size_t)idx * 4, 4);
+    if ((sv & STAG_MASK) != STAG_OBJECT) return test;
+    regs[get[1]] = PTAG_OBJECT | sv;
+    const uint8_t *next = get + OP_LEN_GET_BY_VAL;
+    if (*next == OP_ADD_I8_N && next[2] == get[3] && get[1] != get[3] && next[3] == 1) {
+        regs[next[1]] = f64_to_u64((double)(idx + 1));
+        next += OP_LEN_ADD_I8_N;
+        if (*next == OP_MOV) {
+            regs[next[1]] = regs[next[2]];
+            next += OP_LEN_MOV;
+        }
+    }
+    return next;
+}
+
 /* @ref LLP 0007.019#2.2 — only follow present own data slots. All
  * temporaries stay private until the last check succeeds. */
 IBEX_ALWAYS_INLINE uint32_t field_object(uint8_t *cage, uint32_t receiver, const Pic4 *ic) {
@@ -142,9 +211,10 @@ IBEX_ALWAYS_INLINE uint8_t *choice_slot(uint8_t *obj, uint64_t header, const Pic
 
 /* @ref LLP 0007.019#2.2 — the only equality here is between two
  * small integers. Any other input could require a coercion or a call. */
-IBEX_ALWAYS_INLINE int try_field_choice(
-    const VmState *vm, uint8_t *cage, const Pic4 *ics, uint32_t receiver, uint64_t *out
+IBEX_ALWAYS_INLINE int try_field_comparison(
+    const VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t receiver, uint64_t *out
 ) {
+    const Pic4 *ics = f->ics;
     uint64_t header;
     memcpy(&header, cage + receiver, 8);
     if ((uint8_t)header != CELL_OBJECT) return 0;
@@ -160,6 +230,10 @@ IBEX_ALWAYS_INLINE int try_field_choice(
     if (!right) return 0;
     memcpy(&rhs, right, 4);
     if ((rhs & STAG_MASK) != STAG_SMI) return 0;
+    if (f->init_kind != FIELD_CHOICE) {
+        *out = ETAG_BOOL | ((lhs == rhs) == (f->init_kind == FIELD_EQ));
+        return 1;
+    }
     uint8_t *result = choice_slot(cage + receiver, header, ics + (lhs == rhs ? 3 : 4));
     if (!result) return 0;
     memcpy(&sv, result, 4);
@@ -176,8 +250,8 @@ static __attribute__((noinline)) uint32_t try_field_read(
     if (budget <= 1u || (receiver & PTAG_MASK) != PTAG_OBJECT || argc != f->num_params ||
         f->aot_fn || !vm->jit_fns || vm->jit_depth >= IBEX_AOT_MAX_DEPTH ||
         vm->jit_fns[id] || vm->jit_hotness[id] != 0xffffu) return 0;
-    if (f->init_kind == FIELD_CHOICE) {
-        return try_field_choice(vm, cage, f->ics, (uint32_t)receiver, out);
+    if (f->init_kind >= FIELD_CHOICE) {
+        return try_field_comparison(vm, cage, f, (uint32_t)receiver, out);
     }
     uint32_t off = field_object(cage, (uint32_t)receiver, f->ics);
     if (!off) return 0;

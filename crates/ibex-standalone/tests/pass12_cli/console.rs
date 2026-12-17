@@ -834,3 +834,106 @@ fn live_query_and_iterator_inspection() {
 fn abort_signal_transfer_and_inspection() {
     check_both(include_str!("../fixtures/abort-transfer.mjs"));
 }
+
+// @ref LLP 0019.003#49-performance-timeline — function entries are delivered to observers only.
+#[test]
+fn node_function_timing_and_event_loop_snapshots() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+import {performance, PerformanceObserver, eventLoopUtilization, timerify, createHistogram} from 'node:perf_hooks'
+assert.equal(performance.timerify,timerify)
+assert.equal(performance.eventLoopUtilization,eventLoopUtilization)
+await new Promise(resolve => setTimeout(resolve,1))
+assert.deepEqual(eventLoopUtilization({idle:3,active:5},{idle:2,active:2}),{idle:1,active:3,utilization:0.75})
+const base = eventLoopUtilization()
+const hist = createHistogram()
+const obs = new PerformanceObserver(() => {})
+obs.observe({entryTypes:['function']})
+const plus = timerify(function plus(x) {return x + this.a}, {histogram:hist})
+assert.equal(plus.name,'timerified plus')
+assert.equal(plus.length,1)
+assert.equal(plus.call({a:2},5),7)
+assert.throws(timerify(()=>{throw Error('boom')}),/boom/)
+assert.throws(()=>timerify(plus,{histogram:{}}),{code:'ERR_INVALID_ARG_TYPE'})
+class Foo {constructor(x) {this.x=x}}
+const value = new (timerify(Foo))(1)
+assert.ok(value instanceof Foo)
+const records = obs.takeRecords()
+assert.deepEqual(records.map(e => [e.name,e.detail]),[['plus',[5]],['Foo',[1]]])
+assert.equal(performance.getEntriesByType('function').length,0)
+obs.disconnect()
+const timed = timerify(async function task(fail) {if(fail) throw Error('fail'); return 12},{histogram:hist})
+assert.equal(await timed(false),12)
+await assert.rejects(timed(true),/fail/)
+assert.equal(hist.count,3)
+await new Promise(resolve => setTimeout(resolve,15))
+const delta = eventLoopUtilization(base)
+assert.ok(delta.idle > 0 && delta.active >= 0 && delta.utilization <= 1)
+console.log('ok')
+"#);
+}
+
+// @ref LLP 0019.003#47-node-and-web-streams — isolate the second branch when requested.
+#[cfg(feature = "web-fetch")]
+#[test]
+fn node_stream_tee_clone_and_mime_parameters() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+import {MIMEType,MIMEParams,toUSVString,convertProcessSignalToExitCode,isArray} from 'node:util'
+import {ReadableStream,ReadableStreamTee} from 'node:stream/web'
+const mime = new MIMEType(' TEXT/PLAIN ; Charset=utf-8; charset=ignored; X="a;b"; Bad =X; empty=""')
+assert.ok(mime.params instanceof MIMEParams)
+assert.equal(mime.params.get('CHARSET'),'utf-8')
+assert.equal(mime.params.get('bad'),null)
+assert.deepEqual([...mime.params.keys()],['charset','x','empty'])
+mime.type='APPlication'
+mime.params.delete('X')
+mime.params.set('Test','x"y')
+assert.equal(String(mime),'application/plain;charset=utf-8;empty="";test="x\\"y"')
+assert.equal(JSON.parse(JSON.stringify(mime)),String(mime))
+assert.throws(()=>mime.subtype='bad value',{code:'ERR_INVALID_MIME_SYNTAX'})
+assert.throws(()=>mime.params.set('test','\n'),{code:'ERR_INVALID_MIME_SYNTAX'})
+assert.equal(toUSVString('a\ud800x'),'a\ufffdx')
+assert.ok(isArray([]))
+assert.equal(convertProcessSignalToExitCode('SIGTERM'),143)
+assert.throws(()=>convertProcessSignalToExitCode('toString'),{code:'ERR_INVALID_ARG_VALUE'})
+for (const clone of [true,false]) {
+  const source = new ReadableStream({start(c){c.enqueue({a:[1]}); c.close()}})
+  const [a,b] = ReadableStreamTee(source,clone)
+  const left = (await a.getReader().read()).value
+  left.a.push(2)
+  const right = (await b.getReader().read()).value
+  assert.equal(left === right,!clone)
+  assert.deepEqual(right.a,clone ? [1] : [1,2])
+}
+console.log('ok')
+"#);
+}
+
+// @ref LLP 0019.003#33-assertions — string edits and libuv diagnostics are public in both loaders.
+#[test]
+#[cfg(unix)]
+fn node_error_map_and_sequence_diffs() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+import {getSystemErrorMessage,getSystemErrorMap,getSystemErrorName,diff} from 'node:util'
+import {constants} from 'node:os'
+const missing = -constants.errno.ENOENT
+const errors = getSystemErrorMap()
+assert.deepEqual(errors.get(missing),['ENOENT','no such file or directory'])
+errors.get(missing)[0] = 'modified'
+errors.clear()
+assert.equal(getSystemErrorName(missing),'ENOENT')
+assert.equal(getSystemErrorMessage(missing),'no such file or directory')
+assert.equal(getSystemErrorName(-3008),'EAI_NONAME')
+assert.equal(getSystemErrorMessage(-12345),'Unknown system error -12345')
+assert.throws(()=>getSystemErrorMessage(1),{code:'ERR_OUT_OF_RANGE'})
+assert.throws(()=>getSystemErrorMessage('x'),{code:'ERR_INVALID_ARG_TYPE'})
+assert.deepEqual(diff('ab','ba'),[[1,'a'],[0,'b'],[-1,'a']])
+assert.deepEqual(diff(['ab','c'],['ab','d']),[[0,'ab'],[1,'c'],[-1,'d']])
+assert.deepEqual(diff('x','x'),[])
+assert.deepEqual(diff('😀','😀!'),[[0,'\ud83d'],[0,'\ude00'],[-1,'!']])
+assert.throws(()=>diff([1],['1']),{code:'ERR_INVALID_ARG_TYPE'})
+console.log('ok')
+"#);
+}

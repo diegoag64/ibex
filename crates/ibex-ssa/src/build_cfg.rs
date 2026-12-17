@@ -130,6 +130,19 @@ pub(crate) enum CallProbe {
     Loop(u32),
 }
 
+// @ref LLP 0032.002#2.4 — a generic add or call can still exit after widening.
+// Iterator loops have separate lowering for both operations.
+#[cfg(all(feature = "jit", any(test, all(unix, target_arch = "aarch64"))))]
+pub(crate) fn skip_arm_retry(code: &[DecodedInst], failed: &[u32]) -> bool {
+    use DecodedOp::*;
+    failed.iter().any(|&pc| {
+        code.binary_search_by_key(&(pc as usize), |i| i.pc).is_ok_and(|idx| {
+            matches!(code[idx].op, Add { .. } | Call { .. } | Call0 { .. }
+                | Call1 { .. } | Call2 { .. } | Call3 { .. })
+        })
+    }) && !code.iter().any(|i| matches!(i.op, IterNext { .. }))
+}
+
 // @ref LLP 0032.002#2.4 — skip SSA construction for call-heavy formatters and factories.
 #[cfg(feature = "jit")]
 pub(crate) fn call_heavy(code: &[DecodedInst], probe: CallProbe) -> bool {
@@ -199,7 +212,7 @@ pub(crate) fn call_heavy(code: &[DecodedInst], probe: CallProbe) -> bool {
 /// This predicts compilation cost only. Use live feedback to check the slot accesses.
 pub(crate) fn returns_method_update(insts: &[DecodedInst]) -> bool {
     use DecodedOp::*;
-    cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+    RECORD_JIT
         && insts.len() <= 32
         && matches!(insts, [.., call, ret] if matches!((call.op, ret.op),
             (CallProp0 { dst, .. } | CallProp1 { dst, .. } | CallProp2 { dst, .. }, Ret(r)) if dst == r))
@@ -217,6 +230,28 @@ pub(crate) fn compares_records(hir: &HirFunction) -> bool {
     hir.insts.iter().filter(|i| !i.dead && matches!(
         i.op, crate::hir::HirOp::TaggedInstanceOf { .. }
     )).nth(1).is_some()
+}
+
+// @ref LLP 0032.002#2.4 — two calls transform fields for the inner constructor.
+pub(crate) fn rebuilds_pair(hir: &HirFunction) -> bool {
+    use crate::hir::HirOp::*;
+    hir.insts.iter().filter(|i| !i.dead && matches!(i.op, Construct { .. })).count() == 2
+        && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, LoadObjSlot { .. })).nth(1).is_some()
+        && hir.insts.iter().any(|i| !i.dead && rebuild::field_calls(hir, &i.op))
+        && std::env::var_os("IBEX_JIT_NO_RECORD_REBUILD").is_none()
+}
+
+// @ref LLP 0032.002#2.4 — a branchy method with direct reads and updates.
+pub(crate) fn updates_fields(hir: &HirFunction) -> bool {
+    use crate::hir::HirOp::*;
+    cfg!(all(feature = "jit", unix, target_arch = "aarch64"))
+        && !hir.has_exc_handlers && !hir.has_cold_deopt
+        && hir.insts.iter().any(|i| !i.dead && matches!(i.op, LoadThis))
+        && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, StoreObjSlot { .. })).nth(1).is_some()
+        && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, LoadObjSlot { .. } | LoadObjSlotF64 { .. })).nth(2).is_some()
+        && hir.blocks.iter().any(|b| matches!(b.term, Terminator::Return(v)
+            if matches!(hir.inst(v).op, EntryReg(_) | LoadThis | Call { .. } | CallProp { .. })))
+        && std::env::var_os("IBEX_JIT_NO_STATE_METHODS").is_none()
 }
 
 /// Decline cold glue before allocating SSA, liveness sets or live cache snapshots.
@@ -326,13 +361,39 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
     if has_back_branch && pre_call_ops >= 2 && rebuild::build_loop(insts) { return true; }
     // @ref LLP 0032.002#2.4 — a conditional traversal may rebuild two
     // nodes at once. Check that the inner result feeds the outer record.
-    if cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+    if RECORD_JIT
         && num_branches > 0 && pre_call_ops >= 4 && rebuild::nested_pair(insts)
         && std::env::var_os("IBEX_JIT_NO_RECORD_REBUILD").is_none()
     {
         return true;
     }
     if !has_back_branch {
+        // @ref LLP 0032.002#2.4 — a method may call a member and then
+        // return a live field, or update fields on separate branches.
+        if cfg!(all(feature = "jit", unix, target_arch = "aarch64")) {
+            if pre_call_ops == 0 && crate::build_calls::field_branches(insts) {
+                return true;
+            }
+            if pre_call_ops == 1 && insts.len() <= 20 && num_branches == 0
+                && matches!(insts[0].op, DecodedOp::LoadThis(_))
+                && insts.iter().any(|d| matches!(d.op, DecodedOp::CallProp0 { .. }))
+                && matches!(insts, [.., get, ret] if matches!((get.op, ret.op),
+                    (DecodedOp::GetById { dst, .. }, DecodedOp::Ret(v)) if dst == v))
+                && std::env::var_os("IBEX_JIT_NO_SMALL_FORWARD").is_none()
+            {
+                return true;
+            }
+        }
+        // @ref LLP 0032.002#2.4 — forward branches can put the calls on disjoint paths.
+        if cfg!(all(feature = "jit", unix, target_arch = "aarch64"))
+            && insts.len() <= 64 && num_branches > 0 && (1..=5).contains(&pre_call_ops)
+            && matches!(insts[0].op, DecodedOp::LoadThis(_))
+            && insts.iter().any(|d| matches!(d.op, DecodedOp::Ret(_)))
+            && insts.iter().filter(|d| matches!(d.op, DecodedOp::PutById { .. })).nth(1).is_some()
+            && std::env::var_os("IBEX_JIT_NO_STATE_METHODS").is_none()
+        {
+            return true;
+        }
         if num_branches == 0 && pre_unsupported_ops == 0 && pre_compute_ops > 0
             && (4..=8).contains(&pre_call_ops) && rebuild::record_calls(insts)
         {
@@ -1129,6 +1190,30 @@ pub(crate) fn is_hir_worth_compiling(
     }
     // @ref LLP 0032.002#2.4 — recheck arithmetic and remaining calls before admission.
     if !has_native_loop {
+        if cfg!(all(feature = "jit", unix, target_arch = "aarch64"))
+            && !hir.has_cold_deopt && !hir.has_exc_handlers && call_ops <= 1 && code_len <= 320
+            && hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::LoadThis))
+        {
+            if call_ops == 0 && pure_compute_ops >= 4
+                && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, HirOp::StoreObjSlot { .. })).nth(1).is_some()
+                && std::env::var_os("IBEX_JIT_NO_FIELD_BRANCHES").is_none()
+            {
+                return true;
+            }
+            if call_ops == 1 && code_len <= 80
+                && hir.insts.iter().any(|i| !i.dead && matches!(&i.op, HirOp::CallProp { args, .. } if args.is_empty()))
+                && hir.blocks.iter().any(|b| matches!(b.term, Terminator::Return(v)
+                    if matches!(hir.inst(v).op, HirOp::LoadObjSlot { .. })))
+                && std::env::var_os("IBEX_JIT_NO_SMALL_FORWARD").is_none()
+            {
+                return true;
+            }
+        }
+        if code_len <= 256 && (1..=5).contains(&call_ops)
+            && native_ops >= call_ops + 2 && updates_fields(hir)
+        {
+            return true;
+        }
         if (native_ops >= 12 && pure_compute_ops > 0 && rebuild::record_result(hir, code_len))
             || crate::build_calls::computed_record(hir, code_len)
             || crate::build_calls::derived_record(hir, code_len, helper_ops, pure_compute_ops) {
@@ -1164,12 +1249,8 @@ pub(crate) fn is_hir_worth_compiling(
     }
     // @ref LLP 0032.002#2.4 — both inputs to one constructor come
     // from calls on record fields. The null arm may leave a cold lookup.
-    if cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
-        && code_len <= 256 && native_ops >= 4 && (4..=8).contains(&call_ops)
-        && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, HirOp::Construct { .. })).count() == 2
-        && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, HirOp::LoadObjSlot { .. })).nth(1).is_some()
-        && hir.insts.iter().any(|i| !i.dead && rebuild::field_calls(hir, &i.op))
-        && std::env::var_os("IBEX_JIT_NO_RECORD_REBUILD").is_none()
+    if RECORD_JIT && code_len <= 256 && native_ops >= 4
+        && (4..=8).contains(&call_ops) && rebuilds_pair(hir)
     {
         return true;
     }

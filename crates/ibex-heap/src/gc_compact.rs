@@ -1,4 +1,4 @@
-//! Cheney minor scan, including runs of records, dense arrays and integer backing stores.
+//! Cheney minor scan, including runs of records, dense arrays and numeric backing stores.
 
 use super::*;
 
@@ -58,6 +58,13 @@ impl Heap {
         while scan < self.old_ptr {
             let ptr = unsafe { base.add(scan as usize) };
             let header = unsafe { *ptr.cast::<CellHeader>() };
+            // @ref LLP 0028.001#2.2 — no pointers in a double store.
+            // Capacity includes any spare words before the next queued cell.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if header.kind() == Some(CellKind::DoubleArray) {
+                scan += crate::cell::double_array_size(header.extra) as u32;
+                continue;
+            }
             if header.kind() == Some(CellKind::SmallValueArray)
                 && header.flags() & FLAG_WEAK_ENTRIES == 0
             {
@@ -91,11 +98,29 @@ impl Heap {
                 }
                 let src = self.raw_unchecked(array.storage);
                 let storage = unsafe { *src.cast::<CellHeader>() };
-                if storage.kind() != Some(CellKind::SmallValueArray) || storage.is_forwarded() {
-                    break;
-                }
-                // Copy all reserved bytes, including spare slots and weak flags.
-                let bytes = crate::cell::sv_array_size(storage.extra);
+                // Copy the capacity, including spare slots and weak flags.
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let bytes = {
+                    if storage.is_forwarded() {
+                        break;
+                    }
+                    match storage.kind() {
+                        Some(CellKind::SmallValueArray) => {
+                            crate::cell::sv_array_size(storage.extra)
+                        }
+                        Some(CellKind::DoubleArray) => {
+                            crate::cell::double_array_size(storage.extra)
+                        }
+                        _ => break,
+                    }
+                };
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                let bytes = {
+                    if storage.kind() != Some(CellKind::SmallValueArray) || storage.is_forwarded() {
+                        break;
+                    }
+                    crate::cell::sv_array_size(storage.extra)
+                };
                 let Ok(dst) = (unsafe { self.copy_to_old(src, bytes) }) else {
                     break;
                 };
@@ -182,10 +207,13 @@ impl Heap {
     }
 }
 
+// @ref LLP 0028.001#2.2 — macOS ARM64 shares the scan without x86 prefetch.
 pub(super) fn record_scan_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(target_arch = "x86_64")
-        && *ENABLED.get_or_init(|| std::env::var_os("IBEX_GC_NO_RECORD_SCAN").is_none())
+    cfg!(any(
+        target_arch = "x86_64",
+        all(target_os = "macos", target_arch = "aarch64")
+    )) && *ENABLED.get_or_init(|| std::env::var_os("IBEX_GC_NO_RECORD_SCAN").is_none())
 }
 
 impl Heap {
@@ -714,6 +742,72 @@ mod tests {
         fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor) {
             visitor.visit_ptr(&mut self.0);
+        }
+    }
+
+    #[test]
+    fn double_storage_waits_for_full_capacity_and_forwards_once() {
+        use crate::cell::{DoubleArrayCell, ElementsKind, double_array_size};
+        const CAP: u32 = 5;
+        const LEN: u32 = 3;
+        let mut heap = Heap::new(8 << 20).unwrap();
+        heap.gc_stress = false;
+        let bytes = double_array_size(CAP);
+        let storage = heap.try_alloc_nursery(bytes).unwrap();
+        let array = heap.try_alloc_nursery(size_of::<ArrayCell>()).unwrap();
+        // Preserve the sign bit, a NaN payload and both spare words.
+        let data = [(-0.0f64).to_bits(), 0x7ff8_0000_0000_0001, 1, 2, 3];
+        unsafe {
+            let p = heap.ptr_to_raw(storage).cast::<DoubleArrayCell>();
+            *p = DoubleArrayCell {
+                header: CellHeader::new(CellKind::DoubleArray, 0, 0, CAP),
+                len: LEN,
+                pad: 0,
+            };
+            *p.add(1).cast::<[u64; CAP as usize]>() = data;
+            *heap.ptr_to_raw(array).cast::<ArrayCell>() = ArrayCell {
+                header: CellHeader::new(CellKind::Array, 0, ElementsKind::PackedDouble as u16, LEN),
+                storage,
+                proto: HeapPtr32::NULL,
+                props: HeapPtr32::NULL,
+                shape_id: 1,
+            };
+        }
+        let dst = heap.evacuate_cell(array).unwrap();
+        let limit = heap.old_limit;
+        let start = heap.old_ptr;
+        let mut status = GC_STATUS_OK;
+        heap.old_limit = start + double_array_size(LEN) as u32;
+        assert_eq!(
+            unsafe { heap.scan_compact(dst.raw(), &mut status) },
+            dst.raw()
+        );
+        assert_eq!(heap.old_ptr, start);
+        assert_eq!(
+            unsafe { (*heap.ptr_to_raw(dst).cast::<ArrayCell>()).storage },
+            storage
+        );
+        heap.old_limit = limit;
+        let end = start + bytes as u32;
+        let next = unsafe { heap.scan_compact(dst.raw(), &mut status) };
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(next, dst.raw());
+            assert_eq!(heap.old_ptr, start);
+            assert_eq!(heap.evacuate_cell(storage).unwrap().raw(), start);
+            assert_eq!(heap.old_ptr, end);
+            return;
+        }
+        assert_eq!(next, end);
+        assert_eq!(status, GC_STATUS_OK);
+        let moved = unsafe { (*heap.ptr_to_raw(dst).cast::<ArrayCell>()).storage };
+        assert_eq!(moved.raw(), start);
+        assert_eq!(heap.evacuate_cell(storage).unwrap(), moved);
+        assert_eq!(heap.old_ptr, end);
+        unsafe {
+            let p = heap.ptr_to_raw(moved).cast::<DoubleArrayCell>();
+            assert_eq!((*p).header.extra, CAP);
+            assert_eq!((*p).len, LEN);
+            assert_eq!(*p.add(1).cast::<[u64; CAP as usize]>(), data);
         }
     }
 

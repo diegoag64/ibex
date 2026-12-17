@@ -152,6 +152,7 @@ pub(crate) struct ModulePlan {
     pub is_cjs: bool,
     /// @ref LLP 0019.003#6-source-loader — source files have a CommonJS argument list.
     pub cjs_wrapper: bool,
+    pub retain_text: bool,
     pub source_loader: Option<&'static str>,
     pub packaged_location: Option<(&'static str, String)>,
     /// When true, freeze CJS `module.exports` and `module` on export bridge completion.
@@ -432,6 +433,7 @@ impl<'a> Analysis<'a> {
             is_async: plan_is_async,
             is_cjs,
             cjs_wrapper,
+            retain_text,
             source_loader,
             packaged_location,
             freeze_cjs_exports,
@@ -462,7 +464,7 @@ impl<'a> Analysis<'a> {
                         functions.push(Unit::Function(f));
                         match nodes.parent_kind(node.id()) {
                             AstKind::MethodDefinition(m) => {
-                                if source_loader.is_some() {
+                                if retain_text {
                                     method_spans.insert(id, (m.span, m.r#static));
                                 }
                                 if m.kind == MethodDefinitionKind::Constructor {
@@ -485,7 +487,7 @@ impl<'a> Analysis<'a> {
                             AstKind::ObjectProperty(m) => {
                                 if m.method || m.kind != PropertyKind::Init {
                                     non_constructors.insert(id);
-                                    if source_loader.is_some() {
+                                    if retain_text {
                                         method_spans.insert(id, (m.span, false));
                                     }
                                 }

@@ -233,15 +233,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     return handle._ctx.mapCallSites?.(sites, options?.sourceMap) ?? sites;
   }
 
-  // @ref LLP 0019.003#44-child-processes — use the same errno table as node:os.
-  function getSystemErrorName(err) {
-    if (typeof err !== "number") throw Object.assign(new TypeError(
-      'The "err" argument must be of type number. Received ' + utilInspect(err)), {code:"ERR_INVALID_ARG_TYPE"});
-    if (!Number.isSafeInteger(err) || err >= 0) throw Object.assign(new RangeError(
-      'The value of "err" is out of range. It must be a negative integer. Received ' + err), {code:"ERR_OUT_OF_RANGE"});
-    const errno = modules["node:os"].constants.errno;
-    return Object.keys(errno).find(key => errno[key] === -err) ?? "Unknown system error " + err;
-  }
+  const {getSystemErrorName,getSystemErrorMessage,getSystemErrorMap} = handle._ctx.systemErrors;
 
   let debugSections;
   function configureDebug() {
@@ -457,8 +449,9 @@ export function init(host, handle, listenerAccess, comparisons) {
     handle._ctx.applyStartupEnv = entries => { applyEnv(entries); configureDebug(); };
   }
   const utilMod = {
+    ...handle._ctx.textUtilities, isArray:Array.isArray,
     callbackify, aborted, parseEnv, ...handle._ctx.signalTransfers,
-    getSystemErrorName, debuglog, debug:debuglog,
+    getSystemErrorName, getSystemErrorMessage, getSystemErrorMap, diff:comparisons.diff, debuglog, debug:debuglog,
     getCallSites,
     format: utilFormat, formatWithOptions, inspect: utilInspect, promisify, deprecate,
     stripVTControlCharacters, styleText, parseArgs, isDeepStrictEqual, inherits,
@@ -574,6 +567,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     return value.slice(0, offset) + value.slice(offset).split(/[.\u3002\uff0e\uff61]/).map(fn).join(".");
   }
   modules["node:punycode"] = {
+    version:"2.1.0",
     ucs2, encode:encodeLabel, decode:decodeLabel,
     toASCII(value) { return mapLabels(value, label => /[^\x00-\x7f]/.test(label) ? "xn--" + encodeLabel(label) : label); },
     toUnicode(value) { return mapLabels(value, label => /^xn--/i.test(label) ? decodeLabel(label.slice(4).toLowerCase()) : label); },
@@ -956,6 +950,7 @@ export function init(host, handle, listenerAccess, comparisons) {
   Object.defineProperty(pipeline,promisify.custom,{value:pipelinePromise,configurable:true});
   Object.defineProperty(finished,promisify.custom,{value:finishedPromise,configurable:true});
   const streamWeb = {
+    ReadableStreamTee:handle._ctx.readableStreamTee,
     ReadableStream: globalThis.ReadableStream,
     WritableStream: globalThis.WritableStream,
     TransformStream: globalThis.TransformStream,
@@ -1318,7 +1313,11 @@ export function init(host, handle, listenerAccess, comparisons) {
     if (!Number.isSafeInteger(resolution) || resolution < 1) histogramRange("options.resolution");
     return new ELDHistogram(resolution);
   }
-  const perfHooks = { constants:host.gcConstants, monitorEventLoopDelay, createHistogram: options => new RecordableHistogram(options), performance: globalThis.performance, Performance: globalThis.Performance };
+  host.isRecordableHistogram = value => value instanceof RecordableHistogram;
+  const perfHooks = { constants:host.gcConstants, monitorEventLoopDelay,
+    createHistogram: options => new RecordableHistogram(options),
+    timerify:globalThis.performance.timerify, eventLoopUtilization:globalThis.performance.eventLoopUtilization,
+    performance:globalThis.performance, Performance:globalThis.Performance };
   for (const key of ["PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver",
     "PerformanceObserverEntryList","PerformanceResourceTiming"]) {
     if (globalThis[key]) perfHooks[key] = globalThis[key];

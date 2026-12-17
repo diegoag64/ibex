@@ -9,13 +9,13 @@ description = "Opt-in standalone single-file TypeScript CLI runtime stub (ibex-s
 default = ["builder", "web-fetch", "zlib", "crypto", "workers"]
 workers = ["builder", "dep:ibex-shared-mem"]
 builder = [
-    "ibex-vm/host-source-text", "ibex-vm/host-native-state", "dep:ibex-compile", "dep:ibex-aot",
+    "ibex-vm/host-native-state", "dep:ibex-compile", "dep:ibex-aot",
     "dep:ibex-ts", "dep:oxc_resolver", "dep:serde_json", "dep:serde", "dep:data-url",
     "dep:oxc_allocator", "dep:oxc_ast", "dep:oxc_ast_visit", "dep:oxc_parser", "dep:oxc_span",
 ]
 node-api = ["builder", "ibex-vm/host-native-state", "ibex-vm/native-buffers", "dep:libuv-sys2"]
 wasm = ["ibex-vm/host-native-state", "dep:wasmi", "dep:wasmparser"]
-intl = ["ibex-vm/intl", "dep:icu_collator", "dep:icu_locale"]
+intl = ["ibex-vm/intl", "dep:icu_collator", "dep:icu_locale", "dep:icu_segmenter"]
 web-fetch = ["ibex-web-core/web-fetch"]
 zlib = ["dep:zlib-rs", "dep:brotlic-sys", "dep:zstd-safe"]
 crypto = [
@@ -83,7 +83,7 @@ ibex-heap = { path = "../ibex-heap" }
 ibex-shared-mem = { path = "../ibex-shared-mem", optional = true }
 ibex-ts = { path = "../ibex-ts", optional = true }
 ibex-value = { path = "../ibex-value" }
-ibex-vm = { path = "../ibex-vm", features = ["host-time-zone", "host-error-stack", "host-async-context", "host-clone-record"] }
+ibex-vm = { path = "../ibex-vm", features = ["host-source-text", "host-time-zone", "host-error-stack", "host-async-context", "host-clone-record"] }
 ibex-web-core = { path = "../ibex-web-core", features = ["compressed-shims", "text-encodings"] }
 ibex-web-data = { path = "../ibex-web-data", optional = true }
 libc = "0.2"
@@ -100,6 +100,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 data-url = { version = "0.3.2", optional = true }
 unicode-normalization = "0.1.26"
+icu_segmenter = { version = "2.4", optional = true }
 icu_collator = { version = "2.4", optional = true }
 icu_locale = { version = "2.4", optional = true }
 wasmi = { version = "2.0.5", optional = true, default-features = false, features = ["stable", "std", "validate", "portable-dispatch"] }

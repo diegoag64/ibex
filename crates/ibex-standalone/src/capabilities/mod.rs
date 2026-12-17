@@ -2,6 +2,8 @@
 #[cfg(feature = "builder")]
 mod launch;
 #[cfg(feature = "builder")]
+mod report;
+#[cfg(feature = "builder")]
 pub use launch::Launch;
 mod files;
 pub(crate) use files::absolute;
@@ -11,6 +13,8 @@ pub use files::read_stub_entry;
 #[cfg(feature = "builder")]
 pub(crate) mod resolver;
 
+#[cfg(feature = "builder")]
+use report::Report;
 use std::{
     cell::RefCell,
     collections::BTreeSet,
@@ -19,8 +23,6 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-#[cfg(feature = "builder")]
-use std::{io::Write, sync::Mutex};
 
 #[cfg(any(feature = "builder", feature = "net"))]
 use std::net::SocketAddr;
@@ -39,7 +41,7 @@ pub struct Policy {
     #[cfg(any(feature = "builder", feature = "net"))]
     pub(crate) fetch: BTreeSet<(String, u16)>,
     #[cfg(feature = "builder")]
-    report: Option<Arc<Mutex<(File, usize)>>>,
+    report: Option<Arc<Report>>,
 }
 
 // Mirrors the lifetime of the thread's standalone event loop. Workers
@@ -109,29 +111,21 @@ impl Policy {
             format!("ERR_ACCESS_DENIED: {op} outside grant"),
         )
     }
-    #[cfg(feature = "builder")]
     pub(crate) fn record(&self, op: &str, target: &str) {
-        let Some(report) = &self.report else { return };
-        let Ok(mut out) = report.lock() else { return };
-        if out.1 > 256 {
-            return;
+        #[cfg(feature = "builder")]
+        if let Some(report) = &self.report {
+            report.record(op, target);
         }
-        let target = target.split(['?', '#']).next().unwrap_or("");
-        let target = if target.contains("://") || target.contains('@') {
-            "[redacted]"
-        } else {
-            target
-        };
-        let event = if out.1 == 256 {
-            serde_json::json!({"event":"truncated"})
-        } else {
-            serde_json::json!({"event":"denied","op":op,"target":target.chars().take(384).collect::<String>(),"reason":"outside_grant","untrusted":true})
-        };
-        out.1 += 1;
-        let _ = writeln!(out.0, "{event}");
+        #[cfg(not(feature = "builder"))]
+        let _ = (op, target);
     }
-    #[cfg(not(feature = "builder"))]
-    pub(crate) fn record(&self, _: &str, _: &str) {}
+
+    pub(crate) fn distinct_report(&self) -> bool {
+        #[cfg(feature = "builder")]
+        return self.report.as_ref().is_some_and(|r| r.distinct);
+        #[cfg(not(feature = "builder"))]
+        false
+    }
 }
 
 pub(crate) fn denied(vm: &mut ibex_vm::Vm, op: &str, target: &str) -> ibex_value::Value {

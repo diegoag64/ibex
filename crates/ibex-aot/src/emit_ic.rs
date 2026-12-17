@@ -501,6 +501,10 @@ pub(crate) fn emit_put_by_id(
     let _ = write!(out, "      if (__builtin_expect(!_hit, 0)) {{");
     emit_cse_inv(out, inv_mask, " ");
     let _ = write!(out, " if (__builtin_expect(!{prefix}_compact_put_by_id(vm, cage, r{obj}, r{val}, {atom}u, &ics[{ic}u]), 0)) {{ ");
+    // @ref LLP 0004#cached-setter-calls — preserve both store operands on a resumable setter call.
+    let _ = write!(out, " if (ibex_aot_has_cached_setter(cage, r{obj}, &ics[{ic}u])) {{ ");
+    ctx.spill(out, ctx.fa.live_in[inst_idx], pc);
+    let _ = write!(out, " return ibex_aot_finish_interpreted(vm, out_ret); }} ");
     ctx.slow_assign(out, inst_idx, pc, live_after, &format!("(void)ibex_slow_put_by_id(vm, r{obj}, r{val}, {atom}u, &ics[{ic}u]);"), "");
     let _ = writeln!(out, " }} }} }}");
 }

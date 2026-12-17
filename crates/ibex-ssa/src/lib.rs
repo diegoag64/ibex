@@ -307,6 +307,8 @@ pub(crate) fn optimize_and_lower_lir(
         if cfg.target == TargetArch::Aarch64
             && std::env::var_os("IBEX_JIT_NO_NUMERIC_FIELDS").is_none()
         {
+            // Select integer fields before general numeric fusion consumes their guards.
+            slots::integer_fields(hir);
             rules::fuse_numeric_slot_loads(hir);
             if cfg.verify_always {
                 check_hir(hir).map_err(CompileError::Verify)?;

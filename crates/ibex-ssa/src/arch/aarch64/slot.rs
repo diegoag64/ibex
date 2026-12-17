@@ -11,7 +11,10 @@ impl Arm64Emitter<'_> {
     pub(super) fn can_store_field(&self, deopt: u32) -> bool {
         self.direct_stores
             || (enabled()
-                && self.hir.own_store_pcs.contains(&self.hir.deopts[deopt as usize].bc_pc))
+                && self
+                    .hir
+                    .own_store_pcs
+                    .contains(&self.hir.deopts[deopt as usize].bc_pc))
     }
 
     // W2 holds the checked cage offset. A miss leaves the slot untouched.
@@ -104,9 +107,41 @@ impl Arm64Emitter<'_> {
         RECORD_STORES.set(RECORD_STORES.get() | 2);
     }
 
-    pub(super) fn store_field(&mut self, obj: ValId, slot: u16, val: ValId, deopt: u32) {
+    // @ref LLP 0032.001#2.1 — the shape snapshot precedes the numeric conversion.
+    pub(super) fn integer_field(
+        &mut self,
+        dst: ValId,
+        obj: ValId,
+        slot: u16,
+        overflow: bool,
+        deopt: u32,
+    ) {
         let miss = self.alloc_deopt_stub(deopt);
-        let HirOp::GuardObjShape { shape_id, min_inline_cap, .. } = self.hir.inst(obj).op else {
+        self.load_field_bits(obj, slot, overflow.then_some(miss));
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_SCR1, u64::from(SV_TAG_MASK));
+        a.and_w(X_SCR1, X_SCR0, X_SCR1);
+        a.cmp_w_imm(X_SCR1, SV_TAG_SMI);
+        a.b_cond(ArmCond::Ne, miss);
+        a.asr_w_imm(X_SCR0, X_SCR0, 3);
+        self.store_gp(dst, X_SCR0);
+    }
+
+    pub(super) fn store_field(
+        &mut self,
+        obj: ValId,
+        slot: u16,
+        val: ValId,
+        deopt: u32,
+        integer: bool,
+    ) {
+        let miss = self.alloc_deopt_stub(deopt);
+        let HirOp::GuardObjShape {
+            shape_id,
+            min_inline_cap,
+            ..
+        } = self.hir.inst(obj).op
+        else {
             Arm64Asm::new(&mut self.buf).b(miss);
             return;
         };
@@ -124,7 +159,18 @@ impl Arm64Emitter<'_> {
         a.mov_imm64(X_SCR3, u64::from(shape_id));
         a.cmp_w(X_SCR1, X_SCR3);
         a.b_cond(ArmCond::Ne, miss);
-        self.put_slot(OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot), val, miss);
+        let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot);
+        if integer {
+            // @ref LLP 0032.001#2.1 — bitwise operations on two small integers
+            // preserve their sign extension. The immediate needs no write barrier.
+            self.load_gp(X_SCR1, val);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            a.lsl_w_imm(X_SCR1, X_SCR1, 3);
+            a.add_x_imm(X_SCR1, X_SCR1, SV_TAG_SMI);
+            a.str_w(X_SCR1, X_SCR2, offset);
+        } else {
+            self.put_slot(offset, val, miss);
+        }
         #[cfg(test)]
         if self.direct_stores {
             EMITTED.set(EMITTED.get() | 1);

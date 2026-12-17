@@ -211,6 +211,9 @@ impl CliHostHandle {
     /// Drive the unified single-threaded EventLoop until all `ref`'d timers, streaming `stdin`,
     /// async child processes, sockets, servers and in-flight `fetch()` requests complete.
     pub fn run_until_idle(&self, vm: &mut Vm) -> Result<(), VmError> {
+        EVENT_LOOP.with_borrow_mut(|el| {
+            el.loop_start_ms.get_or_insert_with(|| vm.perf_now_ms());
+        });
         const IDLE_RECLAIM_DELAY: Duration = Duration::from_millis(250);
         const IDLE_RECLAIM_THRESHOLD_BYTES: usize = 256 * 1024;
 
@@ -413,6 +416,9 @@ impl CliHostHandle {
     ///
     /// Returns `Ok(true)` if any timer, microtask, or event was processed.
     pub fn pump_once(&self, vm: &mut Vm, wait: Option<Duration>) -> Result<bool, VmError> {
+        EVENT_LOOP.with_borrow_mut(|el| {
+            el.loop_start_ms.get_or_insert_with(|| vm.perf_now_ms());
+        });
         self.drain_jobs(vm)?;
         let mut progressed = false;
         let due = EVENT_LOOP.with(|el| el.borrow_mut().pop_due_timers());
@@ -917,8 +923,12 @@ fn install_cli_host_inner(
         {
             let collate = alloc_external_native_fn(vm, "collate", mod_id, strings::COLLATE)
                 .map_err(|_| VmError::OutOfMemory)?;
-            run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_intl.ibc")),
-                &[Value::from_object(collate), Value::from_bool(lockdown)])?;
+            let mut scope = vm.root_scope();
+            let collate = scope.root(Value::from_object(collate));
+            let segment = alloc_external_native_fn(scope.vm(), "segment", mod_id, strings::SEGMENT)
+                .map_err(|_| VmError::OutOfMemory)?;
+            let args = [scope.get(collate), Value::from_bool(lockdown), Value::from_object(segment)];
+            run_shim_init(scope.vm(), include_bytes!(concat!(env!("OUT_DIR"), "/cli_intl.ibc")), &args)?;
         }
     }
     #[cfg(feature = "web-fetch")]
@@ -1006,6 +1016,8 @@ fn install_cli_host_inner(
         ("isProxy", proc_ops::OP_IS_PROXY),
         ("callSites", proc_ops::OP_CALL_SITES),
         ("hrTimeNs", proc_ops::OP_HR_TIME_NS),
+        ("idleTimeNs", proc_ops::OP_IDLE_TIME_NS),
+        ("loopStartMs", proc_ops::OP_LOOP_START_MS),
         ("pid", proc_ops::OP_PID),
         ("timerSchedule", proc_ops::OP_TIMER_SCHEDULE),
         ("timerCancel", proc_ops::OP_TIMER_CANCEL),

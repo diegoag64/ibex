@@ -768,5 +768,55 @@ export function init(host, handle) {
     isTypedArray: value => viewType.call(value) !== undefined,
     isDataView: value => ArrayBuffer.isView(value) && viewType.call(value) === undefined,
   };
-  return { isDeepStrictEqual, collectionKind, types };
+  // @ref LLP 0019.003#33-assertions — util.diff exposes individual edits.
+  // Index strings as UTF-16. Array elements are already whole tokens.
+  function diff(actual,expected) {
+    if (actual === expected) return [];
+    for (const [name,value] of [["actual",actual],["expected",expected]]) {
+      if (typeof value === "string") continue;
+      if (!Array.isArray(value)) throw handle._ctx.argumentTypeError(name,"string",value);
+      for (let i = 0; i < value.length; i++)
+        if (typeof value[i] !== "string")
+          throw handle._ctx.argumentTypeError(name+"["+i+"]","string",value[i]);
+    }
+    const n = actual.length, m = expected.length, edits = [];
+    // Myers frontier. Row d stores the furthest actual index after d edits,
+    // indexed by the count of deletions. Prefer a deletion on equal paths.
+    const rows = [];
+    function inserted(row,i) {
+      return i === 0 || (i < row.length && row[i-1] < row[i]);
+    }
+    function finish(x,y) {
+      for (let d = rows.length; d > 0; d--) {
+        const row = rows[d-1], i = (x-y+d)/2;
+        const add = inserted(row,i);
+        const end = add ? row[i] : row[i-1]+1;
+        while (x > end) { edits.push([0,actual[--x]]); y--; }
+        edits.push(add ? [-1,expected[--y]] : [1,actual[--x]]);
+      }
+      while (x) edits.push([0,actual[--x]]);
+      return edits.reverse();
+    }
+    // Limit the trace to about 2 MiB even for wholly different inputs.
+    for (let d = 0; d <= Math.min(1024,n+m); d++) {
+      const row = new Int32Array(d+1), previous = rows[d-1];
+      for (let i = Math.max(0,d-m); i <= Math.min(d,n); i++) {
+        let x = !d ? 0 : inserted(previous,i) ? previous[i] : previous[i-1]+1;
+        let y = x-2*i+d;
+        while (x < n && y < m && actual[x] === expected[y]) { x++; y++; }
+        if (x === n && y === m) return finish(x,y);
+        row[i] = x;
+      }
+      rows.push(row);
+    }
+    // As in assertion formatting, retain the common ends on large replacements.
+    let start = rows[0][0], end = 0;
+    for (let i = 0; i < start; i++) edits.push([0,actual[i]]);
+    while (end < Math.min(n,m)-start && actual[n-end-1] === expected[m-end-1]) end++;
+    for (let i = start; i < n-end; i++) edits.push([1,actual[i]]);
+    for (let i = start; i < m-end; i++) edits.push([-1,expected[i]]);
+    for (let i = n-end; i < n; i++) edits.push([0,actual[i]]);
+    return edits;
+  }
+  return { isDeepStrictEqual, collectionKind, types, diff };
 }

@@ -7,7 +7,7 @@ use ibex_bc::format::ModuleView;
 // @ref LLP 0032.002#2.4 — a branchy method can repeatedly read and update its own fields.
 pub(crate) fn field_branches(code: &[ibex_bc::decode::DecodedInst]) -> bool {
     use ibex_bc::decode::DecodedOp::*;
-    cfg!(all(feature = "jit", unix, target_arch = "x86_64")) && code.len() <= 72
+    cfg!(all(feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64"))) && code.len() <= 72
         && matches!(code.first().map(|d| d.op), Some(LoadThis(_)))
         && code.iter().filter(|d| matches!(d.op, PutById { .. })).nth(1).is_some()
         && code.iter().filter(|d| matches!(d.op, Gt { .. } | Lt { .. } | Ge { .. } | Le { .. }
