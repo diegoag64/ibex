@@ -504,6 +504,81 @@ mod tests {
     }
 
     #[test]
+    fn iterator_calls_keep_arguments_and_unwind_to_the_call_pc() {
+        let src = r#"
+          var hits=0, total=0;
+          function visit(v,a,b,c,d,e,key,path) {
+            ++hits;
+            var x={value:v+a+2*b+3*c+4*d+5*e};
+            if (a===31 && key==="b") throw path;
+            return x.value+path.length;
+          }
+          function walk(m,n,fn,prefix) {
+            var sum=0;
+            try {
+              for (var k of m.keys()) {
+                for (var i=0;i<3;i++) {
+                  sum=(sum+(i^n)*3)|0;
+                  sum=(sum^(sum>>>5))|0;
+                  sum=(sum+((sum<<4)^(n*i)))|0;
+                  sum=(sum*3+13)&0xffff;
+                  sum=sum>>>2;
+                  sum=(sum*7+((i<<4)^n))|0;
+                }
+                sum=(sum+(fn(m.get(k),n,2,3,4,5,k,prefix+k)|0))|0;
+              }
+            } catch (x) { print(n,x,sum); }
+            return sum;
+          }
+          var m=new Map([["a",7],["b",11],["c",13]]);
+          for (var n=0;n<48;n++) total+=walk(m,n,visit,"p");
+          print(total,hits);
+          m.get=function(k){++hits;return this.has(k)?91:0;};
+          print(walk(m,50,visit,"q"),hits);
+          Object.defineProperty(m,"get",{get:function(){throw ++hits;}});
+          print(walk(m,51,visit,"q"),hits);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            call::CALL_ARITIES.set(0);
+            iteration::EMITTED.set(0);
+            let expected = run(src, step, false);
+            assert!(expected.0.contains("pb"));
+            assert_eq!(run(src, step, true), expected, "step {step}");
+        }
+        if iteration::calls() && std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+        {
+            assert_ne!(call::CALL_ARITIES.get() & (1 << 8), 0);
+            assert_eq!(iteration::EMITTED.get() & 24, 24);
+        }
+    }
+
+    #[test]
+    fn tagged_branches_match_numeric_and_heap_truth_values() {
+        check_records(r#"
+          function compare(x,y) {
+            var mask=0;
+            for (var i=0;i<3;i++) {
+              if (x) mask+=1;
+              if (!y) mask+=2;
+              if (x===y) mask+=4;
+              if (y!==x) mask+=8;
+              mask=(mask+i*17)|0;
+            }
+            return mask;
+          }
+          var s=Symbol(), o={}, a=[0,-0,NaN,Infinity,-2,undefined,null,false,true,
+            "","x",0n,1n,BigInt("1234567890123456789012"),s,o,{},[]];
+          for (var i=0;i<40;i++) compare(o,null);
+          for (var i=0;i<a.length;i++) {
+            var v=a[i];
+            print(compare(v,v),compare(v,a[(i+1)%a.length]));
+          }
+          print(compare(0,-0),compare("x","xyz".slice(0,1)),compare(1n,BigInt("1")));
+        "#);
+    }
+
+    #[test]
     fn record_factory_keeps_argument_order_and_constructor_result() {
         call::CONSTRUCT_ARITIES.set(0);
         check_records(r#"

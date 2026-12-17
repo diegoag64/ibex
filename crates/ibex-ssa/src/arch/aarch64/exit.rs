@@ -1,6 +1,10 @@
 //! @ref LLP 0029#3.2 — AArch64 fuel, resume maps and interpreter exits.
 use super::*;
 
+// A guard, a fuel check and a cold operation can share a recovery map
+// but only a guard failure should count towards evicting compiled code.
+pub(super) type ExitLabels = [Option<Label>; ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP as usize + 1];
+
 // @ref LLP 0029#3.3 — the entry, early root overflow and every later
 // exit must agree on the same aligned callee-save area.
 #[derive(Clone, Copy)]
@@ -101,16 +105,8 @@ impl Arm64Emitter<'_> {
     }
 
     pub(super) fn exit_stub(&mut self, deopt_id: u32, reason: u8) -> Label {
-        if let Some(&(lbl, ..)) = self
-            .deopt_stubs
-            .iter()
-            .find(|&&(_, id, r)| id == deopt_id && r == reason)
-        {
-            return lbl;
-        }
-        let lbl = self.buf.new_label();
-        self.deopt_stubs.push((lbl, deopt_id, reason));
-        lbl
+        let slot = &mut self.deopt_stubs[deopt_id as usize][usize::from(reason)];
+        *slot.get_or_insert_with(|| self.buf.new_label())
     }
 
     pub(super) fn charge_call_fuel(&mut self, count: u8, deopt: u32) {
@@ -178,12 +174,7 @@ impl Arm64Emitter<'_> {
             a.b(lbl_cont);
             a.buf.bind(lbl_paused);
         }
-        for &(bc_r, pv) in registers {
-            self.materialize_val_to_scr0(pv);
-            let mut a = Arm64Asm::new(&mut self.buf);
-            a.ldr_x(X_FP_REGS, X_FP, FP_OFF_REGS as u32);
-            a.str_x(X_SCR0, X_FP_REGS, (bc_r as u32) * 8);
-        }
+        self.restore_registers(registers, None);
         {
             let fn_id = self.hir.fn_id;
             let mut a = Arm64Asm::new(&mut self.buf);
@@ -202,42 +193,71 @@ impl Arm64Emitter<'_> {
         self.buf.bind(lbl_cont);
     }
 
-    pub(super) fn emit_all_deopt_stubs(&mut self) {
-        self.buf.set_section(Section::Far);
-        let stubs = self.deopt_stubs.clone();
-        for (lbl, deopt_id, reason) in stubs {
-            self.buf.bind(lbl);
-            let d = self.hir.deopts[deopt_id as usize].clone();
-            for &(bc_reg, val_id) in &d.reg_map {
-                self.materialize_val_to_scr0(val_id);
-                let mut a = Arm64Asm::new(&mut self.buf);
-                a.ldr_x(X_FP_REGS, X_FP, FP_OFF_REGS as u32);
-                a.str_x(X_SCR0, X_FP_REGS, (bc_reg as u32) * 8);
-            }
-            let nroots = self.lir.num_root_slots as u32;
-            {
-                let mut a = Arm64Asm::new(&mut self.buf);
-                if nroots > 0 {
-                    a.str_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
-                }
-                a.mov_x(0, X_VM);
-                a.mov_x(1, X_FP);
-                a.mov_imm64(2, d.bc_pc as u64);
-                a.mov_x(3, X_OUT);
-            }
-            #[cfg(feature = "jit")]
-            if reason != ibex_vm::jit_exit::JIT_EXIT_REASON_SPEC_GUARD {
-                let mut a = Arm64Asm::new(&mut self.buf);
-                a.mov_x(4, X_OUT);
-                a.mov_imm64(3, u64::from(reason));
-                self.emit_call_helper(JitHelperId::DeoptWithReason);
-                self.emit_epilogue_return_w0();
+    // @ref LLP 0032.001#2.2 — no safepoints or calls until the full recovery map
+    // is in the VM frame. Materialization uses x9, x10 and d0, leaving x14 live.
+    pub(super) fn restore_registers(&mut self, map: &[(u8, ValId)], child_dst: Option<u8>) {
+        if map.is_empty() {
+            return;
+        }
+        Arm64Asm::new(&mut self.buf).ldr_x(X_FP_REGS, X_FP, FP_OFF_REGS as u32);
+        for &(bc_reg, v) in map {
+            if Some(bc_reg) == child_dst {
                 continue;
             }
-            #[cfg(not(feature = "jit"))]
-            let _ = reason;
-            self.emit_call_helper(JitHelperId::DeoptToInterp);
-            self.emit_epilogue_return_w0();
+            let src = match (self.hir.val_ty(v).repr, self.lir.val_loc[v.0 as usize]) {
+                (Repr::Tagged, Loc::GpReg(r)) => ALLOC_GP[r as usize],
+                _ => {
+                    self.materialize_val_to_scr0(v);
+                    X_SCR0
+                }
+            };
+            Arm64Asm::new(&mut self.buf).str_x(src, X_FP_REGS, u32::from(bc_reg) * 8);
         }
+    }
+
+    // @ref LLP 0032.001#2.2 — only the recovery map, PC and reason vary
+    // between exits. Share the root release, dispatch call and frame teardown.
+    pub(super) fn emit_all_deopt_stubs(&mut self) -> usize {
+        self.buf.set_section(Section::Far);
+        let mut count = 0;
+        let shared = self.buf.new_label();
+        let labels = std::mem::take(&mut self.deopt_stubs);
+        for (map, exits) in self.hir.deopts.iter().zip(labels) {
+            for (reason, label) in exits.into_iter().enumerate() {
+                let Some(label) = label else { continue };
+                count += 1;
+                self.buf.bind(label);
+                self.restore_registers(&map.reg_map, None);
+                let mut a = Arm64Asm::new(&mut self.buf);
+                a.mov_imm64(2, u64::from(map.bc_pc));
+                #[cfg(feature = "jit")]
+                a.mov_imm64(3, reason as u64);
+                #[cfg(not(feature = "jit"))]
+                let _ = reason;
+                a.b(shared);
+            }
+        }
+        self.buf.bind(shared);
+        if count == 0 {
+            return 0;
+        }
+        let mut a = Arm64Asm::new(&mut self.buf);
+        if self.lir.num_root_slots > 0 {
+            a.str_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
+        }
+        a.mov_x(0, X_VM);
+        a.mov_x(1, X_FP);
+        #[cfg(feature = "jit")]
+        {
+            a.mov_x(4, X_OUT);
+            self.emit_call_helper(JitHelperId::DeoptWithReason);
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            a.mov_x(3, X_OUT);
+            self.emit_call_helper(JitHelperId::DeoptToInterp);
+        }
+        self.emit_epilogue_return_w0();
+        count
     }
 }
