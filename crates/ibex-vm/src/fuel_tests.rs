@@ -911,6 +911,36 @@ fn build_two_microtasks_module() -> Vec<u8> {
 }
 
 #[test]
+fn loaded_module_microtasks_match_bytecode_fuel_and_resumption() {
+    let bytes = build_two_microtasks_module();
+    for grant in [0, 1, 2, 8, u64::MAX] {
+        let run = |loaded| {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: grant,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            let mut outcome = if loaded {
+                vm.load_module(bytes.clone()).unwrap();
+                vm.run_loaded_module_stepped().unwrap()
+            } else {
+                vm.run_module_stepped(bytes.clone()).unwrap()
+            };
+            let mut checkpoints = Vec::new();
+            while matches!(outcome, RunOutcome::OutOfFuel) {
+                assert!(checkpoints.len() < 16);
+                checkpoints.push((vm.fuel_spent(), vm.get_global("done").as_f64()));
+                outcome = vm.resume_with_fuel(1).unwrap();
+            }
+            assert!(matches!(outcome, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
+            assert_eq!(vm.get_global("done").as_f64(), Some(2.0));
+            (checkpoints, vm.fuel_spent())
+        };
+        assert_eq!(run(true), run(false), "initial fuel {grant}");
+    }
+}
+
+#[test]
 fn microtask_fuel_pause_and_resume_never_drops_jobs() {
     let bytes = build_two_microtasks_module();
 
