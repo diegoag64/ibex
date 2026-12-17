@@ -1012,18 +1012,21 @@ fn string_key_steps_keep_mutation_and_fallback_order() {
 // @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — a replaced entries cell sends the inline step to the interpreter
 #[test]
 fn string_key_steps_follow_compaction_and_growth() {
+    // `select` declines a function with a one-argument method call, so the deletes
+    // live in a helper and the walker keeps the nested-loop shape it accepts.
     let source = r#"
-        function walk(node, churn) {
+        function churn(node) {
+            node.delete('a');
+            node.delete('bb');
+            for (let j = 0; j < 20; j++) { node.set(j, j); node.delete(j); }
+            node.set('zzzzz', 1);
+        }
+        function walk(node, flip) {
             let seen = 0;
             for (const key of node.keys()) {
                 if (typeof key !== "string") continue;
-                seen = seen * 7 + key.length;
-                if (key === 'bb' && churn) {
-                    node.delete('a');
-                    node.delete('bb');
-                    for (let j = 0; j < 20; j++) { node.set(j, j); node.delete(j); }
-                    node.set('zzzzz', 1);
-                }
+                for (let i = 0; i < key.length; i++) seen = seen * 7 + i + key.length;
+                if (key === 'bb' && flip) churn(node);
             }
             return seen;
         }
