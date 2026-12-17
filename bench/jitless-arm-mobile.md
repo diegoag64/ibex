@@ -2,6 +2,19 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Confirmation after the RegExp and classic-script changes
+
+We rebuilt the JIT-less release at `677cd9f2`, which includes the RegExp start filter and case-folding changes and the shared classic-script runtime. The compiler emitted different bytecode for React SSR, the CSS linter and the protocol parsers. The other ten files matched. On each platform we compared the original baseline, the validated `8bf3d81e` release and this build in six paired rounds. Each build ran its own bytecode. The 936 timed processes produced the expected application results.
+
+| Platform | Throughput vs. original `e4126815` | Throughput vs. previous release `8bf3d81e` |
+|---|---:|---:|
+| Pixel 5, Android 14 | 1.577× (1.471–1.694) | 1.103× (1.002–1.206) |
+| Pixel 10a, Android 16 | 1.423× (1.401–1.439) | 0.999× (0.982–1.018) |
+| M6 mini D, macOS | 1.519× (1.509–1.531) | 1.001× (0.993–1.009) |
+| M6 mini E, iOS 27.3 Simulator | 1.472× (1.443–1.493) | 1.002× (0.979–1.029) |
+
+Ratios give each of the 13 applications equal weight. Parentheses show round-resampled 95% intervals. Android and iOS use the same profile archive as the previous release. LLVM discarded stale counter records where control flow changed. The Android package reproduced byte for byte from its archived recipe. Both physical phones and the installed iOS 26.5 Simulator app repeated the compatibility and GC-stress checks. The physical iPhone build awaits signing and device validation. Subsequent changes to decimal conversions and native calls have a separate [M6 measurement](js-engines-m6.md). [Raw timings, profile diagnostics and package hashes](results-jitless-arm-main-confirmation.json)
+
 ## Integrated root-key predictor
 
 The upstream interpreter at `7374d705` includes the reserved root-key predictor from `ecce5160` and the subsequent built-in and string fixes. We rebuilt all 13 applications with the integrated compiler. All bytecode files matched those from `3caaac37`. The Android and simulator results use the selected mobile package on each platform.
@@ -236,13 +249,13 @@ cargo build --locked --release --no-default-features -p ibex-cli --bin ibex3 --t
 
 ### Using the measured profiles
 
-The four indexed LLVM profiles used for the selected Android and iOS packages are available directly in the repository. The Android pair comes from the physical Pixel 10a. The iOS pair comes from the M6 simulator study. Each raw results file records SHA-256 hashes for the archive and its individual members. [Measured Android and iOS profiles](profiles-jitless-arm-268ac0cb.tar.gz)
+The selected Android and iOS packages at `677cd9f2` use the `7374d705` profile archive. To reproduce the older `268ac0cb` experiment, substitute its archive in the extraction command. The Android pair comes from the physical Pixel 10a. The iOS pair comes from the M6 simulator study. Each raw results file records SHA-256 hashes for the archive and its individual members. [Release profiles](profiles-jitless-arm-7374d705.tar.gz) and [earlier profiles](profiles-jitless-arm-268ac0cb.tar.gz)
 
 For Android, set `NDK_BIN` to the r29 NDK toolchain bin directory and `CLANG23` to the absolute path of upstream Clang 23.1.6. Run the following commands from the repository root with Rust 1.99.1 and its Android ARM64 target installed.
 
 ```sh
 measured=$(mktemp -d)
-tar -xzf bench/profiles-jitless-arm-268ac0cb.tar.gz -C "$measured"
+tar -xzf bench/profiles-jitless-arm-7374d705.tar.gz -C "$measured"
 export NDK_BIN CLANG23
 unset IBEX_PGO_GEN
 cat > "$measured/clang-android" <<'SH'
@@ -267,7 +280,7 @@ export CARGO_TARGET_DIR="$measured/build"
 cargo build --release --locked --no-default-features --target aarch64-linux-android -p ibex-cli --bin ibex3
 ```
 
-The selected Android executable has SHA-256 `4d8d7345458311ce90770871cad1d613ca793a68e7f1c563e307960c20870647`. For either Apple target, use `ios-simulator/clang.profdata` and `ios-simulator/rust.profdata` with the iOS build instructions below.
+The selected Android executable at `677cd9f2` has SHA-256 `21e285d2a01fda12ac57dbbd03c60ea6f2c29aca52a53367da0db562c56ef25b`. For either Apple target, use `ios-simulator/clang.profdata` and `ios-simulator/rust.profdata` with the iOS build instructions below.
 
 ### Matched LLVM 23 C training for Android
 
