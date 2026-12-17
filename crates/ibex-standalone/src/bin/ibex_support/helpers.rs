@@ -52,9 +52,16 @@ pub(super) fn valid_heap_size(flag: &str) -> bool {
 // apply the requested budget only once the loader has parsed all options.
 pub(super) fn run_vm(flags: &[String], live: bool, file: bool) -> Result<Vm, VmError> {
     const MIB: usize = 1024 * 1024;
-    let default = if file { FILE_HEAP_BYTES } else { ibex_heap::DEFAULT_MAX_HEAP_BYTES };
-    let reserve = live && (flags.iter().any(|s| heap_flag(s) || s.starts_with("--env-file"))
-        || env::var("NODE_OPTIONS").is_ok_and(|s| !s.is_empty()));
+    let default = if file {
+        FILE_HEAP_BYTES
+    } else {
+        ibex_heap::DEFAULT_MAX_HEAP_BYTES
+    };
+    let reserve = live
+        && (flags
+            .iter()
+            .any(|s| heap_flag(s) || s.starts_with("--env-file"))
+            || caps::ambient("NODE_OPTIONS").is_some_and(|s| !s.is_empty()));
     // The two copying semispaces, nursery and template share 32-bit offsets.
     let room = u32::MAX - ibex_heap::TEMPLATE_END - ibex_heap::DEFAULT_NURSERY_BYTES;
     let mut vm = Vm::new(VmConfig {
@@ -181,8 +188,16 @@ pub(super) fn strip_types_flag(flag: &str) -> Option<bool> {
 }
 
 fn strip_types_enabled(flags: &[String]) -> bool {
-    flags.iter().rev().find_map(|flag| strip_types_flag(flag))
-        .or_else(|| env::var("NODE_OPTIONS").ok()?.split_whitespace().rev().find_map(strip_types_flag))
+    flags
+        .iter()
+        .rev()
+        .find_map(|flag| strip_types_flag(flag))
+        .or_else(|| {
+            caps::ambient("NODE_OPTIONS")?
+                .split_whitespace()
+                .rev()
+                .find_map(strip_types_flag)
+        })
         .unwrap_or(true)
 }
 
@@ -243,10 +258,10 @@ pub(super) fn loader_start() -> Vec<u8> {
 pub(super) fn needs_loader_start(flags: &[String]) -> bool {
     // @ref LLP 0019.003#6-source-loader — initialize the per-VM cache
     // before compiling the main file as well as any preloads.
-    env::var_os("NODE_COMPILE_CACHE").is_some_and(|v| !v.is_empty())
-        || env::var_os("NODE_OPTIONS").is_some_and(|v| !v.is_empty())
-        || env::var_os("NODE_PRESERVE_SYMLINKS").is_some_and(|v| v == "1")
-        || env::var_os("NODE_PRESERVE_SYMLINKS_MAIN").is_some_and(|v| v == "1")
+    caps::ambient("NODE_COMPILE_CACHE").is_some_and(|v| !v.is_empty())
+        || caps::ambient("NODE_OPTIONS").is_some_and(|v| !v.is_empty())
+        || caps::ambient("NODE_PRESERVE_SYMLINKS").is_some_and(|v| v == "1")
+        || caps::ambient("NODE_PRESERVE_SYMLINKS_MAIN").is_some_and(|v| v == "1")
         || !require_module_enabled(flags)
         || !strip_types_enabled(flags)
         || flags.iter().any(|flag| preload_option(flag) || flag.starts_with("--env-file") || symlink_switch(flag))

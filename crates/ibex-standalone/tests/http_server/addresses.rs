@@ -348,7 +348,7 @@ worker.on("message",msg=>{
 "#,
     )
     .unwrap();
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .env("IBEX_GC_STRESS", "1")
         .arg(path)
@@ -618,7 +618,7 @@ console.log("ok");
 "#,
     )
     .unwrap();
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .env("IBEX_GC_STRESS", "1")
         .arg(path)

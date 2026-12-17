@@ -70,17 +70,38 @@ Ibex is built for coding agents from the ground up. Instead of Chrome DevTools, 
 ## Trying a Node application
 
 The standalone runner has [experimental Node compatibility](./llp/0019.003-node-compatibility.rfc.md).
-Use trusted programs with their dependencies already installed. The runner can
-read files, load CommonJS and ESM plugins, make [HTTP and HTTPS requests](./llp/0019.003-node-compatibility.rfc.md#52-http-client),
-open [HTTP/2 client sessions](./llp/0019.003-node-compatibility.rfc.md#53-http2-client)
-and open network listeners with the flags below.
+It starts with [capability checks enabled](./llp/0019.004-standalone-node-capabilities.rfc.md).
+A script can use its own entry, built-ins, arguments, timers and output
+streams. Grant any additional files, imports, environment names and network
+endpoints explicitly. Every dependency and worker shares the same grants.
 
 ```sh
 cargo build --locked --release -p ibex-standalone --features net,sqlite --bins
-./target/release/ibex app.js
+./target/release/ibex app.cjs
+./target/release/ibex --allow-import=./src/ --allow-read=sales.csv --allow-write=report.txt src/report.js
+./target/release/ibex --allow-listen=127.0.0.1:3000 --profile net server.js
+./target/release/ibex --allow-all app.js
 ```
 
-The native source runner can launch [child processes](./llp/0019.003-node-compatibility.rfc.md#44-child-processes)
+Use `--allow-all` for trusted programs that need normal OS user access.
+Put grants before other options or immediately after `run`. After the entry
+they are application arguments. A trailing slash on a read or write grant
+selects a tree. An import tree exposes JS, TS and package metadata. JSON data
+and other assets need their own read grants. Restricted file launches require
+Unix with descriptor-relative file access. On Linux they require `openat2`.
+
+For repeated runs, select a [versioned policy](./llp/0019.004-standalone-node-capabilities.rfc.md#3-who-can-grant)
+with `--grants=FILE`. To see caught denials, use
+`ibex --grant-report-fd=3 app.cjs 3>../denials.jsonl` with a private destination.
+Treat reported requests as untrusted input. Review them against the job.
+These controls do not isolate native code or limit CPU or memory.
+
+Builds and native launchers require trust. New packages run with baseline
+authority unless built with `ibex build --allow-all`. Use
+`ibex run --allow-read=sales.csv --package ./report` for a bytecode package
+that needs data selected at launch.
+
+In compatibility mode, the native source runner can launch [child processes](./llp/0019.003-node-compatibility.rfc.md#44-child-processes)
 and run [file-based workers](./llp/0019.003-node-compatibility.rfc.md#45-worker-threads).
 The default `workers` feature includes message ports, shared memory and Atomics
 for trusted source files. Worker scripts supplied as strings and workers in
@@ -95,9 +116,9 @@ JSON channel supports `send()`, message events and disconnect. Packaged
 programs can receive IPC messages or specify an external `execPath` to
 fork a script. Advanced serialization and handle transfer remain unsupported.
 
-On Unix, use `./target/release/ibex --test` to discover tests or pass file
+On Unix, use `./target/release/ibex --allow-all --test` to discover tests or pass file
 paths after the flag. For example, run
-`./target/release/ibex --test --test-reporter=tap test/routes.test.js`.
+`./target/release/ibex --allow-all --test --test-reporter=tap test/routes.test.js`.
 Each file runs in a separate Ibex process. The experimental
 [`node:test` implementation](./llp/0019.003-node-compatibility.rfc.md#46-test-runner)
 supports suites, hooks, subtests and scoped mocks. Snapshot assertions,
@@ -122,8 +143,8 @@ Run the two Vite commands separately.
 cargo build --locked --release -p ibex-standalone --all-features --bins
 IBEX="$PWD/target/release/ibex"
 cd /path/to/vite-project
-"$IBEX" node_modules/vite/bin/vite.js build
-"$IBEX" node_modules/vite/bin/vite.js --host 127.0.0.1
+"$IBEX" --allow-all node_modules/vite/bin/vite.js build
+"$IBEX" --allow-all node_modules/vite/bin/vite.js --host 127.0.0.1
 ```
 
 On macOS arm64, the [Vite 7.1.12 and React 19.2.4 example](./llp/0019.003-node-compatibility.rfc.md#7-evidence-and-next-decisions)

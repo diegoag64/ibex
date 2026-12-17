@@ -22,7 +22,7 @@ if (mode === "tick") process.nextTick(fail);
 if (mode === "timer") setTimeout(fail,1);
 if (mode === "before") process.once("beforeExit",fail);
 "#).unwrap();
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
         .arg(&entry)
         .arg("-o")
@@ -30,7 +30,7 @@ if (mode === "before") process.once("beforeExit",fail);
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
-    let mut source = Command::new(ibex_bin());
+    let mut source = crate::compat::trusted(Command::new(ibex_bin()));
     source.arg(&entry);
     for mut command in [source, Command::new(&exe)] {
         for (mode, status) in [("before", 0), ("entry", 51), ("tick", 51), ("timer", 1)] {
@@ -89,7 +89,7 @@ console.log("ok");
 "#,
     )
     .unwrap();
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .env_clear()
         .env("NODE_OPTIONS", "--report-exclude-env --report-exclude-network --report-filename=ignore.json --no-report-compact")
@@ -99,7 +99,7 @@ console.log("ok");
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("fixture failure"), "{out:?}");
-    let check = Command::new(ibex_bin())
+    let check = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .env_clear()
         .arg("read.cjs")
@@ -112,7 +112,7 @@ console.log("ok");
 fn check(name: &str, script: &str, flags: &[&str], args: &[&str], code: i32, expected: &str) {
     let dir = TempDir::new("rejection");
     std::fs::write(dir.path().join(name), script).unwrap();
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .env("IBEX_GC_STRESS", "1")
         .args(flags)
@@ -329,7 +329,7 @@ fail(error);
 
 #[test]
 fn fatal_rejection_emits_exit_before_a_timer_can_run() {
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "-e",
             r#"

@@ -1,0 +1,489 @@
+//! @ref LLP 0019.004#5-where-to-enforce — acquire objects beneath held directories.
+//! No checked name is passed to a second path-based OS operation.
+use super::*;
+use std::path::Component;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Right {
+    Entry,
+    Import,
+    Read,
+    Write,
+}
+pub(super) struct Grant {
+    name: PathBuf,
+    tree: bool,
+    right: Right,
+    #[cfg(unix)]
+    dir: File,
+    #[cfg(unix)]
+    identity: Arc<std::sync::Mutex<Option<File>>>,
+}
+
+pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
+    let mut result = PathBuf::new();
+    for component in std::env::current_dir()?.join(path).components() {
+        match component {
+            Component::ParentDir => {
+                result.pop();
+            }
+            Component::CurDir => {}
+            _ => result.push(component),
+        }
+    }
+    Ok(result)
+}
+fn source(p: &Path) -> bool {
+    p.ends_with("package.json")
+        || matches!(
+            p.extension().and_then(|s| s.to_str()),
+            Some("mjs" | "cjs" | "js" | "jsx" | "ts" | "tsx" | "mts" | "cts")
+        )
+}
+const DENIED: io::ErrorKind = io::ErrorKind::PermissionDenied;
+
+impl Policy {
+    #[cfg(feature = "builder")]
+    pub(super) fn grant(&mut self, raw: &str, tree: bool, right: Right) -> Result<(), String> {
+        if raw.is_empty() || raw.contains(['*', '\0']) {
+            return Err("invalid path grant".into());
+        }
+        let name = absolute(Path::new(raw)).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            let mut grant =
+                Grant::pin(name, tree, right).map_err(|e| format!("cannot pin {raw}: {e}"))?;
+            // The first exclusive create also binds a matching read grant.
+            if let Some(old) = self
+                .paths
+                .iter()
+                .find(|g| g.name == grant.name && g.tree == grant.tree)
+            {
+                grant
+                    .share_binding(old)
+                    .map_err(|_| "grant target changed during launch")?;
+            }
+            self.paths.push(grant);
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, tree, right);
+            Err("restricted files require a supported Unix host".into())
+        }
+    }
+
+    fn find(&self, name: &Path, right: Right) -> Option<&Grant> {
+        self.paths
+            .iter()
+            .filter(|g| {
+                g.right == right && (g.name == name || (g.tree && name.starts_with(&g.name)))
+            })
+            .max_by_key(|g| g.name.as_os_str().len())
+    }
+    #[cfg(feature = "builder")]
+    pub(crate) fn can_load(&self, path: &Path) -> bool {
+        absolute(path).is_ok_and(|name| {
+            self.find(&name, Right::Entry).is_some()
+                || self.find(&name, Right::Read).is_some()
+                || (self.find(&name, Right::Import).is_some()
+                    && (source(&name) || name.extension().is_none()))
+        })
+    }
+    pub(crate) fn load(&self, path: &Path, probe: bool) -> io::Result<(File, PathBuf)> {
+        let name = absolute(path)?;
+        let access = self
+            .find(&name, Right::Entry)
+            .or_else(|| {
+                source(&name)
+                    .then(|| self.find(&name, Right::Import))
+                    .flatten()
+            })
+            .or_else(|| self.find(&name, Right::Read))
+            .or_else(|| self.find(&name, Right::Import));
+        let Some(g) = access else {
+            if probe {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            return Err(self.deny("module.load", &path.to_string_lossy()));
+        };
+        g.open(&name, libc::O_RDONLY, 0).map_err(|e| {
+            if e.kind() == DENIED {
+                if probe {
+                    io::ErrorKind::NotFound.into()
+                } else {
+                    self.deny("module.load", &path.to_string_lossy())
+                }
+            } else {
+                e
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    pub(crate) fn open(&self, path: &str, _: i32, _: u32) -> io::Result<File> {
+        Err(self.deny("fs.access", path))
+    }
+    #[cfg(unix)]
+    pub(crate) fn open(&self, path: &str, flags: i32, mode: u32) -> io::Result<File> {
+        let name = absolute(Path::new(path))?;
+        let allowed = libc::O_ACCMODE
+            | libc::O_CREAT
+            | libc::O_EXCL
+            | libc::O_APPEND
+            | libc::O_TRUNC
+            | libc::O_DIRECTORY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_SYNC
+            | libc::O_NONBLOCK;
+        let access = flags & libc::O_ACCMODE;
+        if flags & !allowed != 0 || access == libc::O_ACCMODE {
+            return Err(self.deny("fs.flags", path));
+        }
+        let read = access != libc::O_WRONLY;
+        let write = access != libc::O_RDONLY
+            || flags & (libc::O_TRUNC | libc::O_CREAT | libc::O_APPEND) != 0;
+        let find = |kind, op| self.find(&name, kind).ok_or_else(|| self.deny(op, path));
+        let grant = if write {
+            find(Right::Write, "fs.write")?
+        } else {
+            find(Right::Read, "fs.read")?
+        };
+        // For overlapping, independently pinned roots, compare the two
+        // acquired files before any mutation. Only a shared binding can create.
+        let mut check = None;
+        if read && write {
+            let reader = find(Right::Read, "fs.read")?;
+            if !Arc::ptr_eq(&grant.identity, &reader.identity) {
+                check = Some(reader.open(&name, libc::O_RDONLY, 0)?.0);
+            }
+        }
+        let flags_to_open = if check.is_some() {
+            flags & !(libc::O_TRUNC | libc::O_CREAT)
+        } else {
+            flags
+        };
+        if check.is_some() && flags & (libc::O_CREAT | libc::O_EXCL) == libc::O_CREAT | libc::O_EXCL
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let (file, _) = grant.open(&name, flags_to_open, mode).map_err(|e| {
+            if e.kind() == DENIED {
+                self.deny(if write { "fs.write" } else { "fs.read" }, path)
+            } else {
+                e
+            }
+        })?;
+        if let Some(other) = check {
+            if unix::id(&other)? != unix::id(&file)? {
+                return Err(self.deny("fs.read", path));
+            }
+            if flags & libc::O_TRUNC != 0 {
+                file.set_len(0)?;
+            }
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(not(unix))]
+impl Grant {
+    fn open(&self, _: &Path, _: i32, _: u32) -> io::Result<(File, PathBuf)> {
+        Err(DENIED.into())
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // dev_t and ino_t differ by target.
+mod unix {
+    use super::*;
+    use std::{
+        ffi::{CString, OsStr, OsString},
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::{
+                ffi::{OsStrExt, OsStringExt},
+                fs::MetadataExt,
+            },
+        },
+    };
+    fn c(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
+    }
+    fn stat(dir: &File, name: &CString) -> io::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::uninit();
+        // SAFETY: initialized only on success. Do not follow a final symlink.
+        if unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { st.assume_init() })
+    }
+    // The launcher can deliberately name a root on another filesystem.
+    // Below it, enforce mount boundaries including same-device bind mounts.
+    #[cfg(target_os = "linux")]
+    fn at(dir: &File, name: &CString, flags: i32, mode: u32) -> io::Result<File> {
+        use libc::{RESOLVE_BENEATH, RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV};
+        // SAFETY: open_how is a zero-initializable, extensible kernel ABI struct.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags =
+            (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY) as u64;
+        if flags & libc::O_CREAT != 0 {
+            how.mode = u64::from(mode & 0o777);
+        }
+        how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV;
+        // SAFETY: the C string, descriptor and open_how live across the syscall.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                &how,
+                std::mem::size_of_val(&how),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: successful openat2 returns a fresh descriptor.
+        Ok(unsafe { File::from_raw_fd(fd as _) })
+    }
+    #[cfg(not(target_os = "linux"))]
+    use open_component as at;
+    #[cfg(any(feature = "builder", not(target_os = "linux")))]
+    fn open_component(dir: &File, name: &CString, flags: i32, mode: u32) -> io::Result<File> {
+        // SAFETY: the name and parent stay live and openat returns an owned descriptor.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
+                mode & 0o777,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+    pub(super) fn id(file: &File) -> io::Result<(u64, u64)> {
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    impl Grant {
+        #[cfg(feature = "builder")]
+        pub(super) fn share_binding(&mut self, old: &Self) -> io::Result<()> {
+            let object = |grant: &Self| {
+                grant
+                    .identity
+                    .lock()
+                    .map_err(|_| DENIED)?
+                    .as_ref()
+                    .map(id)
+                    .transpose()
+            };
+            if id(&self.dir)? != id(&old.dir)? || object(self)? != object(old)? {
+                return Err(DENIED.into());
+            }
+            self.identity = old.identity.clone();
+            Ok(())
+        }
+        #[cfg(feature = "builder")]
+        pub(super) fn pin(name: PathBuf, tree: bool, right: Right) -> io::Result<Self> {
+            let parent = if tree {
+                &name
+            } else {
+                name.parent().ok_or(DENIED)?
+            };
+            let mut dir = File::open("/")?;
+            // /tmp and /var are system-owned aliases on Darwin.
+            #[cfg(target_os = "macos")]
+            if parent.starts_with("/tmp")
+                || parent.starts_with("/var")
+                || parent.starts_with("/etc")
+            {
+                dir = File::open("/private")?;
+            }
+            for component in parent.components() {
+                if let Component::Normal(s) = component {
+                    dir = open_component(&dir, &c(s)?, libc::O_DIRECTORY, 0)?;
+                }
+            }
+            let identity = if tree {
+                None
+            } else {
+                let leaf = c(name.file_name().ok_or(DENIED)?)?;
+                match stat(&dir, &leaf) {
+                    Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFREG => {
+                        let file = at(
+                            &dir,
+                            &leaf,
+                            if right == Right::Write {
+                                libc::O_WRONLY
+                            } else {
+                                libc::O_RDONLY
+                            },
+                            0,
+                        )?;
+                        if id(&file)? != (st.st_dev as u64, st.st_ino as u64) {
+                            return Err(DENIED.into());
+                        }
+                        Some(file)
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound && right != Right::Entry => None,
+                    _ => return Err(DENIED.into()),
+                }
+            };
+            Ok(Self {
+                name,
+                tree,
+                right,
+                dir,
+                identity: Arc::new(std::sync::Mutex::new(identity)),
+            })
+        }
+        pub(super) fn open(
+            &self,
+            name: &Path,
+            flags: i32,
+            mode: u32,
+        ) -> io::Result<(File, PathBuf)> {
+            let dev = id(&self.dir)?.0;
+            let mut resolved = name.to_owned();
+            let mut pinned = self.identity.lock().map_err(|_| DENIED)?;
+            'resolve: for _ in 0..32 {
+                let mut dir = self.dir.try_clone()?;
+                let mut here = if self.tree {
+                    self.name.clone()
+                } else {
+                    self.name.parent().ok_or(DENIED)?.to_owned()
+                };
+                let mut todo = resolved
+                    .strip_prefix(&here)
+                    .map_err(|_| DENIED)?
+                    .components()
+                    .peekable();
+                if todo.peek().is_none() {
+                    if flags & libc::O_ACCMODE != 0 || flags & (libc::O_TRUNC | libc::O_CREAT) != 0
+                    {
+                        return Err(DENIED.into());
+                    }
+                    return Ok((
+                        at(&dir, &c(OsStr::new("."))?, libc::O_DIRECTORY, 0)?,
+                        resolved,
+                    ));
+                }
+                while let Some(Component::Normal(part)) = todo.next() {
+                    let leaf = c(part)?;
+                    let last = todo.peek().is_none();
+                    let expected = match stat(&dir, &leaf) {
+                        Ok(st) => {
+                            let kind = st.st_mode & libc::S_IFMT;
+                            if kind == libc::S_IFLNK && self.right == Right::Import {
+                                let mut buf = vec![0; 4096];
+                                // SAFETY: bounded read into owned storage. Resolve the result again below the pinned root.
+                                let n = unsafe {
+                                    libc::readlinkat(
+                                        dir.as_raw_fd(),
+                                        leaf.as_ptr(),
+                                        buf.as_mut_ptr().cast(),
+                                        buf.len(),
+                                    )
+                                };
+                                if n <= 0 || n as usize >= buf.len() {
+                                    return Err(DENIED.into());
+                                }
+                                buf.truncate(n as usize);
+                                let target = PathBuf::from(OsString::from_vec(buf));
+                                if target.is_absolute() {
+                                    return Err(DENIED.into());
+                                }
+                                let mut next = here;
+                                for component in target.components() {
+                                    match component {
+                                        Component::Normal(v) => next.push(v),
+                                        Component::CurDir => {}
+                                        Component::ParentDir if next != self.name => {
+                                            next.pop();
+                                        }
+                                        _ => return Err(DENIED.into()),
+                                    }
+                                }
+                                resolved = next.join(todo.collect::<PathBuf>());
+                                continue 'resolve;
+                            }
+                            if last
+                                && kind == libc::S_IFREG
+                                && self.right == Right::Import
+                                && !source(&resolved)
+                            {
+                                return Err(DENIED.into());
+                            }
+                            if st.st_dev as u64 != dev
+                                || (kind != libc::S_IFDIR && kind != libc::S_IFREG)
+                            {
+                                return Err(DENIED.into());
+                            }
+                            Some((dev, st.st_ino as u64))
+                        }
+                        Err(e)
+                            if last
+                                && e.kind() == io::ErrorKind::NotFound
+                                && flags & libc::O_CREAT != 0 =>
+                        {
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if !last {
+                        dir = at(&dir, &leaf, libc::O_DIRECTORY, 0)?;
+                        if Some(id(&dir)?) != expected {
+                            return Err(DENIED.into());
+                        }
+                        here.push(part);
+                        continue;
+                    }
+                    if !self.tree
+                        && (match pinned.as_ref() {
+                            Some(file) => Some(id(file)?) != expected,
+                            None => expected.is_some(),
+                        })
+                    {
+                        return Err(DENIED.into());
+                    }
+                    let actual = if expected.is_none() {
+                        flags | libc::O_EXCL
+                    } else if flags & libc::O_EXCL == 0 {
+                        flags & !libc::O_CREAT
+                    } else {
+                        flags
+                    };
+                    let file = at(&dir, &leaf, actual & !libc::O_TRUNC, mode)?;
+                    let meta = file.metadata()?;
+                    let identity = (meta.dev(), meta.ino());
+                    if meta.dev() != dev
+                        || expected.is_some_and(|v| v != identity)
+                        || !(meta.is_file() || self.tree && meta.is_dir())
+                    {
+                        return Err(DENIED.into());
+                    }
+                    if !self.tree && pinned.is_none() {
+                        *pinned = Some(file.try_clone()?)
+                    }
+                    if flags & libc::O_TRUNC != 0 {
+                        file.set_len(0)?;
+                    }
+                    return Ok((file, resolved));
+                }
+            }
+            Err(DENIED.into())
+        }
+    }
+}

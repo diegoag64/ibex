@@ -154,7 +154,7 @@ fn check_assertions(source: &str) {
     let entry = dir.path().join("compare.mjs");
     fs::write(&entry, source).unwrap();
     let exe = dir.path().join("compare");
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
         .arg(&entry)
         .arg("-o")
@@ -162,7 +162,7 @@ fn check_assertions(source: &str) {
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
-    let mut source = Command::new(ibex_bin());
+    let mut source = crate::compat::trusted(Command::new(ibex_bin()));
     source.arg(&entry);
     for mut cmd in [source, Command::new(&exe)] {
         let output = cmd.env("IBEX_GC_STRESS", "1").output().unwrap();

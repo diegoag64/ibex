@@ -46,6 +46,7 @@ fn run_with_rng(ibc: Vec<u8>, argv: Vec<String>, crypto_rng: ibex_vm::HostCrypto
         ..VmConfig::default()
     };
     let mut vm = Vm::new(cfg).expect("Vm::new failed");
+    ibex_standalone::capabilities::allow_all().unwrap();
     let handle = install_cli_host(&mut vm, argv, true, true).expect("install_cli_host failed");
 
     let _ = vm.run_module(ibc).expect("run_module failed");
@@ -231,7 +232,7 @@ export function main() {
         ("linux-x64", "a/b|a/b|/|:|/|\\"),
         ("windows-x64", "a\\b|a\\b|\\|;|/|\\"),
     ] {
-        let build = Command::new(env!("CARGO_BIN_EXE_ibex"))
+        let build = crate::compat::trusted(Command::new(env!("CARGO_BIN_EXE_ibex")))
             .current_dir(&dir)
             .arg("build")
             .arg(&entry)
@@ -272,7 +273,7 @@ console.log(fs.readFileSync(name, "utf8"), fs.statSync(name).size,
     )
     .unwrap();
     let mount = dir.join("disk.txt").to_string_lossy().replace('\\', "/");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let output = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .current_dir(&dir)
         .args(["run", "--embed"])
         .arg(format!("embedded.txt={}", &mount[2..]))
@@ -901,6 +902,7 @@ globalThis.__rawOk = rawOk;
         ..VmConfig::default()
     })
     .expect("Vm::new");
+    ibex_standalone::capabilities::allow_all().unwrap();
     let handle = install_cli_host_embedded(&mut vm, vec!["tui".into()], true, true, true, cfg)
         .expect("install_cli_host_embedded");
 
@@ -1047,6 +1049,7 @@ globalThis.__test_out = JSON.stringify({
         ["node:crypto", "node:path", "node:path/posix", "node:path/win32"]
     );
     let mut vm = Vm::new(VmConfig::default()).unwrap();
+    ibex_standalone::capabilities::allow_all().unwrap();
     let handle =
         install_cli_host(&mut vm, vec!["ibex".into(), "entry.ts".into()], true, false).unwrap();
     vm.run_module(compiled.ibc_bytes).unwrap();
@@ -1088,6 +1091,7 @@ globalThis.__test_out = JSON.stringify({
         compile_entry(&npm_entry, true, BundlerMode::Native, false).expect("npm native compile");
     assert_eq!(npm_compiled.bundler_used, "native");
     let mut vm2 = Vm::new(VmConfig::default()).unwrap();
+    ibex_standalone::capabilities::allow_all().unwrap();
     let h2 = install_cli_host(
         &mut vm2,
         vec!["ibex".into(), "npm_entry.ts".into()],
@@ -1382,3 +1386,5 @@ globalThis.__test_out = failures.length === 0 ? "OK" : failures.join("\n");
 
 #[path = "standalone_integration/packaged.rs"]
 mod packaged;
+
+mod compat;

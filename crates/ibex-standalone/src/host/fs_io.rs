@@ -251,6 +251,7 @@ pub(super) enum Operation {
 }
 
 pub(super) struct Request {
+    pub policy: Option<Arc<crate::capabilities::Policy>>,
     pub op: Operation,
     pub path: Option<String>,
     pub dest: Option<String>,
@@ -272,7 +273,10 @@ impl Request {
         let path = self.path.as_deref().unwrap_or("");
         let dest = self.dest.as_deref().unwrap_or("");
         let mut syscall = self.syscall;
-        let result = self.op.execute(path, dest, &self.vfs, &mut syscall);
+        let result = match self.policy {
+            Some(policy) => self.op.checked(&policy, path, &self.vfs, &mut syscall),
+            None => self.op.execute(path, dest, &self.vfs, &mut syscall),
+        };
         result.map_err(|error| Failure {
             error,
             syscall,
@@ -333,7 +337,148 @@ fn statfs(path: &str) -> io::Result<[u64; 8]> {
     ])
 }
 
+#[cfg(unix)]
+fn checked_entries(
+    p: &crate::capabilities::Policy,
+    root: &str,
+    prefix: &str,
+    types: bool,
+    recursive: bool,
+    entries: &mut Vec<Entry>,
+) -> io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    let path = Path::new(root).join(prefix);
+    let parent = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    let fd = p.open(parent, libc::O_DIRECTORY, 0)?.into_raw_fd();
+    // SAFETY: fdopendir owns this file on success. The guard closes it once.
+    let dir = unsafe { libc::fdopendir(fd) };
+    if dir.is_null() {
+        let e = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    struct Dir(*mut libc::DIR);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let dir = Dir(dir);
+    // SAFETY: copy each name before readdir reuses its buffer.
+    while let Some(e) = unsafe { libc::readdir(dir.0).as_ref() } {
+        let name = unsafe { std::ffi::CStr::from_ptr(e.d_name.as_ptr()) }
+            .to_str()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        let relative = if prefix.is_empty() {
+            name.into()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let folder = e.d_type == libc::DT_DIR;
+        entries.push((
+            if types { name.into() } else { relative.clone() },
+            parent.to_owned(),
+            e.d_type == libc::DT_REG,
+            folder,
+            e.d_type == libc::DT_LNK,
+        ));
+        if recursive && folder {
+            checked_entries(p, root, &relative, types, true, entries)?;
+        }
+    }
+    Ok(())
+}
+
 impl Operation {
+    // @ref LLP 0019.004#5-where-to-enforce — both sync and scheduled operations own the same authority.
+    fn checked(
+        self,
+        p: &crate::capabilities::Policy,
+        path: &str,
+        vfs: &Arc<EmbeddedVfs>,
+        syscall: &mut &'static str,
+    ) -> io::Result<Output> {
+        use Operation::*;
+        let read = || p.open(path, libc::O_RDONLY, 0);
+        match self {
+            Descriptor(_, FileOp::Times(_) | FileOp::Chown(..) | FileOp::Chmod(_)) => {
+                Err(p.deny("fs.metadata", path))
+            }
+            Descriptor(None, _) => Err(p.deny("fs.descriptor", path)),
+            Descriptor(Some(file), op) => {
+                #[cfg(unix)]
+                if let self::Descriptor::Disk(disk) = &*file {
+                    use std::os::fd::AsRawFd;
+                    // SAFETY: F_GETFL only inspects the held file description.
+                    let flags = unsafe { libc::fcntl(disk.as_raw_fd(), libc::F_GETFL) };
+                    let access = flags & libc::O_ACCMODE;
+                    let allowed = match op {
+                        FileOp::Read(..) | FileOp::ReadAll(_) | FileOp::EmptyReadVector => {
+                            access != libc::O_WRONLY
+                        }
+                        FileOp::Write(..)
+                        | FileOp::WriteAll(_)
+                        | FileOp::Sync(_)
+                        | FileOp::Truncate(_) => access != libc::O_RDONLY,
+                        FileOp::Stat(_) | FileOp::Close => true,
+                        _ => false,
+                    };
+                    if flags < 0 || !allowed {
+                        return Err(p.deny("fs.descriptor", path));
+                    }
+                }
+                file.run(op)
+            }
+            ReadStdin(true) if p.stdin => self.execute(path, "", vfs, syscall),
+            ReadStdin(_) => Err(p.deny("stdin", "")),
+            Open(..) | ReadFile(..) if vfs.read_file(path).is_some() => {
+                self.execute(path, "", vfs, syscall)
+            }
+            Stat { .. } | Exists if vfs.stat(path).is_some() => {
+                self.execute(path, "", vfs, syscall)
+            }
+            ReadDir(_, rec) if vfs.readdir(path, rec).is_some() => {
+                self.execute(path, "", vfs, syscall)
+            }
+            Open(flags, mode) => p
+                .open(path, flags, mode)
+                .map(|f| Output::File(self::Descriptor::Disk(f))),
+            ReadFile(text, flags) => {
+                self::Descriptor::Disk(p.open(path, flags, 0o666)?).run(FileOp::ReadAll(text))
+            }
+            WriteFile(bytes, flags, mode) => {
+                self::Descriptor::Disk(p.open(path, flags, mode)?).run(FileOp::WriteAll(bytes))
+            }
+            Exists => match read() {
+                Ok(_) => Ok(Output::Exists(true)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Output::Exists(false)),
+                Err(e) => Err(e),
+            },
+            Stat { big, .. } => Ok(Output::Stat(read()?.metadata()?, big)),
+            Access(0 | 4) => read().map(|_| Output::Done),
+            Realpath => {
+                read()?;
+                Ok(Output::Path(
+                    crate::capabilities::absolute(Path::new(path))?
+                        .to_string_lossy()
+                        .into_owned(),
+                ))
+            }
+            #[cfg(unix)]
+            ReadDir(types, recursive) => {
+                let mut entries = Vec::new();
+                checked_entries(p, path, "", types, recursive, &mut entries)?;
+                entries.sort();
+                Ok(Output::Entries(entries, types))
+            }
+            _ => Err(p.deny("fs.operation", path)),
+        }
+    }
     fn execute(
         self,
         path: &str,

@@ -1,0 +1,359 @@
+#![cfg(all(unix, feature = "builder"))]
+//! @ref LLP 0019.004#7-delivery-and-evidence — exercise real launches and check external effects.
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    process::{Command, Output},
+};
+use tempfile::{TempDir, tempdir};
+
+fn launch(dir: &TempDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibex"));
+    cmd.current_dir(dir.path())
+        .env("IBEX_HIDDEN", "private-value")
+        .env("IBEX_VISIBLE", "public");
+    cmd
+}
+fn ok(output: Output) -> String {
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+fn denied(output: Output) {
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("ERR_ACCESS_DENIED"),
+        "{output:?}"
+    );
+}
+fn write(dir: &TempDir, name: &str, data: &str) {
+    fs::write(dir.path().join(name), data).unwrap();
+}
+
+#[test]
+fn report_and_private_diagnostics() {
+    let dir = tempdir().unwrap();
+    write(&dir, "sales.csv", "12\n30");
+    write(&dir, "sibling", "secret");
+    write(
+        &dir,
+        "report.cjs",
+        r#"
+const fs = require('node:fs'), assert=require('node:assert/strict');
+assert.equal(process.env.IBEX_VISIBLE,"public");
+assert.equal(process.env.IBEX_HIDDEN,undefined);
+assert(!Object.keys(process.env).includes('IBEX_HIDDEN'));
+assert.throws(()=>fs.readFileSync('sibling'),{code:'ERR_ACCESS_DENIED'});
+assert.throws(()=>fs.openSync('sales.csv','r+'),{code:'ERR_ACCESS_DENIED'});
+assert.throws(()=>fs.renameSync('report.txt','sibling'),{code:'ERR_ACCESS_DENIED'});
+assert.throws(()=>fs.writeSync(3,'fake'),{code:'ERR_ACCESS_DENIED'});
+fs.readFile('sibling',err=>assert.equal(err.code,'ERR_ACCESS_DENIED'));
+const input=require('fs/promises').readFile('sales.csv','utf8');
+input.then(rows=>fs.promises.writeFile('report.txt',String(rows.split('\n').reduce((n,x)=>n+Number(x),0))));
+"#,
+    );
+    let output=Command::new("/bin/sh").current_dir(dir.path())
+        .env("IBEX_VISIBLE","public").env("IBEX_HIDDEN","private-value")
+        .args(["-c",r#"exec "$1" --allow-read=sales.csv --allow-write=report.txt --allow-env=IBEX_VISIBLE --grant-report-fd=3 report.cjs --allow-all 3>report.jsonl"#,"sh",env!("CARGO_BIN_EXE_ibex")])
+        .output().unwrap();
+    ok(output);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("report.txt")).unwrap(),
+        "42"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("sibling")).unwrap(),
+        "secret"
+    );
+    let report = fs::read_to_string(dir.path().join("report.jsonl")).unwrap();
+    assert!(!report.contains("private-value") && !report.contains("fake"));
+    let events = report
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["op"] == "fs.read" && e["target"] == "sibling")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["op"] == "env.read" && e["target"] == "IBEX_HIDDEN")
+    );
+}
+
+#[test]
+fn launch_boundary_and_policy_files() {
+    let d = tempdir().unwrap();
+    write(
+        &d,
+        "app.cjs",
+        "console.log(process.env.IBEX_HIDDEN,process.argv.slice(2).join(','))",
+    );
+    write(&d, "startup.cjs", "throw Error('preload ran')");
+    let output = launch(&d)
+        .env("NODE_OPTIONS", "-r ./startup.cjs")
+        .args(["--allow-env=NODE_OPTIONS", "app.cjs", "--allow-all"])
+        .output()
+        .unwrap();
+    assert_eq!(ok(output), "undefined --allow-all\n");
+    assert_eq!(
+        ok(launch(&d)
+            .args(["app.cjs", "--allow-all"])
+            .output()
+            .unwrap()),
+        "undefined --allow-all\n"
+    );
+    assert_eq!(
+        ok(launch(&d)
+            .args(["--allow-all", "app.cjs"])
+            .output()
+            .unwrap()),
+        "private-value \n"
+    );
+    write(
+        &d,
+        "policy",
+        r#"{"version":1,"grants":[{"op":"env.read","name":"IBEX_HIDDEN"}]}"#,
+    );
+    assert_eq!(
+        ok(launch(&d)
+            .args(["run", "--grants=policy", "app.cjs"])
+            .output()
+            .unwrap()),
+        "private-value \n"
+    );
+    for args in [
+        ["--allow-all", "--allow-worker"],
+        ["--allow-read=sales", "--grants=policy"],
+        ["--allow-all", "--restricted"],
+    ] {
+        assert!(
+            !launch(&d)
+                .args(args)
+                .arg("app.cjs")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    for invalid in [
+        r#"{"version":1,"version":1,"grants":[]}"#,
+        r#"{"version":1,"grants":[{"op":"worker","extra":true}]}"#,
+        r#"{"version":1,"grants":[{"op":"fs.read","file":"input","file":"output"}]}"#,
+        r#"{"version":1,"grants":[{"op":"process.spawn"}]}"#,
+    ] {
+        write(&d, "policy", invalid);
+        let out = launch(&d)
+            .args(["--grants=policy", "app.cjs"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "{invalid} {out:?}"
+        );
+    }
+}
+
+#[test]
+fn workspace_and_late_imports_do_not_disclose_data() {
+    let d = tempdir().unwrap();
+    for path in ["packages/lib", "node_modules"] {
+        fs::create_dir_all(d.path().join(path)).unwrap();
+    }
+    symlink("../packages/lib", d.path().join("node_modules/lib")).unwrap();
+    write(&d, "packages/lib/package.json", r#"{"main":"index.js"}"#);
+    write(&d, "packages/lib/index.js", "module.exports = 40");
+    write(&d, "plugin.cjs", "module.exports=2");
+    write(&d, "data.json", "42");
+    write(
+        &d,
+        "app.cjs",
+        r#"const assert=require('node:assert/strict');
+const x=require("lib")+require(process.argv[2]);
+assert.throws(()=>require('fs').readFileSync('plugin.cjs'),{code:"ERR_ACCESS_DENIED"});
+assert.throws(()=>require('./data.json'),{code:"ERR_ACCESS_DENIED"});
+console.log(x)"#,
+    );
+    let out = launch(&d)
+        .args(["--allow-import=./", "app.cjs", "./plugin.cjs"])
+        .output()
+        .unwrap();
+    assert_eq!(ok(out), "42\n");
+    write(
+        &d,
+        "static.mjs",
+        "import n from './plugin.cjs';console.log(n)",
+    );
+    denied(launch(&d).arg("static.mjs").output().unwrap());
+    assert_eq!(
+        ok(launch(&d)
+            .args(["--allow-import=./", "static.mjs"])
+            .output()
+            .unwrap()),
+        "2\n"
+    );
+}
+
+#[test]
+fn closed_effects_and_handles() {
+    let d = tempdir().unwrap();
+    write(&d, "sibling", "keep");
+    fs::create_dir(d.path().join("output")).unwrap();
+    symlink("../sibling", d.path().join("output/link")).unwrap();
+    write(
+        &d,
+        "closed.cjs",
+        r#"
+const fs=require("fs"),assert=require("assert/strict");
+for(const fn of [
+ ()=>fs.writeFileSync('output/link','bad'),
+ ()=>fs.writeFileSync('output/../sibling','bad'),
+ ()=>fs.symlinkSync('../sibling','output/other'),
+ ()=>fs.watch('output'),
+ ()=>process.chdir('output'),
+ ()=>process.dlopen({},'addon.node'),
+ ()=>require('node:child_process').spawnSync('touch',['launched'])
+]) assert.throws(fn,{code:'ERR_ACCESS_DENIED'});
+const fd=fs.openSync('output/file','w');
+fs.writeSync(fd,'ok');fs.closeSync(fd);
+const next=fs.openSync('output/file','a');
+assert.throws(()=>fs.writeSync(fd,'bad'),{code:'ERR_ACCESS_DENIED'});
+fs.closeSync(next);
+console.log("closed")
+"#,
+    );
+    let output = launch(&d)
+        .args(["--allow-write=output/", "closed.cjs"])
+        .output()
+        .unwrap();
+    assert_eq!(ok(output), "closed\n");
+    assert_eq!(
+        fs::read_to_string(d.path().join("sibling")).unwrap(),
+        "keep"
+    );
+    assert_eq!(
+        fs::read_to_string(d.path().join("output/file")).unwrap(),
+        "ok"
+    );
+    assert!(!d.path().join("launched").exists());
+}
+
+#[test]
+fn package_argv_cannot_grant_authority() {
+    let d = tempdir().unwrap();
+    write(&d, "input", "42");
+    write(
+        &d,
+        "entry.mjs",
+        "import fs from 'node:fs'; console.log(fs.readFileSync('input','utf8'))",
+    );
+    ok(launch(&d)
+        .args([
+            "build",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+            "entry.mjs",
+            "-o",
+            "app",
+        ])
+        .output()
+        .unwrap());
+    denied(
+        Command::new(d.path().join("app"))
+            .current_dir(d.path())
+            .arg("--allow-all")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        ok(launch(&d)
+            .args(["run", "--allow-read=input", "--package", "app"])
+            .output()
+            .unwrap()),
+        "42\n"
+    );
+}
+
+#[cfg(feature = "workers")]
+#[test]
+fn isolated_test_and_worker_inherit_grants() {
+    let d = tempdir().unwrap();
+    write(&d, "data", "42");
+    write(
+        &d,
+        "worker.cjs",
+        r#"new (require('worker_threads').Worker)(`
+      console.log(require('fs').readFileSync("data","utf8"),process.env.IBEX_HIDDEN);
+    `,{eval:true,execArgv:[]})"#,
+    );
+    denied(launch(&d).arg("worker.cjs").output().unwrap());
+    assert_eq!(
+        ok(launch(&d)
+            .args(["--allow-worker", "--allow-read=data", "worker.cjs"])
+            .output()
+            .unwrap()),
+        "42 undefined\n"
+    );
+    write(
+        &d,
+        "isolate.test.cjs",
+        r#"require('node:test')('limited',()=>require('node:assert').throws(()=>require('fs').readFileSync('data'),{code:'ERR_ACCESS_DENIED'}))"#,
+    );
+    assert!(
+        ok(launch(&d)
+            .args([
+                "--allow-read=isolate.test.cjs",
+                "--allow-worker",
+                "--test",
+                "isolate.test.cjs"
+            ])
+            .output()
+            .unwrap())
+        .contains("pass 1")
+    );
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn listener_replies_without_outbound_authority() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+    let d = tempdir().unwrap();
+    write(
+        &d,
+        "net.cjs",
+        r#"
+const net=require('node:net');
+const server=net.createServer(c=>{c.end('42');server.close()});
+server.listen(0,'127.0.0.1',()=>{
+ const port=server.address().port;
+ net.connect(port,'127.0.0.1').on('error',err=>console.log(port,err.code));
+});
+fetch("https://example.invalid/").catch(e=>console.error(e.code));
+"#,
+    );
+    let mut child = launch(&d)
+        .args(["--allow-listen=127.0.0.1:0", "--profile", "net", "net.cjs"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let mut fields = line.split_whitespace();
+    let port = fields.next().unwrap().parse::<u16>().unwrap();
+    assert_eq!(fields.next(), Some("ERR_ACCESS_DENIED"));
+    let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    drop(socket);
+    assert_eq!(response, "42");
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stderr).contains("ERR_ACCESS_DENIED"),
+        "{out:?}"
+    );
+}

@@ -493,7 +493,7 @@ fn snapshot_checks_native_crypto_state_and_pending_jobs() {
             format!("import c from 'node:crypto'; {start}\nexport function main() {{}}"),
         )
         .unwrap();
-        let out = std::process::Command::new(ibex_bin())
+        let out = crate::compat::trusted(std::process::Command::new(ibex_bin()))
             .args([
                 "build",
                 "--snapshot",

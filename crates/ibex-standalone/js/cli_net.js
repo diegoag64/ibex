@@ -227,6 +227,15 @@ export function init(host, handle) {
     else target._handle?.setRef?.(refed);
     return target;
   }
+  // @ref LLP 0019.004#6-how-an-agent-fixes-a-denial — let callers attach the socket error listener.
+  function connectHandle(socket, ...args) {
+    try {
+      bindHandle(socket, host.tcpConnect(...args));
+    } catch (err) {
+      if (err.code !== "ERR_ACCESS_DENIED") throw err;
+      proc.nextTick(() => socket.destroy(err));
+    }
+  }
   function bindHandle(target, id) {
     target._id = id;
     if (target instanceof Socket && !target._handle) target._handle = new SocketHandle(target);
@@ -494,7 +503,7 @@ export function init(host, handle) {
         this._path = path;
         if (cb) this.once("connect", cb);
         if (opts.timeout) this.setTimeout(opts.timeout);
-        bindHandle(this, host.tcpConnect("", 0, "", 0, 0, this._tlsName, this._tlsName && handle._ctx.tlsForSocket(this), path, this._alpn));
+        connectHandle(this, "", 0, "", 0, 0, this._tlsName, this._tlsName && handle._ctx.tlsForSocket(this), path, this._alpn);
         return this;
       }
       if (opts.port === undefined) throw error("ERR_MISSING_ARGS", 'The "options" or "port" or "path" argument must be specified', TypeError);
@@ -596,7 +605,7 @@ export function init(host, handle) {
           else if (multiple) resolved(null, records);
           else resolved(null, records[0].address, records[0].family);
         };
-        bindHandle(this, host.tcpConnect(hostname));
+        connectHandle(this, hostname);
       }
       return this;
     }
@@ -623,8 +632,8 @@ export function init(host, handle) {
         if (this.destroyed) return;
         if (multiple) this.autoSelectFamilyAttemptedAddresses.push(address + ":" + port);
         const timeout = dial.index < candidates.length ? dial.limit : 0;
-        bindHandle(this, host.tcpConnect(address, port, local, localPort, timeout,
-          this._tlsName, this._tlsName && handle._ctx.tlsForSocket(this), undefined, this._alpn));
+        connectHandle(this, address, port, local, localPort, timeout,
+          this._tlsName, this._tlsName && handle._ctx.tlsForSocket(this), undefined, this._alpn);
         return;
       }
       if (!this.destroyed) {

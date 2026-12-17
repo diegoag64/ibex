@@ -987,6 +987,10 @@ export function init(host, standalone, buffers, createEvents) {
       return putEnv(target,key,descriptor.value);
     },
   };
+  if (osInfo.restricted) envHandler.get = (target,key) => {
+    if (typeof key === "string" && !Object.hasOwn(target,key)) host.getEnvPairs(key);
+    return Reflect.get(target,key);
+  };
   const environment = standalone ? new Proxy(envObj, envHandler) : envObj;
   function loadEnv() {
     envHandler.clearLocal();

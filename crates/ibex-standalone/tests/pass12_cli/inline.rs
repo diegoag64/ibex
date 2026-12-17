@@ -4,7 +4,7 @@ use super::{Command, TempDir, ibex_bin};
 use std::{fs, io::Write, process::Stdio};
 
 fn run(dir: &TempDir, args: &[&str], input: Option<&str>) -> String {
-    let mut child = Command::new(ibex_bin())
+    let mut child = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .args(args)
         .stdin(Stdio::piped())
@@ -52,7 +52,7 @@ console.log(module.id, process.argv[2]);
     write("app/lib/plain.ts", "const value: number = 42; console.log(value, module === require.main)");
     assert_eq!(run(&dir, &["app/lib/plain.ts"], None), "42 true\n");
     for request in ["missing.mjs", "app/lib/plain"] {
-        let out = Command::new(ibex_bin()).current_dir(dir.path()).arg(request).output().unwrap();
+        let out = crate::compat::trusted(Command::new(ibex_bin())).current_dir(dir.path()).arg(request).output().unwrap();
         let message = String::from_utf8(out.stderr).unwrap();
         assert_eq!(out.status.code(), Some(1), "{message}");
         assert!(message.contains("MODULE_NOT_FOUND") && message.contains("Cannot find module")
@@ -88,7 +88,7 @@ console.log(import.meta.filename.endsWith('/alias.mjs'), file.endsWith('/link.mj
     fs::write(root.join("app/node_modules/peer.js"), "module.exports = 42").unwrap();
     fs::write(root.join("page.cjs"), "module.exports = require('peer')").unwrap();
     symlink("../../page.cjs", root.join("app/node_modules/page.cjs")).unwrap();
-    let invoke = |flags: &[&str]| Command::new(ibex_bin()).current_dir(root.join("app"))
+    let invoke = |flags: &[&str]| crate::compat::trusted(Command::new(ibex_bin())).current_dir(root.join("app"))
         .env("NODE_OPTIONS", deps).args(flags).args(["-p","require('./node_modules/page.cjs')"])
         .output().unwrap();
     let out = invoke(&[]);
@@ -131,7 +131,7 @@ Promise.all(["./plain.ts","./plain.ts?q","./parent.mjs"].map(async spec => {
         vec!["--input-type=module", "-e", text],
         vec![off, "--input-type=module-typescript", "-e", text],
     ] {
-        let out = Command::new(ibex_bin()).current_dir(dir.path()).args(&args).output().unwrap();
+        let out = crate::compat::trusted(Command::new(ibex_bin())).current_dir(dir.path()).args(&args).output().unwrap();
         assert!(!out.status.success() && out.stdout.is_empty(), "{args:?} {out:?}");
     }
 }
@@ -161,7 +161,7 @@ console.log(n);
     for flag in ["--strip-types", "--no-strip-types"] {
         assert_eq!(run(&dir, &[flag, "-r", "./loader.cjs", "main.mjs"], None), "42\n");
     }
-    let out = Command::new(ibex_bin()).current_dir(dir.path())
+    let out = crate::compat::trusted(Command::new(ibex_bin())).current_dir(dir.path())
         .env("NODE_OPTIONS", "--no-strip-types").arg("raw.ts").output().unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("ERR_UNKNOWN_FILE_EXTENSION"), "{out:?}");
 }
@@ -232,7 +232,7 @@ globalThis.setup += n;
     assert_eq!(launch(&["--input-type=module", "-e", text], None), "42 app42 true\n");
     assert_eq!(launch(&["--input-type=module", "-"], Some(text)), "42 app42 true\n");
     write("tool.js", "console.log('sibling');");
-    let script = Command::new(ibex_bin())
+    let script = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .env("NODE_OPTIONS", "--no-warnings")
         .arg("tool")
@@ -240,7 +240,7 @@ globalThis.setup += n;
         .unwrap();
     assert!(script.status.success() && script.stderr.is_empty(), "{script:?}");
     assert_eq!(script.stdout, b"sibling\n");
-    let err = Command::new(ibex_bin()).arg("--loader=").output().unwrap();
+    let err = crate::compat::trusted(Command::new(ibex_bin())).arg("--loader=").output().unwrap();
     assert_eq!(err.status.code(), Some(9), "{err:?}");
 }
 
@@ -267,7 +267,7 @@ if (process.argv[2] === "resume") {
         ("await", 13, "started\n"),
         ("resume", 0, "started\n42\n"),
     ] {
-        let out = Command::new(ibex_bin())
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
             .current_dir(dir.path())
             .env("NODE_OPTIONS", "--no-warnings --loader ./load.mjs")
             .args(["main.mjs", mode])
@@ -487,7 +487,7 @@ fn input_type_rejects_incompatible_modes() {
             "Invalid --input-type",
         ),
     ] {
-        let out = Command::new(ibex_bin()).args(args).output().unwrap();
+        let out = crate::compat::trusted(Command::new(ibex_bin())).args(args).output().unwrap();
         assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
         assert!(
             String::from_utf8_lossy(&out.stderr).contains(message),
@@ -686,7 +686,7 @@ console.log("found");
     );
     assert_eq!(run(&dir, &["main.mjs"], None), "found\n");
     let path = dir.path().join("lookup");
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .args([
             "build",
@@ -827,7 +827,7 @@ console.log("ok");
     .unwrap();
     fs::write(dir.path().join("static.mjs"), "import 'local-extra';").unwrap();
     let check = |entry: &str, bundler: &str| {
-        Command::new(ibex_bin())
+        crate::compat::trusted(Command::new(ibex_bin()))
             .current_dir(dir.path())
             .env("NODE_PATH", &roots)
             .args(["--bundler", bundler, entry])
@@ -1016,7 +1016,7 @@ console.log(count());
 "#).unwrap();
     fs::write(dir.path().join("lib.cjs"), "module.exports = function f() { return 42 }").unwrap();
     let launch = || {
-        let out = Command::new(ibex_bin())
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
             .current_dir(dir.path())
             .env_remove("NODE_COMPILE_CACHE")
             .env_remove("NODE_DISABLE_COMPILE_CACHE")
@@ -1028,7 +1028,7 @@ console.log(count());
     };
     assert_eq!(launch(), "0\n1\n");
     assert_eq!(launch(), "1\n1\n");
-    let disabled = Command::new(ibex_bin())
+    let disabled = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .env("NODE_COMPILE_CACHE", "disabled")
         .env("NODE_DISABLE_COMPILE_CACHE", "0")
@@ -1069,7 +1069,7 @@ console.log(lib.value, getCompileCacheDir().startsWith(process.cwd()+'/cache/'))
             format!("module.exports = {{dir:__dirname,value:{n}}}")).unwrap();
     }
     let launch = |base: &std::path::Path, n: u8, hit: bool| {
-        let out = Command::new(ibex_bin())
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
             .current_dir(base)
             .env_remove("NODE_DISABLE_COMPILE_CACHE")
             .env("NODE_COMPILE_CACHE", "cache")
@@ -1112,7 +1112,7 @@ if (isMainThread) {
   console.log(path.startsWith(process.cwd()+"/worker-cache/"),require("node:fs").readdirSync(path).length);
 }
 "#).unwrap();
-    let out = Command::new(ibex_bin()).current_dir(dir.path())
+    let out = crate::compat::trusted(Command::new(ibex_bin())).current_dir(dir.path())
         .env_remove("NODE_COMPILE_CACHE")
         .arg("worker.cjs").output().unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -1263,7 +1263,7 @@ globalThis.count = 0;
 for (let i=0;i<5;i++) require("./auto"+i+".js");
 console.log(count);
 "#);
-    let out = Command::new(ibex_bin()).current_dir(dir.path()).arg("main.cjs")
+    let out = crate::compat::trusted(Command::new(ibex_bin())).current_dir(dir.path()).arg("main.cjs")
         .env("IBEX_GC_STRESS", "1").output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     assert_eq!(out.stdout, b"5\n");

@@ -45,7 +45,7 @@ fn ibex_bin() -> PathBuf {
 
 fn check_node_entry(entry: &Path, expected: &str) {
     let exe = entry.with_extension("packed");
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
         .arg(entry)
         .arg("-o")
@@ -53,7 +53,7 @@ fn check_node_entry(entry: &Path, expected: &str) {
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
-    let mut source = Command::new(ibex_bin());
+    let mut source = crate::compat::trusted(Command::new(ibex_bin()));
     source.arg(entry);
     for mut command in [source, Command::new(&exe)] {
         let out = command.env("IBEX_GC_STRESS", "1").output().unwrap();
@@ -270,7 +270,7 @@ console.log(require.main === module, other() === module, other().exports.code,
     check_node_entry(&esm, "true false\ntrue\n");
     for text in ["require(process.argv[2]);", "const load = require;", "require.main = 123;"] {
         std::fs::write(&cjs, text).unwrap();
-        let build = Command::new(ibex_bin())
+        let build = crate::compat::trusted(Command::new(ibex_bin()))
             .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
             .arg(&cjs)
             .arg("-o")
@@ -307,7 +307,7 @@ if (process.argv[2] === "child") {
   assert.equal(copy[0],copy[1]);
   assert.throws(() => structuredClone(new Proxy({}, {})));
   assert.throws(() => structuredClone(new Proxy(process.env, {})));
-  const args = process.execPath === process.argv[1] ? [] : [process.argv[1]];
+  const args = process.execPath === process.argv[1] ? [] : ["--allow-all",process.argv[1]];
   args.push("child",String(process.pid));
   const child = spawnSync(process.execPath,args,{argv0:"alias",encoding:"utf8"});
   assert.equal(child.status,0);
@@ -546,7 +546,7 @@ console.log(JSON.stringify({ val: Validator(21), dynRejected }));
     .unwrap();
 
     // Unreached dynamic import succeeds cleanly under `--bundler native`
-    let out1 = Command::new(ibex_bin())
+    let out1 = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", "--bundler", "native", entry.to_str().unwrap()])
         .output()
         .expect("ibex run native");
@@ -561,7 +561,7 @@ console.log(JSON.stringify({ val: Validator(21), dynRejected }));
     );
 
     // Executing the dynamic import rejects fail-closed with the unsupported built-in message
-    let out2 = Command::new(ibex_bin())
+    let out2 = crate::compat::trusted(Command::new(ibex_bin()))
         .env("TRIGGER_DYN", "1")
         .args(["run", "--bundler", "native", entry.to_str().unwrap()])
         .output()
@@ -583,7 +583,7 @@ console.log(JSON.stringify({ val: Validator(21), dynRejected }));
         "import { Session } from 'node:inspector';\nconsole.log(Session);\n",
     )
     .unwrap();
-    let out_bad = Command::new(ibex_bin())
+    let out_bad = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", "--bundler", "native", bad_entry.to_str().unwrap()])
         .output()
         .expect("ibex run static bad");
@@ -698,7 +698,7 @@ process.exit(0);
     )
     .unwrap();
 
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", "--bundler", "native", entry.to_str().unwrap()])
         .output()
         .expect("ibex run shims");
@@ -806,7 +806,7 @@ console.log(JSON.stringify({{ conns, closeConn: dClose.conn, afterConn: dAfter.c
     )
     .unwrap();
 
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", "--bundler", "native", entry.to_str().unwrap()])
         .output()
         .expect("ibex run keepalive");
@@ -865,7 +865,7 @@ setTimeout(() => {
     )
     .unwrap();
 
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", "--bundler", "native", entry.to_str().unwrap()])
         .output()
         .expect("ibex run sigwinch");
@@ -884,7 +884,7 @@ setTimeout(() => {
 fn coding_agent_dogfood_example_passes_self_test() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let example = manifest_dir.join("../../examples/coding-agent-dogfood.ts");
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "run",
             "--bundler",
@@ -936,7 +936,7 @@ console.log(JSON.stringify({
 "#,
     )
     .unwrap();
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", "--bundler", "native", re_script.to_str().unwrap()])
         .output()
         .expect("ibex run di.ts");
@@ -973,7 +973,7 @@ console.log(JSON.stringify({
             let out_bin = tmp.path().join("big_bundle_aot");
             std::fs::write(&big, src).unwrap();
 
-            let build = Command::new(&bin)
+            let build = crate::compat::trusted(Command::new(&bin))
                 .args([
                     "build",
                     "--bundler",
@@ -1090,7 +1090,7 @@ fn check_source(name: &str, source: &str, expected: &str) {
     let dir = TempDir::new("source");
     let file = dir.path().join(name);
     std::fs::write(&file, source).unwrap();
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", "--bundler", "native"])
         .arg(&file)
         .env("IBEX_GC_STRESS", "1")
@@ -1251,7 +1251,7 @@ console.log(w.isMainThread,typeof w.Worker,typeof SharedArrayBuffer,typeof Atomi
     )
     .unwrap();
     let builder = || {
-        let mut cmd = Command::new(ibex_bin());
+        let mut cmd = crate::compat::trusted(Command::new(ibex_bin()));
         cmd.args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")]);
         cmd
     };
@@ -1368,7 +1368,7 @@ if (process.send) {
   });
   process.once('message', msg => { throw Error(msg); });
 } else {
-  const ch = spawn(process.execPath, [__filename], {stdio:['ignore','ignore','inherit','ipc']});
+  const ch = spawn(process.execPath, ["--allow-all",__filename], {stdio:['ignore','ignore','inherit','ipc']});
   ch.on('message', msg => console.log(msg));
   ch.on('close', code => console.log('closed', code));
   ch.send('first');
@@ -1495,3 +1495,5 @@ execFile("/usr/bin/printf", ["abcdef"], {maxBuffer:3}, (err,out,stderr) => {
     .unwrap();
     check_node_entry(&entry, "limits ok\n");
 }
+
+mod compat;

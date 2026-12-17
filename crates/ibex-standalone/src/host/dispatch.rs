@@ -6,6 +6,11 @@ pub(super) fn dispatch_cli_host(
     args: &[Value],
     op: u16,
 ) -> Result<Value, Value> {
+    if let Some(policy) = crate::capabilities::current()
+        && let Some(result) = permissions::guard(vm, &policy, args, op)
+    {
+        return result;
+    }
     match op {
         strings::NORMALIZE => strings::normalize(vm, this_val, args),
         #[cfg(feature = "intl")]
@@ -59,7 +64,12 @@ pub(super) fn dispatch_cli_host(
         | http_server_ops::OP_HTTP_SRV_READ | http_server_ops::OP_HTTP_SRV_CONNECTIONS
         | http_server_ops::OP_HTTP_SRV_SOCKET_OPTIONS | http_server_ops::OP_HTTP_SRV_REPLAY
         | http_server_ops::OP_HTTP_SRV_BYTES_READ
-        | http_server_ops::OP_HTTP_SRV_UPGRADE => http_server_ops::dispatch_http_server(vm, args, op),
+        | http_server_ops::OP_HTTP_SRV_UPGRADE => {
+            http_server_ops::dispatch_http_server(vm, args, op)
+        }
+        _ if crate::capabilities::restricted() => {
+            Err(crate::capabilities::denied(vm, "host.unknown", ""))
+        }
         _ => Ok(Value::UNDEFINED),
     }
 }

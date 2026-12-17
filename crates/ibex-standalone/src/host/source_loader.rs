@@ -95,7 +95,12 @@ pub fn install_command_loader(
 
 fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>) -> Result<bool, VmError> {
     let command = matches!(kind, Entry::Command);
-    let entry = entry.canonicalize().or_else(|error| {
+    let entry = if crate::capabilities::restricted() {
+        std::path::absolute(entry)
+    } else {
+        entry.canonicalize()
+    }
+    .or_else(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             return std::path::absolute(entry);
         }
@@ -170,7 +175,10 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
         vm.root_at(info_root), vm.root_at(eval),
         test.map_or(Value::UNDEFINED, |(i, _)| vm.root_at(i)),
         test.map_or(Value::UNDEFINED, |(_, i)| vm.root_at(i)),
-        vm.root_at(sites), Value::from_object(cache), vm.root_at(collect),
+        vm.root_at(sites),
+        Value::from_object(cache),
+        vm.root_at(collect),
+        Value::from_bool(crate::capabilities::restricted()),
     ];
     let result = run_shim_init(
         vm,
@@ -391,6 +399,35 @@ pub(super) fn gc_binding(vm: &mut Vm) -> Result<Value, VmError> {
 }
 
 fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Value> {
+    if crate::capabilities::restricted() {
+        match op {
+            1 => return Err(crate::capabilities::denied(vm, "native.load", "")),
+            6 if !args.is_empty() => {
+                return Err(crate::capabilities::denied(vm, "cache.write", ""));
+            }
+            0 if args.get(2).is_some_and(|v| v.is_string()) => {
+                let mode = to_string_val(vm, args[2])?;
+                if mode == "source" || mode == "entry" {
+                    let path = to_string_val(vm, args[0])?;
+                    let file = Path::new(&path);
+                    let value = if mode == "source" {
+                        crate::capabilities::resolver::read_to_string(file)
+                    } else {
+                        crate::capabilities::resolver::canonicalize(file)
+                            .map(|p| p.to_string_lossy().into_owned())
+                    };
+                    return match value {
+                        Ok(data) => alloc_str_val(vm, &data),
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            Err(crate::capabilities::error(vm, "module.load"))
+                        }
+                        Err(e) => Err(super::throw_errno(vm, &e, "open", Some(&path))),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
     if op == 7 {
         let source = to_string_val(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
         let text = strip_types::strip(&source)
@@ -504,7 +541,7 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
         if let Some(&mode) = args.get(2).filter(|v| v.is_string())
             && to_string_val(vm, mode)? == "package"
         {
-            let dirs = oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
+            let dirs = crate::capabilities::resolver::Resolver::new(oxc_resolver::ResolveOptions {
                 resolve_to_context: true,
                 node_path: false,
                 symlinks: false,
@@ -569,6 +606,18 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
             Err(oxc_resolver::ResolveError::Json(e)) => {
                 let msg = format!("Invalid package config {}.", e.path.display());
                 return Err(module_error(vm, "ERR_INVALID_PACKAGE_CONFIG", &msg));
+            }
+            Err(_)
+                if crate::capabilities::restricted()
+                    && (spec.starts_with('.') || spec.starts_with('/')) =>
+            {
+                let candidate = Path::new(&path).join(&spec);
+                if crate::capabilities::resolver::canonicalize(&candidate)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+                {
+                    return Err(crate::capabilities::error(vm, "module.load"));
+                }
+                return Ok(Value::UNDEFINED);
             }
             Err(_) => return Ok(Value::UNDEFINED),
         };

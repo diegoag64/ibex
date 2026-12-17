@@ -4,7 +4,7 @@ use super::{Command, TempDir, ibex_bin};
 fn check(name: &str, script: &str, stress: bool) {
     let dir = TempDir::new("vm_context");
     std::fs::write(dir.path().join(name), script).unwrap();
-    let mut cmd = Command::new(ibex_bin());
+    let mut cmd = crate::compat::trusted(Command::new(ibex_bin()));
     if stress {
         cmd.env("IBEX_GC_STRESS", "1");
     }

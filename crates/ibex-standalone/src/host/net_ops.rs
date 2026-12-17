@@ -151,6 +151,7 @@ impl StreamPullGate {
 }
 
 struct NetTaskCmd {
+    policy: Option<Arc<crate::capabilities::Policy>>,
     id: u64,
     req: HttpRequest,
     upload: Option<upload::Upload>,
@@ -215,6 +216,21 @@ fn trigger_cancel(id: u64) {
     }
 }
 
+// @ref LLP 0019.004#5-where-to-enforce — never inherit a compatibility TLS cache.
+pub(super) fn restricted_tls() -> Result<Arc<ClientConfig>, String> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .map_err(|e| e.to_string())?;
+    Ok(Arc::new(
+        builder
+            .with_platform_verifier()
+            .map_err(|e| e.to_string())?
+            .with_no_client_auth(),
+    ))
+}
+
 pub(crate) fn tls_config() -> Result<Arc<ClientConfig>, String> {
     if let Some(cfg) = TLS_CONFIG.get() {
         return Ok(cfg.clone());
@@ -249,9 +265,8 @@ pub(super) fn client_builder(
     }
 
     // Honor SSL_CERT_FILE / NODE_EXTRA_CA_CERTS custom PEM bundles when configured.
-    let extra_ca_path = env::var("NODE_EXTRA_CA_CERTS")
-        .or_else(|_| env::var("SSL_CERT_FILE"))
-        .ok()
+    let extra_ca_path = crate::capabilities::ambient("NODE_EXTRA_CA_CERTS")
+        .or_else(|| crate::capabilities::ambient("SSL_CERT_FILE"))
         .filter(|s| !s.trim().is_empty());
 
     if let Some(ca_path) = extra_ca_path {
@@ -489,6 +504,7 @@ pub fn dispatch_net(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value
     });
 
     let _ = net_worker_tx().send(NetWorkerMsg::Fetch(NetTaskCmd {
+        policy: crate::capabilities::current(),
         id,
         req,
         upload: has_upload.then(|| upload::Upload::new(id, event_tx.clone(), replayable)),
@@ -597,7 +613,13 @@ pub fn handle_net_event(vm: &mut Vm, ev: NetEvent) -> Result<(), VmError> {
                         Some(sig) => aborted_signal_reason(vm, sig)?,
                         None => None,
                     };
-                    let err = reason.unwrap_or_else(|| vm.make_type_error(&message));
+                    let err = reason.unwrap_or_else(|| {
+                        if message.starts_with("ERR_ACCESS_DENIED:") {
+                            crate::capabilities::error(vm, "net.fetch")
+                        } else {
+                            vm.make_type_error(&message)
+                        }
+                    });
                     vm.reject_host_promise(&hp, err)?;
                 } else if pf.streaming {
                     let err = vm.make_type_error(&message);
@@ -836,9 +858,12 @@ async fn dial_http1(
     host: &str,
     port: u16,
     proxy: Option<&str>,
+    pinned: Option<std::net::SocketAddr>,
 ) -> Result<Http1Sender, String> {
     if scheme == "https" {
-        let tcp = if let Some(px) = proxy {
+        let tcp = if let Some(addr) = pinned {
+            TcpStream::connect(addr).await.map_err(|e| e.to_string())?
+        } else if let Some(px) = proxy {
             connect_via_http_proxy(px, host, port).await?
         } else {
             TcpStream::connect((host, port))
@@ -846,7 +871,11 @@ async fn dial_http1(
                 .map_err(|e| format!("TCP connect {host}:{port}: {e}"))?
         };
         let _ = tcp.set_nodelay(true);
-        let tls_cfg = tls_config()?;
+        let tls_cfg = if pinned.is_some() {
+            restricted_tls()?
+        } else {
+            tls_config()?
+        };
         let connector = TlsConnector::from(tls_cfg);
         let server_name = ServerName::try_from(host.to_string())
             .map_err(|_| format!("invalid TLS server name: {host}"))?;
@@ -934,6 +963,7 @@ fn build_hyper_request(
 }
 
 async fn send_single_hop(
+    policy: Option<&crate::capabilities::Policy>,
     method: &str,
     url: &str,
     req_headers: &Headers,
@@ -959,11 +989,22 @@ async fn send_single_hop(
         host.clone()
     };
 
-    let proxy = proxy_for_scheme(scheme, &host);
-    let path_and_query = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
+    let pinned = if let Some(p) = policy {
+        Some(
+            super::permissions::fetch_peer(p, &uri, method, req_headers, || {
+                tokio::net::lookup_host((host.as_str(), port))
+            })
+            .await?,
+        )
+    } else {
+        None
+    };
+    let proxy = if policy.is_some() {
+        None
+    } else {
+        proxy_for_scheme(scheme, &host)
+    };
+    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let req_target = if scheme == "http" && proxy.is_some() {
         url.to_string()
     } else {
@@ -981,13 +1022,18 @@ async fn send_single_hop(
     // Afterwards only a buffered body can be sent again.
     let streaming = upload.is_some();
     let (resp, sender, req_closes) = loop {
-        let (mut sender, pooled) = if let Some(mut saved) = pool_take(&pool_key) {
+        let (mut sender, pooled) = if policy.is_none()
+            && let Some(mut saved) = pool_take(&pool_key)
+        {
             if saved.ready().await.is_err() {
                 continue;
             }
             (saved, true)
         } else {
-            (dial_http1(scheme, &host, port, proxy.as_deref()).await?, false)
+            (
+                dial_http1(scheme, &host, port, proxy.as_deref(), pinned).await?,
+                false,
+            )
         };
         let body = match upload.take() {
             Some(reader) => Either::Right(reader),
@@ -1017,7 +1063,11 @@ async fn send_single_hop(
             let _ = out_headers.append(k.as_str(), vs);
         }
     }
-    let pooled = PooledSender::new(pool_key, sender, !req_closes && !resp_closes);
+    let pooled = PooledSender::new(
+        pool_key,
+        sender,
+        policy.is_none() && !req_closes && !resp_closes,
+    );
     Ok((status, status_text, out_headers, resp.into_body(), pooled))
 }
 
@@ -1057,6 +1107,7 @@ fn resolve_redirect_url(base: &str, location: &str) -> Result<String, String> {
 
 async fn run_fetch_task(cmd: NetTaskCmd) {
     let NetTaskCmd {
+        policy,
         id,
         req,
         mut upload,
@@ -1075,7 +1126,14 @@ async fn run_fetch_task(cmd: NetTaskCmd) {
     let res = loop {
         let streaming = upload.is_some();
         let replay = upload.as_ref().and_then(upload::Upload::next_hop);
-        let hop_fut = send_single_hop(&cur_method, &cur_url, &cur_headers, cur_body.clone(), upload.take());
+        let hop_fut = send_single_hop(
+            policy.as_deref(),
+            &cur_method,
+            &cur_url,
+            &cur_headers,
+            cur_body.clone(),
+            upload.take(),
+        );
         let hop = tokio::select! {
             _ = &mut cancel_rx => {
                 let _ = event_tx.send(HostEvent::Net(NetEvent::Error {

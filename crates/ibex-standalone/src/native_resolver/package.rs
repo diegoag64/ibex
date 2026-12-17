@@ -1,6 +1,7 @@
 //! @ref LLP 0019.003#6-source-loader — installed package resolution for
 //! static graphs, runtime lookups and the standalone builder.
-use oxc_resolver::{ModuleType, Resolution, ResolveError, ResolveOptions, Resolver};
+use crate::capabilities::resolver::Resolver;
+use oxc_resolver::{ModuleType, Resolution, ResolveError, ResolveOptions};
 use std::{fs, path::Path};
 
 pub(crate) fn build_resolvers(source: bool) -> (Resolver, Resolver) {
@@ -94,7 +95,7 @@ pub(crate) fn resolvers_with_conditions(
     let cjs = Resolver::new(ResolveOptions {
         // The live loader supplies the current search roots, even after
         // Module._initPaths(). Only the builder needs the startup list.
-        node_path: !source,
+        node_path: !source && !crate::capabilities::restricted(),
         condition_names: require,
         main_fields: require_fields,
         extensions,
@@ -170,7 +171,8 @@ pub(crate) fn resolve_node(
         }
         _ => return result,
     };
-    if let Some(pkg) = package
+    if !crate::capabilities::restricted()
+        && let Some(pkg) = package
         && pkg.exports().is_none()
         && let Ok(bytes) = fs::read(pkg.path())
         && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)

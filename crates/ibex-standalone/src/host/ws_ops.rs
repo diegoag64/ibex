@@ -232,7 +232,7 @@ impl WsHostActions for StandaloneWsActions {
     }
 
     fn on_open(&mut self, id: u64, url: String, protocols: Vec<String>) {
-        self.start(id, url, protocols, Vec::new());
+        let _ = self.on_open_with_headers(0, id, url, protocols, Vec::new());
     }
 
     fn on_open_with_headers(
@@ -243,6 +243,13 @@ impl WsHostActions for StandaloneWsActions {
         protocols: Vec<String>,
         fields: Fields,
     ) -> Result<(), WsCapError> {
+        if let Some(policy) = crate::capabilities::current() {
+            policy.record("net.websocket", "");
+            return Err(WsCapError::new(
+                "outside_grant",
+                "ERR_ACCESS_DENIED: net.websocket",
+            ));
+        }
         self.start(id, url, protocols, fields);
         Ok(())
     }

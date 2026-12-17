@@ -160,12 +160,6 @@ fn report_error(vm: &Vm, err: &VmError) {
 }
 
 fn main() {
-    // SAFETY: claim any inherited IPC socket before opening files or launching threads.
-    #[cfg(unix)]
-    if let Err(e) = unsafe { ibex_standalone::cli_host::capture_parent_channel(false) } {
-        eprintln!("ibex: {e}");
-        process::exit(1);
-    }
     let exe_path = match env::current_exe() {
         Ok(p) => p.canonicalize().unwrap_or(p),
         Err(e) => {
@@ -178,6 +172,21 @@ fn main() {
 
     match read_embedded_payload(&exe_path) {
         Ok(Some(embedded)) => {
+            if embedded.flags & ibex_standalone::trailer::FLAG_RESTRICTED != 0 {
+                if ibex_standalone::capabilities::install(Default::default()).is_err() {
+                    eprintln!("ibex-stub: unsupported restricted package");
+                    process::exit(2);
+                }
+            } else {
+                ibex_standalone::capabilities::allow_all().expect("fresh stub thread");
+                // SAFETY: the payload reader is closed, and no host resources have been installed.
+                #[cfg(unix)]
+                if let Err(e) = unsafe { ibex_standalone::cli_host::capture_parent_channel(false) }
+                {
+                    eprintln!("ibex-stub: {e}");
+                    process::exit(1);
+                }
+            }
             set_embedded_vfs(embedded.vfs);
             let exe_abs = exe_path.to_string_lossy().into_owned();
             let mut argv = Vec::with_capacity(raw_args.len() + 1);
@@ -219,6 +228,10 @@ fn main() {
     let mut idx = 1;
     while idx < raw_args.len() {
         match raw_args[idx].as_str() {
+            "--allow-all" => {
+                ibex_standalone::capabilities::allow_all().expect("fresh stub thread");
+                idx += 1;
+            }
             "--no-lockdown" => {
                 no_lockdown = true;
                 idx += 1;

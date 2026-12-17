@@ -28,6 +28,7 @@ fn run_cli_js(src: &str) -> String {
         ..VmConfig::default()
     };
     let mut vm = Vm::new(cfg).expect("Vm::new failed");
+    ibex_standalone::capabilities::allow_all().unwrap();
     let handle = install_cli_host(&mut vm, vec!["ibex".into()], true, true)
         .expect("install_cli_host failed");
     let _ = vm.run_module(ibc).expect("run_module failed");
@@ -427,7 +428,7 @@ import('component/private.js').catch(err => console.log(err.code));
 console.log('sync');
 "#,
     ).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .current_dir(&tmp)
         .args(["run", "--bundler", "native", "main.cjs"])
         .env("IBEX_GC_STRESS", "1")
@@ -460,13 +461,13 @@ globalThis.os = 3;
 assert.equal(os, 3);
 console.log(process.argv.slice(1).join(","));
 "#;
-    let run = Command::new(binary)
+    let run = crate::compat::trusted(Command::new(binary))
         .args(["-e", script, "first", "second"])
         .output()
         .unwrap();
     assert!(run.status.success() && run.stderr.is_empty(), "{run:?}");
     assert_eq!(run.stdout, b"first,second\n");
-    let print = Command::new(binary)
+    let print = crate::compat::trusted(Command::new(binary))
         .args(["-p", "os.platform() === process.platform"])
         .output()
         .unwrap();
@@ -475,7 +476,7 @@ console.log(process.argv.slice(1).join(","));
         "{print:?}"
     );
     assert_eq!(print.stdout, b"true\n");
-    let mut pipe = Command::new(binary)
+    let mut pipe = crate::compat::trusted(Command::new(binary))
         .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -541,7 +542,7 @@ if (!globalThis.__ibex_snapshotting) main();
     )
     .unwrap();
     let guard = PTY_SETUP.lock().unwrap();
-    let build = Command::new(binary)
+    let build = crate::compat::trusted(Command::new(binary))
         .args([
             "build",
             "--snapshot",
@@ -559,7 +560,7 @@ if (!globalThis.__ibex_snapshotting) main();
         .unwrap();
     drop(guard);
     assert!(build.status.success(), "{build:?}");
-    let mut source = Command::new(binary);
+    let mut source = crate::compat::trusted(Command::new(binary));
     source.arg(&file);
     for mut cmd in [source, Command::new(exe)] {
         let out = cmd
@@ -587,7 +588,7 @@ process.nextTick(() => {
 });
 process.nextTick(() => log.push("next"));
 "#;
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let result = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .args(["-e", script])
         .output()
         .unwrap();
@@ -609,7 +610,7 @@ fn source_stdin_starts_on_demand_and_decodes_across_reads() {
             format!("const s = process.stdin; setTimeout(()=>process.exit(2),2000).unref();\n{js}"),
         )
         .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ibex"))
+        let mut child = crate::compat::trusted(Command::new(env!("CARGO_BIN_EXE_ibex")))
             .current_dir(&tmp)
             .arg("main.cjs")
             .stdin(Stdio::piped())
@@ -726,7 +727,7 @@ console.log('wrapper ok');
     )
     .unwrap();
     for stress in [false, true] {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"));
+        let mut cmd = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")));
         cmd.current_dir(&dir).arg("main.cjs");
         cmd.env_remove("IBEX_GC_STRESS");
         if stress {
@@ -839,7 +840,7 @@ Promise.all([Async('return await 2')(), AsyncGenerator('yield 3')().next(),
 "#,
     )
     .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .current_dir(&tmp)
         .arg("main.cjs")
         .env("IBEX_GC_STRESS", "1")
@@ -897,7 +898,7 @@ server.listen(0, "127.0.0.1", () => {
 "#,
     )
     .unwrap();
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let result = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .arg(&entry)
         .output()
         .unwrap();
@@ -1096,7 +1097,7 @@ assert.equal(globalThis.answer, 42);
 assert.throws(()=>probe('throw new Error("test script")'), /test script/);
 console.log('ok');"#,
     ).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .current_dir(&dir)
         .env("IBEX_GC_STRESS", "1")
         .arg("main.cjs")
@@ -1225,7 +1226,7 @@ if (mode === 'exit') throw Error('early exit');"#,
     )
     .unwrap();
     for mode in ["ok", "abort", "exit"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_ibex"))
+        let out = crate::compat::trusted(Command::new(env!("CARGO_BIN_EXE_ibex")))
             .current_dir(&dir)
             .env("IBEX_GC_STRESS", "1")
             .args(["main.cjs", mode])
@@ -1343,7 +1344,7 @@ assert.throws(() => new W.Instance(imported, {env:{}}), W.LinkError);
 const {inc} = new W.Instance(module).exports;
 setTimeout(() => console.log(inc(0), e.alias(0)), 1);
 "#).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .arg(main)
         .env("IBEX_GC_STRESS", "1")
         .output()
@@ -1423,7 +1424,7 @@ assert.throws(() => e.handlers.grow(1),RangeError);
 console.log('ok');
 "#).unwrap();
     for stress in [false, true] {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"));
+        let mut cmd = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")));
         if stress {
             cmd.env("IBEX_GC_STRESS", "1");
         }
@@ -1436,3 +1437,5 @@ console.log('ok');
 
 #[path = "pass6_security/terminal.rs"]
 mod terminal;
+
+mod compat;

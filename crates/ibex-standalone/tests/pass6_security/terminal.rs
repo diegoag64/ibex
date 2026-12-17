@@ -51,7 +51,7 @@ fn terminal_streams_follow_the_attached_descriptors() {
         ws_xpixel: 0,
         ws_ypixel: 0,
     }));
-    let output = Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let output = crate::compat::trusted(Command::new(env!("CARGO_BIN_EXE_ibex")))
         .stdin(slave.try_clone().unwrap())
         .stdout(slave)
         .args([

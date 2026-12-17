@@ -97,7 +97,7 @@ fn source_heap_budget_is_set_before_preloads() {
         "globalThis.limit = require('v8').getHeapStatistics().heap_size_limit / 1048576;").unwrap();
     fs::write(dir.path().join("entry.cjs"), "console.log(limit, process.execArgv.join(' '))").unwrap();
     let invoke = |env: Option<&str>, flags: &[&str]| {
-        let mut cmd = Command::new(ibex_bin());
+        let mut cmd = crate::compat::trusted(Command::new(ibex_bin()));
         cmd.current_dir(dir.path()).env_remove("NODE_OPTIONS");
         if let Some(value) = env { cmd.env("NODE_OPTIONS", value); }
         let out = cmd.args(flags).args(["-r", "./pre.cjs", "entry.cjs"]).output().unwrap();
@@ -131,7 +131,7 @@ assert.deepEqual(process.execArgv,['--import','./pre.mjs','--env-file','base.env
 assert.equal(process.argv[2],'--env-file=ignored');
 console.log('ok');
 "#).unwrap();
-    let output = Command::new(ibex_bin())
+    let output = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(root)
         .env_remove("NODE_OPTIONS")
         .env_remove("IBEX_LAYER")
@@ -142,14 +142,14 @@ console.log('ok');
     assert!(output.status.success() && output.stderr.is_empty(), "{output:?}");
     assert_eq!(output.stdout, b"ok\n");
     assert!(run(&dir, &["--env-file=absent", "-p", "42"], 9).contains("absent"));
-    let optional = Command::new(ibex_bin())
+    let optional = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(root)
         .args(["--env-file-if-exists=absent", "-p", "42"])
         .output().unwrap();
     assert_eq!(optional.status.code(), Some(0));
     assert_eq!(optional.stdout, b"42\n");
     assert!(String::from_utf8_lossy(&optional.stderr).contains("absent"));
-    let bad = Command::new(ibex_bin())
+    let bad = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(root)
         .env("NODE_OPTIONS", "--env-file=last.env")
         .args(["-p", "42"]).output().unwrap();
@@ -178,7 +178,7 @@ Promise.all([value({}),value({execArgv:[]}),value({env:{IBEX_FILE_VALUE:'explici
 
 // @ref LLP 0019.003#6-source-loader — startup modules use the app's live records.
 fn run(dir: &TempDir, args: &[&str], code: i32) -> String {
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .args(args)
         .output()

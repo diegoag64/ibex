@@ -138,7 +138,7 @@ pub fn reset_fd_table() {
         t.0 = 10;
         t.1.clear();
         #[cfg(unix)]
-        if EMBEDDED_CONFIG.with_borrow(Option::is_none) {
+        if !crate::capabilities::restricted() && EMBEDDED_CONFIG.with_borrow(Option::is_none) {
             INHERITED_FILES.with_borrow_mut(|files| {
                 for (fd, file) in files.drain(..) {
                     t.1.insert(fd, Arc::new(Descriptor::Disk(file)));
@@ -500,9 +500,12 @@ fn descriptor(id: i32, op: FileOp) -> Operation {
     // @ref LLP 0019.003#41-file-io — duplicate the stream for the duration
     // of an operation. Embedded output must still go through the host sink.
     #[cfg(unix)]
-    if (matches!(op, FileOp::Stat(_)) && (0..=2).contains(&id))
+    if (!crate::capabilities::restricted()
+        && matches!(op, FileOp::Stat(_))
+        && (0..=2).contains(&id))
         || (matches!(id, 1 | 2)
             && matches!(op, FileOp::Write(..) | FileOp::WriteAll(..))
+            && (!crate::capabilities::restricted() || !matches!(op, FileOp::Write(_, Some(_))))
             && standalone)
     {
         use std::os::fd::AsFd;
@@ -654,6 +657,7 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
         None
     };
     Ok(Request {
+        policy: crate::capabilities::current(),
         op: action,
         path,
         dest,
@@ -664,6 +668,17 @@ fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
 
 fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value, Value> {
     let output = result.map_err(|f| {
+        if crate::capabilities::restricted() && f.error.kind() == io::ErrorKind::PermissionDenied {
+            let message = f.error.to_string();
+            let op = message
+                .strip_prefix("ERR_ACCESS_DENIED: ")
+                .and_then(|s| s.split_whitespace().next());
+            return if let Some(op) = op {
+                crate::capabilities::error(vm, op)
+            } else {
+                crate::capabilities::denied(vm, "fs.access", f.path.as_deref().unwrap_or(""))
+            };
+        }
         let err = throw_errno(vm, &f.error, f.syscall, f.path.as_deref());
         if let Some(dest) = f.dest {
             let root = vm.push_root(err);

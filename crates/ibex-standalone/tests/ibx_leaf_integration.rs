@@ -95,7 +95,7 @@ console.log("n=" + n + ",b0=" + b0 + ",eq=" + (out[0] === b0));
     )
     .unwrap();
 
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", &td.path().join("app.ts").to_string_lossy()])
         .output()
         .expect("ibex run");
@@ -108,7 +108,7 @@ console.log("n=" + n + ",b0=" + b0 + ",eq=" + (out[0] === b0));
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "n=32,b0=186,eq=true");
 
     // 2. Bare `.ibx.ts` entry fails with actionable ESM diagnostic (Fork B = B2).
-    let bare = Command::new(ibex_bin())
+    let bare = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", &td.path().join("kernel.ibx.ts").to_string_lossy()])
         .output()
         .expect("ibex run bare ibx");
@@ -136,7 +136,7 @@ console.log(makeBuf(4).length);
 "#,
     )
     .unwrap();
-    let bad = Command::new(ibex_bin())
+    let bad = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", &td.path().join("bad_app.ts").to_string_lossy()])
         .output()
         .expect("ibex run bad_embed");
@@ -160,7 +160,7 @@ console.log(oob(new Uint8Array(4), 0));
 "#,
     )
     .unwrap();
-    let cert_fail = Command::new(ibex_bin())
+    let cert_fail = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", &td.path().join("bad_cert_app.ts").to_string_lossy()])
         .output()
         .expect("ibex run bad_cert");
@@ -276,7 +276,7 @@ console.log(JSON.stringify({{
     let bin_out = td.path().join("app_bin");
 
     // Verify `--aot` + leaves + `--no-lockdown` fails closed!
-    let bad_ld = Command::new(ibex_bin())
+    let bad_ld = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "build",
             "--aot",
@@ -292,7 +292,7 @@ console.log(JSON.stringify({{
     assert!(!bad_ld.status.success(), "expected --no-lockdown with leaves to fail");
 
     // Build real native AOT binary!
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "build",
             "--aot",
@@ -333,3 +333,5 @@ console.log(JSON.stringify({{
         r#"{"total":100,"copied":4,"dst0":11,"ok":true,"count":42,"energy":3.75,"overlapErr":"RangeError:ibex-ts trap: aliased mutable buffer"}"#
     );
 }
+
+mod compat;

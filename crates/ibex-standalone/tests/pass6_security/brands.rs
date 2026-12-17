@@ -125,7 +125,7 @@ process.once('beforeExit', () => {
 });"#,
     )
     .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .current_dir(&dir)
         .env("IBEX_GC_STRESS", "1")
         .arg("main.cjs")
@@ -287,7 +287,7 @@ console.log('ok');
 "#,
     )
     .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .current_dir(&dir)
         .env("IBEX_GC_STRESS", "1")
         .arg("main.cjs")
@@ -461,7 +461,7 @@ setImmediate(() => {
 "#,
     )
     .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .current_dir(&dir)
         .env("IBEX_GC_STRESS", "1")
         .arg("main.cjs")
@@ -640,7 +640,7 @@ setImmediate(()=>{
 "#,
     )
     .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .current_dir(&dir)
         .env("IBEX_GC_STRESS", "1")
         .arg("main.cjs")
@@ -780,7 +780,7 @@ setImmediate(()=>store.run('caller',()=>{
 "#,
     )
     .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .current_dir(&dir)
         .env("IBEX_GC_STRESS", "1")
         .arg("main.cjs")
@@ -962,7 +962,7 @@ setTimeout(async()=>{
     )
     .unwrap();
     for abort in [false, true] {
-        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"));
+        let mut cmd = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")));
         cmd.current_dir(&dir).env("IBEX_GC_STRESS", "1").arg("main.cjs");
         if abort {
             cmd.arg("stop");

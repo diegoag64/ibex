@@ -1168,6 +1168,7 @@ dependencies = [
  "rustls-pki-types",
  "rustls-platform-verifier",
  "sec1",
+ "serde",
  "serde_json",
  "sha1",
  "sha2",

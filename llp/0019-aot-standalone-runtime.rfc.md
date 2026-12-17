@@ -113,6 +113,11 @@ flowchart LR
 
 ### 3.2 Product & Security Boundary (Decoupled from `ibex-agent`)
 
+[LLP 0019.004](./0019.004-standalone-node-capabilities.rfc.md) revises
+the first wedge. The standalone launcher now checks host operations by
+default. Its original trust model below describes `--allow-all`. The agent
+runtime keeps its existing isolation model.
+
 - **Wedge 1 (This RFC — Trusted Standalone CLI):** Runs under the user's OS trust boundary like a Go binary. Host I/O uses clean Rust traits in the downstream repo with honest blocking/trusted syscalls (`readFileSync`, `stdout`, `env`, `argv`). Does **not** claim cooperative mid-syscall fuel preemption, deterministic replay, or multi-tenant `grants.json` containment. Whether `cli` defaults to mutable intrinsics or locked-down intrinsics is settled empirically by the Phase −1 census (§8).
 - **Wedge 2 (Already Built — Capability-Sandboxed Agents & Multi-Tenant Edge):** Remains exclusively on `crates/ibex-agent` (`LLP 0014.002`) + `ibex-web-core` (`LLP 0010`) + `grants.json` (`LLP 0013`) with OS-confined workers, async-only `HostPromise` I/O, deterministic fuel/replay, and zero ambient `node:*` modules. Note also that `TCB.md` §1 explicitly places `ibex-aot` outside the formally verified boundary, reinforcing why untrusted multi-tenant code stays on `.ibc` + `ibex-agent`.
 

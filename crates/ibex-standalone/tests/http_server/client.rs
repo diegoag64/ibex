@@ -7,7 +7,7 @@ pub(super) fn check_http_client(name: &str, script: &str, expected: &str) {
     let entry = dir.path().join(name);
     let exe = dir.path().join("client");
     std::fs::write(&entry, script).unwrap();
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "build",
             "--bundler",
@@ -22,7 +22,7 @@ pub(super) fn check_http_client(name: &str, script: &str, expected: &str) {
         .unwrap();
     assert!(build.status.success(), "{build:?}");
     for result in [
-        Command::new(ibex_bin())
+        crate::compat::trusted(Command::new(ibex_bin()))
             .current_dir(dir.path())
             .arg(&entry)
             .output(),

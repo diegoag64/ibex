@@ -29,6 +29,7 @@ impl Drop for TempDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+mod compat;
 fn ibex_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ibex"))
 }
@@ -37,7 +38,7 @@ fn c8_c12_c13_c14_cli_error_codes_and_guards() {
     let td = TempDir::new("guards");
 
     // C8: keep the -p result live through evaluation and printing under GC stress.
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["-p", "({ a: [1, 2, 3].map(x => x * 2) }).a.join(',')"])
         .env("IBEX_GC_STRESS", "1")
         .output()
@@ -55,10 +56,10 @@ fn c8_c12_c13_c14_cli_error_codes_and_guards() {
 
     // @ref LLP 0019.003#6-source-loader — missing mains throw in the live loader.
     let missing = td.path().join("does_not_exist.ts");
-    let out = Command::new(ibex_bin()).arg(&missing).output().unwrap();
+    let out = crate::compat::trusted(Command::new(ibex_bin())).arg(&missing).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("MODULE_NOT_FOUND"));
-    let out = Command::new(ibex_bin()).args(["--bundler", "bun"]).arg(&missing).output().unwrap();
+    let out = crate::compat::trusted(Command::new(ibex_bin())).args(["--bundler", "bun"]).arg(&missing).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
 
     // C14: corrupt IBC file exits with code 2 (EXIT_USAGE_OR_IO).
@@ -66,7 +67,7 @@ fn c8_c12_c13_c14_cli_error_codes_and_guards() {
     let mut bad_bytes = ibex_bc::format::IBC_MAGIC.to_vec();
     bad_bytes.extend_from_slice(b"\x02\x00\x00\x00truncated");
     std::fs::write(&bad_ibc, &bad_bytes).unwrap();
-    let out_bad_ibc = Command::new(ibex_bin())
+    let out_bad_ibc = crate::compat::trusted(Command::new(ibex_bin()))
         .arg(&bad_ibc)
         .output()
         .expect("run corrupt ibc");
@@ -79,7 +80,7 @@ fn c8_c12_c13_c14_cli_error_codes_and_guards() {
     std::fs::create_dir_all(&sub).unwrap();
     let entry = td.path().join("app.ts");
     std::fs::write(&entry, "console.log('hi');\n").unwrap();
-    let out_dir = Command::new(ibex_bin())
+    let out_dir = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", "app.ts"])
         .current_dir(td.path())
         .output()
@@ -97,7 +98,7 @@ fn c8_c12_c13_c14_cli_error_codes_and_guards() {
     } else {
         "macos-arm64"
     };
-    let out_cross = Command::new(ibex_bin())
+    let out_cross = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "build",
             "--aot",
@@ -134,7 +135,7 @@ fn c8_c12_c13_c14_cli_error_codes_and_guards() {
 mod windows_archive;
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — run the public entry in a real CLI host.
 fn node_fixture_output(dir: &TempDir, entry: &str, args: &[&str]) -> std::process::Output {
-    let output = Command::new(ibex_bin())
+    let output = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", "--bundler", "native"])
         .arg(dir.path().join(entry))
         .args(args)
@@ -156,7 +157,7 @@ fn node_async_context_survives_interleaved_io_and_collection() {
     let entry = dir.path().join("context.cjs");
     let exe = dir.path().join("context");
     std::fs::write(&entry, include_str!("fixtures/context.cjs")).unwrap();
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
         .arg(&entry)
         .arg("-o")
@@ -164,7 +165,7 @@ fn node_async_context_survives_interleaved_io_and_collection() {
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
-    let mut source = Command::new(ibex_bin());
+    let mut source = crate::compat::trusted(Command::new(ibex_bin()));
     source.arg(&entry);
     for mut command in [source, Command::new(&exe)] {
         let out = command
@@ -280,7 +281,7 @@ console.log(join(from,sql));
         ("require(process.argv[2])", "dynamic require"),
     ] {
         write("entry.js", source);
-        let out = Command::new(ibex_bin())
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
             .args(["build", "--no-emit", "--bundler", "native"])
             .arg(dir.path().join("entry.js"))
             .output()
@@ -385,7 +386,7 @@ fn node_http_and_tcp_require_an_enabled_network_host() {
             format!("const api = require('{name}'); console.log(typeof api);"),
         )
         .unwrap();
-        let mut cmd = Command::new(ibex_bin());
+        let mut cmd = crate::compat::trusted(Command::new(ibex_bin()));
         cmd.arg("run");
         if cfg!(feature = "net") {
             cmd.arg("--no-web");
@@ -445,7 +446,7 @@ exports.done = true;"#,
         run_node_fixture(&dir, "entry.cjs", &["./plugin.cjs"]),
         "true true true true 1 true function\ntrue\nMODULE_NOT_FOUND\nTEST\nTEST\n2\nloaded true\n"
     );
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", "--no-emit", "--bundler", "native"])
         .arg(dir.path().join("entry.cjs"))
         .output()
@@ -470,7 +471,7 @@ console.log("a".repeat(6000));"#,
         format!("x a 27 5.4 %\n{}\n", "a".repeat(6000))
     );
     std::fs::write(&file, "export default 1; return;").unwrap();
-    let output = Command::new(ibex_bin()).arg(&file).output().unwrap();
+    let output = crate::compat::trusted(Command::new(ibex_bin())).arg(&file).output().unwrap();
     assert_eq!(output.status.code(), Some(7), "{output:?}");
 }
 
@@ -501,7 +502,7 @@ export function main() {
         ("sqlite", "true,true,true snapshot live\n"),
     ] {
         let exe = dir.path().join(profile);
-        let build = Command::new(ibex_bin())
+        let build = crate::compat::trusted(Command::new(ibex_bin()))
             .args([
                 "build",
                 "--snapshot",
@@ -537,7 +538,7 @@ console.log(isAbsolute(process.argv[1]), req('./peer.cjs'), req('./peer.json').n
     .unwrap();
     std::fs::write(dir.path().join("nested/peer.cjs"), "module.exports = 42;").unwrap();
     std::fs::write(dir.path().join("nested/peer.json"), r#"{"n":31}"#).unwrap();
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .arg("app.mjs")
         .output()
@@ -587,7 +588,7 @@ process.nextTick(() => console.log(module.loaded));"#,
     write("missing.cjs", "try { require('./absent.cjs'); } catch {}");
     write("missing.mjs", "import './absent.cjs';");
     for (command, file) in [("build", "missing.cjs"), ("run", "missing.mjs")] {
-        let output = Command::new(ibex_bin())
+        let output = crate::compat::trusted(Command::new(ibex_bin()))
             .args([command, "--bundler", "native"])
             .arg(dir.path().join(file))
             .output()
@@ -622,7 +623,7 @@ try { require("missing-optional-package"); } catch (e) {
 }"#,
     )
     .unwrap();
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "build",
             "--bundler",
@@ -673,7 +674,7 @@ fn node_optional_package_handling_preserves_closed_graph_errors() {
         "try { require(process.argv[2]) } catch {}",
     ] {
         std::fs::write(&entry, source).unwrap();
-        let out = Command::new(ibex_bin())
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
             .args(["build", "--no-emit", "--bundler", "native"])
             .arg(&entry)
             .output()
@@ -889,7 +890,7 @@ console.log(formatWithOptions({}, "%s %d", privateName, 42),
         if bundler == "bun" && Command::new("bun").arg("--version").output().is_err() {
             continue;
         }
-        let out = Command::new(ibex_bin())
+        let out = crate::compat::trusted(Command::new(ibex_bin()))
             .args(["run", "--bundler", bundler])
             .arg(&entry)
             .output()
@@ -945,7 +946,7 @@ console.log(Object.keys(globalThis).filter(k=>k.startsWith("__ibex_") || ["proce
         "import { Worker } from 'node:worker_threads'; console.log(typeof Worker);",
     )
     .unwrap();
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", "--bundler", "native"])
         .arg(file)
         .output()
@@ -1034,7 +1035,7 @@ fn node_exit_listener_exceptions_fail_the_process() {
         std::fs::write(&file, format!(
             "process.on('{event}', () => {{ require('node:assert').fail('listener failure'); }});"
         )).unwrap();
-        let out = Command::new(ibex_bin()).arg(&file).output().unwrap();
+        let out = crate::compat::trusted(Command::new(ibex_bin())).arg(&file).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{event}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("listener failure"), "{event}: {err}");
@@ -1046,7 +1047,7 @@ process.on("exit", code => { console.log("exiting", code); process.exitCode = 6;
 process.exit(4);"#,
     )
     .unwrap();
-    let out = Command::new(ibex_bin()).arg(&file).output().unwrap();
+    let out = crate::compat::trusted(Command::new(ibex_bin())).arg(&file).output().unwrap();
     assert_eq!(out.status.code(), Some(6));
     assert_eq!(out.stdout, b"exiting 4\n");
 }
@@ -1251,7 +1252,7 @@ async function main() {
 main().catch(err => {console.error(err.stack);process.exitCode=1;});"#,
     )
     .unwrap();
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "build",
             "--bundler",
@@ -1267,7 +1268,7 @@ main().catch(err => {console.error(err.stack);process.exitCode=1;});"#,
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
-    let mut source = Command::new(ibex_bin());
+    let mut source = crate::compat::trusted(Command::new(ibex_bin()));
     source
         .args(["run", "--bundler", "native", "--embed"])
         .arg(&asset)
@@ -1301,7 +1302,7 @@ fn node_file_snapshots_reject_pending_requests_and_live_descriptors() {
             format!("import fs from 'node:fs'; {start}\nexport function main() {{}}"),
         )
         .unwrap();
-        let result = Command::new(ibex_bin())
+        let result = crate::compat::trusted(Command::new(ibex_bin()))
             .current_dir(dir.path())
             .args([
                 "build",
@@ -1348,7 +1349,7 @@ setImmediate(() => fs.writeFile('pipe', 'received', err => {
     )
     .unwrap();
     // A synchronous read, even from a microtask, would block its own writer.
-    let mut child = Command::new(ibex_bin())
+    let mut child = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .args(["run", "--bundler", "native"])
         .arg(entry)
@@ -1435,7 +1436,7 @@ export function main() {
     let entry = dir.path().join("entry.mjs");
     std::fs::write(&entry, "import {main} from './capture.mjs'; main();").unwrap();
     for snapshot in [true, false] {
-        let mut build = Command::new(ibex_bin());
+        let mut build = crate::compat::trusted(Command::new(ibex_bin()));
         build.args([
             "build",
             "--bundler",

@@ -226,7 +226,7 @@ console.log(JSON.stringify({
     std::fs::write(&entry, script).unwrap();
 
     let t0 = Instant::now();
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", entry.to_str().unwrap()])
         .output()
         .expect("run ibex");
@@ -291,7 +291,7 @@ setTimeout(() => { srv.stop(true); }, 8000).unref();
     let entry = tmp.path().join("sec_srv.ts");
     std::fs::write(&entry, script).unwrap();
 
-    let mut child = Command::new(ibex_bin())
+    let mut child = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", entry.to_str().unwrap()])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -410,7 +410,7 @@ export function main() {
     .unwrap();
 
     // Auto-detects `net` profile in `--no-emit --json`
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", "--no-emit", "--json", entry.to_str().unwrap()])
         .output()
         .expect("ibex build --no-emit");
@@ -432,7 +432,7 @@ export function main() {}
 "#,
     )
     .unwrap();
-    let snap_out = Command::new(ibex_bin())
+    let snap_out = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "build",
             "--snapshot",
@@ -477,7 +477,7 @@ console.log(JSON.stringify(data));
 
     // 1. Packaged stub binary (`ibex build`)
     let stub_out_bin = tmp.path().join("srv_stub_bin");
-    let build_stub = Command::new(ibex_bin())
+    let build_stub = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", entry.to_str().unwrap(), "-o", stub_out_bin.to_str().unwrap()])
         .output()
         .expect("ibex build stub");
@@ -502,7 +502,7 @@ console.log(JSON.stringify(data));
             .find(|p| p.is_file());
         if let Some(rt) = aot_rt {
             let aot_bin = tmp.path().join("srv_aot_bin");
-            let build_aot = Command::new(&bin)
+            let build_aot = crate::compat::trusted(Command::new(&bin))
                 .args([
                     "build",
                     "--aot-leaves-only",
@@ -564,7 +564,7 @@ server.listen(0, '127.0.0.1', async () => {
     )
     .unwrap();
     let exe = dir.path().join("node-post");
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "build",
             "--bundler",
@@ -579,7 +579,7 @@ server.listen(0, '127.0.0.1', async () => {
         .unwrap();
     assert!(build.status.success(), "{build:?}");
     for result in [
-        Command::new(ibex_bin()).arg(&file).output(),
+        crate::compat::trusted(Command::new(ibex_bin())).arg(&file).output(),
         Command::new(&exe).output(),
     ] {
         let out = result.unwrap();
@@ -620,7 +620,7 @@ server.listen({port:0,host:'127.0.0.1'}, () => console.log(server.address().port
     )
     .unwrap();
     // No fetch or Ibex.serve references. The import alone selects the network profile.
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", "--no-emit", "--json"])
         .arg(&file)
         .output()
@@ -628,7 +628,7 @@ server.listen({port:0,host:'127.0.0.1'}, () => console.log(server.address().port
     assert!(build.status.success(), "{build:?}");
     assert!(String::from_utf8_lossy(&build.stdout).contains(r#""profile":"net""#));
 
-    let mut server = Command::new(ibex_bin())
+    let mut server = crate::compat::trusted(Command::new(ibex_bin()))
         .arg(&file)
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -691,7 +691,7 @@ for (const fn of [() => validateHeaderName("bad name"), () => validateHeaderValu
 }"#,
     )
     .unwrap();
-    let out = Command::new(ibex_bin()).arg(file).output().unwrap();
+    let out = crate::compat::trusted(Command::new(ibex_bin())).arg(file).output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
@@ -757,7 +757,7 @@ server.listen(0, '127.0.0.1', () => {
     )
     .unwrap();
     let exe = dir.path().join("flow");
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
         .arg(&file)
         .arg("-o")
@@ -766,7 +766,7 @@ server.listen(0, '127.0.0.1', () => {
         .unwrap();
     assert!(build.status.success(), "{build:?}");
     for result in [
-        Command::new(ibex_bin()).arg(&file).output(),
+        crate::compat::trusted(Command::new(ibex_bin())).arg(&file).output(),
         Command::new(&exe).output(),
     ] {
         let out = result.unwrap();
@@ -806,7 +806,7 @@ server.listen(0,'127.0.0.1', () => {
 "#,
     )
     .unwrap();
-    let out = Command::new(ibex_bin()).arg(file).output().unwrap();
+    let out = crate::compat::trusted(Command::new(ibex_bin())).arg(file).output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     assert_eq!(out.stdout, b"EADDRINUSE ECONNREFUSED true true\n");
 }
@@ -823,9 +823,9 @@ export function main() {}
 "#,
     )
     .unwrap();
-    let out = Command::new(ibex_bin()).arg(&file).output().unwrap();
+    let out = crate::compat::trusted(Command::new(ibex_bin())).arg(&file).output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", "--snapshot", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
         .arg(file)
         .arg("-o")
@@ -1483,3 +1483,5 @@ server.listen(ENDPOINT, () => {
     #[cfg(unix)]
     check_http_client("secure.mjs", &script.replace("ENDPOINT", "'tls.sock'"), expected);
 }
+
+mod compat;

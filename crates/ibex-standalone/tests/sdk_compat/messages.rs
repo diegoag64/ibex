@@ -421,7 +421,7 @@ if (isMainThread) {
 } else {
   const req = get({host:"127.0.0.1",port:workerData,path:"/",agent:false});
   const [response] = await once(req,"response");
-  const child = spawn(process.execPath,["-e",
+  const child = spawn(process.execPath,["--allow-all","-e",
     'let s=""; process.stdin.on("data",c=>s+=c); process.stdin.on("end",()=>process.stdout.write(s+"!"));'
   ],{stdio:["pipe","pipe","inherit"]});
   const closed = once(child,"close");
@@ -621,7 +621,7 @@ fn snapshot_restores_port_operations_but_rejects_live_inboxes() {
     let exe = dir.path().join("snap");
     let build = |script| {
         std::fs::write(&file, script).unwrap();
-        Command::new(ibex_bin())
+        crate::compat::trusted(Command::new(ibex_bin()))
             .args(["build", "--snapshot", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
             .arg(&file).arg("-o").arg(&exe).output().unwrap()
     };

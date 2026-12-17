@@ -171,6 +171,11 @@ fn compile_with_mode(
                 });
             }
             NativeCompileResult::NeedsBun(reason) => {
+                if crate::capabilities::restricted() {
+                    return Err(BundleError::from(format!(
+                        "restricted native compilation failed: {reason}"
+                    )));
+                }
                 if mode == BundlerMode::Native {
                     return Err(BundleError::from(format!(
                         "native bundler cannot handle {} ({reason}); use `--bundler auto` or `--bundler bun`",

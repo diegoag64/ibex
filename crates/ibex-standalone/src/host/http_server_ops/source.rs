@@ -43,6 +43,13 @@ pub(super) fn bind(
     let socket = number(22) as u64;
     let path = args.get(11).filter(|v| v.is_string());
     let fd = args.get(30).and_then(|v| v.as_f64());
+    super::super::permissions::endpoint(
+        vm,
+        hostname,
+        port,
+        true,
+        cluster != 0 || socket != 0 || path.is_some() || fd.is_some(),
+    )?;
     // @ref LLP 0019.003#45-worker-threads — a source worker uses embedded
     // process settings but can serve an existing socket from its own TCP table.
     #[cfg(feature = "workers")]

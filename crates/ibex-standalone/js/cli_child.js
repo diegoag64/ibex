@@ -450,7 +450,9 @@ export function init(host, handle, validators) {
     if (!Array.isArray(stdio)) throw invalidType("options.stdio", "a string or an array");
     if (!stdio.includes("ipc")) throw Object.assign(new Error("Forked processes must have an IPC channel"),
       {code:"ERR_CHILD_PROCESS_IPC_REQUIRED"});
-    return spawn(exec, [...execArgv, modulePath, ...(args || [])], {...options, stdio, shell:false});
+    // @ref LLP 0019.004#3-who-can-grant — only a full-trust parent can fork another full-trust runner.
+    const trust = exec === proc.execPath && !handle._ctx.getOsInfo().restricted ? ["--allow-all"] : [];
+    return spawn(exec, [...trust,...execArgv, modulePath, ...(args || [])], {...options, stdio, shell:false});
   }
 
   function shellOptions(options) {

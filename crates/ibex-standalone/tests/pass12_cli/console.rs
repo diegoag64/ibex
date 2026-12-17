@@ -153,7 +153,7 @@ process.once('uncaughtException',err=>{
 process.emitWarning('old','DeprecationWarning','D');
 process.throwDeprecation = false;
 "#).unwrap();
-    let output = Command::new(ibex_bin())
+    let output = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .env("NODE_OPTIONS","--disable-warning=A --no-deprecation --trace-warnings")
         .args(["--deprecation", "--disable-warning", "PluginWarning", "--throw-deprecation",
@@ -165,7 +165,7 @@ process.throwDeprecation = false;
     assert_eq!(trace.matches("(node:").count(), 1);
     assert!(trace.contains("[C] TestWarning: visible\n    at "), "{trace}");
     assert!(trace.contains("flags.cjs:") && trace.ends_with("plugin detail\n"), "{trace}");
-    let invalid = Command::new(ibex_bin())
+    let invalid = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["--trace-require-module=invalid","-p","1"])
         .output().unwrap();
     assert_eq!(invalid.status.code(),Some(9));
@@ -205,7 +205,7 @@ setImmediate(()=>{
   console.log('ok');
 });
 "#);
-    let output = Command::new(ibex_bin())
+    let output = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .args(["--pending-deprecation","--trace-require-module=no-node-modules","--no-warnings","entry.cjs"])
         .output().unwrap();
@@ -634,7 +634,7 @@ fn check_both(script: &str) {
     let entry = dir.path().join("capture.mjs");
     fs::write(&entry, script).unwrap();
     let exe = dir.path().join("capture");
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
         .arg(&entry)
         .arg("-o")
@@ -642,7 +642,7 @@ fn check_both(script: &str) {
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
-    let mut source = Command::new(ibex_bin());
+    let mut source = crate::compat::trusted(Command::new(ibex_bin()));
     source.arg(&entry);
     for mut cmd in [source, Command::new(&exe)] {
         let output = cmd.env("IBEX_GC_STRESS", "1").output().unwrap();

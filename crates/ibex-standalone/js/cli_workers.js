@@ -340,6 +340,9 @@ export function init(host, handle) {
       for (const k of Object.keys(localEnv)) delete localEnv[k];
       Object.assign(localEnv,initial.env);
     }
+    if (handle._ctx.getOsInfo().restricted && localEnv.NODE_TEST_CONTEXT === "child-v8") {
+      handle._ctx.testPort = initial.parentPort;
+    }
     handle._ctx.envDefaults = initial.defaults;
     handle._ctx.exposeGC = initial.exposeGC;
     proc.execArgv = initial.execArgv;

@@ -547,10 +547,13 @@ fn attach_restored_cli_host_inner(
     argv: Vec<String>,
     embedded: Option<EmbeddedHostConfig>,
 ) -> Result<CliHostHandle, VmError> {
+    crate::capabilities::start_host()?;
     if embedded.is_none() {
         vm.enable_rejection_events();
     }
-    let install_signals = embedded.as_ref().is_none_or(|c| c.install_signal_bridge) && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
+    let install_signals = !crate::capabilities::restricted()
+        && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
+        && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
     let has_invalidate = embedded.as_ref().is_some_and(|c| c.on_invalidate.is_some());
     EMBEDDED_CONFIG.with(|cell| *cell.borrow_mut() = embedded);
@@ -820,6 +823,7 @@ fn install_cli_host_inner(
     lockdown: bool,
     embedded: Option<EmbeddedHostConfig>,
 ) -> Result<CliHostHandle, VmError> {
+    crate::capabilities::start_host()?;
     let HostFeatures {
         source,
         crypto: enable_crypto,
@@ -830,8 +834,14 @@ fn install_cli_host_inner(
     let _ = enable_sqlite;
     let standalone = embedded.is_none();
     #[cfg(feature = "workers")]
-    let embedded = if workers::is_worker() { Some(EmbeddedHostConfig::default()) } else { embedded };
-    let install_signals = embedded.as_ref().is_none_or(|c| c.install_signal_bridge) && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
+    let embedded = if workers::is_worker() {
+        Some(EmbeddedHostConfig::default())
+    } else {
+        embedded
+    };
+    let install_signals = !crate::capabilities::restricted()
+        && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
+        && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
     let has_invalidate = embedded.as_ref().is_some_and(|c| c.on_invalidate.is_some());
     EMBEDDED_CONFIG.with(|cell| *cell.borrow_mut() = embedded);
@@ -1257,6 +1267,7 @@ fn install_cli_host_inner(
     Ok(CliHostHandle::new(root_idx, http_server_root_idx,install_signals))
 }
 
+mod permissions;
 mod dispatch;
 use dispatch::dispatch_cli_host;
 

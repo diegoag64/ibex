@@ -529,7 +529,7 @@ fn run_with_files(name: &str, script: &str, files: &[(&str, &str)]) {
     let entry = dir.path().join(format!("{name}.mjs"));
     let exe = dir.path().join(name);
     std::fs::write(&entry, script).unwrap();
-    let build = Command::new(ibex_bin())
+    let build = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "build",
             "--bundler",
@@ -543,7 +543,7 @@ fn run_with_files(name: &str, script: &str, files: &[(&str, &str)]) {
         .output()
         .unwrap();
     assert!(build.status.success(), "{build:?}");
-    let mut source = Command::new(ibex_bin());
+    let mut source = crate::compat::trusted(Command::new(ibex_bin()));
     source.arg(entry);
     for mut cmd in [source, Command::new(&exe)] {
         let out = cmd
@@ -641,7 +641,7 @@ if (import.meta.main) main();"#,
         ("module", "main.mjs", false),
         ("snapshot", "main.mjs", true),
     ] {
-        let mut cmd = Command::new(ibex_bin());
+        let mut cmd = crate::compat::trusted(Command::new(ibex_bin()));
         cmd.args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")]);
         if snapshot {
             cmd.arg("--snapshot");
@@ -852,7 +852,7 @@ fn node_json_link_errors() {
         ("import './data.json' with {other:'json'}", "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED"),
     ] {
         std::fs::write(&entry, format!("console.log('started'); {statement};")).unwrap();
-        let out = Command::new(ibex_bin()).arg(&entry).output().unwrap();
+        let out = crate::compat::trusted(Command::new(ibex_bin())).arg(&entry).output().unwrap();
         assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains(diagnostic), "{out:?}");
     }

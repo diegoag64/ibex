@@ -600,6 +600,11 @@ pub(super) enum ClientTls {
 impl ClientTls {
     pub(super) fn read(vm: &mut Vm, value: Value) -> Result<Self, Value> {
         if value.is_undefined() {
+            if crate::capabilities::restricted() {
+                return super::net_ops::restricted_tls()
+                    .map(Self::Context)
+                    .map_err(|e| throw_io(vm, &e));
+            }
             Ok(Self::Default)
         } else if value.is_string() {
             Ok(Self::Pem(to_string_val(vm, value)?))
@@ -1063,6 +1068,13 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             let host = to_string_val(vm, arg(0))?;
             let backlog = number(2) as i32;
             let cluster = number(6) as i64;
+            super::permissions::endpoint(
+                vm,
+                &host,
+                number(1) as u16,
+                true,
+                boolean(4) || arg(13).is_number() || cluster != 0,
+            )?;
             let (listener, addr, guard) = if arg(13).is_number() {
                 #[cfg(unix)]
                 {
@@ -1150,6 +1162,13 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
         }
         CONNECT => {
             let address = to_string_val(vm, arg(0))?;
+            super::permissions::endpoint(
+                vm,
+                &address,
+                number(1) as u16,
+                false,
+                arg(1).is_undefined() || arg(7).is_string(),
+            )?;
             if arg(1).is_undefined() {
                 return Ok(Value::from_f64(resolve(address) as f64));
             }
@@ -1160,6 +1179,11 @@ pub(super) fn dispatch(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 local_port: number(3) as u16,
                 timeout_ms: number(4) as u64,
             };
+            if crate::capabilities::restricted()
+                && (!options.local.is_empty() || options.local_port != 0)
+            {
+                return Err(crate::capabilities::denied(vm, "net.bind", ""));
+            }
             let tls = if arg(5).is_string() {
                 Some(TlsOptions {
                     name: to_string_val(vm, arg(5))?,

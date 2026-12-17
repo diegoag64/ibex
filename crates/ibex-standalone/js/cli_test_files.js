@@ -3,6 +3,8 @@
 export function init(host, handle) {
   const ctx = handle._ctx;
   const {proc,modules} = ctx;
+  // @ref LLP 0019.004#5-where-to-enforce — use a fresh VM under the same native policy.
+  const restricted = !!ctx.getOsInfo().restricted;
   const token = "NODE_IBEX_TEST";
   const now = () => modules["node:perf_hooks"].performance.now();
   const time = value => String(Math.round((value || 0) * 1000000) / 1000000);
@@ -21,7 +23,7 @@ export function init(host, handle) {
     };
   };
   ctx.testOptions = () => {
-    if (!proc.send || !proc.env.IBEX_TEST_OPTIONS) {
+    if ((!proc.send && !ctx.testPort) || !proc.env.IBEX_TEST_OPTIONS) {
       const opts = ctx.directReports;
       return opts ? {...opts,seed:randomSettings(opts,true)} : {};
     }
@@ -262,6 +264,7 @@ export function init(host, handle) {
       add(node) {
         if (node.error && !node.todo) proc.exitCode = 1;
         const message = {cmd:token,node};
+        if (ctx.testPort) return ctx.testPort.postMessage(message);
         if (config.forceExit) pending = new Promise(resolve=>proc.send(message,resolve));
         else proc.send(message);
       },
@@ -463,9 +466,9 @@ export function init(host, handle) {
     function interrupt() {
       interrupted = true;
       proc.exitCode ||= 1;
-      for (const child of workers) child.kill();
+      for (const child of workers) restricted ? child.terminate() : child.kill();
     }
-    if (format) proc.once("SIGINT",interrupt);
+    if (format && !restricted) proc.once("SIGINT",interrupt);
     async function worker(workerId) {
       while (!interrupted && cursor < files.length) {
         const file = files[cursor++];
@@ -494,13 +497,18 @@ export function init(host, handle) {
             resolve();
           }
           try {
-            child = modules["node:child_process"].fork(file,options.argv || [],{
+            if (restricted) {
+              if (cwd !== proc.cwd()) throw Error("Restricted test workers require the launch directory");
+              child = new modules["node:worker_threads"].Worker(file,{
+                argv:options.argv || [],env,execArgv:options.execArgv || [],stdout:true,stderr:true
+              });
+            } else child = modules["node:child_process"].fork(file,options.argv || [],{
               cwd,env,execArgv:options.execArgv || proc.execArgv,silent:true,signal:options.signal
             });
           } catch (err) { error = err; finish(1); return; }
           workers.add(child);
           child.on("error",err => { error = err; });
-          child.on("internalMessage",msg => {
+          child.on(restricted ? "message" : "internalMessage",msg => {
             if (interrupted || msg.cmd !== token) return;
             received++;
             if (msg.node.error && !msg.node.todo) failed = true;
@@ -509,8 +517,8 @@ export function init(host, handle) {
           });
           child.stdout.setEncoding("utf8").on("data",data => output.output(file,"stdout",data));
           child.stderr.setEncoding("utf8").on("data",data => output.output(file,"stderr",data));
-          child.on("close",finish);
-          child.stdin.end();
+          child.on(restricted ? "exit" : "close",finish);
+          if (!restricted) child.stdin.end();
         });
       }
     }
@@ -522,7 +530,7 @@ export function init(host, handle) {
     }
     proc.nextTick(() => {
       start().finally(()=>{
-        if (format) proc.removeListener("SIGINT",interrupt);
+        if (format && !restricted) proc.removeListener("SIGINT",interrupt);
       }).then(() => output.end(),err => stream.destroy(err));
     });
     return stream;

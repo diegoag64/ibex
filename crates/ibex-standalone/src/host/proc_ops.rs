@@ -752,7 +752,13 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         }
         OP_GET_ENV_PAIRS => {
             let mut pairs = Vec::new();
-            for (k, v) in env::vars() {
+            let policy = crate::capabilities::current();
+            for (k, v) in env::vars_os() {
+                let Ok(k) = k.into_string() else { continue };
+                if policy.as_ref().is_some_and(|p| !p.allows_env(&k)) {
+                    continue;
+                }
+                let Ok(v) = v.into_string() else { continue };
                 #[cfg(unix)]
                 if matches!(k.as_str(), "NODE_CHANNEL_FD" | "NODE_CHANNEL_SERIALIZATION_MODE") {
                     continue;
@@ -945,7 +951,8 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             #[cfg(unix)]
             unsafe {
                 let mut ws: libc::winsize = std::mem::zeroed();
-                if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
+                if !crate::capabilities::restricted()
+                    && libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
                     && ws.ws_col > 0
                     && ws.ws_row > 0
                 {
@@ -1049,10 +1056,19 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 "x86_64" => "x64",
                 other => other,
             };
-            let homedir = env::var("HOME")
-                .or_else(|_| env::var("USERPROFILE"))
-                .unwrap_or_else(|_| "/".to_string());
-            let tmpdir = env::temp_dir().to_string_lossy().into_owned();
+            let limited = crate::capabilities::restricted();
+            let homedir = if limited {
+                String::new()
+            } else {
+                env::var("HOME")
+                    .or_else(|_| env::var("USERPROFILE"))
+                    .unwrap_or_else(|_| "/".to_string())
+            };
+            let tmpdir = if limited {
+                String::new()
+            } else {
+                env::temp_dir().to_string_lossy().into_owned()
+            };
             let eol = if cfg!(windows) { "\r\n" } else { "\n" };
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 10)
                 .map_err(|_| throw_io(vm, "OOM"))?;
@@ -1064,11 +1080,16 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 set_prop(vm, r_o, "arch", s_arch)?;
                 let order = alloc_str_val(vm, if cfg!(target_endian = "little") { "LE" } else { "BE" })?;
                 set_prop(vm, r_o, "endianness", order)?;
-                let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+                set_prop(vm, r_o, "restricted", Value::from_bool(limited))?;
+                let parallelism = if limited {
+                    1
+                } else {
+                    std::thread::available_parallelism().map_or(1, |n| n.get())
+                };
                 set_prop(vm, r_o, "parallelism", Value::from_f64(parallelism as f64))?;
                 let version = alloc_str_val(vm, env!("CARGO_PKG_VERSION"))?;
                 set_prop(vm, r_o, "ibexVersion", version)?;
-                if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
+                if !limited && EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
                     // @ref LLP 0019.003#3-built-in-identity-and-discovery — preserve the
                     // caller's argv[0] separately from the absolute path used for respawn.
                     if let Some(name) = env::args_os().next() {

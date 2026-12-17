@@ -1,3 +1,4 @@
+//! Standalone hosts and their launch policy.
 //! Opt-in standalone single-file TypeScript CLI runtime (`ibex-stub`) and unified developer CLI (`ibex`).
 //!
 //! Links **0 bytes** into `ibex-vm`, `ibex-cli`, `ibex-web-core`, or `ibex-aot-rt`.
@@ -6,6 +7,7 @@
 
 #[cfg(feature = "builder")]
 pub mod bundler;
+pub mod capabilities;
 pub mod host;
 #[cfg(feature = "builder")]
 pub mod native_resolver;

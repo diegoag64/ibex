@@ -334,11 +334,17 @@ fn launch(vm: &Vm, state: &mut State, path: PathBuf, packet: Packet, share: bool
         events: el.sender(),
         directory: el.broadcasts.directory.clone(),
     });
+    let authority = crate::capabilities::current();
     let handle = thread::Builder::new()
         .name(format!("ibex-worker-{id}"))
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(policy) = authority {
+                    crate::capabilities::install(policy)?;
+                } else {
+                    crate::capabilities::allow_all()?;
+                }
                 run(path, profile, id, packet, child.clone(), &parent, env)
             }))
             .unwrap_or_else(|_| Err("Worker panicked".into()));
@@ -453,6 +459,16 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], _: u16) -> Result<Value, Valu
             }),
             SPAWN => {
                 let path = PathBuf::from(to_string_val(vm, args[1])?);
+                if let Some(policy) = crate::capabilities::current() {
+                    if !policy.worker {
+                        return Err(crate::capabilities::denied(vm, "worker", ""));
+                    }
+                    if !path.as_os_str().is_empty() {
+                        policy
+                            .load(&path, false)
+                            .map_err(|_| crate::capabilities::error(vm, "module.load"))?;
+                    }
+                }
                 let packet = EVENT_LOOP.with_borrow_mut(|el| Packet::encode(vm, el, args, None))?;
                 let share = args.get(6).and_then(|v| v.as_bool()).unwrap_or(false);
                 let id = launch(vm, s, path, packet, share).map_err(|e| throw_io(vm, &e.to_string()))?;

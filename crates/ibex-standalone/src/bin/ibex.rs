@@ -28,6 +28,7 @@ use ibex_standalone::native_resolver::{
     CommandOptions, CompiledIbxLeaf, IbxLinkMode, compile_command, compile_inline_source,
 };
 use ibex_standalone::stubs_fetch::{host_target_name, run_stubs_command};
+use ibex_standalone::{capabilities as caps, trailer};
 use ibex_standalone::trailer::{
     FLAG_CRYPTO, FLAG_NET, FLAG_NO_LOCKDOWN, FLAG_SNAPSHOT, FLAG_SQLITE, FLAG_WEB_FETCH,
     append_payload_with_vfs,
@@ -58,8 +59,24 @@ Usage:
   ibex build [options] <entry> [-o <out>]    Package a standalone single-file executable
   ibex stubs <pull <target|host> | list>     Manage prebuilt cross-target runtime stubs
 
+Authority (put these first or immediately after run or build):
+  --restricted               Run with only the grants below (default)
+  --allow-all                Run trusted code with full host access
+  --allow-read=PATH          Grant a file or a tree ending in /
+  --allow-write=PATH         Grant a file or a tree ending in /
+  --allow-import=DIR         Load code and package metadata under DIR
+  --allow-env=NAME           Copy a named environment value
+  --allow-stdin              Read stdin as data
+  --allow-worker             Start workers with the same grants
+  --allow-listen=IP:PORT     Bind a TCP listener
+  --allow-connect=IP:PORT    Connect to a TCP peer
+  --allow-fetch=https://HOST Fetch from an HTTPS origin
+  --grants=FILE              Load a version 1 policy instead of individual flags
+  --grant-report-fd=N        Write denial events to a private launcher descriptor
+  --package FILE             Run embedded bytecode without executing the stub
+
 Run Options:
-  --test [files...]          Run tests in isolated Ibex processes (default: discover)
+  --test [files...]          Run isolated tests (restricted runs need --allow-worker)
   --test-update-snapshots    Write snapshots instead of comparing them
   --test-name-pattern <re>   Select tests by name with --test
   --test-reporter <name>     Use spec, tap, dot, junit, lcov or a reporter module
@@ -717,7 +734,7 @@ fn report_vm_error(vm: &Vm, err: &VmError) {
     }
 }
 
-fn execute_run(opts: RunOpts) -> i32 {
+fn execute_run(opts: RunOpts, package: bool) -> i32 {
     let mut command = None;
     let mut source_entry: Option<&Path> = None;
     let mut source_files = Vec::new();
@@ -729,16 +746,48 @@ fn execute_run(opts: RunOpts) -> i32 {
         }
         RunSource::File(ref requested) => 'file: {
             let label = entry_label(requested);
-            let metadata = fs::metadata(requested);
+            if package {
+                let payload = caps::entry_file(requested)
+                    .map_err(|e| e.to_string())
+                    .and_then(trailer::read_payload_file);
+                let data = match payload {
+                    Ok(Some(data)) if data.flags & (trailer::FLAG_SNAPSHOT | !0x1ff) == 0 => data,
+                    _ => {
+                        eprintln!("ibex: expected a bytecode package");
+                        return EXIT_USAGE_OR_IO;
+                    }
+                };
+                let profile = if data.flags & trailer::FLAG_NET != 0 {
+                    StubProfile::Net
+                } else if data.flags & trailer::FLAG_CRYPTO != 0 {
+                    StubProfile::Crypto
+                } else {
+                    StubProfile::Cli
+                };
+                set_embedded_vfs(data.vfs);
+                break 'file (data.ibc_bytes, profile, label);
+            }
+            let metadata = if caps::restricted() {
+                caps::entry_file(requested).and_then(|f| f.metadata())
+            } else {
+                fs::metadata(requested)
+            };
             // @ref LLP 0019.003#6-source-loader — preloads can add extensions
             // or supply a virtual file before directory or missing mains resolve.
-            if opts.bundler != BundlerMode::Bun && needs_entry_lookup(&metadata) {
+            if !caps::restricted()
+                && opts.bundler != BundlerMode::Bun
+                && needs_entry_lookup(&metadata)
+            {
                 source_entry = Some(requested);
                 break 'file (loader_start(), StubProfile::Cli, label);
             }
             let (path, meta) = match metadata {
                 Ok(meta) => (requested, meta),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && requested.extension().is_none() => {
+                Err(e)
+                    if !caps::restricted()
+                        && e.kind() == std::io::ErrorKind::NotFound
+                        && requested.extension().is_none() =>
+                {
                     js_entry = requested.with_extension("js");
                     let Ok(meta) = fs::metadata(&js_entry) else {
                         eprintln!("ibex: {}: {e}", requested.display());
@@ -785,12 +834,16 @@ fn execute_run(opts: RunOpts) -> i32 {
             } else {
                 // Sniff only the first 4 bytes to detect `.ibc` without double-reading large sources.
                 let mut magic = [0u8; 4];
-                let is_ibc = fs::File::open(path)
+                let is_ibc = caps::entry_file(path)
                     .and_then(|mut f| f.read_exact(&mut magic))
                     .is_ok()
                     && magic == ibex_bc::format::IBC_MAGIC;
                 if is_ibc {
-                    match fs::read(path) {
+                    match caps::entry_file(path).and_then(|mut f| {
+                        let mut bytes = Vec::new();
+                        f.read_to_end(&mut bytes)?;
+                        Ok(bytes)
+                    }) {
                         Ok(raw) => (raw, StubProfile::Cli, label),
                         Err(e) => {
                             eprintln!("ibex: {}: {e}", path.display());
@@ -870,10 +923,14 @@ fn execute_run(opts: RunOpts) -> i32 {
         }
     }
 
-    let exe_argv0 = env::current_exe()
-        .map(|p| p.canonicalize().unwrap_or(p))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "ibex".to_owned());
+    let exe_argv0 = if caps::restricted() {
+        String::from("ibex")
+    } else {
+        env::current_exe()
+            .map(|p| p.canonicalize().unwrap_or(p))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "ibex".to_owned())
+    };
     let mut argv = Vec::with_capacity(opts.run_args.len() + 2);
     argv.push(exe_argv0);
     if !inline && !opts.implicit_stdin && !matches!(opts.source, RunSource::Tests) {
@@ -999,7 +1056,7 @@ fn execute_run(opts: RunOpts) -> i32 {
     code
 }
 
-fn execute_build(opts: BuildOpts) -> i32 {
+fn execute_build(opts: BuildOpts, restricted: bool) -> i32 {
     let t_total = Instant::now();
     let json = opts.json;
 
@@ -1118,7 +1175,11 @@ fn execute_build(opts: BuildOpts) -> i32 {
                 return emit_build_error(json, EXIT_TOOLCHAIN_ERROR, &format!("ibex: {e}"), &[]);
             }
         };
-        let mut flags = 0u32;
+        let mut flags = if restricted {
+            trailer::FLAG_RESTRICTED
+        } else {
+            0
+        };
         if opts.no_lockdown {
             flags |= FLAG_NO_LOCKDOWN;
         }
@@ -1249,7 +1310,11 @@ fn execute_build(opts: BuildOpts) -> i32 {
     };
 
     let t_pkg = Instant::now();
-    let mut flags = 0u32;
+    let mut flags = if restricted {
+        trailer::FLAG_RESTRICTED
+    } else {
+        0
+    };
     if opts.no_lockdown {
         flags |= FLAG_NO_LOCKDOWN;
     }
@@ -1334,13 +1399,19 @@ fn execute_build(opts: BuildOpts) -> i32 {
 }
 
 fn main() {
+    let mut raw_cli: Vec<String> = env::args().skip(1).collect();
+    let launch = caps::Launch::parse(&mut raw_cli).unwrap_or_else(|e| {
+        eprintln!("ibex: {e}");
+        process::exit(EXIT_USAGE_OR_IO)
+    });
     // SAFETY: claim any inherited IPC socket before opening files or launching threads.
     #[cfg(unix)]
-    if let Err(e) = unsafe { ibex_standalone::cli_host::capture_parent_channel(true) } {
+    if !launch.limited()
+        && let Err(e) = unsafe { ibex_standalone::cli_host::capture_parent_channel(true) }
+    {
         eprintln!("ibex: {e}");
         process::exit(1);
     }
-    let mut raw_cli: Vec<String> = env::args().skip(1).collect();
     if raw_cli.is_empty() && !std::io::stdin().is_terminal() {
         raw_cli.push("run".into());
     }
@@ -1369,12 +1440,41 @@ fn main() {
                 process::exit(EXIT_TOOLCHAIN_ERROR);
             }
         }
-        Ok(CliCommand::Run(opts)) => process::exit(execute_run(*opts)),
+        Ok(CliCommand::Run(mut opts)) => {
+            let entry = match &opts.source {
+                RunSource::File(p) => Some(p.as_path()),
+                _ => None,
+            };
+            let package = launch.package;
+            if package && entry.is_none()
+                || launch.limited() && (!opts.embeds.is_empty() || opts.bundler == BundlerMode::Bun)
+            {
+                eprintln!("ibex: unsupported launch options");
+                process::exit(EXIT_USAGE_OR_IO);
+            }
+            launch.activate(entry).unwrap_or_else(|e| {
+                eprintln!("ibex: {e}");
+                process::exit(EXIT_USAGE_OR_IO)
+            });
+            if caps::restricted() {
+                opts.bundler = BundlerMode::Native;
+            }
+            process::exit(execute_run(*opts, package))
+        }
         Ok(CliCommand::InvalidNodeOption(message)) => {
             eprintln!("ibex: {message}");
             process::exit(9);
         }
-        Ok(CliCommand::Build(opts)) => process::exit(execute_build(*opts)),
+        Ok(CliCommand::Build(opts)) => {
+            if launch.package || launch.limited() && !launch.empty() {
+                eprintln!("ibex: build accepts only the baseline or --allow-all");
+                process::exit(EXIT_USAGE_OR_IO);
+            }
+            if !launch.limited() {
+                caps::allow_all().expect("fresh builder thread");
+            }
+            process::exit(execute_build(*opts, launch.limited()))
+        }
         Err(e) => {
             if wants_json {
                 let code = emit_build_error(true, EXIT_USAGE_OR_IO, &format!("ibex: {e}"), &[]);
@@ -1387,112 +1487,8 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn s(items: &[&str]) -> Vec<String> {
-        items.iter().map(|x| (*x).to_string()).collect()
-    }
-
-    #[test]
-    fn parses_bare_file_shorthand_and_positional_boundary() {
-        let cmd = parse_cli(&s(&["app.ts", "--sandbox", "--flag", "val"])).unwrap();
-        match cmd {
-            CliCommand::Run(opts) => {
-                assert_eq!(opts.source, RunSource::File(PathBuf::from("app.ts")));
-                assert_eq!(opts.run_args, s(&["--sandbox", "--flag", "val"]));
-            }
-            other => panic!("expected Run, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_sandbox_flag_before_entry() {
-        let err = parse_cli(&s(&["run", "--sandbox", "app.ts"])).unwrap_err();
-        assert!(err.contains("ibex3"));
-    }
-
-    #[test]
-    fn parses_eval_print_and_stdin_run_modes() {
-        match parse_cli(&s(&["-e", "console.log(1)", "arg1"])).unwrap() {
-            CliCommand::Run(opts) => {
-                assert_eq!(
-                    opts.source,
-                    RunSource::Eval {
-                        code: "console.log(1)".into(),
-                        print_result: false,
-                    }
-                );
-                assert_eq!(opts.run_args, s(&["arg1"]));
-            }
-            other => panic!("expected Run, got {other:?}"),
-        }
-        for flag in ["-p", "-pe", "-ep", "--print"] {
-            let CliCommand::Run(opts) = parse_cli(&s(&["run", flag, "1 + 2"])).unwrap() else {
-                panic!("expected Run for {flag}");
-            };
-            assert_eq!(
-                opts.source,
-                RunSource::Eval {
-                    code: "1 + 2".into(),
-                    print_result: true,
-                }
-            );
-        }
-        match parse_cli(&s(&["run", "-", "--", "x"])).unwrap() {
-            CliCommand::Run(opts) => {
-                assert_eq!(opts.source, RunSource::Stdin);
-                assert_eq!(opts.run_args, s(&["x"]));
-            }
-            other => panic!("expected Run, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn derives_default_build_outputs_and_parses_build_flags() {
-        assert_eq!(
-            derive_default_build_output(Path::new("src/mytool.ts")).unwrap(),
-            PathBuf::from("mytool")
-        );
-        assert_eq!(
-            derive_default_build_output(Path::new("packages/demo/index.ts")).unwrap(),
-            PathBuf::from("demo")
-        );
-        assert!(derive_default_build_output(Path::new("app")).is_err());
-
-        match parse_cli(&s(&["build", "--aot=size", "--json", "src/app.ts"])).unwrap() {
-            CliCommand::Build(opts) => {
-                assert!(opts.aot);
-                assert!(opts.aot_size);
-                assert!(opts.json);
-                assert!(!opts.no_emit);
-                assert_eq!(opts.output, Some(PathBuf::from("app")));
-            }
-            other => panic!("expected Build, got {other:?}"),
-        }
-
-        match parse_cli(&s(&["build", "--no-emit", "--json", "src/app.ts"])).unwrap() {
-            CliCommand::Build(opts) => {
-                assert!(opts.no_emit);
-                assert!(opts.json);
-                assert_eq!(opts.output, None);
-            }
-            other => panic!("expected Build, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn parses_help_version_and_stubs() {
-        assert_eq!(parse_cli(&s(&[])).unwrap(), CliCommand::Help);
-        assert_eq!(parse_cli(&s(&["--help"])).unwrap(), CliCommand::Help);
-        assert_eq!(parse_cli(&s(&["-V"])).unwrap(), CliCommand::Version);
-        assert_eq!(parse_cli(&s(&["-v"])).unwrap(), CliCommand::NodeVersion);
-        assert_eq!(
-            parse_cli(&s(&["stubs", "list"])).unwrap(),
-            CliCommand::Stubs(s(&["list"]))
-        );
-    }
-}
+#[path = "ibex_support/tests.rs"]
+mod tests;
 
 #[path = "ibex_support/helpers.rs"]
 mod ibex_support;

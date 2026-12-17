@@ -1,5 +1,5 @@
 // @ref LLP 0019.003#6-source-loader — one filename cache shared by all graphs in this VM.
-export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval, testArgv, testOptions, assertionSites, nativeCache, collect) {
+export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, compileEval, testArgv, testOptions, assertionSites, nativeCache, collect, restricted) {
   const {URL} = globalThis;
   const handle = globalThis.__ibex_cli_handle;
   const ctx = handle._ctx;
@@ -65,7 +65,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const init = delegated.get(mod);
     if (init && mod.filename === filename && mod._compile === compile && !ctx.customWrapper) return init(mod);
     const source = init && mod.filename === filename ? hookText.get(init) : undefined;
-    return mod._compile(source ?? readFileSync(filename, "utf8"), filename);
+    return mod._compile(source ?? (restricted ? nativeLoad(filename, "", "source") : readFileSync(filename, "utf8")), filename);
   }
   function json(mod, filename) {
     const init = delegated.get(mod);
@@ -136,7 +136,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // Expose a copy so editing globalPaths does not change resolution.
   let globals;
   function initPaths() {
-    const {NODE_PATH, HOME} = proc.env;
+    const {NODE_PATH, HOME} = restricted ? {} : proc.env;
     globals = NODE_PATH ? NODE_PATH.split(":").filter(Boolean) : [];
     if (HOME) globals.push(pathResolve(HOME,".node_modules"),pathResolve(HOME,".node_libraries"));
     globals.push(pathResolve(pathDirname(proc.execPath),"../lib/node"));
@@ -569,8 +569,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   function parsePreloads(flags, environment = false, workerOverride = false) {
     const requires = [], loaders = [], imports = [], conditions = [], files = [];
     let heapMiB = 0, reports, exposeGC = false;
-    let preserveSymlinks = proc.env.NODE_PRESERVE_SYMLINKS === "1";
-    let preserveMain = proc.env.NODE_PRESERVE_SYMLINKS_MAIN === "1";
+    let preserveSymlinks = !restricted && proc.env.NODE_PRESERVE_SYMLINKS === "1";
+    let preserveMain = !restricted && proc.env.NODE_PRESERVE_SYMLINKS_MAIN === "1";
     let sourceMaps = false, requireModule = true, typescript = true, updateSnapshots = false;
     for (let i = 0; i < flags.length; i++) {
       const flag = flags[i];
@@ -698,10 +698,11 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   function environmentOptions(files) {
     // @ref LLP 0019.003#45-worker-threads — a worker parses options
     // from its own environment and inherits the original file contents.
-    const before = proc.env.NODE_OPTIONS;
+    const before = restricted ? undefined : proc.env.NODE_OPTIONS;
     if (files.length && !worker) ctx.envDefaults = readDefaults(files);
     if (ctx.envDefaults) ctx.applyStartupEnv(ctx.envDefaults);
-    const options = optionWords((worker ? before : proc.env.NODE_OPTIONS) ?? "");
+    if (restricted) return [];
+    const options = restricted ? [] : optionWords((worker ? before : proc.env.NODE_OPTIONS) ?? "");
     // Validate separately so a missing argument cannot consume a CLI flag.
     if (options.length) parsePreloads(options,true);
     return options;
@@ -727,7 +728,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   const compileCacheStatus = Object.freeze({__proto__:null,FAILED:0,ENABLED:1,ALREADY_ENABLED:2,DISABLED:3});
   Module.constants = Object.freeze({__proto__:null,compileCacheStatus});
   let cacheDirectory;
-  const debugCache = /(?:^|[, ])COMPILE_CACHE(?:$|[, ])/i.test(proc.env.NODE_DEBUG_NATIVE ?? "");
+  const debugCache = !restricted && /(?:^|[, ])COMPILE_CACHE(?:$|[, ])/i.test(proc.env.NODE_DEBUG_NATIVE ?? "");
   Module.getCompileCacheDir = function getCompileCacheDir() { return cacheDirectory; };
   Module.flushCompileCache = function flushCompileCache() {
     nativeCache();
@@ -756,7 +757,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       return {status:compileCacheStatus.FAILED,message:err.message};
     }
   };
-  if (proc.env.NODE_COMPILE_CACHE) Module.enableCompileCache();
+  if (!restricted && proc.env.NODE_COMPILE_CACHE) Module.enableCompileCache();
   const allowResolveParent = flags.includes("--experimental-import-meta-resolve");
   ctx.workerExecArgv = flags => {
     if (flags == null) return {execArgv:inherited.slice(),defaults:ctx.envDefaults};
@@ -849,6 +850,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   // an installed package. Look for files before trying directory entries.
   function resolveMain(filename) {
     const path = pathResolve(filename);
+    if (restricted) return nativeLoad(path, "", "entry");
     function stat(file) { return statSync(file, {throwIfNoEntry:false}); }
     function withExtension(base) {
       for (const ext of Object.keys(extensions)) {

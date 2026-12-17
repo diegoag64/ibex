@@ -62,7 +62,7 @@ delete env.ibex_child_key;
 const child = spawn("cmd.exe", args);
 child.stdout.on("data", chunk => console.log(chunk.toString().trim()));
 "#;
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .args(["-e", src])
         .env("Ibex_Child_Key", "original")
         .output()
@@ -93,7 +93,7 @@ console.log(execFileSync("cmd.exe", args, { encoding: "utf8" }).trim());
 const child = spawn("cmd.exe", args);
 child.stdout.on("data", chunk => console.log(chunk.toString().trim()));
 "#;
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .args(["-e", src])
         .env_remove("IBEX_SCOPED")
         .output()
@@ -127,14 +127,14 @@ if (names().length !== 2 || env.ibex_straße !== "first" || env.ibex_strasse !==
 env.ibex_straße = "updated";
 if (env.IBEX_STRAße !== "updated" || env.IBEX_STRASSE !== "second") throw Error("update");
 const script = "console.log(process.env['IBEX_STRA\\u00dfe'], process.env.IBEX_STRASSE)";
-const child = execFileSync(process.execPath, ["-e", script], { encoding: "utf8" });
+const child = execFileSync(process.execPath, ["--allow-all", "-e", script], { encoding: "utf8" });
 if (child.trim() !== "updated second") throw Error("child environment: " + child);
 delete env.ibex_straße;
 if (names().length !== 1 || env.IBEX_STRASSE !== "second") throw Error("delete");
 env.Ibex_Ä = "value";
 if (env.IBEX_ä !== "value") throw Error("simple case pair");
 "#;
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .args(["-e", src])
         .env("IBEX_STRAße", "first")
         .env("IBEX_STRASSE", "second")

@@ -91,7 +91,7 @@ console.log(JSON.stringify({
     let stub_bin = env!("CARGO_BIN_EXE_ibex-stub");
     let app_bin = tmp.join("app_cli");
 
-    let build_out = Command::new(build_bin)
+    let build_out = crate::compat::trusted(Command::new(build_bin))
         .arg("build")
         .arg(&entry)
         .arg("-o")
@@ -144,7 +144,7 @@ console.log(JSON.stringify({
     )
     .unwrap();
     let app_empty = tmp.join("app_empty_only");
-    let build_empty = Command::new(build_bin)
+    let build_empty = crate::compat::trusted(Command::new(build_bin))
         .arg("build")
         .arg(&entry_empty)
         .arg("-o")
@@ -310,7 +310,7 @@ console.log(again(part, () => 'new'));"#,
     )
     .unwrap();
     let runner = env!("CARGO_BIN_EXE_ibex");
-    let out = Command::new(runner)
+    let out = crate::compat::trusted(Command::new(runner))
         .current_dir(&tmp)
         .arg("app.cjs")
         .env("IBEX_GC_STRESS", "1")
@@ -322,7 +322,7 @@ console.log(again(part, () => 'new'));"#,
         format!("new\n{}", "last\nfirst\nfinal\n".repeat(3))
     );
     fs::write(tmp.join("closed.cjs"), "require('./current.node');").unwrap();
-    let build = Command::new(runner)
+    let build = crate::compat::trusted(Command::new(runner))
         .current_dir(&tmp)
         .args([
             "build",
@@ -361,7 +361,7 @@ assert.throws(() => require('./test.node'), {code:'ERR_NOT_IMPLEMENTED'});
 console.log('disabled');"#,
     )
     .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .current_dir(&dir)
         .arg("app.cjs")
         .output()
@@ -519,7 +519,7 @@ console.log('queued');"#,
     )
     .unwrap();
     for mode in ["ok", "fail"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_ibex"))
+        let out = crate::compat::trusted(Command::new(env!("CARGO_BIN_EXE_ibex")))
             .current_dir(&dir)
             .env("IBEX_GC_STRESS", "1")
             .args(["app.cjs", mode])
@@ -560,7 +560,7 @@ module.exports = "import.meta.url";"#,
     .unwrap();
     fs::write(dir.join("main.js"), "console.log(import.meta.main, import.meta.url.endsWith('/main.js'));").unwrap();
     for (name, expected) in [("bundle.js", ""), ("main.js", "true true\n")] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+        let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
             .current_dir(&dir)
             .arg(name)
             .output()

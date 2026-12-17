@@ -187,7 +187,7 @@ setTimeout(() => {throw Error("worker timeout")},8000).unref();
 "#;
     let file = dir.path().join("workers.cjs");
     std::fs::write(&file, script).unwrap();
-    let out = std::process::Command::new(ibex_bin())
+    let out = crate::compat::trusted(std::process::Command::new(ibex_bin()))
         .arg(&file)
         .arg(url)
         .output()

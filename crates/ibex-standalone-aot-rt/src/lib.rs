@@ -149,6 +149,12 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
         return 3;
     }
 
+    // @ref LLP 0019.004#packaged-tools — only the linked publisher chooses the default.
+    if flags & ibex_standalone::trailer::FLAG_RESTRICTED == 0
+        && ibex_standalone::capabilities::allow_all().is_err()
+    {
+        return 1;
+    }
     let no_lockdown = (flags & FLAG_NO_LOCKDOWN) != 0;
     let web_fetch = (flags & FLAG_WEB_FETCH) != 0;
 

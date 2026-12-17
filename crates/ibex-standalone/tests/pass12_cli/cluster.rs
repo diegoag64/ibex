@@ -5,7 +5,7 @@ use super::{Command, TempDir, ibex_bin};
 fn run(name: &str, source: &str, expected: &str) {
     let dir = TempDir::new("cluster");
     std::fs::write(dir.path().join(name), source).unwrap();
-    let output = Command::new(ibex_bin())
+    let output = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .env("NODE_CLUSTER_SCHED_POLICY", "rr")
         .arg(name)
@@ -796,7 +796,7 @@ if (process.argv[2] === "http") {
     const {port} = address;
     const client = mode === "tcp" && net.connect(port,host);
     const socket = client && (await once(front,"connection"))[0];
-    const child = spawn(process.execPath,[__filename,mode,JSON.stringify(client ? port : address)],{
+    const child = spawn(process.execPath,["--allow-all",__filename,mode,JSON.stringify(client ? port : address)],{
       stdio:["ignore","inherit","inherit","ipc","ignore",socket || front._handle],
     });
     const exit = once(child,"close");

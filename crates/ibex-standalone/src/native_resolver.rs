@@ -5,6 +5,7 @@
 //! `node_modules` packages (ESM + CJS), and Tier 1 `node:*` built-ins completely in-process
 //! with zero external `bun` or `node` subprocesses.
 
+use crate::capabilities::resolver::{self as fs, Resolver};
 use crate::bundler::{StubProfile, node_bridge};
 use crate::{SUPPORTED_NODE_BUILTINS, normalize_node_specifier};
 use ibex_aot::leaf_cache::{self, Sha256Hasher, TrustedCacheDir};
@@ -12,13 +13,12 @@ use ibex_compile::{
     CompileDiagnostic, CompileLimits, CompileOptions, ImportKind, ModuleFormat, ModuleResolver,
     ResolveError, ResolveRequest, ResolvedModule, compile_source, compile_with_resolver,
 };
-use oxc_resolver::{ModuleType, Resolver};
+use oxc_resolver::ModuleType;
 pub(crate) mod compile_cache;
 mod package;
 use package::is_package_root;
 pub(crate) use package::{build_resolvers, package_type, resolve_node, resolvers_with_conditions};
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// How imported `.ibx.ts` certified kernel modules are lowered inside `ibex-standalone` (`LLP 0020.027`).
@@ -135,6 +135,7 @@ impl StandaloneResolver {
             }
             _ => build_resolvers(!matches!(mode, GraphMode::Closed)),
         };
+        let no_cache = no_cache || crate::capabilities::restricted();
         let leaf_cache_dir = if no_cache {
             None
         } else {
@@ -196,7 +197,16 @@ impl StandaloneResolver {
         (stem, prefix)
     }
 
-    fn compile_ibx_module(&mut self, resolved_path: &Path, is_first_party: bool) -> Result<String, ResolveError> {
+    fn compile_ibx_module(
+        &mut self,
+        resolved_path: &Path,
+        is_first_party: bool,
+    ) -> Result<String, ResolveError> {
+        if let Some(policy) = crate::capabilities::current() {
+            let err = policy.deny("module.kernel", &resolved_path.to_string_lossy());
+            self.fatal_error = Some(NativeCompileError::from(err.to_string()));
+            return Err(ResolveError::new(err.to_string()));
+        }
         let allow_native = self.ibx_mode == IbxLinkMode::AotSeam && is_first_party;
         let cache_key = (resolved_path.to_path_buf(), allow_native);
         if let Some(cached) = self.ibx_cache.get(&cache_key) {
@@ -870,6 +880,14 @@ throw err;"#
                         });
                     }
                     Err(_) => {
+                        if let Some(policy) = crate::capabilities::current() {
+                            let candidate = importer_dir.join(spec);
+                            if !policy.can_load(&candidate) {
+                                let err = policy.deny("module.load", spec);
+                                self.fatal_error = Some(NativeCompileError::from(err.to_string()));
+                                return Err(ResolveError::new(err.to_string()));
+                            }
+                        }
                         self.unresolved_reason = Some(format!("cannot resolve {spec:?}: {e}"));
                         return Err(ResolveError::new(format!("cannot resolve {spec:?}: {e}")));
                     }

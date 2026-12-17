@@ -5,7 +5,7 @@ use super::{ibex_bin, Command, TempDir};
 pub(super) fn check(script: &str, flags: &[&str], stress: bool) {
     let dir = TempDir::new("node_streams");
     std::fs::write(dir.path().join("entry.mjs"), script).unwrap();
-    let mut cmd = Command::new(ibex_bin());
+    let mut cmd = crate::compat::trusted(Command::new(ibex_bin()));
     if stress {
         cmd.env("IBEX_GC_STRESS", "1");
     }

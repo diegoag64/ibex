@@ -4,7 +4,7 @@ use super::{ibex_bin, Command, TempDir};
 use std::fs;
 
 fn run(dir: &TempDir, args: &[&str], status: i32) -> String {
-    let output = Command::new(ibex_bin())
+    let output = crate::compat::trusted(Command::new(ibex_bin()))
         .current_dir(dir.path())
         .args(args)
         .output()
