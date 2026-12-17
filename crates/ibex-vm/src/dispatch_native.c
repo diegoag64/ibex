@@ -299,8 +299,6 @@ static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint
     } break; case BID_ARRAY_CTOR: if (slow_argc <= 1u) {
         if (inline_try_array_ctor_fast(vm, cage, slow_args, slow_argc, out_res)) return 1;
     } break; case BID_STRING_SPLIT: if (slow_argc == 1u) {
-        if ((slow_args[0] & PTAG_MASK) == PTAG_STRING
-            && (!vm->proto_epoch || vm->string_split_clean_epoch != vm->proto_epoch)) return 0;
         if (inline_try_str_split_fast(vm, cage, slow_this, slow_args[0], out_res)) return 1;
     } break; case BID_ARRAY_FOR_EACH: case BID_ARRAY_SOME: case BID_ARRAY_EVERY: if (slow_argc >= 1u
         && (slow_this & PTAG_MASK) == PTAG_OBJECT && (slow_args[0] & PTAG_MASK) == PTAG_OBJECT) {

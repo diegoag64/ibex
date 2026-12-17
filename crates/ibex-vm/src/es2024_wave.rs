@@ -850,61 +850,42 @@ pub(crate) fn builtin_map_group_by(vm: &mut Vm, args: &[Value]) -> Result<Value,
         return Err(vm.make_type_error("Map.groupBy callback must be callable"));
     }
     let r_cb = vm.push_root(cb);
-    let items = match collect_iterable(vm, items_val) {
-        Ok(v) => v,
-        Err(e) => {
-            vm.pop_roots(r_cb);
-            return Err(e);
-        }
-    };
-    let items_base = vm.roots.handles.len();
-    for &it in &items {
-        vm.push_root(it);
-    }
-    let map = crate::collections::builtin_map_ctor(vm, &[]).inspect_err(|_| {
-        vm.pop_roots(r_cb);
-    })?;
+    let r_items = vm.push_root(items_val);
+    let map = crate::collections::builtin_map_ctor(vm, &[]).inspect_err(|_| vm.pop_roots(r_cb))?;
     let r_map = vm.push_root(map);
-    for i in 0..items.len() {
-        let cb_live = vm.root_at(r_cb);
-        let elem = vm.root_at(items_base + i);
-        let mut key = match vm.call_value(cb_live, Value::UNDEFINED, &[elem, Value::from_f64(i as f64)]) {
-            Ok(k) => k,
-            Err(e) => {
-                vm.pop_roots(r_cb);
-                return Err(e);
-            }
-        };
-        if key.as_f64() == Some(0.0) {
-            key = Value::from_f64(0.0); // normalize -0 to +0
-        }
-        let r_k = vm.push_root(key);
-        let m_ptr = vm.root_at(r_map).as_ptr().unwrap();
-        let existing = map_get(vm, m_ptr, vm.root_at(r_k));
-        let arr_ptr = if let Some(v) = existing && v.is_object() {
-            v.as_ptr().unwrap()
-        } else {
-            let arr = alloc_array(vm, 4, ElementsKind::PackedValues).map_err(|_| {
-                vm.pop_roots(r_cb);
-                vm.make_range_error("oom")
-            })?;
-            let r_a = vm.push_root(Value::from_object(arr));
-            let m_now = vm.root_at(r_map).as_ptr().unwrap();
-            let _ = map_set(vm, m_now, vm.root_at(r_k), vm.root_at(r_a), false);
-            let p = vm.root_at(r_a).as_ptr().unwrap();
-            vm.pop_roots(r_a);
-            p
-        };
-        let elem_live = vm.root_at(items_base + i);
-        array_push(vm, arr_ptr, elem_live).map_err(|_| {
-            vm.pop_roots(r_cb);
-            vm.make_range_error("oom")
-        })?;
-        vm.pop_roots(r_k);
-    }
+    let items = vm.root_at(r_items);
+    let res = crate::collections::collections_builtins::for_each_iterated(vm, items, &mut |vm, elem, i| {
+        let r_elem = vm.push_root(elem);
+        let res = map_group_one(vm, r_cb, r_map, r_elem, i);
+        vm.pop_roots(r_elem);
+        res
+    });
     let out = vm.root_at(r_map);
     vm.pop_roots(r_cb);
-    Ok(out)
+    res.map(|()| out)
+}
+
+/// One `GroupBy` step: key the rooted element with the callback and append it to its group.
+fn map_group_one(vm: &mut Vm, r_cb: usize, r_map: usize, r_elem: usize, i: usize) -> Result<(), Value> {
+    let (cb, elem) = (vm.root_at(r_cb), vm.root_at(r_elem));
+    let mut key = vm.call_value(cb, Value::UNDEFINED, &[elem, Value::from_f64(i as f64)])?;
+    if key.as_f64() == Some(0.0) {
+        key = Value::from_f64(0.0); // normalize -0 to +0
+    }
+    let r_k = vm.push_root(key);
+    let m_ptr = vm.root_at(r_map).as_ptr().unwrap();
+    let existing = map_get(vm, m_ptr, vm.root_at(r_k));
+    let arr_ptr = if let Some(v) = existing && v.is_object() {
+        v.as_ptr().unwrap()
+    } else {
+        let arr = alloc_array(vm, 4, ElementsKind::PackedValues).map_err(|_| vm.make_range_error("oom"))?;
+        let r_a = vm.push_root(Value::from_object(arr));
+        let m_now = vm.root_at(r_map).as_ptr().unwrap();
+        let _ = map_set(vm, m_now, vm.root_at(r_k), vm.root_at(r_a), false);
+        vm.root_at(r_a).as_ptr().unwrap()
+    };
+    let elem_live = vm.root_at(r_elem);
+    array_push(vm, arr_ptr, elem_live).map(|_| ()).map_err(|_| vm.make_range_error("oom"))
 }
 
 /// ES2024 §20.5.7.1 `AggregateError(errors, message, options)`

@@ -454,7 +454,7 @@ fn string_split_preserves_long_fields_and_empty_suffixes() {
 }
 
 #[test]
-fn string_split_rechecks_primitive_separator_method_after_prototype_changes() {
+fn string_split_ignores_a_primitive_separators_prototype_method() {
     let src = r#"
         const small = "a|b";
         const large = small.repeat(512);
@@ -463,7 +463,7 @@ fn string_split_rechecks_primitive_separator_method_after_prototype_changes() {
             configurable: true,
             get() { return (text) => text.length; }
         });
-        sizes.push(small.split("|"), large.split("|"));
+        sizes.push(small.split("|").length, large.split("|").length);
         delete String.prototype[Symbol.split];
         sizes.push(small.split("|").length, large.split("|").length);
         globalThis.__out = sizes.join(",");
@@ -472,7 +472,7 @@ fn string_split_rechecks_primitive_separator_method_after_prototype_changes() {
     let mut vm = Vm::new(VmConfig { lockdown: false, ..VmConfig::default() }).expect("vm");
     vm.run_module(bc).expect("run");
     let out = vm.get_global("__out");
-    assert_eq!(unsafe { heap_string_to_rust(&vm.heap, out.as_ptr().unwrap()) }, "2,513,3,1536,2,513");
+    assert_eq!(unsafe { heap_string_to_rust(&vm.heap, out.as_ptr().unwrap()) }, "2,513,2,513,2,513");
 }
 
 #[test]

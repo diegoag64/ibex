@@ -7,7 +7,7 @@
 
 use crate::builtins::BuiltinId;
 use crate::collections::{
-    PRIVATE_KEY_PREFIX, SYM_ITERATOR, collect_iterable, make_iterator_obj,
+    PRIVATE_KEY_PREFIX, SYM_ITERATOR, make_iterator_obj,
     prop_key_to_atom, same_value, step_iterator, symbol_to_prop_key,
 };
 use crate::object::{

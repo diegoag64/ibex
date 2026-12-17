@@ -211,6 +211,7 @@ impl CompiledRegExp {
         step_budget: usize,
         scratch: &mut ExecScratch,
     ) -> (Result<Option<RegExpMatch>, RegExpError>, usize) {
+        let start_index = input.align_start(start_index, self.flags & crate::regexp::FLAG_U != 0);
         let mut steps_left = step_budget;
         match self.try_fast_prefix_budgeted(input, start_index, &mut steps_left) {
             Ok(Some(fast)) => {
@@ -262,6 +263,7 @@ impl CompiledRegExp {
         scratch: &mut ExecScratch,
         exact: bool,
     ) -> (Result<Option<usize>, RegExpError>, usize) {
+        let start_index = input.align_start(start_index, self.flags & crate::regexp::FLAG_U != 0);
         let mut steps_left = step_budget;
         match self.try_fast_prefix_budgeted(input, start_index, &mut steps_left) {
             Ok(Some(fast)) => {

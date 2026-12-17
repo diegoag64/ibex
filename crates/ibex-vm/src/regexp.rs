@@ -101,6 +101,23 @@ impl<'a> RegExpInput<'a> {
         }
     }
 
+    /// In Unicode mode a start index inside a surrogate pair names the whole code point
+    /// (`RegExpBuiltinExec` indexes code points), so matching begins at the pair's first unit.
+    #[inline]
+    pub fn align_start(&self, idx: usize, unicode: bool) -> usize {
+        if unicode
+            && matches!(self, Self::Utf16(_))
+            && idx > 0
+            && idx < self.len()
+            && (0xDC00..=0xDFFF).contains(&self.unit(idx))
+            && (0xD800..=0xDBFF).contains(&self.unit(idx - 1))
+        {
+            idx - 1
+        } else {
+            idx
+        }
+    }
+
     /// Advance a code-unit index by 1 code unit (or 2 if `unicode` and at a surrogate pair).
     #[inline]
     pub fn advance_index(&self, idx: usize, unicode: bool) -> usize {

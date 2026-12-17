@@ -8,6 +8,7 @@
 //!
 //! @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — ES2025 Iterator & Iterator Helpers
 
+use crate::collections::collections_builtins::iter_close_abrupt;
 use crate::builtin_ids::BuiltinId;
 use crate::coerce::to_number;
 use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG, symbol_to_prop_key};
@@ -401,27 +402,6 @@ fn iter_close_normal(vm: &mut Vm, iter: Value) -> Result<(), Value> {
         return Err(vm.make_type_error("Iterator return() did not return an object"));
     }
     Ok(())
-}
-
-fn iter_close_abrupt(vm: &mut Vm, iter: Value, err: Value) -> Value {
-    if vm.state.status != crate::abi::DISPATCH_THROW && vm.state.status != crate::abi::DISPATCH_OK {
-        return err;
-    }
-    vm.state.status = crate::abi::DISPATCH_OK;
-    vm.state.exception = Value::UNDEFINED;
-    vm.roots.pending_exception = Value::UNDEFINED;
-    let r_err = vm.push_root(err);
-    let r_it = vm.push_root(iter);
-    if let Ok(ret_fn) = get_prop_result(vm, vm.root_at(r_it), vm.wk.return_, None)
-        && !ret_fn.is_undefined()
-        && !ret_fn.is_null()
-        && is_callable(vm, ret_fn)
-    {
-        let _ = vm.call_value(ret_fn, vm.root_at(r_it), &[]);
-    }
-    let orig = vm.root_at(r_err);
-    vm.pop_roots(r_err);
-    orig
 }
 
 fn alloc_helper_obj(

@@ -108,6 +108,7 @@ export const SKIP_POLICY = {
     'resizable-arraybuffer': 'ES2024 Resizable ArrayBuffer / Growable SAB (not yet implemented; paired with LLP 0012)',
     'regexp-v-flag': 'ES2024 RegExp /v unicodeSets flag (not yet implemented)',
     'regexp-duplicate-named-groups': 'ES2025 Duplicate Named Capturing Groups proposal (post-ES2024)',
+    'regexp-buffer-boundaries': 'RegExp Buffer Boundaries proposal \\A \\z \\Z (post-ES2024)',
     'regexp-modifiers': 'ES2025 RegExp Modifiers (?i:...) proposal (post-ES2024)',
     upsert: 'Stage 3 Map.prototype.getOrInsert / upsert proposal (post-ES2024)',
     ShadowRealm: 'Stage 2/3 ShadowRealm proposal (post-ES2024; incompatible with single-realm capsec VM)',

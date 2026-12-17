@@ -982,8 +982,6 @@ pub struct VmState {
     pub int32_array_proto: HeapPtr32,
     /// Intrinsic `Float64Array.prototype` for zero-FFI `Float64Array.prototype.subarray` (`155`).
     pub float64_array_proto: HeapPtr32,
-    /// Prototype epoch at which primitive string separators have no Symbol.split method.
-    pub string_split_clean_epoch: u32,
     /// GC-invariant prototype/global mutation epoch (`LLP 0029` §3.4, never bumped on GC).
     pub proto_mutation_epoch: u32,
     /// Cached null-proto `{ index, input, groups }` shape ID for C RegExp match-array nursery allocation.

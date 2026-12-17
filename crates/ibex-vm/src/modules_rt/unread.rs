@@ -374,6 +374,6 @@ fn primitive_split_does_not_claim_a_native_result_cache_slot() {
     .unwrap();
     vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
     vm.run_module(bytes).unwrap();
-    assert_eq!(vm.get_global("result").as_f64(), Some(21.0));
+    assert_eq!(vm.get_global("result").as_f64(), Some(22.0));
     assert!(vm.modules.last().unwrap().jit_reads.is_none());
 }

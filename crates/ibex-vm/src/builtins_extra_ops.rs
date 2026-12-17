@@ -352,58 +352,57 @@ pub(super) fn builtin_object_group_by(vm: &mut Vm, args: &[Value]) -> Result<Val
         return Err(vm.make_type_error("Object.groupBy callback is not a function"));
     }
     let saved = vm.push_root(cb);
-    let collected = collect_iterable(vm, items_arg).inspect_err(|_| vm.pop_roots(saved))?;
-    let elem_base = vm.roots.handles.len();
-    for &v in &collected {
-        vm.push_root(v);
-    }
+    let r_items = vm.push_root(items_arg);
     let out_obj = alloc_object_with_proto(vm, HeapPtr32::NULL, 8).map_err(|_| {
         vm.pop_roots(saved);
         vm.make_range_error("Out of memory")
     })?;
     let r_out = vm.push_root(Value::from_object(out_obj));
-    for i in 0..collected.len() {
-        let item = vm.root_at(elem_base + i);
-        let cb_live = vm.root_at(saved);
-        let key_val = vm
-            .call_value(cb_live, Value::UNDEFINED, &[item, Value::from_f64(i as f64)])
-            .inspect_err(|_| vm.pop_roots(saved))?;
-        let atom = if key_val.is_symbol() {
-            prop_key_to_atom(vm, key_val)
-        } else {
-            let ks = crate::coerce::to_string_val(vm, key_val)
-                .inspect_err(|_| vm.pop_roots(saved))?;
-            vm.roots.atoms.intern(&ks)
-        };
-        let out_ptr = vm.root_at(r_out).as_ptr().unwrap();
-        let shape_id = unsafe { (*(vm.heap.ptr_to_raw(out_ptr) as *const ObjectCell)).header.extra };
-        let group_arr = if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
-            crate::object::read_own_slot(vm, out_ptr, desc.slot)
-        } else {
-            let new_arr = alloc_array(vm, 4, ElementsKind::PackedValues).map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("Out of memory")
-            })?;
-            let v_arr = Value::from_object(new_arr);
-            let r_arr = vm.push_root(v_arr);
-            let out_live = vm.root_at(r_out).as_ptr().unwrap();
-            crate::object::put_own_prop_unchecked(vm, out_live, atom, v_arr).map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("Out of memory")
-            })?;
-            let res_arr = vm.root_at(r_arr);
-            vm.pop_roots(r_arr);
-            res_arr
-        };
-        let item_live = vm.root_at(elem_base + i);
-        array_push(vm, group_arr.as_ptr().unwrap(), item_live).map_err(|_| {
-            vm.pop_roots(saved);
-            vm.make_range_error("Out of memory")
-        })?;
-    }
-    let res = vm.root_at(r_out);
+    let items = vm.root_at(r_items);
+    let res = crate::collections::collections_builtins::for_each_iterated(vm, items, &mut |vm, item, i| {
+        let r_item = vm.push_root(item);
+        let res = object_group_one(vm, saved, r_out, r_item, i);
+        vm.pop_roots(r_item);
+        res
+    });
+    let out = vm.root_at(r_out);
     vm.pop_roots(saved);
-    Ok(res)
+    res.map(|()| out)
+}
+
+/// One `GroupBy` step: key the rooted item with the callback and append it to its group.
+fn object_group_one(
+    vm: &mut Vm,
+    r_cb: usize,
+    r_out: usize,
+    r_item: usize,
+    i: usize,
+) -> Result<(), Value> {
+    let (cb, item) = (vm.root_at(r_cb), vm.root_at(r_item));
+    let key_val = vm.call_value(cb, Value::UNDEFINED, &[item, Value::from_f64(i as f64)])?;
+    let atom = if key_val.is_symbol() {
+        prop_key_to_atom(vm, key_val)
+    } else {
+        let ks = crate::coerce::to_string_val(vm, key_val)?;
+        vm.roots.atoms.intern(&ks)
+    };
+    let out_ptr = vm.root_at(r_out).as_ptr().unwrap();
+    let shape_id = unsafe { (*(vm.heap.ptr_to_raw(out_ptr) as *const ObjectCell)).header.extra };
+    let group_arr = if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
+        crate::object::read_own_slot(vm, out_ptr, desc.slot)
+    } else {
+        let new_arr = alloc_array(vm, 4, ElementsKind::PackedValues)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let r_arr = vm.push_root(Value::from_object(new_arr));
+        let out_live = vm.root_at(r_out).as_ptr().unwrap();
+        crate::object::put_own_prop_unchecked(vm, out_live, atom, vm.root_at(r_arr))
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        vm.root_at(r_arr)
+    };
+    let item_live = vm.root_at(r_item);
+    array_push(vm, group_arr.as_ptr().unwrap(), item_live)
+        .map(|_| ())
+        .map_err(|_| vm.make_range_error("Out of memory"))
 }
 
 /// Clone a `Map` or `Set`. The entries are snapshotted before any of them is cloned, as HTML
