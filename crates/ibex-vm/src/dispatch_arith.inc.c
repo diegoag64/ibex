@@ -31,16 +31,8 @@
     OP_LABEL(OP_LOAD_ONE, load_one) {
         regs[ip[1]] = UINT64_C(0x3ff0000000000000);
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
-        /* @ref LLP 0001#3.4 — read the live operands after committing one.
-         * Stop before any coercion or other observable operation. */
-        const uint8_t *next = ip + OP_LEN_LOAD_ONE;
-        for (unsigned count = 0; count < 2 && *next == OP_ADD; ++count) {
-            uint64_t a = regs[next[2]], b = regs[next[3]];
-            if (a >= FIRST_TAG_BITS || b >= FIRST_TAG_BITS) break;
-            regs[next[1]] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
-            next += OP_LEN_ADD;
-        }
-        NEXT_AT(next);
+        ip += OP_LEN_LOAD_ONE;
+        goto L_add_after_one;
 #else
         NEXT_AT(ip + OP_LEN_LOAD_ONE);
 #endif
@@ -98,14 +90,12 @@
             }
         }
 #endif
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && !defined(IBEX_PORTABLE_SWITCH)
         /* @ref LLP 0001#3.4 — publish this before a following field read.
          * Keep ip at the read for getters, misses and exceptions. */
         if (ip[OP_LEN_LOAD_THIS] == OP_GET_BY_ID8) {
             ip += OP_LEN_LOAD_THIS;
-            sh_u8 = ip[4];
-            sh_next = ip + OP_LEN_GET_BY_ID8;
-            goto L_get_by_id_body;
+            goto L_get_by_id8;
         }
 #endif
         NEXT_AT(ip + OP_LEN_LOAD_THIS);
@@ -140,6 +130,18 @@
         regs[ip[1]] = r;
         NEXT_AT(ip + OP_LEN_ADD);
     }
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+L_add_after_one:
+    /* @ref LLP 0001#3.4 — read the live operands after committing one.
+     * Stop before any coercion or other observable operation. */
+    for (unsigned count = 0; count < 2 && *ip == OP_ADD; ++count) {
+        uint64_t a = regs[ip[2]], b = regs[ip[3]];
+        if (a >= FIRST_TAG_BITS || b >= FIRST_TAG_BITS) break;
+        regs[ip[1]] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+        ip += OP_LEN_ADD;
+    }
+    NEXT_AT(ip);
+#endif
 
     OP_LABEL(OP_ADD_N, add_n) { NUM_BINOP(0u, da + db); }
 #ifdef IBEX_PORTABLE_SWITCH
