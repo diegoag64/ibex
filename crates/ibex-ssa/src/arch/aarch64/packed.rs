@@ -504,6 +504,78 @@ mod tests {
     }
 
     #[test]
+    fn returning_updates_keep_writes_when_the_method_changes() {
+        let src = r#"
+          var calls=0, reads=0;
+          function Sink(n) { this.n=n; }
+          Sink.prototype.send=function(a,b){ ++calls; return this.n+a.k+(b ? b.k : 0); };
+          function Box(t,x,y){ this.sink=t; this.a=x; this.b=y; }
+          Box.prototype.swap=function(flag) {
+            var old=this.a;
+            if (flag) {
+              this.a=this.b;
+              this.b=old;
+              return this.sink.send(old,this.a);
+            }
+            this.b=old;
+            return this.sink.send(this.a);
+          };
+          var x={k:3}, y={k:7}, s=new Sink(2), box=new Box(s,x,y), total=0;
+          for(var i=0;i<60;i++){box.b=i%2 ? x : y; total+=box.swap(i%3);}
+          print(total,calls,box.a.k,box.b.k);
+          box.a=x; box.b=y;
+          Sink.prototype.send=function(a,b){ ++calls; return this.n+a.k*10+b.k; };
+          print(box.swap(true),box.a.k,box.b.k,calls);
+          Object.defineProperty(s,"send",{get:function(){++reads; throw this.n;}});
+          try{box.swap(true);}catch(e){print(e,reads,calls,box.a.k,box.b.k);}
+        "#;
+        // Reading this.a after resolving send emits CallThis1 and CallThis2.
+        call::CALL_ARITIES.set(0);
+        check_records(src);
+        if std::env::var_os("IBEX_JIT_NO_STATE_METHODS").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
+        {
+            assert_eq!(call::CALL_ARITIES.get() & 6, 6);
+        }
+    }
+
+    #[test]
+    fn rebuilding_a_pair_keeps_evaluated_arguments_and_throws_once() {
+        let src = r#"
+          var calls=0, made=0, reads=0;
+          function Pair(h,t) { ++made; this.head=h; this.tail=t; }
+          function change(x) { ++calls; return x+3; }
+          function map(p) {
+            if (p===null) return null;
+            var t=p.tail;
+            return new Pair(change(p.head),
+              t===null ? null : new Pair(change(t.head),map(t.tail)));
+          }
+          var x=new Pair(2,new Pair(4,new Pair(6,null))), total=0;
+          for(var i=0;i<50;i++){
+            var y=map(x);
+            total+=y.head+y.tail.head+y.tail.tail.head;
+          }
+          print(total,made,calls);
+          change=function(n){++calls; return n*5;};
+          print(map(x).tail.head,made,calls);
+          Object.defineProperty(x.tail,"head",{get:function(){++reads; throw 17;}});
+          try{map(x);}catch(e){print(e,reads,calls,made);}
+        "#;
+        call::CALL_ARITIES.set(0);
+        call::CONSTRUCT_ARITIES.set(0);
+        check_records(src);
+        if std::env::var_os("IBEX_JIT_NO_RECORD_REBUILD").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
+        {
+            assert_ne!(call::CALL_ARITIES.get() & 2, 0);
+            assert_ne!(call::CONSTRUCT_ARITIES.get() & 4, 0);
+        }
+    }
+
+    #[test]
     fn iterator_calls_keep_arguments_and_unwind_to_the_call_pc() {
         let src = r#"
           var hits=0, total=0;

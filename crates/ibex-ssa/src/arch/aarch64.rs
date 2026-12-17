@@ -119,7 +119,9 @@ pub fn emit_aarch64(
             && std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none(),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
-            && (crate::build_cfg::compares_records(hir) || packed_doubles()
+            && (crate::build_cfg::compares_records(hir)
+                || crate::build_cfg::updates_fields(hir) || crate::build_cfg::rebuilds_pair(hir)
+                || packed_doubles()
                 && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
     };
     em.emit_prologue();

@@ -219,6 +219,28 @@ pub(crate) fn compares_records(hir: &HirFunction) -> bool {
     )).nth(1).is_some()
 }
 
+// @ref LLP 0032.002#2.4 — two calls transform fields for the inner constructor.
+pub(crate) fn rebuilds_pair(hir: &HirFunction) -> bool {
+    use crate::hir::HirOp::*;
+    hir.insts.iter().filter(|i| !i.dead && matches!(i.op, Construct { .. })).count() == 2
+        && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, LoadObjSlot { .. })).nth(1).is_some()
+        && hir.insts.iter().any(|i| !i.dead && rebuild::field_calls(hir, &i.op))
+        && std::env::var_os("IBEX_JIT_NO_RECORD_REBUILD").is_none()
+}
+
+// @ref LLP 0032.002#2.4 — a branchy method with direct reads and updates.
+pub(crate) fn updates_fields(hir: &HirFunction) -> bool {
+    use crate::hir::HirOp::*;
+    cfg!(all(feature = "jit", unix, target_arch = "aarch64"))
+        && !hir.has_exc_handlers && !hir.has_cold_deopt
+        && hir.insts.iter().any(|i| !i.dead && matches!(i.op, LoadThis))
+        && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, StoreObjSlot { .. })).nth(1).is_some()
+        && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, LoadObjSlot { .. } | LoadObjSlotF64 { .. })).nth(2).is_some()
+        && hir.blocks.iter().any(|b| matches!(b.term, Terminator::Return(v)
+            if matches!(hir.inst(v).op, EntryReg(_) | LoadThis | Call { .. } | CallProp { .. })))
+        && std::env::var_os("IBEX_JIT_NO_STATE_METHODS").is_none()
+}
+
 /// Decline cold glue before allocating SSA, liveness sets or live cache snapshots.
 pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
     if insts.is_empty() {
@@ -326,13 +348,23 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
     if has_back_branch && pre_call_ops >= 2 && rebuild::build_loop(insts) { return true; }
     // @ref LLP 0032.002#2.4 — a conditional traversal may rebuild two
     // nodes at once. Check that the inner result feeds the outer record.
-    if cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+    if RECORD_JIT
         && num_branches > 0 && pre_call_ops >= 4 && rebuild::nested_pair(insts)
         && std::env::var_os("IBEX_JIT_NO_RECORD_REBUILD").is_none()
     {
         return true;
     }
     if !has_back_branch {
+        // @ref LLP 0032.002#2.4 — forward branches can put the calls on disjoint paths.
+        if cfg!(all(feature = "jit", unix, target_arch = "aarch64"))
+            && insts.len() <= 64 && num_branches > 0 && (1..=5).contains(&pre_call_ops)
+            && matches!(insts[0].op, DecodedOp::LoadThis(_))
+            && insts.iter().any(|d| matches!(d.op, DecodedOp::Ret(_)))
+            && insts.iter().filter(|d| matches!(d.op, DecodedOp::PutById { .. })).nth(1).is_some()
+            && std::env::var_os("IBEX_JIT_NO_STATE_METHODS").is_none()
+        {
+            return true;
+        }
         if num_branches == 0 && pre_unsupported_ops == 0 && pre_compute_ops > 0
             && (4..=8).contains(&pre_call_ops) && rebuild::record_calls(insts)
         {
@@ -1129,6 +1161,11 @@ pub(crate) fn is_hir_worth_compiling(
     }
     // @ref LLP 0032.002#2.4 — recheck arithmetic and remaining calls before admission.
     if !has_native_loop {
+        if code_len <= 256 && (1..=5).contains(&call_ops)
+            && native_ops >= call_ops + 2 && updates_fields(hir)
+        {
+            return true;
+        }
         if (native_ops >= 12 && pure_compute_ops > 0 && rebuild::record_result(hir, code_len))
             || crate::build_calls::computed_record(hir, code_len)
             || crate::build_calls::derived_record(hir, code_len, helper_ops, pure_compute_ops) {
@@ -1164,12 +1201,8 @@ pub(crate) fn is_hir_worth_compiling(
     }
     // @ref LLP 0032.002#2.4 — both inputs to one constructor come
     // from calls on record fields. The null arm may leave a cold lookup.
-    if cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
-        && code_len <= 256 && native_ops >= 4 && (4..=8).contains(&call_ops)
-        && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, HirOp::Construct { .. })).count() == 2
-        && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, HirOp::LoadObjSlot { .. })).nth(1).is_some()
-        && hir.insts.iter().any(|i| !i.dead && rebuild::field_calls(hir, &i.op))
-        && std::env::var_os("IBEX_JIT_NO_RECORD_REBUILD").is_none()
+    if RECORD_JIT && code_len <= 256 && native_ops >= 4
+        && (4..=8).contains(&call_ops) && rebuilds_pair(hir)
     {
         return true;
     }
