@@ -509,6 +509,16 @@ unsafe extern "C" fn napi_create_type_error(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn node_api_create_syntax_error(
+    env: *const Env,
+    code: Raw,
+    msg: Raw,
+    out: *mut Raw,
+) -> Status {
+    error(env, code, msg, out, Vm::make_syntax_error)
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn napi_create_range_error(
     env: *const Env,
     code: Raw,

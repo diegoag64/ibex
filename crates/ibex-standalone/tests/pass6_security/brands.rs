@@ -979,3 +979,99 @@ setTimeout(async()=>{
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+// @ref LLP 0019.003#61-native-addons — stable ABI metadata, symbol identity and syntax errors.
+#[test]
+fn addon_metadata_symbols_and_syntax_errors() {
+    let dir = std::env::temp_dir().join(format!("ibex-symbols-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("addon.c"), r#"
+#include <assert.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+typedef void *H;
+typedef struct { uint32_t major, minor, patch; const char *release; } Version;
+extern int napi_get_version(H,uint32_t*);
+extern int napi_get_node_version(H,const Version**);
+extern int node_api_get_module_file_name(H,const char**);
+extern int napi_create_function(H,const char*,size_t,H(*)(H,H),H,H*);
+extern int napi_get_cb_info(H,H,size_t*,H*,H*,H*);
+extern int napi_create_symbol(H,H,H*);
+extern int node_api_symbol_for(H,const char*,size_t,H*);
+extern int napi_create_string_utf8(H,const char*,size_t,H*);
+extern int node_api_create_syntax_error(H,H,H,H*);
+extern int node_api_throw_syntax_error(H,const char*,const char*);
+extern int napi_set_named_property(H,H,const char*,H);
+static H run(H env,H info) {
+  H a[2],result;
+  size_t n=2;
+  assert(!napi_get_cb_info(env,info,&n,a,NULL,NULL));
+  if (!n) {
+    assert(!node_api_throw_syntax_error(env,"E_PARSE","bad input"));
+    return NULL;
+  }
+  if (n==2) {
+    assert(!node_api_create_syntax_error(env,a[0],a[1],&result));
+  } else {
+    assert(!napi_create_symbol(env,a[0],&result));
+  }
+  return result;
+}
+H napi_register_module_v1(H env,H exports) {
+  uint32_t abi;
+  const Version *v;
+  const char *url;
+  H val;
+  assert(!napi_get_version(env,&abi) && abi==10);
+  assert(!napi_get_node_version(env,&v) && v->major==26 && v->minor==7 && v->patch==0);
+  assert(!node_api_get_module_file_name(env,&url));
+  assert(!napi_create_string_utf8(env,url,SIZE_MAX,&val));
+  assert(!napi_set_named_property(env,exports,"url",val));
+  assert(!napi_create_string_utf8(env,v->release,SIZE_MAX,&val));
+  assert(!napi_set_named_property(env,exports,"release",val));
+  assert(!napi_create_symbol(env,NULL,&val));
+  assert(!napi_set_named_property(env,exports,"unique",val));
+  assert(!node_api_symbol_for(env,"a\0b!",3,&val));
+  assert(!napi_set_named_property(env,exports,"key",val));
+  assert(!node_api_symbol_for(env,"café",SIZE_MAX,&val));
+  assert(!napi_set_named_property(env,exports,"global",val));
+  assert(!napi_create_function(env,"run",SIZE_MAX,run,NULL,&val));
+  assert(!napi_set_named_property(env,exports,"run",val));
+  return exports;
+}
+"#).unwrap();
+    build_addon(&dir, "addon.c", "symbol #1.node");
+    fs::write(dir.join("main.cjs"), r#"
+const assert = require('node:assert/strict');
+const {pathToFileURL} = require('node:url');
+const file = './symbol #1.node';
+const m = require(file);
+assert.equal(m.release, process.release.name);
+assert.equal(process.versions.napi,'10');
+assert.equal(m.url, pathToFileURL(require.resolve(file)).href);
+assert.equal(typeof m.unique, 'symbol');
+assert.equal(m.unique.description, undefined);
+assert.equal(m.key, Symbol.for('a\0b'));
+assert.equal(m.global, Symbol.for('café'));
+const sym = m.run('café');
+assert.equal(sym.description, 'café');
+assert.equal(Symbol.keyFor(sym), undefined);
+assert.notEqual(sym, m.run('café'));
+const err = m.run('E_CREATE', 'bad syntax');
+assert(err instanceof SyntaxError);
+assert.equal(err.code, 'E_CREATE');
+assert.equal(err.message, 'bad syntax');
+assert.throws(() => m.run(), {name:'SyntaxError', code:'E_PARSE', message:'bad input'});
+console.log('ok');
+"#).unwrap();
+    let out = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
+        .current_dir(&dir)
+        .env("IBEX_GC_STRESS", "1")
+        .arg("main.cjs")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"ok\n");
+}

@@ -84,7 +84,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     return loader && loader !== javascript && loader !== json;
   };
   extensions[".json"] = json;
-  if (loadAddon) extensions[".node"] = (mod, path) => proc.dlopen(mod, path);
+  if (loadAddon) {
+    if (!restricted) Object.defineProperty(proc.versions, "napi", {value:"10", enumerable:true, configurable:true});
+    extensions[".node"] = (mod, path) => proc.dlopen(mod, path);
+  }
 
   // @ref LLP 0019.003#6-source-loader — an explicit load uses the caller's
   // module object. Only require() owns cache insertion and rollback.
