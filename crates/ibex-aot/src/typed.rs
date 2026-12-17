@@ -234,6 +234,13 @@ impl<'a> Plan<'_, 'a> {
         };
         let batch_need = self.batch_need.get(&id).copied();
         b.code.push_str(&cells.decls());
+        // A cold arguments shape changes which later iterator lookups the VM
+        // performs. Let ordinary entry establish its cache before eliding it.
+        // PC 0 consumes the original argv, not the live set after NewRestArray.
+        if va.is_some_and(|v| v.is_args) {
+            b.exits.insert(0);
+            let _ = writeln!(b.code, "    if(vm->args_cache_epoch!=vm->proto_epoch || !vm->args_shapes[argc]){{for(unsigned i=0;i<{n}u;i++)regs[i]=i<argc?ty_box(vm,cage,argv[i]):ETAG_UNDEFINED;vm->fp=fp;vm->cur_ip=vm->funcs[{id}].code;vm->fuel_budget_left=budget;return (TyRet){{0u,1u,budget,0u}};}}");
+        }
         // Keep ordinary counted loops at entry and on large or numeric arrays.
         if let Some(obj) = crate::typed_emit::tagged_fill(fa) {
             deopts.insert(0);
