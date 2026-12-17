@@ -215,6 +215,10 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x7100_001F | (imm12 << 10) | (rn << 5));
     }
 
+    pub fn csel_w(&mut self, rd: u32, rn: u32, rm: u32, cond: ArmCond) {
+        self.ins(0x1A80_0000 | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | rd);
+    }
+
     pub fn cset_w(&mut self, rd: u32, cond: ArmCond) {
         // CSINC Wd, WZR, WZR, invert(cond)
         let inv = (cond as u32) ^ 1;

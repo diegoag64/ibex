@@ -45,7 +45,7 @@ impl<'a> X64Emitter<'a> {
         {
             self.emit_products(bi, k);
         }
-        if let Some(k) = super::x86_64_distance::select(self.hir, bi)
+        if let Some(k) = super::distance::select(self.hir, bi)
             && std::env::var_os("IBEX_JIT_NO_DISTANCE").is_none()
         {
             self.emit_distance_row(k);

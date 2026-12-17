@@ -9,6 +9,14 @@ pub(super) fn enabled() -> bool {
 impl Arm64Emitter<'_> {
     pub(super) fn cached_field(&mut self, dst: ValId, obj: ValId, atom: u16, ic: u8, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
+        self.probe_field(obj, atom, ic, miss);
+        Arm64Asm::new(&mut self.buf).ldr_x(X_SCR0, X_SP, 0);
+        self.store_gp(dst, X_SCR0);
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | 1);
+    }
+
+    pub(super) fn probe_field(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
         if u16::from(ic) >= self.hir.num_ics {
             Arm64Asm::new(&mut self.buf).b(miss);
             return;
@@ -31,10 +39,6 @@ impl Arm64Emitter<'_> {
         // A getter hit is a request to call it, not a finished read.
         a.cmp_w_imm(0, 1);
         a.b_cond(ArmCond::Ne, miss);
-        a.ldr_x(X_SCR0, X_SP, 0);
-        self.store_gp(dst, X_SCR0);
-        #[cfg(test)]
-        EMITTED.set(EMITTED.get() | 1);
     }
 
     pub(super) fn inline_field(

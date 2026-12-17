@@ -39,7 +39,7 @@ mod x86_64_products;
 #[cfg(feature = "jit")]
 pub(crate) mod x86_64_fill;
 #[cfg(feature = "jit")]
-mod x86_64_distance;
+mod distance;
 #[cfg(feature = "jit")]
 mod x86_64_ring;
 #[cfg(feature = "jit")]

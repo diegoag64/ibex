@@ -39,6 +39,10 @@ mod call;
 mod indexed;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod fields;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod iteration;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod distance;
 mod exit;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod slot;
@@ -67,6 +71,8 @@ struct Arm64Emitter<'a> {
     cold_calls: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     direct_stores: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    iterators: bool,
 }
 
 /// Emit AArch64 machine code (`use_jscvt = true` emits ARMv8.3 `FJCVTZS` for Apple Silicon).
@@ -95,6 +101,9 @@ pub fn emit_aarch64(
         direct_stores: slot::enabled() && !hir.insts.iter().any(|i| {
             !i.dead && matches!(i.op, HirOp::ChargeCallFuel { .. })
         }),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        iterators: hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::IterNext { .. }))
+            && std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none(),
         cold_calls: packed_doubles()
             && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))
             && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none(),
@@ -553,6 +562,12 @@ impl<'a> Arm64Emitter<'a> {
         self.buf.set_section(Section::Hot);
         let lbl = self.bb_labels[bi];
         self.buf.bind(lbl);
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        if let Some(row) = super::distance::select(self.hir, bi)
+            && std::env::var_os("IBEX_JIT_NO_DISTANCE").is_none()
+        {
+            self.distance_row(row);
+        }
         let inst_ids = self.hir.blocks[bi].insts.clone();
         for iid in inst_ids {
             let inst = self.hir.insts[iid.0 as usize].clone();
@@ -894,6 +909,18 @@ impl<'a> Arm64Emitter<'a> {
                     a.buf.bind(lbl_done);
                 }
                 self.store_gp(dst, X_SCR0);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::CallProp { obj, atom, ic, args, deopt, .. } if self.iterators && args.is_empty() => {
+                self.iterator_method(dst, *obj, *atom, *ic, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::IterOpen { src, deopt } if self.iterators => {
+                self.open_iterator(dst, *src, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::IterNext { iter, next, deopt } if self.iterators => {
+                self.step_iterator(dst, *iter, *next, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::GetById { obj, atom, ic, deopt, .. } if fields::enabled() => {
@@ -1344,6 +1371,13 @@ impl<'a> Arm64Emitter<'a> {
                 if self.compact_call(inst, miss) {
                     return Ok(());
                 }
+                Arm64Asm::new(&mut self.buf).b(miss);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            // These instructions always hand execution to dispatch. Their
+            // presence after a step is independent of the iterator guards.
+            HirOp::CallProp { deopt, .. } | HirOp::AllocArr { deopt, .. } if self.iterators => {
+                let miss = self.exit_stub(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
                 Arm64Asm::new(&mut self.buf).b(miss);
             }
             HirOp::ArrayPushRet { deopt, .. }
