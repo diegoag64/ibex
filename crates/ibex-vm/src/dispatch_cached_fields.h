@@ -115,6 +115,70 @@ IBEX_ALWAYS_INLINE int try_leaf_getter(uint8_t *cage, uint64_t callee, uint64_t 
 #endif
 
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0001#3.4 — fill a fresh array from cached numeric fields.
+ * No getter, allocation or collection can observe the unpublished lengths. */
+IBEX_ALWAYS_INLINE const uint8_t *push_number_fields(
+    uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip,
+    uint8_t dst, uint8_t *arr, uint8_t *data, uint32_t cap
+) {
+    uint32_t n = 0;
+    while (n < cap && *ip == OP_GET_BY_ID8 && ip[1] != dst) {
+        const uint8_t *push = ip + OP_LEN_GET_BY_ID8;
+        if (*push != OP_ARRAY_PUSH || push[1] != dst || push[2] != ip[1]) break;
+        uint64_t src = regs[ip[2]];
+        if ((src & PTAG_MASK) != PTAG_OBJECT) break;
+        const uint8_t *slot = own_inline_slot(cage + (uint32_t)src, ics + ip[4]);
+        if (!slot) break;
+        uint32_t sv;
+        memcpy(&sv, slot, 4);
+        if ((sv & STAG_MASK) != STAG_BOXED_DOUBLE && (sv & STAG_MASK) != STAG_SMI) break;
+        uint64_t value = unpack_sv(cage, sv);
+        regs[ip[1]] = value;
+        memcpy(data + OFF_DA_ELEMS + (size_t)n * 8, &value, 8);
+        ++n;
+        ip = push + OP_LEN_ARRAY_PUSH;
+    }
+    memcpy(data + OFF_DA_LEN, &n, 4);
+    memcpy(arr + OFF_HDR_EXTRA, &n, 4);
+    return ip;
+}
+
+/* @ref LLP 0001#3.4 — GetLength has already published the length.
+ * Only skip a comparison known to fall through and an own object read. */
+static __attribute__((noinline)) const uint8_t *next_array_object(
+    const uint8_t *cage, uint64_t *regs, const uint8_t *ip,
+    const uint8_t *arr, uint32_t meta, uint32_t len
+) {
+    const uint8_t *test = ip + OP_LEN_GET_LENGTH;
+    if (test[1] != ip[1] || ip[1] == ip[2] || (meta & FLAG_ARRAY_HAS_INDEX_PROPS) ||
+        (meta >> 16) == 0 || (meta >> 16) > 2) return test;
+    const uint8_t *get = test + OP_LEN_JLE_N;
+    if (*get != OP_GET_BY_VAL || get[2] != ip[2] || get[3] != test[2]) return test;
+    uint64_t key = regs[test[2]];
+    uint32_t idx;
+    if (key >= UINT64_C(0x41e0000000000000) ||
+        !decode_nonnegative_index(u64_to_f64(key), &idx) || idx >= len) return test;
+    uint32_t off, count, sv;
+    memcpy(&off, arr + OFF_ARR_STORAGE, 4);
+    if (!off) return test;
+    const uint8_t *data = cage + off;
+    memcpy(&count, data + OFF_SVA_LEN, 4);
+    if (idx >= count) return test;
+    memcpy(&sv, data + OFF_SVA_SLOTS + (size_t)idx * 4, 4);
+    if ((sv & STAG_MASK) != STAG_OBJECT) return test;
+    regs[get[1]] = PTAG_OBJECT | sv;
+    const uint8_t *next = get + OP_LEN_GET_BY_VAL;
+    if (*next == OP_ADD_I8_N && next[2] == get[3] && get[1] != get[3] && next[3] == 1) {
+        regs[next[1]] = f64_to_u64((double)(idx + 1));
+        next += OP_LEN_ADD_I8_N;
+        if (*next == OP_MOV) {
+            regs[next[1]] = regs[next[2]];
+            next += OP_LEN_MOV;
+        }
+    }
+    return next;
+}
+
 /* @ref LLP 0007.019#2.2 — only follow present own data slots. All
  * temporaries stay private until the last check succeeds. */
 IBEX_ALWAYS_INLINE uint32_t field_object(uint8_t *cage, uint32_t receiver, const Pic4 *ic) {

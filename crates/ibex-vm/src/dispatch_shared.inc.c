@@ -864,6 +864,10 @@ L_new_array_body: {
         memcpy(ar + 8, &aproto, 4); memcpy(ar + 12, &da_off, 4);
         memcpy(ar + 16, &zero, 4); memcpy(ar + 20, &esh, 4);
         regs[dst] = PTAG_OBJECT | (uint64_t)arr_off;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        if (*sh_next == OP_GET_BY_ID8)
+            sh_next = push_number_fields(cage, ics, regs, sh_next, dst, ar, da, cap);
+#endif
         NEXT_AT(sh_next);
     }
     PREP_SLOW();

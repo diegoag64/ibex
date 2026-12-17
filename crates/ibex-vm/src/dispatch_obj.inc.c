@@ -450,6 +450,12 @@
                 uint32_t len; memcpy(&len, obj + 4, 4);
                 double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
                 regs[ip[1]] = u;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+                if (ip[OP_LEN_GET_LENGTH] == OP_JLE_N) {
+                    const uint8_t *next = next_array_object(cage, regs, ip, obj, meta, len);
+                    NEXT_AT(next);
+                }
+#endif
                 NEXT_AT(ip + OP_LEN_GET_LENGTH);
             }
             if (kind == CELL_OBJECT) {
