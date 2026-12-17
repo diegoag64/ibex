@@ -595,6 +595,16 @@ fn get_prop_result_with_getter(
             let hdr = unsafe { *(vm.heap.ptr_to_raw(receiver.as_ptr().unwrap()) as *const CellHeader) };
             return Ok(Value::from_f64(hdr.extra as f64));
         }
+        // @ref LLP 0001#3.3 — ToPropertyKey can produce an index only
+        // after running guest code. The receiver has already been reloaded.
+        if let Some(index) = vm.roots.atoms.try_get_str(atom)
+            .and_then(crate::descriptor::parse_array_index_str)
+            && let Some(unit) = crate::string_ops::string_get_index(
+                vm, receiver.as_ptr().unwrap(), index as usize,
+            ).map_err(|_| vm.make_range_error("Out of memory"))?
+        {
+            return Ok(unit);
+        }
         let sp = vm.roots.intrinsics.string_proto;
         return lookup_proto_chain(vm, receiver, sp, atom, pic, crate::abi::SYNTH_SHAPE_STRING);
     }

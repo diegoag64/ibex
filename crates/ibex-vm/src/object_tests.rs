@@ -22,6 +22,25 @@ use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
 use ibex_heap::{ElementsKind, TypedArrayKind};
 use ibex_value::{HeapPtr32, Value};
 
+#[test]
+fn coerced_keys_index_primitive_strings_once_before_prototypes() {
+    let src = r#"
+        let count = 0;
+        const key = { toString() { ++count; return "2"; } };
+        Object.defineProperty(String.prototype, "2", { get() { ++count; return "proto"; } });
+        if ("words"[key] !== "r" || count !== 1) throw 1;
+        if ("a"[key] !== "proto" || count !== 3) throw 2;
+        if ("a😀"[key].charCodeAt(0) !== 0xde00 || count !== 4) throw 3;
+        if ("words"[{toString(){return "02";}}] !== undefined) throw 4;
+        try { "x"[{toString(){throw 42;}}]; throw 5; } catch (e) { if (e !== 42) throw 6; }
+        globalThis.answer = count;
+    "#;
+    let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    vm.run_module(code).unwrap();
+    assert_eq!(vm.get_global("answer").as_f64(), Some(4.0));
+}
+
 fn make_desc(vm: &mut Vm, pairs: &[(&str, Value)]) -> Value {
     let op = vm.roots.intrinsics.object_proto;
     let obj = alloc_object_with_proto(vm, op, 6).unwrap();
