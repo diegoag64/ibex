@@ -418,6 +418,7 @@ impl<'a> Graph<'a> {
         let bundle_max_ctor_arity = analyses.iter().map(|a| a.max_ctor_arity).max().unwrap_or(0);
         for analysis in &mut analyses {
             analysis.max_ctor_arity = bundle_max_ctor_arity;
+            analysis.dynamic_import_hook = options.dynamic_import_hook;
         }
 
         // 5. Reserve ALL atoms across ALL modules before arbitrary string literals.
@@ -495,6 +496,7 @@ impl<'a> Graph<'a> {
             None,
             None,
             None,
+            None,
         )?;
         let boot_id = module.add_function(bootstrap);
         debug_assert_eq!(boot_id, 0);
@@ -503,7 +505,7 @@ impl<'a> Graph<'a> {
         }
 
         // 8. Emit bundle module-loader helpers (run_dep, import_lazy, resolve_ns).
-        let run_dep_fn = build_run_dep_fn(&mut module)?;
+        let run_dep_fn = build_run_dep_fn(&mut module, false)?;
         let run_dep_id = module.add_function(run_dep_fn);
         debug_assert_eq!(run_dep_id, helpers.run_dep);
         if let Some(sf) = entry_file_str {

@@ -22,7 +22,7 @@ use ibex_value::{HeapPtr32, Value};
 // Small shared helpers kept in core so optional subsystems stay leaf modules
 // ---------------------------------------------------------------------------
 
-/// Canonical alphabetically sorted JS RegExp flag string (`dgimsuy`).
+/// Canonical alphabetically sorted JS RegExp flag string (`dgimsuvy`).
 pub fn flags_to_string(flags: u32) -> String {
     let mut out = String::with_capacity(7);
     if (flags & crate::regexp::FLAG_D) != 0 {
@@ -40,7 +40,9 @@ pub fn flags_to_string(flags: u32) -> String {
     if (flags & crate::regexp::FLAG_S) != 0 {
         out.push('s');
     }
-    if (flags & crate::regexp::FLAG_U) != 0 {
+    if (flags & crate::regexp::FLAG_V) != 0 {
+        out.push('v');
+    } else if (flags & crate::regexp::FLAG_U) != 0 {
         out.push('u');
     }
     if (flags & crate::regexp::FLAG_Y) != 0 {

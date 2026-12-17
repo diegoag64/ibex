@@ -3,7 +3,7 @@
 //! Operates directly on `ibex-vm`'s native 1-byte Latin-1 and 2-byte UTF-16 string
 //! buffers without UTF-8 conversion, with a literal-prefix fast prefilter, bounded
 //! backtrack stack, step budget, lookahead/lookbehind, named capture groups, and
-//! full `gimsuy` flag semantics.
+//! Unicode code point sets under `v`.
 //!
 //! @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — UTF-16/Latin-1 RegExp VM
 
@@ -18,6 +18,9 @@ pub const FLAG_S: u32 = 1 << 3;
 pub const FLAG_U: u32 = 1 << 4;
 pub const FLAG_Y: u32 = 1 << 5;
 pub const FLAG_D: u32 = 1 << 6;
+// FLAG_U selects code-point execution for both u and v. FLAG_V additionally
+// selects the set grammar and determines which public flag is reported.
+pub const FLAG_V: u32 = 1 << 7;
 
 pub(crate) const MAX_BACKTRACK_STEPS: usize = 4_000_000;
 pub(crate) const MAX_BT_STACK: usize = 65_536;
@@ -33,6 +36,7 @@ pub fn parse_flags(flags: &str) -> Result<u32, String> {
             'm' => FLAG_M,
             's' => FLAG_S,
             'u' => FLAG_U,
+            'v' => FLAG_V,
             'y' => FLAG_Y,
             'd' => FLAG_D,
             _ => return Err(format!("Invalid RegExp flag '{ch}'")),
@@ -42,35 +46,16 @@ pub fn parse_flags(flags: &str) -> Result<u32, String> {
         }
         mask |= bit;
     }
+    if mask & FLAG_V != 0 {
+        if mask & FLAG_U != 0 {
+            return Err("Cannot combine RegExp flags 'u' and 'v'".into());
+        }
+        mask |= FLAG_U;
+    }
     Ok(mask)
 }
 
-/// Canonical alphabetically sorted JS flag string (`dgimsuy`).
-pub fn flags_to_string(flags: u32) -> String {
-    let mut out = String::with_capacity(7);
-    if (flags & FLAG_D) != 0 {
-        out.push('d');
-    }
-    if (flags & FLAG_G) != 0 {
-        out.push('g');
-    }
-    if (flags & FLAG_I) != 0 {
-        out.push('i');
-    }
-    if (flags & FLAG_M) != 0 {
-        out.push('m');
-    }
-    if (flags & FLAG_S) != 0 {
-        out.push('s');
-    }
-    if (flags & FLAG_U) != 0 {
-        out.push('u');
-    }
-    if (flags & FLAG_Y) != 0 {
-        out.push('y');
-    }
-    out
-}
+pub use crate::subsystems::flags_to_string;
 
 /// Native code-unit input view (zero-copy over heap string bytes).
 #[derive(Copy, Clone)]

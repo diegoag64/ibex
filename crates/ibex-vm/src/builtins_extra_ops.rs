@@ -451,12 +451,13 @@ fn structured_clone_collection(
 
 /// Clone an `Error` per HTML StructuredSerializeInternal step 17: `name` is read with `Get`
 /// and narrowed to the standard constructors, and `message` is copied only when it is an own
-/// data property. The clone gets a fresh `stack`; `cause` and other own properties are dropped.
+/// data property. The clone gets a fresh stack and recursively cloned own data cause.
 fn structured_clone_error(
     vm: &mut Vm,
     val: Value,
     ptr: HeapPtr32,
     seen: &mut Vec<(usize, usize)>,
+    depth: usize,
 ) -> Result<Value, Value> {
     let r_src = vm.push_root(val);
     let name_v = crate::object::get_prop_result(vm, val, vm.wk.name, None)?;
@@ -488,7 +489,20 @@ fn structured_clone_error(
     let out = crate::es2024_wave::builtin_error_ctor(vm, ctor, &[message])?;
     let r_dst = vm.push_root(out);
     seen.push((r_src, r_dst));
-    Ok(out)
+    // Register the destination before descending so a cause may refer back to this error.
+    let src = vm.root_at(r_src).as_ptr().unwrap();
+    let shape = unsafe { (*vm.heap.ptr_to_raw(src).cast::<ObjectCell>()).header.extra };
+    let atom = vm.roots.atoms.intern("cause");
+    if let Some(desc) = vm.shapes.lookup(shape, atom)
+        && desc.attrs & crate::shape::PROP_ACCESSOR == 0
+    {
+        let cause = crate::object::read_own_slot(vm, src, desc.slot);
+        let cloned = structured_clone_val(vm, cause, seen, depth + 1)?;
+        let dst = vm.root_at(r_dst).as_ptr().unwrap();
+        crate::intrinsics::def_non_enum_val(vm, dst, "cause", cloned)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
+    Ok(vm.root_at(r_dst))
 }
 
 /// Deep structural clone supporting primitives, ArrayBuffer, TypedArrays, DataView, Date, RegExp,
@@ -554,13 +568,16 @@ pub(super) fn structured_clone_val(
             None => Err(vm.make_type_error("TypedArray subsystem not linked")),
         },
         Some(CellKind::RegExp) => {
+            let src = vm.push_root(val);
             let re = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell) };
             let pat = unsafe { heap_string_to_rust(&vm.heap, re.source) };
             let fl = crate::subsystems::flags_to_string(re.flags);
-            match vm.subsystems.regexp {
+            let cloned = match vm.subsystems.regexp {
                 Some(h) => (h.alloc_regexp)(vm, &pat, &fl),
                 None => Err(vm.make_type_error("RegExp subsystem not linked")),
-            }
+            }?;
+            seen.push((src, vm.push_root(cloned)));
+            Ok(cloned)
         }
         Some(kind @ (CellKind::Map | CellKind::Set)) => {
             structured_clone_collection(vm, val, kind, seen, depth)
@@ -601,11 +618,10 @@ pub(super) fn structured_clone_val(
             }
             let a_err = vm.roots.atoms.intern_internal("\0@error");
             if vm.shapes.lookup(hdr.extra, a_err).is_some() {
-                return structured_clone_error(vm, val, ptr, seen);
+                return structured_clone_error(vm, val, ptr, seen, depth);
             }
             let r_src = vm.push_root(val);
-            let op = vm.roots.intrinsics.object_proto;
-            let dst = alloc_object_with_proto(vm, op, 8)
+            let dst = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let r_dst = vm.push_root(Value::from_object(dst));
             seen.push((r_src, r_dst));

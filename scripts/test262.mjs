@@ -106,7 +106,7 @@ export const SKIP_POLICY = {
     'immutable-arraybuffer': 'Stage 3 Immutable ArrayBuffer proposal (post-ES2024)',
     'arraybuffer-transfer': 'ES2024/ES2025 ArrayBuffer.prototype.transfer (not yet implemented; paired with resizable buffers)',
     'resizable-arraybuffer': 'ES2024 Resizable ArrayBuffer / Growable SAB (not yet implemented; paired with LLP 0012)',
-    'regexp-v-flag': 'ES2024 RegExp /v unicodeSets flag (not yet implemented)',
+    'regexp-v-flag': 'ES2024 RegExp /v string alternatives and properties of strings pending',
     'regexp-duplicate-named-groups': 'ES2025 Duplicate Named Capturing Groups proposal (post-ES2024)',
     'regexp-buffer-boundaries': 'RegExp Buffer Boundaries proposal \\A \\z \\Z (post-ES2024)',
     'regexp-modifiers': 'ES2025 RegExp Modifiers (?i:...) proposal (post-ES2024)',

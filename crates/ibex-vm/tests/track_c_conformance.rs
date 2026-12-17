@@ -260,10 +260,14 @@ fn regexp_replace_and_flags_fast_path_observes_proto_overrides() {
         Object.defineProperty(RegExp.prototype, "global", origGlobalDesc);
         if (r3 !== "Zba" || f3 !== "") throw new Error("global getter override missed: " + r3 + "/" + f3);
 
-        // 4) Defining Object.prototype.unicodeSets must be observed by RegExp.prototype.flags
+        // 4) The native unicodeSets getter shadows Object.prototype until deleted.
+        const origSets = Object.getOwnPropertyDescriptor(RegExp.prototype, "unicodeSets");
         Object.defineProperty(Object.prototype, "unicodeSets", { get() { return true; }, configurable: true });
+        if ((/a/).flags !== "" || (/a/v).flags !== "v") throw new Error("unicodeSets getter missed");
+        delete RegExp.prototype.unicodeSets;
         const f4 = (/a/).flags;
         delete Object.prototype.unicodeSets;
+        Object.defineProperty(RegExp.prototype, "unicodeSets", origSets);
         if (f4 !== "v") throw new Error("Object.prototype.unicodeSets missed: " + f4);
 
         // 5) Own non-writable lastIndex on a global RegExp must throw TypeError

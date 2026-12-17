@@ -271,7 +271,7 @@ impl<'a> Lower<'_, '_, 'a> {
         )?;
         if let Some(binding) = &function.id {
             let sym = binding.symbol_id.get();
-            let is_global_func = !self.analysis.is_module
+            let is_global_func = !self.analysis.realm_bindings && !self.analysis.is_module
                 && self.id == 0
                 && (binding.name.as_str() == "__proto__"
                     || self.analysis.has_delete
@@ -336,6 +336,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.function_declaration(f)?
             }
             Statement::FunctionDeclaration(_) => {}
+            Statement::WithStatement(w) if self.sloppy_script() => self.with_statement(w)?,
             Statement::BlockStatement(block) => self.block(block)?,
             Statement::ReturnStatement(r) => {
                 if let Some(e) = &r.argument {
@@ -1218,12 +1219,14 @@ impl<'a> Lower<'_, '_, 'a> {
         let spec_reg = self.alloc()?;
         self.expr_into(&ie.source, spec_reg)?;
         let done = self.ir.label();
-        if let Some(hook) = self.analysis.source_loader {
+        if let Some(hook) = self.analysis.source_loader.or(self.analysis.dynamic_import_hook) {
             let importer = self.alloc()?;
             self.string(importer, &self.analysis.module_url);
             let loader = self.alloc()?;
             self.get_global(loader, hook)?;
-            self.get_id(loader, loader, "importFile")?;
+            if self.analysis.source_loader.is_some() {
+                self.get_id(loader, loader, "importFile")?;
+            }
             if let Some(opts) = &ie.options {
                 let options = self.expr(opts)?;
                 self.emit(Opcode::Call3, &[dst, loader, importer, spec_reg, options]);

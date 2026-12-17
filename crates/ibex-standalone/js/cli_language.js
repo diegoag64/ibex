@@ -34,6 +34,8 @@ export function init(host, handle = {}) {
     },
   };
   for (const name of ["escape", "unescape"]) {
+    // The web-apis VM already supplies these, including in locked embedded realms.
+    if (Object.hasOwn(globalThis, name)) continue;
     Object.defineProperty(globalThis, name, { value: legacyCodecs[name], configurable: true, writable: true });
   }
 
@@ -159,5 +161,5 @@ function installFinalizers(handle, schedule) {
   Object.defineProperty(FinalizationRegistry.prototype, Symbol.toStringTag,
     {value:"FinalizationRegistry",configurable:true});
   Object.defineProperty(globalThis,"FinalizationRegistry",
-    {value:FinalizationRegistry,writable:true,configurable:true});
+    {value:FinalizationRegistry,writable:true,enumerable:false,configurable:true});
 }

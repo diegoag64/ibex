@@ -1,4 +1,4 @@
-# RegExp v flag is not implemented
+# RegExp v flag lacks string alternatives and properties of strings
 
 **Status:** Open
 **Systems:** ibex-compile, ibex-vm
@@ -6,15 +6,6 @@
 **Date:** 2026-12-14
 **Related:** https://github.com/expo/ibex/issues/32
 
-The ES2024 `v` (`unicodeSets`) flag is rejected:
+The compiler and VM now accept the ES2024 `v` flag, expose the `unicodeSets` getter, and support nested code-point sets, difference and intersection. See the `unicode_set_flags_and_code_point_operations` regression test.
 
-```js
-new RegExp("a", "v");            // SyntaxError: Invalid RegExp flag 'v'
-/a/v.flags;                      // compiles, then the same SyntaxError at runtime
-/[\p{L}--[a-z]]/v.test("A");     // compile error: Invalid character class range in Unicode RegExp
-"unicodeSets" in RegExp.prototype; // false
-```
-
-Expected no errors, `true` from the set-difference test, and a `unicodeSets` getter.
-
-`scripts/test262.mjs` skips the `regexp-v-flag` feature as "not yet implemented". The compile-time validator in `crates/ibex-compile/src/regexp_validate.rs` accepts the flag letter but parses the pattern with `u` rules, and the runtime parser rejects the flag outright. The work is the flag itself, the `unicodeSets` getter, and class set syntax in both parsers and the matcher: difference (`--`), intersection (`&&`), nested classes, and `\q{...}` string alternatives.
+The remaining work is string-valued Unicode properties and `\q{...}` string alternatives in character classes. Keep the `regexp-v-flag` feature exclusion in `scripts/test262.mjs` until both parsers and the matcher support them.

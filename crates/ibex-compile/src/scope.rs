@@ -197,6 +197,7 @@ pub(crate) enum Unit<'a> {
 pub(crate) enum SynthId {
     /// Implicit `arguments` binding owned by non-arrow function `u16`.
     FnArguments(u16),
+    WithObject(ScopeId),
     /// State-machine state cell for resumable function `u16` (`-2` = running, `-1` = done, `0` = initial, `1..` = resume point).
     ResumableState(u16),
     /// Persistent expression/finally spill array for resumable function `u16`.
@@ -319,6 +320,9 @@ pub(crate) struct Analysis<'a> {
     pub class_inner_refs: FxHashMap<u32, u16>,
     pub fn_new_target: FxHashMap<u16, u16>,
     pub has_delete: bool,
+    pub realm_bindings: bool,
+    pub with_refs: FxHashMap<u32, Vec<SynthId>>,
+    pub dynamic_import_hook: Option<&'static str>,
     pub derived_this_target: FxHashMap<u16, u16>,
     pub private_refs: FxHashMap<Span, (u16, u16)>,
     pub jsx_react_symbols: FxHashMap<u32, SymbolId>,
@@ -414,7 +418,7 @@ impl<'a> Analysis<'a> {
         semantic: Semantic<'a>,
         module_plan: Option<ModulePlan>,
         fallback_url: String,
-        dynamic_function: bool,
+        realm_bindings: bool,
     ) -> Result<Self> {
         let is_module = module_plan.is_some();
         let ModulePlan {
@@ -564,6 +568,9 @@ impl<'a> Analysis<'a> {
             immutable_fn_names: FxHashSet::default(),
             class_inner_refs: FxHashMap::default(),
             fn_new_target: FxHashMap::default(),
+            realm_bindings,
+            with_refs: FxHashMap::default(),
+            dynamic_import_hook: None,
             has_delete: nodes.iter().any(|n| {
                 matches!(
                     n.kind(),
@@ -636,9 +643,8 @@ impl<'a> Analysis<'a> {
             }
             let scope = result.scoping.symbol_scope_id(symbol);
             let flags = result.scoping.symbol_flags(symbol);
-            let is_root_lexical =
-                scope == root && !flags.is_function_scoped_declaration() && !flags.is_function();
-            if is_module || result.is_async_module || scope != root || is_root_lexical {
+            let is_root_lexical = !flags.is_function_scoped_declaration() && !flags.is_function();
+            if is_module || result.is_async_module || scope != root || (is_root_lexical && !realm_bindings) {
                 result.owners.insert(symbol, result.owner(scope));
             }
         }
@@ -673,6 +679,7 @@ impl<'a> Analysis<'a> {
             }
         }
         result.register_resumables(&nodes)?;
+        result.register_with_scopes(&nodes);
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::Class(_) => {}
@@ -895,7 +902,7 @@ impl<'a> Analysis<'a> {
         // Seed index types before proving array accesses, then propagate the richer
         // call-result and length facts through accumulators.
         result.numeric = opt::number_locals(&result, &nodes);
-        result.facts = Facts::new(&result, &nodes, &initialized_aliases, dynamic_function);
+        result.facts = Facts::new(&result, &nodes, &initialized_aliases);
         if !result.facts.captured_numbers.is_empty() {
             result.captured.retain(|s| !result.facts.captured_numbers.contains_key(s));
             for captures in &mut result.upvalues {
@@ -1365,10 +1372,11 @@ impl<'a> Analysis<'a> {
                 _ => {}
             }
         }
-        let mut root_promotions = Vec::new();
         for (symbol, (init_done_pos, in_switch, in_fn_body)) in decl_info {
             let scope = self.scoping.symbol_scope_id(symbol);
             if scope == root {
+                // Global script bindings carry their own TDZ across entry points.
+                if !self.owners.contains_key(&symbol) { continue; }
                 let mut needs = self.module_exports.iter().any(|(e, _)| {
                     matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol)
                 });
@@ -1401,9 +1409,6 @@ impl<'a> Analysis<'a> {
                     }
                 }
                 if needs {
-                    if !self.owners.contains_key(&symbol) {
-                        root_promotions.push(symbol);
-                    }
                     self.tdz.insert(symbol);
                     if !in_switch {
                         self.tdz_init_done.insert(symbol, init_done_pos);
@@ -1461,21 +1466,6 @@ impl<'a> Analysis<'a> {
                 self.tdz.insert(symbol);
                 if !in_switch {
                     self.tdz_init_done.insert(symbol, init_done_pos);
-                }
-            }
-        }
-        for symbol in root_promotions {
-            self.owners.insert(symbol, 0);
-            let ref_scopes = self
-                .scoping
-                .get_resolved_references(symbol)
-                .map(|r| r.scope_id())
-                .collect::<Vec<_>>();
-            for s in ref_scopes {
-                let func = self.owner(s);
-                if func != 0 {
-                    self.captured.insert(symbol);
-                    self.capture(func, symbol);
                 }
             }
         }

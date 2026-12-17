@@ -85,6 +85,7 @@ pub(crate) fn dispatch_wave(
         | BuiltinId::RegExpMultilineGetter
         | BuiltinId::RegExpDotAllGetter
         | BuiltinId::RegExpStickyGetter
+        | BuiltinId::RegExpUnicodeSetsGetter
         | BuiltinId::RegExpUnicodeGetter
         | BuiltinId::RegExpHasIndicesGetter => {
             let Some(h) = vm.subsystems.regexp else {
@@ -1070,7 +1071,9 @@ pub(crate) fn builtin_regexp_flag_getter(vm: &mut Vm, this: Value, flag_bit: u32
         return Err(vm.make_type_error("RegExp.prototype flag getter requires a RegExp"));
     }
     let flags = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell)).flags };
-    Ok(Value::from_bool((flags & flag_bit) != 0))
+    let enabled = flags & flag_bit != 0
+        && !(flag_bit == crate::regexp::FLAG_U && flags & crate::regexp::FLAG_V != 0);
+    Ok(Value::from_bool(enabled))
 }
 
 /// ES2024 §20.5.1 `Error(message[, options])` & `NativeError(message[, options])`.

@@ -103,15 +103,16 @@ pub fn invoke_getter(vm: &mut Vm, receiver: Value, slot_val: Value) -> Result<Va
     vm.call_value(getter, receiver, &[])
 }
 
-pub fn invoke_setter(
-    vm: &mut Vm,
-    receiver: Value,
-    atom: u32,
-    slot_val: Value,
-    val: Value,
+pub fn invoke_setter(vm: &mut Vm, receiver: Value, atom: u32, slot_val: Value, val: Value) -> Result<(), Value> {
+    set_accessor(vm, receiver, atom, slot_val, val, true)
+}
+
+pub(crate) fn set_accessor(
+    vm: &mut Vm, receiver: Value, atom: u32, slot_val: Value, val: Value, strict: bool,
 ) -> Result<(), Value> {
     let (_, setter) = read_accessor_pair(vm, slot_val);
     if setter.is_undefined() {
+        if !strict { return Ok(()); }
         let name = crate::object::receiver_class_name(vm, receiver);
         let key = vm.roots.atoms.try_get_str(atom).unwrap_or("<unknown>");
         let msg = format!("Cannot set property {key} of #<{name}> which has only a getter");

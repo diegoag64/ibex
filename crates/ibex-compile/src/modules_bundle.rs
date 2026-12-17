@@ -61,29 +61,16 @@ pub fn path_to_file_url(path: &Path) -> String {
     out
 }
 
-/// Return `true` if `s` already starts with a valid RFC 3986 hierarchical URI scheme
-/// (`[A-Za-z][A-Za-z0-9+.-]*://`), such as `file://`, `https://`, or custom embedder schemes
-/// like `pack://`.
-fn has_hierarchical_uri_scheme(s: &str) -> bool {
-    let Some(pos) = s.find("://") else {
-        return false;
-    };
-    let scheme = &s.as_bytes()[..pos];
-    !scheme.is_empty()
-        && scheme[0].is_ascii_alphabetic()
-        && scheme[1..]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-}
-
 /// Convert an in-memory `CompileOptions::filename` into a canonical `import.meta.url` specifier.
 pub(crate) fn filename_to_url(filename: &str) -> String {
-    // @ref LLP 0019.003#6-source-loader — a data URL is already the
-    // module identity. Preserve escapes and the entire fragment.
-    if filename.starts_with("data:") {
-        return filename.to_string();
-    }
-    if has_hierarchical_uri_scheme(filename) {
+    // @ref LLP 0019.003#6-source-loader — preserve the identity of opaque URLs.
+    // Resolver IDs can be absolute URLs, including opaque data: and blob:
+    // URLs. Do not re-encode their escapes, queries or fragments as path bytes.
+    if filename.split_once(':').is_some_and(|(scheme, rest)| {
+        scheme.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            && (scheme.len() > 1 || rest.starts_with("//"))
+    }) {
         return filename.to_string();
     }
     path_to_file_url(Path::new(filename))
@@ -164,6 +151,7 @@ pub(crate) fn build_bundle_entry(
     checkpoint: Option<&str>,
     entry_global: Option<&str>,
     host_files: Option<SourceFiles<'_>>,
+    shared_urls: Option<Vec<String>>,
 ) -> Result<FuncBuild> {
     let mut ir = Ir::default();
     let mut num_ics = 0u16;
@@ -247,6 +235,35 @@ pub(crate) fn build_bundle_entry(
     ir.emit(Opcode::ArrayPush, &[mods_arr, run_dep]);
 
     let mut max_regs = 16u16;
+    // @ref LLP 0005.005#1-static-bundle-lazy-import-acyclic-top-level-await-and-importmeta — link every namespace before running any initializer.
+    if let Some(urls) = shared_urls {
+        let url = call_base;
+        let record = call_base + 1;
+        let index = call_base + 2;
+        let key = call_base + 3;
+        max_regs = u16::from(key) + 1;
+        for (i, name) in urls.iter().enumerate() {
+            let first = ir.label();
+            emit_int(&mut ir, module, pools, index, i)?;
+            ir.emit(Opcode::GetByVal, &[tmp, mods_arr, index]);
+            ir.emit(Opcode::NewArray, &[record, 3, 0]);
+            for field in [tmp, run_dep, index] {
+                ir.emit(Opcode::ArrayPush, &[record, field]);
+            }
+            let [a, b, c, d] = module.intern_string(name).to_le_bytes();
+            ir.emit(Opcode::LoadStr, &[url, a, b, c, d]);
+            let [lo, hi] = 593u16.to_le_bytes();
+            ir.emit(Opcode::CallBuiltin, &[tmp, lo, hi, url, 2]);
+            ir.branch(Opcode::JNullish, &[tmp], first);
+            // The URL already has an owner. Forward evaluation to its runner
+            // so lazy starts, pending promises and thrown values stay shared.
+            ir.emit(Opcode::PutByVal, &[states, index, tmp]);
+            ir.emit(Opcode::LoadZero, &[key]);
+            ir.emit(Opcode::GetByVal, &[tmp, tmp, key]);
+            ir.emit(Opcode::PutByVal, &[mods_arr, index, tmp]);
+            ir.bind(first);
+        }
+    }
     // @ref LLP 0019.003#6-source-loader — the standalone loader owns require.cache.
     // Capture its runner in both static dependencies and lazy imports. Preserve the
     // original state machine for ESM, including rejected promises.
@@ -423,7 +440,7 @@ pub(crate) fn import_resolutions(nodes: &[crate::resolver::Node<'_>]) -> Vec<(us
 ///   modules so re-entrant `import()` awaits true completion), then `2` Fulfilled or `3` Rejected.
 /// - `1` Evaluating / `2` Fulfilled -> returns cached `dep_promises[id]`.
 /// - `3` Rejected -> rethrows cached `errors[id]`.
-pub(crate) fn build_run_dep_fn(module: &mut ModuleBuilder) -> Result<FuncBuild> {
+pub(crate) fn build_run_dep_fn(module: &mut ModuleBuilder, shared: bool) -> Result<FuncBuild> {
     let mut ir = Ir::default();
     let mut num_ics = 0u16;
 
@@ -454,6 +471,17 @@ pub(crate) fn build_run_dep_fn(module: &mut ModuleBuilder) -> Result<FuncBuild> 
     let do_eval = ir.label();
     let not_rejected = ir.label();
     ir.emit(Opcode::GetByVal, &[st, states, id]);
+    if shared {
+        let local = ir.label();
+        ir.branch_typeof(st, ibex_bc::spec::TYPEOF_TAG_NUMBER, local);
+        ir.emit(Opcode::LoadOne, &[tmp]);
+        ir.emit(Opcode::GetByVal, &[init_fn, st, tmp]);
+        ir.emit(Opcode::LoadI8, &[tmp, 2]);
+        ir.emit(Opcode::GetByVal, &[tmp, st, tmp]);
+        ir.emit(Opcode::Call1, &[res, init_fn, tmp]);
+        ir.emit(Opcode::Ret, &[res]);
+        ir.bind(local);
+    }
     ir.emit(Opcode::LoadZero, &[tmp]);
     ir.branch(Opcode::JStrictEq, &[st, tmp], do_eval);
 

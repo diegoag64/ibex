@@ -19,13 +19,25 @@ pub fn put_prop_with_ic(
     val: Value,
     pic: Option<&mut Pic4>,
 ) -> Result<(), Value> {
+    set_property(vm, receiver, atom, val, pic, true)
+}
+
+// Sloppy assignment ignores a false [[Set]] result, never an exception
+// thrown by a setter, key conversion or proxy trap.
+fn rejected(vm: &mut Vm, strict: bool, message: &str) -> Result<(), Value> {
+    if strict { Err(vm.make_type_error(message)) } else { Ok(()) }
+}
+
+pub(crate) fn set_property(
+    vm: &mut Vm, receiver: Value, atom: u32, val: Value, pic: Option<&mut Pic4>, strict: bool,
+) -> Result<(), Value> {
     if !receiver.is_object() {
         if !receiver.is_null() && !receiver.is_undefined()
-            && crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)?
+            && crate::es2024_ops::inherited_put(vm, receiver, atom, val, strict)?
         {
             return Ok(());
         }
-        return Err(vm.make_type_error("cannot set property on non-object"));
+        return rejected(vm, strict || receiver.is_null() || receiver.is_undefined(), "cannot set property on non-object");
     }
     if vm.sync_atom_aux_bytes().is_err() {
         return Err(vm.make_range_error("out of memory"));
@@ -45,7 +57,7 @@ pub fn put_prop_with_ic(
                     && vm.shapes.lookup(shape_id, atom)
                         .is_some_and(|d| d.attrs & PROP_ACCESSOR != 0));
             if is_locked_proto {
-                return Err(vm.make_type_error("cannot mutate frozen or immutable intrinsic object"));
+                return rejected(vm, strict, "cannot mutate frozen or immutable intrinsic object");
             }
 
             if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
@@ -56,13 +68,13 @@ pub fn put_prop_with_ic(
                             vm, shape_id, None, desc.slot, slot_val, pic,
                         );
                     }
-                    return crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val);
+                    return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
                 }
                 if hdr.is_frozen_cell() || vm.shapes.is_frozen(shape_id) || desc.attrs & PROP_WRITABLE == 0 {
                     let key = property_label(vm, atom);
                     let target = mutation_target(vm, receiver);
                     let msg = format!("Cannot assign to read only property '{key}' of object '{target}'");
-                    return Err(vm.make_type_error(&msg));
+                    return rejected(vm, strict, &msg);
                 }
                 let inline_cap = hdr.aux() as u32;
                 let is_proto = vm.shapes.is_proto(shape_id);
@@ -102,7 +114,7 @@ pub fn put_prop_with_ic(
 
             let mut can_pic_add = true;
             match crate::es2024_ops::boxed_string_key(vm, receiver, atom) {
-                Some((Some(_), _)) => return Err(vm.make_type_error("cannot assign to read-only property")),
+                Some((Some(_), _)) => return rejected(vm, strict, "cannot assign to read-only property"),
                 Some((None, _)) => can_pic_add = false,
                 None => {}
             }
@@ -130,20 +142,18 @@ pub fn put_prop_with_ic(
                                         pic,
                                     );
                                 }
-                                return crate::descriptor::invoke_setter(
-                                    vm, receiver, atom, slot_val, val,
-                                );
+                                return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
                             }
                             if (desc.attrs & PROP_WRITABLE) == 0
                                 && !chdr.has_immutable_proto()
                                 && !vm.shapes.is_immutable_proto(chdr.extra)
                             {
-                                return Err(vm.make_type_error("cannot assign to read-only property"));
+                                return rejected(vm, strict, "cannot assign to read-only property");
                             }
                             break;
                         }
                         match crate::es2024_ops::boxed_string_key(vm, Value::from_object(cur), atom) {
-                            Some((Some(_), _)) => return Err(vm.make_type_error("cannot assign to read-only property")),
+                            Some((Some(_), _)) => return rejected(vm, strict, "cannot assign to read-only property"),
                             Some((None, _)) => can_pic_add = false,
                             None => {}
                         }
@@ -180,17 +190,13 @@ pub fn put_prop_with_ic(
                             if let Some(desc) = vm.shapes.lookup(ps, atom) {
                                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                                     let slot_val = read_own_slot(vm, props, desc.slot);
-                                    return crate::descriptor::invoke_setter(
-                                        vm, receiver, atom, slot_val, val,
-                                    );
+                                    return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
                                 }
                                 if (desc.attrs & PROP_WRITABLE) == 0
                                     && !chdr.has_immutable_proto()
                                     && !vm.shapes.is_immutable_proto(ps)
                                 {
-                                    return Err(
-                                        vm.make_type_error("cannot assign to read-only property")
-                                    );
+                                    return rejected(vm, strict, "cannot assign to read-only property");
                                 }
                                 break;
                             }
@@ -210,10 +216,10 @@ pub fn put_prop_with_ic(
                             if let Some(desc) = vm.shapes.lookup(ps, atom) {
                                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                                     let slot_val = read_own_slot(vm, props, desc.slot);
-                                    return crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val);
+                                    return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
                                 }
                                 if (desc.attrs & PROP_WRITABLE) == 0 {
-                                    return Err(vm.make_type_error("cannot assign to read-only property"));
+                                    return rejected(vm, strict, "cannot assign to read-only property");
                                 }
                                 break;
                             }
@@ -222,7 +228,7 @@ pub fn put_prop_with_ic(
                     }
                     Some(CellKind::Proxy) => {
                         if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? {
-                            return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
+                            return rejected(vm, strict, "'set' on proxy: trap returned falsish");
                         }
                         return Ok(());
                     }
@@ -233,7 +239,7 @@ pub fn put_prop_with_ic(
             if hdr.is_frozen_cell() || vm.shapes.is_frozen(shape_id) || vm.shapes.is_non_extensible(shape_id) {
                 let key = property_label(vm, atom);
                 let msg = format!("Cannot add property {key}, object is not extensible");
-                return Err(vm.make_type_error(&msg));
+                return rejected(vm, strict, &msg);
             }
             if ptr == vm.roots.intrinsics.array_proto
                 && let Some(idx) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom))
@@ -289,7 +295,7 @@ pub fn put_prop_with_ic(
         }
         Some(CellKind::Array) => {
             if hdr.is_frozen_cell() {
-                return Err(vm.make_type_error("cannot mutate frozen array"));
+                return rejected(vm, strict, "cannot mutate frozen array");
             }
             if atom == vm.wk.length {
                 let mut scope = vm.root_scope();
@@ -304,7 +310,7 @@ pub fn put_prop_with_ic(
                 }
                 let arr_p = scope.get_ptr(h_r);
                 if !crate::object_es2024::is_array_length_writable(scope.vm_ref(), arr_p) {
-                    return Err(scope.vm().make_type_error("Cannot assign to read only property 'length'"));
+                    return rejected(scope.vm(), strict, "Cannot assign to read only property 'length'");
                 }
                 crate::es2024_wave2::record_array_len_put_pic(scope.vm(), arr_p, pic);
                 if array_set_length(scope.vm(), arr_p, new_len).is_err() {
@@ -319,10 +325,10 @@ pub fn put_prop_with_ic(
                 if let Some(desc) = vm.shapes.lookup(ps, atom) {
                     if (desc.attrs & PROP_ACCESSOR) != 0 {
                         let slot_val = read_own_slot(vm, props, desc.slot);
-                        return crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val);
+                        return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
                     }
                     if (desc.attrs & PROP_WRITABLE) == 0 {
-                        return Err(vm.make_type_error("cannot assign to read-only property"));
+                        return rejected(vm, strict, "cannot assign to read-only property");
                     }
                     return write_own_slot(vm, props, desc.slot, val)
                         .map_err(|_| vm.make_range_error("out of memory"));
@@ -330,16 +336,16 @@ pub fn put_prop_with_ic(
             }
             if let Some(i) = crate::descriptor::parse_array_index_str(vm.roots.atoms.get_str(atom)) {
                 let has_own = crate::array::array_has(vm, ptr, i as usize);
-                if !has_own && crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)? {
+                if !has_own && crate::es2024_ops::inherited_put(vm, receiver, atom, val, strict)? {
                     return Ok(());
                 }
                 if i as usize >= array_len(vm, ptr)
                     && !crate::object_es2024::is_array_length_writable(vm, ptr)
                 {
-                    return Err(vm.make_type_error("Cannot add property to array with non-writable length"));
+                    return rejected(vm, strict, "Cannot add property to array with non-writable length");
                 }
                 if !has_own && !crate::descriptor::is_object_extensible(vm, ptr) {
-                    return Err(vm.make_type_error("Cannot add property, object is not extensible"));
+                    return rejected(vm, strict, "Cannot add property, object is not extensible");
                 }
                 return crate::array::array_set(vm, ptr, i as usize, val)
                     .map_err(|_| vm.make_range_error("out of memory"));
@@ -353,11 +359,11 @@ pub fn put_prop_with_ic(
                     return Ok(());
                 }
             }
-            if crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)? {
+            if crate::es2024_ops::inherited_put(vm, receiver, atom, val, strict)? {
                 return Ok(());
             }
             if !crate::descriptor::is_object_extensible(vm, ptr) {
-                return Err(vm.make_type_error("Cannot add property, object is not extensible"));
+                return rejected(vm, strict, "Cannot add property, object is not extensible");
             }
             let was_null_props = props.is_null();
             let epoch_before = vm.shapes.proto_epoch;
@@ -417,7 +423,7 @@ pub fn put_prop_with_ic(
                     && (desc.attrs & PROP_ACCESSOR) != 0
                 {
                     let pair = read_own_slot(vm, props, desc.slot);
-                    return crate::descriptor::invoke_setter(vm, receiver, atom, pair, val);
+                    return crate::descriptor::set_accessor(vm, receiver, atom, pair, val, strict);
                 }
             }
             if hdr.is_frozen_cell() {
@@ -426,28 +432,28 @@ pub fn put_prop_with_ic(
                 {
                     return Ok(());
                 }
-                return Err(vm.make_type_error("cannot mutate frozen function"));
+                return rejected(vm, strict, "cannot mutate frozen function");
             }
             if !props.is_null() {
                 let sh = unsafe { (*(vm.heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
                 if vm.shapes.is_frozen(sh) || vm.shapes.is_immutable_proto(sh) {
-                    return Err(vm.make_type_error("cannot mutate frozen intrinsic function"));
+                    return rejected(vm, strict, "cannot mutate frozen intrinsic function");
                 }
                 if let Some(desc) = vm.shapes.lookup(sh, atom) {
                     if (desc.attrs & PROP_ACCESSOR) != 0 {
                         let slot_val = read_own_slot(vm, props, desc.slot);
-                        return crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val);
+                        return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
                     }
                     if (desc.attrs & PROP_WRITABLE) == 0 {
-                        return Err(vm.make_type_error("cannot assign to read-only property"));
+                        return rejected(vm, strict, "cannot assign to read-only property");
                     }
                     return write_own_slot(vm, props, desc.slot, val)
                         .map_err(|_| vm.make_range_error("out of memory"));
                 } else if crate::descriptor::fn_implicit_is_present(vm, ptr, atom) {
-                    return Err(vm.make_type_error("cannot assign to read-only property"));
+                    return rejected(vm, strict, "cannot assign to read-only property");
                 }
             } else if crate::descriptor::fn_implicit_is_present(vm, ptr, atom) {
-                return Err(vm.make_type_error("cannot assign to read-only property"));
+                return rejected(vm, strict, "cannot assign to read-only property");
             }
             if atom == vm.wk.proto_key {
                 if val.is_null() {
@@ -458,18 +464,18 @@ pub fn put_prop_with_ic(
                     return Ok(());
                 }
             }
-            if crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)? {
+            if crate::es2024_ops::inherited_put(vm, receiver, atom, val, strict)? {
                 return Ok(());
             }
             if !crate::descriptor::is_object_extensible(vm, ptr) {
-                return Err(vm.make_type_error("Cannot add property, object is not extensible"));
+                return rejected(vm, strict, "Cannot add property, object is not extensible");
             }
             put_own_prop_unchecked(vm, ptr, atom, val)
                 .map_err(|_| vm.make_range_error("out of memory"))
         }
         Some(CellKind::Closure) => {
             if hdr.is_frozen_cell() {
-                return Err(vm.make_type_error("cannot mutate frozen function"));
+                return rejected(vm, strict, "cannot mutate frozen function");
             }
             if atom == vm.wk.prototype {
                 unsafe {
@@ -487,7 +493,7 @@ pub fn put_prop_with_ic(
                     let _ = crate::descriptor::ensure_closure_prototype(scope.vm(), receiver)?;
                     let r_live = scope.get(h_r);
                     let v_live = scope.get(h_v);
-                    return put_prop_with_ic(scope.vm(), r_live, atom, v_live, pic);
+                    return set_property(scope.vm(), r_live, atom, v_live, pic, strict);
                 }
             }
             let props = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
@@ -496,18 +502,18 @@ pub fn put_prop_with_ic(
                 if let Some(desc) = vm.shapes.lookup(sh, atom) {
                     if (desc.attrs & PROP_ACCESSOR) != 0 {
                         let slot_val = read_own_slot(vm, props, desc.slot);
-                        return crate::descriptor::invoke_setter(vm, receiver, atom, slot_val, val);
+                        return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
                     }
                     if (desc.attrs & PROP_WRITABLE) == 0 {
-                        return Err(vm.make_type_error("cannot assign to read-only property"));
+                        return rejected(vm, strict, "cannot assign to read-only property");
                     }
                     return write_own_slot(vm, props, desc.slot, val)
                         .map_err(|_| vm.make_range_error("out of memory"));
                 } else if crate::descriptor::fn_implicit_is_present(vm, ptr, atom) {
-                    return Err(vm.make_type_error("cannot assign to read-only property"));
+                    return rejected(vm, strict, "cannot assign to read-only property");
                 }
             } else if crate::descriptor::fn_implicit_is_present(vm, ptr, atom) {
-                return Err(vm.make_type_error("cannot assign to read-only property"));
+                return rejected(vm, strict, "cannot assign to read-only property");
             }
             if atom == vm.wk.proto_key {
                 if val.is_null() {
@@ -522,11 +528,11 @@ pub fn put_prop_with_ic(
                 return put_own_prop_with_attrs(vm, ptr, atom, val, PROP_WRITABLE)
                     .map_err(|_| vm.make_range_error("out of memory"));
             }
-            if crate::es2024_ops::check_inherited_put(vm, receiver, atom, val)? {
+            if crate::es2024_ops::inherited_put(vm, receiver, atom, val, strict)? {
                 return Ok(());
             }
             if !crate::descriptor::is_object_extensible(vm, ptr) {
-                return Err(vm.make_type_error("Cannot add property, object is not extensible"));
+                return rejected(vm, strict, "Cannot add property, object is not extensible");
             }
             put_own_prop_unchecked(vm, ptr, atom, val)
                 .map_err(|_| vm.make_range_error("out of memory"))
@@ -556,13 +562,13 @@ pub fn put_prop_with_ic(
         ) => crate::subsystems::promise_put_prop(vm, ptr, atom, val),
         Some(CellKind::Proxy) => {
             if !crate::collections::proxy_set(vm, ptr, atom, val, receiver)? {
-                return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
+                return rejected(vm, strict, "'set' on proxy: trap returned falsish");
             }
             Ok(())
         }
         _ => {
             if hdr.is_frozen_cell() {
-                return Err(vm.make_type_error("cannot mutate frozen object"));
+                return rejected(vm, strict, "cannot mutate frozen object");
             }
             Ok(())
         }

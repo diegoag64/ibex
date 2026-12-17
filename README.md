@@ -156,6 +156,48 @@ For package engine checks, `process.version` reports the Node compatibility
 target, currently v26.7.0. Check `process.versions.ibex` for the actual runtime
 version and test the features your application needs.
 
+## Embedding page scripts in Rust
+
+Use one VM per page realm and compile each classic script separately.
+`CompileOptions::classic_script()` sets both `is_script` and
+`shared_script_realm`. Plain `is_script` keeps top-level lexical bindings
+local to one entry, as before.
+This example uses mutable browser-style globals for trusted code.
+Keep the default lockdown for capability-constrained applications.
+
+```rust
+use ibex_compile::{CompileOptions, compile_source};
+use ibex_vm::{Vm, VmConfig};
+
+let mut page = Vm::new(VmConfig { lockdown: false, ..Default::default() })?;
+let script = CompileOptions::classic_script();
+page.run_module(compile_source("let clicks = 0", &script)?)?;
+let result = page.run_module(compile_source("++clicks", &script)?)?;
+assert_eq!(page.format_value(result), "1");
+```
+
+For separate module entries, pass `shared_module_registry: true` to
+`compile_with_resolver`. Return canonical URLs as `ResolvedModule::id` and
+use the same resolver for the whole realm. This shares live exports and
+evaluation results across pure ESM bundles. Cyclic top-level await remains
+unsupported. For runtime imports, `dynamic_import_hook: Some("importModule")`
+names a global function that accepts the referrer URL, specifier and
+optional import options. It must enforce your loading policy and return
+a Promise for the namespace.
+
+Synchronous iterator helpers ship with the default VM subsystems.
+Enable the `ibex-vm` feature `web-apis` for browser string and date methods
+and `FinalizationRegistry`. Between turns,
+call `page.clear_weak_refs()?` after draining microtasks, then call
+`page.drain_microtasks()?` to run queued cleanup callbacks.
+Templates that generate JS require a trusted host to install a
+`function_compiler`. The VM leaves that hook disabled by default.
+The [embedding tests](crates/ibex-vm/src/classic/tests.rs) show how to
+wire it up, attach typed Rust data to a wrapper and call JS from a DOM
+method. Release unused trailing scripts with
+`page.collect_unused_modules(keep_prefix)` between turns. Pin values
+you need after collection and preserve any module IDs the host retains.
+
 ## In Practice
 
 Ibex will be the JS VM powering **Exact** — and we've already found a bunch of other uses for it. Hopefully this gives some relief to all the computers out there on fire from compiling agentic Rust rewrites 24/7.

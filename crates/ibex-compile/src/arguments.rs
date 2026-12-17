@@ -202,6 +202,14 @@ impl<'a> Lower<'_, '_, 'a> {
         if let Some(params) = unit.params() {
             for (index, param) in params.items.iter().enumerate() {
                 let input = self.parameter_input(index)?;
+                // Earlier duplicate simple parameters must not overwrite the
+                // incoming register of the last occurrence.
+                if let BindingPattern::BindingIdentifier(b) = &param.pattern
+                    && let Some(&r) = b.symbol_id.get().and_then(|s| self.locals.get(&s))
+                    && (r as u16) < self.num_params && r != input
+                {
+                    continue;
+                }
                 if let Some(default) = &param.initializer {
                     self.default_value(input, default)?;
                 }
@@ -302,7 +310,7 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     /// Populate `SynthId::FnArguments(self.id)` at function entry before default initializers run.
-    pub(crate) fn init_fn_arguments(&mut self, _unit: Unit<'a>) -> Result<()> {
+    pub(crate) fn init_fn_arguments(&mut self, unit: Unit<'a>) -> Result<()> {
         if !self.analysis.fns_using_arguments.contains(&self.id) {
             return Ok(());
         }
@@ -314,8 +322,23 @@ impl<'a> Lower<'_, '_, 'a> {
         } else {
             self.emit(Opcode::NewRestArray, &[args_reg, 0]);
         }
-        if _unit.wide_params() || !self.analysis.fns_raw_arguments.contains(&self.id) {
-            self.call_builtin(args_reg, 502, &[args_reg])?;
+        if unit.wide_params() || !self.analysis.fns_raw_arguments.contains(&self.id) {
+            let simple = unit.params().is_some_and(|p| {
+                p.rest.is_none()
+                    && p.items.iter().all(|arg| {
+                        arg.initializer.is_none()
+                            && matches!(
+                                arg.pattern,
+                                oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                            )
+                    })
+            });
+            let tag = if simple && self.sloppy_script() {
+                592
+            } else {
+                502
+            };
+            self.call_builtin(args_reg, tag, &[args_reg])?;
         }
         self.store_synth(SynthId::FnArguments(self.id), args_reg)?;
         self.release(mark);

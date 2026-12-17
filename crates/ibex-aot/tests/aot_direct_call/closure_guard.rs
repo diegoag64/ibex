@@ -41,14 +41,13 @@ fn compact_leaf_hint_guards_closure_kind_before_module_id_load() {
         const l2 = loopLeafCaller(12);
         console.log(a, b, l1, l2);
     "#;
-    let ibc = compile_source(
-        src,
-        &CompileOptions {
-            is_script: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let options = CompileOptions::classic_script();
+    // A script-level let is a realm lookup. Check that case, then put the
+    // mutable callee in a real upvalue to exercise the captured-leaf guard.
+    let realm = compile_source(src, &options).unwrap();
+    check_stepped_parity(&realm, "realm_proxy_guard", true);
+    let captured = format!("(function() {{ {src} }})();");
+    let ibc = compile_source(&captured, &options).unwrap();
     let code = ibex_aot::emit_c_module(&ibc).unwrap();
     let mut leaf_blocks = 0usize;
     for chunk in code.split("const uint8_t *_fcl = cage + (uint32_t)_cv;").skip(1) {

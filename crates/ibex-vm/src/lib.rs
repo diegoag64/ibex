@@ -17,6 +17,7 @@ pub mod builtins_extra;
 pub mod callbacks;
 pub mod cap_table;
 pub mod cap_table_core;
+mod classic;
 pub mod coerce;
 pub mod collection_hash;
 pub mod collections;

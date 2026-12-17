@@ -1,6 +1,7 @@
 # Loaded scripts are never unloaded
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Vm::collect_unused_modules runs idle major GC and frees the unused suffix while retaining live closures and host-reserved module IDs.
 **Systems:** ibex-vm
 **Author:** Claude
 **Date:** 2026-12-14

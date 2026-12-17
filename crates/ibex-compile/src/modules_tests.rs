@@ -765,11 +765,7 @@ fn classic_script_returns_trailing_expression_completion_value() {
         String::from_utf8(out.stdout).unwrap()
     };
 
-    let script_opts = CompileOptions {
-        is_script: true,
-        is_typescript: false,
-        ..CompileOptions::default()
-    };
+    let script_opts = CompileOptions::classic_script();
     let script_bytes = compile_source("const x = 19; const y = 23; x + y;", &script_opts).unwrap();
     assert_eq!(run_entry(&script_bytes), "42");
 

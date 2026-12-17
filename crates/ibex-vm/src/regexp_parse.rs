@@ -298,6 +298,9 @@ impl Parser {
     }
 
     fn parse_class(&mut self) -> Result<Ast, String> {
+        if self.flags & crate::regexp::FLAG_V != 0 {
+            return self.parse_unicode_set(0);
+        }
         self.pos += 1; // '['
         let negated = if self.peek() == Some(b'^' as u16) {
             self.pos += 1;
@@ -681,3 +684,5 @@ fn hex_digit(u: u16) -> Option<u32> {
         _ => None,
     }
 }
+
+mod sets;

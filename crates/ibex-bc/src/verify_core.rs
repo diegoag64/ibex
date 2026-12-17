@@ -5,7 +5,7 @@
 //! Covers:
 //! - Stage 1 table-range overflow/bounds checking (`check_table_range`)
 //! - Pass 1–3 register, call/builtin window, jump target, and exception handler bounds
-//! - Exact 38-ID `(bid, argc)` `Opcode::CallBuiltin` non-privileged allowlist (`is_allowed_call_builtin`)
+//! - Exact `(bid, argc)` `Opcode::CallBuiltin` non-privileged allowlist (`is_allowed_call_builtin`)
 //! - Pass 4 `UpvalMask`, `UpvalDemands`, `RegType` lattice join (`join_reg_type_core`), and
 //!   typed operand gates (`is_valid_put_own_by_slot_obj`, `check_cell_operand_kind`,
 //!   `check_js_val_operand_kind`).
@@ -436,7 +436,7 @@ pub proof fn lemma_upval_mask_with_bit_superset(m: UpvalMask, idx: u8)
     lemma_u64_or_superset(m.w3, bit);
 }
 
-/// Exact 38-entry `(bid, argc)` non-privileged `CallBuiltin` allowlist specification matching
+/// Exact `(bid, argc)` non-privileged `CallBuiltin` allowlist specification matching
 /// `formal/IbexFormal/Verifier.lean`.
 pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     (bid == 14u16 && argc >= 1u8)
@@ -473,6 +473,9 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
     || (bid == 572u16 && (argc == 2u8 || argc == 3u8))
     || (bid == 574u16 && argc == 2u8)
     || (bid == 575u16 && argc == 2u8)
+    || ((bid == 586u16 || bid == 587u16 || bid == 590u16 || bid == 592u16 || bid == 594u16 || bid == 595u16) && argc == 1u8)
+    || ((bid == 588u16 || bid == 589u16 || bid == 593u16 || bid == 596u16 || bid == 597u16 || bid == 598u16) && argc == 2u8)
+    || (bid == 591u16 && argc == 3u8)
 }
 
 } // verus!
@@ -496,7 +499,7 @@ pub open spec fn is_allowed_call_builtin_spec(bid: u16, argc: u8) -> bool {
         ok ==> bid != 555u16,  // PromiseCapExecutor
         ok ==> bid != 566u16,  // WebApi
         ok ==> bid != 573u16,  // AsyncFromSyncFulfill
-        ok ==> bid <= 575u16,
+        ok ==> bid <= 598u16,
 ))]
 #[inline(always)]
 pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
@@ -535,6 +538,9 @@ pub const fn is_allowed_call_builtin(bid: u16, argc: u8) -> bool {
         572 => argc == 2 || argc == 3, // AwaitPromiseThen
         574 => argc == 2,              // CopyDataProperties
         575 => argc == 2,              // IterRest
+        586 | 587 | 590 | 592 | 594 | 595 => argc == 1, // declarations, reads, delete, arguments
+        588 | 589 | 593 | 596 | 597 | 598 => argc == 2, // script writes and module linkage
+        591 => argc == 3, // SloppySet
         _ => false,
     }
 }

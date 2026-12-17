@@ -190,14 +190,8 @@ fn unary_predicates_keep_late_reads_and_call_pauses() {
         if (instance(x) || !instance(y) || hits !== 3) throw 5;
         globalThis.answer = hits;
     "#;
-    let code = ibex_compile::compile_source(
-        src,
-        &ibex_compile::CompileOptions {
-            is_script: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
+        .unwrap();
     for step in [1, 7, u64::MAX] {
         let run = |classify| {
             let mut vm = Vm::new(VmConfig {
@@ -1054,14 +1048,8 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
         try { w.size(); throw 9; } catch (e) { if (e !== 42) throw 10; }
         globalThis.answer = hits;
     "#;
-    let code = ibex_compile::compile_source(
-        src,
-        &ibex_compile::CompileOptions {
-            is_script: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
+        .unwrap();
     for step in [1, 2, 3, 7, u64::MAX] {
         let run = |classify| {
             let mut vm = Vm::new(VmConfig {

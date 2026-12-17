@@ -179,6 +179,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     && let Some(symbol) = self.analysis.symbol(id)
                     && !self.analysis.is_cell(symbol)
                     && !self.analysis.needs_tdz(symbol)
+                    && !self.analysis.with_refs.contains_key(&id.span.start)
                     && !self.analysis.class_inner_refs.contains_key(&id.span.start)
                     && !self
                         .analysis
@@ -203,6 +204,7 @@ impl<'a> Lower<'_, '_, 'a> {
                     && self.numbers.contains(&symbol)
                     && !self.analysis.is_cell(symbol)
                     && !self.analysis.needs_tdz(symbol)
+                    && !self.analysis.with_refs.contains_key(&id.span.start)
                     && !self.analysis.class_inner_refs.contains_key(&id.span.start)
                     && !self
                         .analysis
@@ -279,7 +281,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
                     self.load_const_class_name(dst, cid, id.name.as_str())?
                 } else {
-                    self.load_binding(dst, self.analysis.symbol(id), id.name.as_str())?
+                    self.read_identifier(id, dst, None, false)?
                 }
             }
             Expression::ThisExpression(_) => self.load_this(dst)?,
@@ -616,6 +618,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         self.check_strict_delete(dst, obj, |s, out| s.mov(out, key))?;
                     }
                 }
+                Expression::Identifier(id) if self.analysis.realm_bindings => self.delete_binding(id, dst)?,
                 Expression::ChainExpression(e) => {
                     self.delete_chain(&e.expression, dst)?;
                 }
@@ -628,33 +631,9 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         if expression.operator.as_str() == "typeof"
             && let Expression::Identifier(id) = expression.argument.without_parentheses()
+            && self.typeof_global(id, dst)?
         {
-            let symbol = self.analysis.symbol(id);
-            let is_unbound_global = symbol
-                .map(|s| {
-                    !self.analysis.owners.contains_key(&s)
-                        && !self.analysis.module_imports.contains_key(&s)
-                })
-                .unwrap_or(true)
-                && self.analysis.cjs_binding(id.name.as_str()).is_none()
-                && !self
-                    .analysis
-                    .injected_globals
-                    .contains_key(id.name.as_str())
-                && !(id.name == "arguments"
-                    && self.analysis.fn_arguments_target.contains_key(&self.id))
-                && id.name != "globalThis"
-                && id.name != "undefined";
-            if is_unbound_global {
-                let mark = self.mark();
-                let g = self.alloc()?;
-                let val = self.alloc()?;
-                self.emit(Opcode::LoadGlobal, &[g]);
-                self.get_id(val, g, &id.name)?;
-                self.emit(Opcode::TypeOf, &[dst, val]);
-                self.release(mark);
-                return Ok(());
-            }
+            return Ok(());
         }
         let argument = self.expr(&expression.argument)?;
         match expression.operator.as_str() {
@@ -699,10 +678,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
                     Ok(Place::ConstClassName(cid, id.name.to_string()))
                 } else {
-                    Ok(Place::Binding(
-                        self.analysis.symbol(id),
-                        id.name.to_string(),
-                    ))
+                    self.identifier_place(id)
                 }
             }
             SimpleAssignmentTarget::StaticMemberExpression(e) => {
@@ -762,10 +738,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
                     Ok(Place::ConstClassName(cid, id.name.to_string()))
                 } else {
-                    Ok(Place::Binding(
-                        self.analysis.symbol(id),
-                        id.name.to_string(),
-                    ))
+                    self.identifier_place(id)
                 }
             }
             Expression::StaticMemberExpression(e) => {
@@ -961,12 +934,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         && name != "module"
                         && !is_cjs_local
                     {
-                        let g = self.alloc()?;
-                        let k = self.alloc()?;
-                        let has = self.alloc()?;
-                        self.emit(Opcode::LoadGlobal, &[g]);
-                        self.string(k, name);
-                        self.emit(Opcode::In, &[has, k, g]);
+                        let has = self.has_global_binding(name)?;
                         Some((has, name.clone()))
                     } else {
                         None
@@ -1298,6 +1266,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 | Expression::ComputedMemberExpression(_)
                 | Expression::PrivateFieldExpression(_)
                 | Expression::ChainExpression(_) => {}
+                Expression::Identifier(id) if self.analysis.with_refs.contains_key(&id.span.start) => {}
                 _ if arguments.len() <= 3 => {
                     let mark = self.mark();
                     let callee_reg = self.expr(orig_callee)?;
@@ -1348,6 +1317,9 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.mov(base, fn_reg);
                     self.mov(base + 1, recv_reg);
                     self.emit_outer_ts_wrappers_parens(orig_callee, base)?;
+                }
+                Expression::Identifier(id) if self.analysis.with_refs.contains_key(&id.span.start) => {
+                    self.read_identifier(id, base, Some(base + 1), false)?;
                 }
                 _ => {
                     self.expr_into(orig_callee, base)?;
@@ -1429,7 +1401,8 @@ impl<'a> Lower<'_, '_, 'a> {
                         !self.analysis.is_cell(symbol)
                             && !self.analysis.needs_tdz(symbol)
                             && !self.analysis.module_imports.contains_key(&symbol)
-                            && !self.analysis.class_inner_refs.contains_key(&id.span.start)
+                            && !self.analysis.with_refs.contains_key(&id.span.start)
+                    && !self.analysis.class_inner_refs.contains_key(&id.span.start)
                             && (self.locals.contains_key(&symbol)
                                 || self.bindings.contains_key(&symbol)
                                 || self.analysis.const_literals.contains_key(&symbol))

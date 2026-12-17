@@ -43,6 +43,14 @@ pub(crate) fn validate_regexp_literal(pattern: &str, flags: &str) -> Result<()> 
     }
     let unicode = (seen_flags & (32 | 64)) != 0;
     let v_mode = (seen_flags & 64) != 0;
+    if v_mode {
+        // Unicode set notation has a distinct nested grammar. Use the same
+        // Oxc literal parser as the JS frontend for its early errors.
+        let allocator = oxc_allocator::Allocator::default();
+        return oxc_regular_expression::LiteralParser::new(
+            &allocator, pattern, Some(flags), Default::default(),
+        ).parse().map(|_| ()).map_err(|e| CompileError::new(e.to_string()));
+    }
     let mut v = Validator::new(pattern, unicode, v_mode);
     v.parse_disjunction(false)?;
     if v.pos != v.bytes.len() {

@@ -1,5 +1,23 @@
 // VM error, configuration, and callback type definitions (included from `vm.rs`).
 
+pub const MAX_SUPPORTED_FRAMES: usize = 65_536;
+pub(crate) const MAX_NATIVE_REENTRIES: u32 = 2_047;
+
+impl VmConfig {
+    // @ref LLP 0005.001#settled-design-post-panel — scale VM storage independently of native depth.
+    fn stack_capacity(&self) -> Result<(usize, usize), VmError> {
+        if self.max_frames > MAX_SUPPORTED_FRAMES {
+            return Err(VmError::Internal(format!(
+                "VmConfig::max_frames {} exceeds the supported maximum {MAX_SUPPORTED_FRAMES}",
+                self.max_frames
+            )));
+        }
+        let frames = self.max_frames.max(8);
+        let registers = frames.max(DEFAULT_MAX_FRAMES) * (DEFAULT_REG_STACK_LEN / DEFAULT_MAX_FRAMES);
+        Ok((frames, registers))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum VmError {
     Verify(String),
@@ -56,10 +74,9 @@ pub struct VmConfig {
     /// Save and restore snapshots with the same setting and heap budget.
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     pub grow_nursery: bool,
-    /// Call-frame depth before `RangeError: Maximum call stack size exceeded`. Values above
-    /// [`crate::vm::DEFAULT_MAX_FRAMES`] are rejected by `Vm::new`; values below 8 are raised
-    /// to 8. A builtin that calls back into JS (`forEach`, `sort`, a host capability) spends
-    /// more than one frame per level, so those recursions reach the limit sooner.
+    /// JS frame budget, rounded up to at least 8. Values above 65,536 are
+    /// rejected. Wide frames can exhaust registers first. Native calls
+    /// have an independent limit even when the JS stack is enlarged.
     pub max_frames: usize,
     pub fuel_budget: u64,
     pub nested_overdraw_cap: u64,

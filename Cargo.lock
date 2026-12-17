@@ -991,6 +991,7 @@ dependencies = [
  "oxc_ast",
  "oxc_diagnostics",
  "oxc_parser",
+ "oxc_regular_expression",
  "oxc_semantic",
  "oxc_span",
  "zmij_ecma",
@@ -1243,6 +1244,7 @@ dependencies = [
  "ibex-heap",
  "ibex-intl",
  "ibex-value",
+ "unicode-normalization",
  "zmij_ecma",
 ]
 

@@ -964,12 +964,12 @@ fn install_cli_host_inner(
         // and fake clocks can replace selected standalone bindings. Keep
         // original objects, prototypes and embedded bindings frozen.
         if standalone {
-            let clocks = ["Date", "Intl", "queueMicrotask", "performance"];
+            let adapters = ["Date", "Intl", "queueMicrotask", "performance", "escape", "unescape"];
             let fetch = ["Request", "Response", "Headers", "FormData", "Blob", "File"];
             let sockets = ["WebSocket", "CloseEvent", "MessageEvent", "ErrorEvent"];
             let web = fetch.into_iter().chain(sockets);
             let enabled = cfg!(feature = "web-fetch") && enable_web_fetch;
-            for name in clocks.into_iter().chain(web.filter(|_| enabled)) {
+            for name in adapters.into_iter().chain(web.filter(|_| enabled)) {
                 let value = vm.get_global(name);
                 if value.is_object() {
                     bind_cli_global(vm, name, value).inspect_err(|_| vm.pop_roots(r_b))?;
@@ -1155,6 +1155,14 @@ fn install_cli_host_inner(
         let args = [vm.root_at(r_b), vm.root_at(r_h)];
         run_shim_init(vm, bytes, &args).inspect_err(|_| vm.pop_roots(r_b))
     };
+    // @ref LLP 0019.003#48-standalone-finalizers — the CLI supplies its own cleanup scheduler.
+    // The VM may already have been locked down before install_cli_host was called.
+    if standalone {
+        let registry = vm.get_global("FinalizationRegistry");
+        if registry.is_object() {
+            bind_cli_global(vm, "FinalizationRegistry", registry).inspect_err(|_| vm.pop_roots(r_b))?;
+        }
+    }
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_language.ibc")))?;
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_timers.ibc")))?;
     install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_pipe.ibc")))?;

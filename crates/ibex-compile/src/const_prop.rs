@@ -266,6 +266,7 @@ impl<'a> Analysis<'a> {
         for node in nodes.iter() {
             let (owner_fn, block_scope, owner_fn_scope, block_span, stmts, is_program, is_fn_body) =
                 match node.kind() {
+                    AstKind::Program(_) if self.realm_bindings && !self.is_module => continue,
                     AstKind::Program(prog) => {
                         let root = self.scoping.root_scope_id();
                         (0, root, root, prog.span, prog.body.as_slice(), true, false)

@@ -98,9 +98,14 @@ fn delegated_collection_methods_require_both_paths_and_compiled_targets() {
         )
         .unwrap()
     };
-    let ibc = compile(source);
+    // Preserve sloppy receiver conversion in the parity case. The indexed
+    // method plan requires direct receiver reads without that prologue.
+    let sloppy = compile_source(source, &CompileOptions::classic_script()).unwrap();
+    check_stepped_parity(&sloppy, "sloppy_collection_methods", false);
+    let strict = format!(r#""use strict"; {source}"#);
+    let ibc = compile(&strict);
     check_chunks(&ibc, "collection_methods", 1, false);
-    let mismatch = compile(&source.replace("this.rows.item", "this.other.item"));
+    let mismatch = compile(&strict.replace("this.rows.item", "this.other.item"));
     let marker = "/* indexed collection methods */";
     assert!(!ibex_aot::emit_c_module(&mismatch).unwrap().contains(marker));
     let mut mask = vec![true; analyze_module_report(&ibc).unwrap().functions.len()];

@@ -24,6 +24,7 @@ pub(crate) enum Key {
 #[derive(Clone)]
 pub(crate) enum Place {
     Binding(Option<SymbolId>, String),
+    WithBinding(u8, Option<SymbolId>, String),
     Property(u8, Key),
     PrivateField(u8, u16, u16),
     SuperProperty(u8, u8, Key),
@@ -322,6 +323,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                             self.emit_module_dep_prologue()?;
                             self.statements_non_hoisted(&program.body)?;
                         }
+                    } else if self.analysis.realm_bindings {
+                        fell_through = self.classic_script(program)?;
                     } else {
                         self.emit_script_var_hoists()?;
                         fell_through = self.lower_script_body(program)?;
@@ -461,7 +464,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         u16::try_from(sid).map_err(|_| sid)
     }
 
-    fn load_wide_key(&mut self, sid: u32) -> Result<u8> {
+    pub(crate) fn load_wide_key(&mut self, sid: u32) -> Result<u8> {
         let key = self.alloc()?;
         let [a, b, c, d] = sid.to_le_bytes();
         self.emit(Opcode::LoadStr, &[key, a, b, c, d]);
@@ -868,6 +871,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
         {
             self.load_synth(dst, SynthId::FnArguments(target_fn))?;
+        } else if self.analysis.realm_bindings && symbol.is_some_and(|s| {
+            let flags = self.analysis.scoping.symbol_flags(s);
+            flags.is_function() || flags.is_function_scoped_declaration()
+        }) {
+            // Script declaration instantiation binds these names on the global object.
+            // Keep the ordinary cached read (including its late lookup on each call).
+            self.get_global(dst, name)?;
+        } else if self.analysis.realm_bindings {
+            self.realm_read(dst, name, false)?;
         } else if name == "globalThis" && symbol.is_none() {
             self.emit(Opcode::LoadGlobal, &[dst]);
         } else if name == "undefined" && symbol.is_none() {
@@ -878,117 +890,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(())
     }
 
-    pub fn init_binding(&mut self, symbol: Option<SymbolId>, name: &str, value: u8) -> Result<()> {
-        if let Some(symbol) = symbol
-            && self.analysis.owners.contains_key(&symbol)
-        {
-            if let Some(slot) = self.frame_spill.binding_slot(symbol) {
-                self.store_spilled_binding(symbol, slot, value)?;
-                self.mark_initialized(symbol)?;
-                return Ok(());
-            }
-            let reg = self.cell(symbol)?;
-            if self.analysis.resumable_boxed_lets.contains(&symbol) {
-                self.store_boxed_let(symbol, reg, value)?;
-            } else if self.analysis.is_cell(symbol) {
-                self.emit_cell_store(reg, value, self.is_array_boxed(symbol))?;
-            } else {
-                self.mov(reg, value);
-            }
-            self.mark_initialized(symbol)?;
-        } else {
-            if symbol.is_none() && self.analysis.is_cjs && name == "exports" {
-            self.store_synth(SynthId::CjsExports, value)?;
-            return Ok(());
-        }
-        if symbol.is_none() && self.analysis.is_cjs && name == "module" {
-            self.store_synth(SynthId::CjsModule, value)?;
-            return Ok(());
-        }
-        if symbol.is_none()
-            && name == "arguments"
-            && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
-        {
-            self.store_synth(SynthId::FnArguments(target_fn), value)?;
-            return Ok(());
-        }
-        self.put_global(value, name)?;
-        }
-        Ok(())
-    }
-
-    pub fn store_binding(&mut self, symbol: Option<SymbolId>, name: &str, value: u8) -> Result<()> {
-        if let Some(symbol) = symbol {
-            if self.analysis.module_imports.contains_key(&symbol) {
-                self.throw_error("TypeError", "Assignment to constant variable.")?;
-                return Ok(());
-            }
-            if self.analysis.owners.contains_key(&symbol) && self.analysis.needs_tdz(symbol) {
-                self.check_tdz(symbol, name)?;
-            }
-            if self.analysis.scoping.symbol_flags(symbol).is_const_variable()
-                || self.analysis.immutable_fn_names.contains(&symbol)
-            {
-                self.throw_error("TypeError", "Assignment to constant variable.")?;
-                return Ok(());
-            }
-            if self.frame_spill.binding_slot(symbol).is_none()
-                && let Some(&reg) = self.bindings.get(&symbol)
-            {
-                self.mov(reg, value);
-                return Ok(());
-            }
-            if self.analysis.owners.contains_key(&symbol) {
-                if let Some(slot) = self.frame_spill.binding_slot(symbol) {
-                    return self.store_spilled_binding(symbol, slot, value);
-                }
-                let reg = self.cell(symbol)?;
-                if self.analysis.resumable_boxed_lets.contains(&symbol) {
-                    self.store_boxed_let(symbol, reg, value)?;
-                } else if self.analysis.is_cell(symbol) {
-                    self.emit_cell_store(reg, value, self.is_array_boxed(symbol))?;
-                } else {
-                    self.mov(reg, value);
-                }
-                return Ok(());
-            }
-        }
-        if symbol.is_none() && self.analysis.is_cjs && name == "exports" {
-            self.store_synth(SynthId::CjsExports, value)?;
-            return Ok(());
-        }
-        if symbol.is_none() && self.analysis.is_cjs && name == "module" {
-            self.store_synth(SynthId::CjsModule, value)?;
-            return Ok(());
-        }
-        if symbol.is_none()
-            && name == "arguments"
-            && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
-        {
-            self.store_synth(SynthId::FnArguments(target_fn), value)?;
-            return Ok(());
-        }
-        if symbol.is_none() && self.is_strict_mode() && name != "arguments" && name != "module" {
-            let mark = self.mark();
-            let g = self.alloc()?;
-            let k = self.alloc()?;
-            let has = self.alloc()?;
-            let ok = self.ir.label();
-            self.emit(Opcode::LoadGlobal, &[g]);
-            self.string(k, name);
-            self.emit(Opcode::In, &[has, k, g]);
-            self.ir.branch(Opcode::JTrue, &[has], ok);
-            self.throw_error("ReferenceError", &format!("{name} is not defined"))?;
-            self.ir.bind(ok);
-            self.release(mark);
-        }
-        self.put_global(value, name)?;
-        Ok(())
-    }
-
     pub fn load_place(&mut self, dst: u8, place: &Place) -> Result<()> {
         match place {
             Place::Binding(symbol, name) => self.load_binding(dst, *symbol, name),
+            Place::WithBinding(obj, symbol, name) => self.load_with(dst, *obj, *symbol, name, false),
             Place::Property(obj, key) => self.get_key(dst, *obj, key),
             Place::PrivateField(obj, class_id, priv_idx) => {
                 self.emit_private_get(dst, *obj, *class_id, *priv_idx)
@@ -1003,6 +908,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     pub fn store_place(&mut self, place: &Place, value: u8) -> Result<()> {
         match place {
             Place::Binding(symbol, name) => self.store_binding(*symbol, name, value),
+            Place::WithBinding(obj, symbol, name) => self.store_with(*obj, *symbol, name, value),
+            Place::Property(obj, key) if self.sloppy_script() => self.sloppy_set(*obj, key, value),
             Place::Property(obj, key) => self.put_key(*obj, key, value),
             Place::PrivateField(obj, class_id, priv_idx) => {
                 self.emit_private_set(*obj, *class_id, *priv_idx, value)

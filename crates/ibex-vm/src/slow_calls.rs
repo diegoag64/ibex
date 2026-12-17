@@ -359,7 +359,7 @@ unsafe fn rooted_native(
                     && crate::fast_paths::defer_array_fill(scope.vm(), live_callee, live_this, live_args)
                 {
                     Err(Value::UNDEFINED)
-                } else if bid.requires_new() {
+                } else if bid.requires_new_for(bound_cap) {
                     Err(scope
                         .vm()
                         .make_type_error("Class constructor cannot be invoked without 'new'"))

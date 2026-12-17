@@ -1040,13 +1040,13 @@ fn exclusive_host_cap_reports_reentry_instead_of_revocation() {
 
 #[test]
 fn max_frames_above_the_supported_maximum_is_rejected() {
-    let over = VmConfig { max_frames: ibex_vm::vm::DEFAULT_MAX_FRAMES + 1, ..VmConfig::default() };
+    let over = VmConfig { max_frames: ibex_vm::vm::MAX_SUPPORTED_FRAMES + 1, ..VmConfig::default() };
     let Err(err) = Vm::new(over) else {
         panic!("an unsupported max_frames must not be silently clamped");
     };
     assert!(matches!(&err, VmError::Internal(m) if m.contains("max_frames")), "{err}");
 
-    let at_limit = VmConfig { max_frames: ibex_vm::vm::DEFAULT_MAX_FRAMES, ..VmConfig::default() };
+    let at_limit = VmConfig { max_frames: ibex_vm::vm::MAX_SUPPORTED_FRAMES, ..VmConfig::default() };
     assert!(Vm::new(at_limit).is_ok());
 }
 
@@ -1079,7 +1079,8 @@ fn structured_clone_copies_map_set_and_error() {
             set instanceof Set, set.size, set.has(k), set.has("two"),
             m.get("self") === m,
             e instanceof RangeError, e !== err, e.name, e.message,
-            Object.prototype.toString.call(e), "cause" in e, "extra" in e,
+            Object.prototype.toString.call(e), e.cause === 1,
+            Object.getOwnPropertyDescriptor(e, "cause").enumerable, "extra" in e,
             Object.getOwnPropertyDescriptor(e, "message").enumerable,
             c instanceof Error, c.name, c.message,
             noMessage instanceof TypeError, Object.hasOwn(noMessage, "message"),
@@ -1092,7 +1093,7 @@ fn structured_clone_copies_map_set_and_error() {
     assert_eq!(
         vm.format_value(out),
         "true,true,3,true,1,true,true,3,true,true,true,\
-         true,true,RangeError,too far,[object Error],false,false,false,\
+         true,true,RangeError,too far,[object Error],true,false,false,false,\
          true,Error,plain,true,false,\
          true,false,derived,true"
     );

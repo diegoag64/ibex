@@ -451,7 +451,8 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 import_kind: ImportKind::DynamicImport,
                 import_type: None,
             });
-            if resolver.source_loader().is_some() && target.as_ref().is_err_and(|e| e.defer_loading)
+            if (resolver.source_loader().is_some() || self.opts.dynamic_import_hook.is_some())
+                && target.as_ref().is_err_and(|e| e.defer_loading)
             {
                 continue;
             }
@@ -987,7 +988,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         }
         // @ref LLP 0005.005#1-static-bundle-lazy-import-acyclic-top-level-await-and-importmeta
         // A CommonJS caller can import ESM with the same deferred evaluation.
-        for (span_start, spec) in collect_literal_dynamic_imports(&built.semantic) {
+        for (span_start, spec) in crate::resolver_graph::collect_literal_dynamic_imports(&built.semantic) {
             self.pending_dynamic.push((my_id, span_start, spec));
         }
 
@@ -1007,8 +1008,16 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         checkpoint: Option<&str>,
         mut resolver: Option<&mut dyn ModuleResolver>,
     ) -> Result<(Vec<u8>, crate::BoundaryReport)> {
+        self.opts.check_import_hook()?;
         let registration = resolver.as_deref().and_then(ModuleResolver::source_loader);
         let entry_global = resolver.as_deref().and_then(ModuleResolver::cjs_entry_global);
+        let shared = self.opts.shared_module_registry;
+        if shared && (registration.is_some() || self.opts.package_policy.is_some()
+            || self.nodes.iter().any(|n| n.format != ModuleFormat::Esm)) {
+            return Err(CompileError::new(
+                "a shared module registry requires a pure ESM graph without a package policy or source loader",
+            ));
+        }
         // 1. Analyze ESM export tables across all modules.
         let meta: Vec<ModMeta> = self
             .nodes
@@ -1029,6 +1038,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             &meta,
             entry_idx,
             self.opts.return_module_namespace,
+            shared,
         );
         let mut old_to_new = HashMap::<usize, usize>::new();
         let mut live_nodes = Vec::with_capacity(live_ids.len());
@@ -1127,7 +1137,8 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     .is_some_and(|p| p.freeze_cjs_exports);
                 let prog = live_nodes[id].program.unwrap();
                 let sem = live_nodes[id].semantic.take().unwrap();
-                let mut analysis = Analysis::new_with_module(prog, sem, Some(plan), String::new(), false)?;
+                let mut analysis = Analysis::new_with_module(prog, sem, Some(plan), String::new(), shared)?;
+                analysis.dynamic_import_hook = self.opts.dynamic_import_hook;
                 if formats[new_entry] == ModuleFormat::Cjs {
                     analysis.cjs_main = Some(new_entry);
                 }
@@ -1235,6 +1246,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             checkpoint,
             entry_global,
             host_files,
+            shared.then(|| live_nodes.iter().map(|n| crate::modules_bundle::filename_to_url(&n.id)).collect()),
         )?;
         let boot_id = module.add_function(bootstrap);
         debug_assert_eq!(boot_id, 0);
@@ -1242,7 +1254,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             module.set_func_source_file_id(boot_id, sf);
         }
 
-        let run_dep_fn = build_run_dep_fn(&mut module)?;
+        let run_dep_fn = build_run_dep_fn(&mut module, shared)?;
         let run_dep_id = module.add_function(run_dep_fn);
         debug_assert_eq!(run_dep_id, helpers.run_dep);
         if let Some(sf) = entry_file_str {
@@ -1482,16 +1494,4 @@ pub(crate) fn extract_with_type(clause: Option<&WithClause<'_>>) -> Option<Strin
         };
         (key == Some("type")).then(|| entry.value.value.display().to_string())
     })
-}
-
-fn collect_literal_dynamic_imports(semantic: &Semantic<'_>) -> Vec<(u32, String)> {
-    let mut out = Vec::new();
-    for node in semantic.nodes().iter() {
-        if let AstKind::ImportExpression(ie) = node.kind()
-            && let Expression::StringLiteral(s) = &ie.source
-        {
-            out.push((ie.span.start, s.value.display().to_string()));
-        }
-    }
-    out
 }

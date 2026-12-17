@@ -270,7 +270,9 @@ fn wall_clock_deadline_preempts_tight_loop_call_and_regexp() {
         let ibc = compile_js(
             r#"
             const re = /(a+)+b/;
-            const s = "aaaaaaaaaaaaaaaaaaaaaac";
+            // Keep one match under the independent backtracking limit, so even
+            // optimized builds exercise the wall clock across repeated matches.
+            const s = "aaaaaaaaaaaac";
             let hits = 0;
             for (let i = 0; i < 100000; i++) {
                 if (re.test(s)) hits++;

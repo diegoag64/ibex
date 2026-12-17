@@ -27,8 +27,9 @@ pub enum HostClock {
     System,
     /// Fixed deterministic UTC epoch milliseconds (for replay and unit tests).
     Fixed(i64),
-    /// Custom deterministic callback returning UTC epoch milliseconds.
-    Callback(Arc<dyn Fn() -> i64 + Send + Sync>),
+    /// Custom UTC epoch milliseconds callback, invoked only on the VM thread.
+    /// May capture thread-local embedder state such as an `Rc<Cell<i64>>`.
+    Callback(Arc<dyn Fn() -> i64>),
 }
 
 impl core::fmt::Debug for HostClock {

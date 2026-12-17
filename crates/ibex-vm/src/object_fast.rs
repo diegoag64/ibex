@@ -129,8 +129,7 @@ pub(crate) fn has_default_regexp_species(vm: &Vm) -> bool {
 }
 
 /// Cached per-`proto_epoch` check: `RegExp.prototype` has unmodified `exec`, `[Symbol.replace]`,
-/// `flags`, and all standard flag getters, and neither `RegExp.prototype` nor `Object.prototype`
-/// defines `unicodeSets`.
+/// `flags`, and all eight standard flag getters including `unicodeSets`.
 ///
 /// @ref LLP 0007.008#4-per-proto_epoch-clean-regexpprototype-fast-paths-shapers-object_fastrs-string_es2024rs-builtins_extrars — cached RegExp.prototype cleanliness guard
 #[inline]
@@ -151,10 +150,10 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
     if rp.is_null() || op.is_null() {
         return false;
     }
-    let (rsh, rproto, osh, oproto) = unsafe {
+    let (rsh, rproto, oproto) = unsafe {
         let rc = &*(vm.heap.ptr_to_raw(rp) as *const ObjectCell);
         let oc = &*(vm.heap.ptr_to_raw(op) as *const ObjectCell);
-        (rc.header.extra, rc.proto, oc.header.extra, oc.proto)
+        (rc.header.extra, rc.proto, oc.proto)
     };
     if rproto != op || !oproto.is_null() {
         return false;
@@ -205,6 +204,7 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
         ("multiline", BuiltinId::RegExpMultilineGetter),
         ("dotAll", BuiltinId::RegExpDotAllGetter),
         ("unicode", BuiltinId::RegExpUnicodeGetter),
+        ("unicodeSets", BuiltinId::RegExpUnicodeSetsGetter),
         ("sticky", BuiltinId::RegExpStickyGetter),
     ] {
         let a = vm.roots.atoms.intern(name);
@@ -217,8 +217,7 @@ fn check_regexp_proto_clean_slow(vm: &mut Vm) -> bool {
             return false;
         }
     }
-    let a_usets = vm.roots.atoms.intern("unicodeSets");
-    vm.shapes.lookup(rsh, a_usets).is_none() && vm.shapes.lookup(osh, a_usets).is_none()
+    true
 }
 
 /// Sound ES2024 check: `Promise.prototype.constructor`, `Promise.prototype.then`, and

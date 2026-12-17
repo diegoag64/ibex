@@ -43,6 +43,8 @@ mod resumable;
 mod resumable_scope;
 mod scope;
 mod script_completion;
+mod script;
+mod with;
 mod sourcemap;
 mod spill;
 mod spread;
@@ -93,7 +95,18 @@ pub enum JsxRuntime {
 #[derive(Clone, Debug)]
 pub struct CompileOptions {
     pub is_typescript: bool,
+    /// Parse as a script and return its completion value.
     pub is_script: bool,
+    /// Use a page's global declarative record for script-level lexical bindings.
+    /// See [`Self::classic_script`] for the full browser script configuration.
+    pub shared_script_realm: bool,
+    /// In `compile_with_resolver`, share ESM instances by canonical resolver URL
+    /// across entries in one realm. Use a single trusted resolver and policy
+    /// per realm. The first graph owns each URL, including failed evaluations.
+    pub shared_module_registry: bool,
+    /// Optional global function returning a Promise for a runtime import.
+    /// Receives (referrer URL, specifier, options). The embedder owns all I/O.
+    pub dynamic_import_hook: Option<&'static str>,
     pub filename: String,
     /// When `true`, the module entry function returns its exports namespace object directly
     /// (with live-binding getters and zero `globalThis` pollution) (`LLP 0006.001`).
@@ -158,6 +171,24 @@ impl fmt::Debug for PollHook {
 }
 
 impl CompileOptions {
+    /// Compile classic scripts for successive runs in one page VM. Top-level
+    /// lexical bindings persist without becoming properties of the global object.
+    /// @ref LLP 0005.003#classic-scripts — opt into the page environment together with script parsing.
+    pub fn classic_script() -> Self {
+        Self { is_script: true, shared_script_realm: true, ..Self::default() }
+    }
+
+    fn check_import_hook(&self) -> Result<()> {
+        if self.dynamic_import_hook.is_some()
+            && (self.package_policy.is_some() || self.admit_policy.is_some())
+        {
+            return Err(CompileError::new(
+                "a runtime import hook cannot enforce a static package or admission policy",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_cancelled(&self, at: CancelPoint) -> Result<()> {
         #[cfg(test)]
         if let Some(hook) = &self.poll_hook {
@@ -181,6 +212,9 @@ impl Default for CompileOptions {
         Self {
             is_typescript: false,
             is_script: false,
+            shared_script_realm: false,
+            shared_module_registry: false,
+            dynamic_import_hook: None,
             filename: "input.js".into(),
             return_module_namespace: false,
             jsx_runtime: JsxRuntime::Classic,
@@ -562,8 +596,9 @@ fn compile_with_report(
         semantic.semantic,
         None,
         modules_bundle::filename_to_url(&opts.filename),
-        function.is_some(),
+        function.is_some() || (opts.is_script && opts.shared_script_realm),
     )?;
+    analysis.dynamic_import_hook = opts.dynamic_import_hook;
     if let Some(f) = function {
         // Only the Function constructor invents an anonymous display name.
         if origin.is_none() {
@@ -617,7 +652,8 @@ pub(crate) fn compile_parsed_with_url_and_report<'a>(
         required_profiles: 0,
         ..opts.clone()
     };
-    let analysis = scope::Analysis::new_with_module(program, semantic, None, module_url, false)?;
+    let mut analysis = scope::Analysis::new_with_module(program, semantic, None, module_url, opts.is_script && opts.shared_script_realm)?;
+    analysis.dynamic_import_hook = opts.dynamic_import_hook;
     compile_parsed_with_report(source, program, analysis, filename, source_map, &opts)
 }
 
@@ -630,6 +666,7 @@ fn compile_parsed_with_report<'a>(
     opts: &CompileOptions,
 ) -> Result<(Vec<u8>, BoundaryReport)> {
     opts.check_cancelled(CancelPoint::Entry)?;
+    opts.check_import_hook()?;
     let line_index =
         debug_info::LineIndex::with_source_map_and_offset(source, source_map, opts.line_offset);
     let boundary_ctx = opts.check_boundaries.then(|| {

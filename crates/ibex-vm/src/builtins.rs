@@ -70,6 +70,10 @@ fn call_builtin_inner(
 
     match id {
         BuiltinId::Noop => Ok(Value::UNDEFINED),
+        BuiltinId::ScriptDeclare | BuiltinId::ScriptRead | BuiltinId::ScriptReadOptional
+        | BuiltinId::ScriptInit | BuiltinId::ScriptInitStrict | BuiltinId::ScriptSet
+        | BuiltinId::ScriptSetStrict | BuiltinId::ScriptHas | BuiltinId::ScriptDelete
+        | BuiltinId::WithHasBinding | BuiltinId::SloppySet | BuiltinId::LinkModule => crate::classic::dispatch(vm, id, args),
         BuiltinId::Print => crate::console::dispatch_print_or_console(vm, args, bound_cap),
         BuiltinId::NowMs => {
             let ms = match vm.host_env.clock {
@@ -815,6 +819,7 @@ fn call_builtin_inner(
         | BuiltinId::BooleanValueOf
         | BuiltinId::StringValueOf
         | BuiltinId::ThrowTypeErrorAccessor
+        | BuiltinId::SloppyArguments
         | BuiltinId::TagArgumentsObj
         | BuiltinId::SetGeneratorProto => {
             crate::es2024_ops::dispatch_es2024(vm, id, this_val, args)

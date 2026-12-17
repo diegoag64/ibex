@@ -12,6 +12,8 @@ function executeIbc(blob, widths) {
     }
   }
   const globals = Object.create(globalThis);
+  globals.globalThis = globals;
+  const lexicals = new Map(), uninitialized = Symbol();
   const numStrings = u32(20);
   const strings = [];
   if (numStrings > 0) {
@@ -250,6 +252,33 @@ function executeIbc(blob, widths) {
               case 572:if(ba.length===2){const d=Boolean(ba[1]);r[a]=Promise.resolve(ba[0]).then(v=>({value:v,done:d}));}else{Promise.resolve(ba[0]).then(ba[1],ba[2]);r[a]=undefined;}break;
               case 574:{const [dst,s]=ba;if(s!=null){const o=Object(s);for(const k of Reflect.ownKeys(o)){const d=Object.getOwnPropertyDescriptor(o,k);if(d&&d.enumerable)Object.defineProperty(dst,k,{value:o[k],writable:true,enumerable:true,configurable:true});}}r[a]=dst;break;}
               case 575:{const out=[];for(;;){const res=Reflect.apply(ba[1],ba[0],[]);if(!res||(typeof res!=='object'&&typeof res!=='function'))throw new TypeError('Iterator result is not an object');if(res.done)break;out.push(res.value);}r[a]=out;break;}
+              case 586:
+                for(const decl of ba[0].split('\0')){
+                  const name=decl.slice(1), kind=decl[0];
+                  if(kind==='c'||kind==='l')lexicals.set(name,{kind,value:uninitialized});
+                  else if(!Object.hasOwn(globals,name))Object.defineProperty(globals,name,{writable:true,enumerable:true});
+                }
+                r[a]=undefined;break;
+              case 587:case 595:{
+                const name=ba[0], binding=lexicals.get(name);
+                if(binding?.value===uninitialized||(!binding&&bid===587&&!(name in globals)))throw new ReferenceError(name);
+                r[a]=binding?binding.value:globals[name];break;
+              }
+              case 588:case 589:case 596:case 597:{
+                const [name,value]=ba,binding=lexicals.get(name);
+                if(binding){
+                  if(binding.value===uninitialized&&(bid===589||bid===597))throw new ReferenceError(name);
+                  if(binding.kind==='c'&&binding.value!==uninitialized)throw new TypeError(name);
+                  binding.value=value;
+                }else{
+                  if(bid===597&&!(name in globals))throw new ReferenceError(name);
+                  globals[name]=value;
+                }
+                r[a]=undefined;break;
+              }
+              case 590:r[a]=!lexicals.has(ba[0])&&Reflect.deleteProperty(globals,ba[0]);break;
+              case 591:Reflect.set(Object(ba[0]),ba[1],ba[2]);r[a]=undefined;break;
+              case 594:r[a]=lexicals.has(ba[0])||ba[0] in globals;break;
               default:throw Error('unsupported builtin '+bid);
             }
             break;

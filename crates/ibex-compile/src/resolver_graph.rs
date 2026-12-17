@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use oxc_ast::ast::*;
+use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{Semantic, SymbolId};
 use oxc_span::GetSpan;
 
@@ -434,6 +434,7 @@ pub(crate) fn compute_live_modules(
     meta: &[ModMeta],
     entry_idx: usize,
     return_entry_ns: bool,
+    shared: bool,
 ) -> (HashSet<usize>, HashMap<usize, HashSet<String>>) {
     let formats: Vec<ModuleFormat> = nodes.iter().map(|n| n.format).collect();
     let mut live_mods = HashSet::<usize>::new();
@@ -467,7 +468,12 @@ pub(crate) fn compute_live_modules(
         }
     };
 
-    if return_entry_ns {
+    if shared {
+        // A later entry can import an otherwise dead re-export.
+        for id in 0..nodes.len() {
+            mark_all(id, &mut live_mods, &mut live_all_exports, &mut mod_queue, &mut exp_queue);
+        }
+    } else if return_entry_ns {
         mark_all(
             entry_idx,
             &mut live_mods,
@@ -1044,4 +1050,16 @@ pub(crate) fn build_node_plan(
         jsx_runtime_mod: node.jsx_runtime_mod,
         injected_globals: node.injected_globals.clone(),
     })
+}
+
+pub(crate) fn collect_literal_dynamic_imports(semantic: &Semantic<'_>) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for node in semantic.nodes().iter() {
+        if let AstKind::ImportExpression(ie) = node.kind()
+            && let Expression::StringLiteral(s) = &ie.source
+        {
+            out.push((ie.span.start, s.value.display().to_string()));
+        }
+    }
+    out
 }

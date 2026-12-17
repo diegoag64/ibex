@@ -501,6 +501,20 @@ pub enum BuiltinId {
     Uint8EncodingOp = 583,
     IteratorCtor = 584,
     IteratorHelperOp = 585,
+    ScriptDeclare = 586,
+    ScriptRead = 587,
+    ScriptInit = 588,
+    ScriptSet = 589,
+    ScriptDelete = 590,
+    SloppySet = 591,
+    SloppyArguments = 592,
+    LinkModule = 593,
+    ScriptHas = 594,
+    ScriptReadOptional = 595,
+    ScriptInitStrict = 596,
+    ScriptSetStrict = 597,
+    WithHasBinding = 598,
+    RegExpUnicodeSetsGetter = 599,
 }
 
 impl BuiltinId {
@@ -980,6 +994,20 @@ impl BuiltinId {
             583 => Self::Uint8EncodingOp,
             584 => Self::IteratorCtor,
             585 => Self::IteratorHelperOp,
+            586 => Self::ScriptDeclare,
+            587 => Self::ScriptRead,
+            588 => Self::ScriptInit,
+            589 => Self::ScriptSet,
+            590 => Self::ScriptDelete,
+            591 => Self::SloppySet,
+            592 => Self::SloppyArguments,
+            593 => Self::LinkModule,
+            594 => Self::ScriptHas,
+            595 => Self::ScriptReadOptional,
+            596 => Self::ScriptInitStrict,
+            597 => Self::ScriptSetStrict,
+            598 => Self::WithHasBinding,
+            599 => Self::RegExpUnicodeSetsGetter,
             _ => Self::Noop,
         }
     }
@@ -1348,8 +1376,16 @@ impl BuiltinId {
             #[cfg(feature = "intl")]
             Self::IntlNumberFormatCtor | Self::IntlDateTimeFormatCtor => true,
             #[cfg(feature = "web-apis")]
-            Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40),
+            Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40 | crate::web_apis::finalizers::FIRST),
             _ => false,
+        }
+    }
+
+    pub(crate) fn requires_new_for(self, _bound_cap: u32) -> bool {
+        match self {
+            #[cfg(feature = "web-apis")]
+            Self::WebApi => _bound_cap == crate::web_apis::finalizers::FIRST,
+            _ => self.requires_new(),
         }
     }
 

@@ -45,6 +45,12 @@ binary32 loses the distinction between a midpoint and its neighbors.
 
 ## 2. Pure-Rust `RegExp` Engine (`crates/ibex-vm/src/regexp.rs`)
 
+The `v` flag enables Unicode code-point execution and the nested set
+grammar. Reject `uv`. Report only `unicodeSets` for `v`. Lower code-point
+intersection and subtraction to zero-width assertions followed by the
+consuming operand so matching shares the engine's step budget. Limit
+nesting to 64 sets. String-valued properties and `\q{…}` remain unsupported.
+
 Instead of linking a multi-megabyte C++ regex engine (ICU/RE2/PCRE2) that would blow past our `< 1.3 MiB` binary budget:
 - Implement a compact (~600–800 lines), self-contained **bytecode NFA/backtracking RegExp engine** inspired by QuickJS `libregexp` directly in Rust:
   - **UTF-16 / Latin-1 native indexing:** Operates directly on the VM's 1-byte Latin-1 and 2-byte UTF-16 code units (zero UTF-8 conversion, exact UTF-16 match indices and lone-surrogate handling).
@@ -115,6 +121,12 @@ For a proven unread exec, recheck all mutable receiver and execution conditions 
 **Forward capture trial (2026-12-12).** At offset zero, a small case-sensitive Latin-1 match with at least three capturing groups can try the greedy path without saving backtracking snapshots. Admit only inputs of at most 256 bytes and programs of at most 128 instructions. Require enough remaining steps for their sum. Every accepted edge advances the program counter and every greedy run advances the input by its scan charge. An alternative skipped on a literal mismatch pays for its capture or progress operations and the failed literal. Only a completed match commits the captures and fuel. On a backward edge, failed test or unsupported operation, reset scratch and run the original backtracker with the original budget. For attribution, `IBEX_JIT_NO_LEAF_EXEC=1` disables the native entry trial and `IBEX_JIT_NO_FIRST_PATH=1` disables the forward trial.
 
 ## 3. Compiler Lowering for Full ES2024 + TypeScript (`ibex-compile`)
+
+Synchronous `Iterator` helpers (LLP 0034 §2.1) use the same step and
+close operations as `for..of`. Install methods on the shared iterator
+prototype before publishing it. Keep lazy callback state and the inner
+and outer iterators in traced private records. Charge fuel for skipped
+elements and close iterators on early return or callback failure.
 
 Build cleanly on the existing `ibex-compile` CFG/IR and `generator.rs` state-machine lowering:
 - **`async` / `await`:** Lower `async function` and `async () =>` using the exact same state-machine lowering as `generator.rs`, wrapped in an automatic promise-driver (`__ibex_async_run`) that converts each suspended `await expr` into `Promise.resolve(expr).then(resume, throwResume)` and resolves/rejects the returned `Promise`. Zero new VM opcodes required!

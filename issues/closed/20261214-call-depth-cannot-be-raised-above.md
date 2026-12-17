@@ -1,6 +1,7 @@
 # Call depth cannot be raised above 4,096 frames
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** VmConfig now supports up to 65,536 frames with proportional register storage, an independent 2,047 native re-entry limit and unchanged AOT and JIT guards.
 **Systems:** ibex-vm
 **Author:** Claude
 **Date:** 2026-12-14

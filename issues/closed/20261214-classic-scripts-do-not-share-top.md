@@ -1,6 +1,7 @@
 # Classic scripts do not share top-level let, const, and class bindings
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Classic scripts share a traced declarative record across compilations, GC and snapshots. Early closures see later declarations and redeclarations fail before execution.
 **Systems:** ibex-compile, ibex-vm, ibex-aot
 **Author:** Claude
 **Date:** 2026-12-14

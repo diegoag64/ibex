@@ -297,6 +297,7 @@ fn init_regexp_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("dotAll", BuiltinId::RegExpDotAllGetter),
         ("sticky", BuiltinId::RegExpStickyGetter),
         ("unicode", BuiltinId::RegExpUnicodeGetter),
+        ("unicodeSets", BuiltinId::RegExpUnicodeSetsGetter),
         ("hasIndices", BuiltinId::RegExpHasIndicesGetter),
     ] {
         define_getter(vm, vm.roots.intrinsics.regexp_proto, n, id)?;
@@ -351,6 +352,7 @@ fn call_regexp_subsys(
         BuiltinId::RegExpMultilineGetter => crate::es2024_wave::builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_M),
         BuiltinId::RegExpDotAllGetter => crate::es2024_wave::builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_S),
         BuiltinId::RegExpStickyGetter => crate::es2024_wave::builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_Y),
+        BuiltinId::RegExpUnicodeSetsGetter => crate::es2024_wave::builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_V),
         BuiltinId::RegExpUnicodeGetter => crate::es2024_wave::builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_U),
         BuiltinId::RegExpHasIndicesGetter => crate::es2024_wave::builtin_regexp_flag_getter(vm, this, crate::regexp::FLAG_D),
         BuiltinId::RegExpEscape => crate::es2025_core::builtin_regexp_escape(vm, args),

@@ -33,6 +33,9 @@ const FORWARD_ARRAY_READ: u8 = 18;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const FIELD_CHOICE: u8 = 19;
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+mod object_method;
+
 // @ref LLP 0007.019#2.2 — both arms use the original receiver, and
 // the comparison must still see the first read after the global lookup.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -137,9 +140,9 @@ pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
         return;
     };
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    if op == Opcode::LoadThis && code.len() <= 16 && f.flags == 0 && f.num_upvalues == 0
+    if op == Opcode::LoadThis && code.len() <= 29 && f.flags == 0 && f.num_upvalues == 0
         && f.num_params <= 1 && f.num_ics <= 2
-        && let Ok(ins) = decode_all(code)
+        && let Some(ins) = object_method::decode(code)
         && let Some(kind) = array_read(&ins, f.num_params, f.num_ics)
         && std::env::var_os("IBEX_JIT_NO_FIELD_ARRAY").is_none()
         && (kind != FORWARD_ARRAY_READ || std::env::var_os("IBEX_JIT_NO_FORWARD_ARRAY").is_none())
@@ -149,8 +152,8 @@ pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
     }
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     if op == Opcode::LoadThis && f.flags == 0 && f.num_upvalues == 0
-        && f.num_params == 0 && f.num_ics == 5 && code.len() <= 48
-        && decode_all(code).is_ok_and(|ins| field_choice(&ins))
+        && f.num_params == 0 && f.num_ics == 5 && code.len() <= 61
+        && object_method::decode(code).is_some_and(|ins| field_choice(&ins))
         && std::env::var_os("IBEX_JIT_NO_FIELD_CHOICE").is_none()
     {
         f.pad0 = FIELD_CHOICE;

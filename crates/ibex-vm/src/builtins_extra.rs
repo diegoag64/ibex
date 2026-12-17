@@ -783,6 +783,7 @@ pub fn call_builtin_extra(
         | BuiltinId::RegExpMultilineGetter
         | BuiltinId::RegExpDotAllGetter
         | BuiltinId::RegExpStickyGetter
+        | BuiltinId::RegExpUnicodeSetsGetter
         | BuiltinId::RegExpUnicodeGetter
         | BuiltinId::RegExpHasIndicesGetter
         | BuiltinId::DateToPrimitive

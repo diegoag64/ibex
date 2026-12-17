@@ -48,7 +48,6 @@ impl<'a> Facts<'a> {
         analysis: &Analysis<'a>,
         nodes: &AstNodes<'a>,
         initialized_aliases: &[(SymbolId, SymbolId)],
-        dynamic_function: bool,
     ) -> Self {
         let mut facts = Self {
             arrow_this: vec![false; analysis.functions.len()],
@@ -58,7 +57,7 @@ impl<'a> Facts<'a> {
                 .iter()
                 .map(|&u| single_return(u))
                 .collect(),
-            dynamic_globals: nodes.iter().any(|n| match n.kind() {
+            dynamic_globals: analysis.realm_bindings || nodes.iter().any(|n| match n.kind() {
                 AstKind::IdentifierReference(id) if analysis.symbol(id).is_none() => {
                     matches!(id.name.as_str(), "globalThis" | "eval")
                         || id
@@ -101,7 +100,7 @@ impl<'a> Facts<'a> {
                     };
                     owner = parent;
                 }
-                if dynamic_function || (analysis.is_cjs && analysis.source_loader.is_some()) {
+                if analysis.realm_bindings && !analysis.is_module || (analysis.is_cjs && analysis.source_loader.is_some()) {
                     facts.receiver_owners.insert(owner);
                 }
             }

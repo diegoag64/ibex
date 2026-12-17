@@ -128,7 +128,7 @@ impl Vm {
                     crate::object_es2024::construct_native_builtin(
                         self, bid, aux, name_str, live_this, live_args, bound_cap,
                     )
-                } else if bid.requires_new() {
+                } else if bid.requires_new_for(bound_cap) {
                     Err(self.make_type_error("Class constructor cannot be invoked without 'new'"))
                 } else {
                     let live_this = self.root_at(saved + 1);
@@ -226,6 +226,8 @@ impl Vm {
         if frame_regs > u16::MAX as usize
             || reg_offset + frame_regs > self.roots.reg_stack.len()
             || prev_active >= self.roots.frames.len()
+            // Each host-to-JS entry consumes native stack, unlike JS frame pushes.
+            || self.nested_rust_depth >= crate::vm::MAX_NATIVE_REENTRIES
         {
             let err = self.make_range_error("Maximum call stack size exceeded");
             self.roots.pending_exception = err;

@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = ["laser-vm-simd"]
 intl = ["dep:ibex-intl"]
-web-apis = []
+web-apis = ["dep:unicode-normalization"]
 host-error-stack = []
 host-time-zone = []
 host-async-context = []
@@ -23,6 +23,7 @@ windows-crypto = ["dep:getrandom"]
 
 [dependencies]
 zmij_ecma = "1"
+unicode-normalization = { version = "0.1.26", optional = true }
 ibex-value = { path = "../ibex-value" }
 ibex-bc = { path = "../ibex-bc" }
 ibex-heap = { path = "../ibex-heap" }

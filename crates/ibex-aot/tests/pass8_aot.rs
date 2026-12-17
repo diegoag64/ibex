@@ -159,13 +159,14 @@ const frz = Object.freeze({ [-1]: 10, 5: 20 });
 const warm = { [-1]: 10, 5: 20 };
 putVal(warm, -1, 11);
 putVal(warm, 5, 21);
+// A sloppy assignment must fail silently. Only the strict writes throw.
+putVal(frz, -1, 99);
+putVal(frz, 5, 99);
 let threw = 0;
-try { putVal(frz, -1, 99); } catch (e) { if (e instanceof TypeError) threw++; }
-try { putVal(frz, 5, 99); } catch (e) { if (e instanceof TypeError) threw++; }
 function strictPut(o, k, v) { "use strict"; o[k] = v; }
 try { strictPut(frz, -1, 88); } catch (e) { if (e instanceof TypeError) threw++; }
 try { strictPut(frz, 5, 88); } catch (e) { if (e instanceof TypeError) threw++; }
-const frzOk = frz[-1] === 10 && frz[5] === 20 && threw === 4;
+const frzOk = frz[-1] === 10 && frz[5] === 20 && threw === 2;
 
 console.log([
   s1.length === 3 && s2.length === 0,
@@ -180,10 +181,7 @@ console.log([
 "#;
     let ibc = compile_source(
         src,
-        &CompileOptions {
-            is_script: true,
-            ..Default::default()
-        },
+        &CompileOptions::classic_script(),
     )
     .expect("compile_source failed");
     let expected = "true,true,true,true,true,true,true,true";

@@ -7,6 +7,7 @@
 
 #[cfg(feature = "jit")]
 mod await_executor;
+mod collect;
 #[cfg(feature = "jit")]
 mod initializer;
 #[cfg(feature = "jit")]

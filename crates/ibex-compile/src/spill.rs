@@ -613,7 +613,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                 && !self.analysis.module_imports.contains_key(&s),
             None => self.analysis.is_cjs && matches!(id.name.as_str(), "module" | "exports"),
         };
-        if !plain || self.active_enum.is_some() {
+        if !plain || self.active_enum.is_some() || self.sloppy_script() {
             return Ok(false);
         }
         let mut stores = Vec::new();
