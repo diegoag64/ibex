@@ -122,6 +122,8 @@ The four added workloads exercise Marked 4.3.0, Mustache 4.2.0, js-yaml 3.14.1 a
 
 ## JIT-less interpreter follow-up on three M6 minis
 
+The mobile follow-up compares the same 13 applications on two physical Android phones, ARM64 iOS Simulator and Mac mini D. [ARM64 mobile measurements and build instructions](jitless-arm-mobile.md)
+
 The macOS arm64 interpreter now groups consecutive register moves. Across the 13 original applications, the full profile-guided release gained **0.6–0.9%** over individually dispatched moves and **42.6–43.0%** over the original interpreter on three M6 minis. Each cell gives the geometric mean of in-process throughput and a paired 95% interval across 24 rounds. All 13 apps were excluded from profile training. The source and build experiments used Clang 23 and fixed Rust objects. We checked the move change with fresh Cargo release builds as well. The ordinary builds used Apple Clang. [Raw timings, CPU samples, profiles and source patches](results-jitless-m6-dispatch.json)
 
 | Throughput comparison | M6 D | M6 E | M6 F |
