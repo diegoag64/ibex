@@ -196,6 +196,58 @@ The JIT-less interpreter and compiler were rebuilt at `09376194`. The original a
 
 All 13 current bytecode files matched the previous release byte for byte. The 1,872 scored processes checked warmup, iteration count, each measured answer and repeatable fuel.
 
+### Indexed reads and squared distances
+
+The Pixel 10a spent 23.7% of sampled spatial CPU cycles in indexed reads. One program counter between the exact-index check and the receiver-header load accounted for 7.6%. Moving the load before the conversion changed the emitted ARM64 code as intended. The spatial run completed 17,047,665 typed reads and computed 2,843,460 squares through a live native Math.pow call. The other 12 apps recorded zero matching calls.
+
+One build checked for an exponent of two after loading a literal. Another handled the typed read, subtraction and native square together. Each preserved dynamic callee lookup and the ordinary exceptional path. The checks covered 59 observable outputs and six finite fuel grants, including getters, proxies, changed callees, detached views, NaN and signed zero.
+
+| Change | Pixel 10a suite | Pixel 10a spatial | Pixel 5 suite | Pixel 5 spatial |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier header load with release profile | 0.999× (0.997–1.002) | 1.001× (0.998–1.004) | 1.004× (0.996–1.016) | 1.005× (0.999–1.014) |
+| Earlier header load with matched profiles | 1.000× (0.998–1.002) | 1.001× (0.997–1.006) | 1.007× (0.992–1.021) | 1.037× (0.994–1.107) |
+| Literal and native square with release profile | 0.991× (0.990–0.993) | 1.021× (1.018–1.024) | 0.988× (0.978–1.003) | 1.026× (1.021–1.035) |
+| Literal and native square with matched profiles | 1.003× (1.001–1.005) | 1.034× (1.030–1.039) | 0.985× (0.967–1.006) | 1.040× (0.939–1.139) |
+| Typed read, difference and square with release profile | 0.991× (0.989–0.993) | 1.013× (1.010–1.015) | 0.986× (0.978–0.996) | 0.980× (0.928–1.009) |
+| Typed read, difference and square with matched profiles | 1.003× (1.001–1.006) | 1.033× (1.029–1.038) | 1.006× (0.992–1.021) | 1.057× (1.018–1.122) |
+
+The phones ran on CPU 7 with 12 paired rounds for the release-profile builds and 15 for source-matched profiles. Relative to shipping main, the retrained literal build scored 0.999× (0.996–1.001) on the Pixel 10a and 0.979× (0.966–0.991) on the Pixel 5.
+
+| macOS M6 | Literal and square, suite | Typed read through square, suite |
+| --- | ---: | ---: |
+| D, release profile | 0.998× (0.994–1.001) | 0.995× (0.988–1.000) |
+| F, release profile | 0.999× (0.996–1.001) | 0.994× (0.991–0.997) |
+| F, source-matched profiles | 0.998× (0.995–1.000) | 1.003× (1.001–1.005) |
+
+With code layout held fixed, routing the eligible square through the shortcut measured 1.046× (1.044–1.048) on Pixel 10a, 1.055× (0.984–1.116) on Pixel 5, 1.032× (1.021–1.039) on M6 F. These 24-round pairs timed spatial alone. Across the full comparisons and this attribution run, 5,214 scored processes checked every benchmark answer and fuel total.
+
+### Using the second named property cache
+
+After a successful own data read, this interpreter checked whether the following instruction was another narrow named read. On a match it reused the receiver header when possible and verified the second receiver, shape, own inline slot, bounds and value. An accessor, proxy or cache miss continued through ordinary dispatch. The focused fixture exercised same-receiver, chained and independent reads, mutation, getter order, exceptions and prototype changes.
+
+| Pair of reads vs. control | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 D |
+| --- | ---: | ---: | ---: |
+| Release profile | 0.981× (0.980–0.983) | 0.964× (0.943–0.990) | 0.988× (0.986–0.991) |
+| Source-matched C profiles | 0.999× (0.995–1.001) | 1.003× (0.984–1.026) | 0.997× (0.995–0.999) |
+| Retrained candidate vs. shipping control | 0.992× (0.983–0.999) | 0.999× (0.974–1.027) | 0.991× (0.989–0.993) |
+
+For the shop workload, the retrained candidate relative to shipping control measured 1.004× (0.982–1.025) on Pixel 10a, 1.012× (0.931–1.148) on Pixel 5, 0.994× (0.982–1.000) on M6 D. The comparison covered 1,872 scored processes and checked every application answer and fuel total.
+
+### Selecting paired reads in the compiler
+
+The compiler marked disjoint pairs of narrow named reads by using the existing wide encoding for the first read. It retained the atom, receivers, destinations, cache slots and branch targets. This added 3,547 bytes across the 13 apps. The ordinary interpreter could run either set of bytecode. An experimental interpreter checked for the pair only at a wide read with a one-byte atom and handled it when both live cache entries allowed an own data read.
+
+| Comparison | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 F |
+| --- | ---: | ---: | ---: | ---: |
+| Marked bytecode in shipping VM | 1.000× (0.998–1.001) | 1.005× (0.999–1.014) | 1.003× (1.000–1.006) |
+| New VM on ordinary bytecode | 0.986× (0.983–0.988) | 0.986× (0.980–0.995) | 0.992× (0.989–0.995) |
+| Marked vs. ordinary bytecode in new VM | 0.996× (0.994–0.998) | 0.993× (0.991–0.995) | 0.994× (0.992–0.995) |
+| New VM and marked bytecode vs. shipping | 0.981× (0.980–0.983) | 0.979× (0.973–0.989) | 0.986× (0.983–0.990) |
+
+All four combinations matched each application’s answers and fuel in 1,872 scored processes. Three focused functions emitted the marked pair on the same receiver, a chained receiver and independent receivers. Both VMs matched Node on observable behavior and matched the ordinary VM on six finite fuel grants under normal and GC-stress execution.
+
+The compiler-selected pair reduced full-suite throughput by 1.9% on Pixel 10a, 2.1% on Pixel 5 and 1.4% on M6 F with the release profiles. Main retains the ordinary named reads.
+
 ## Confirmation after the RegExp and classic-script changes
 
 We rebuilt the JIT-less release at `677cd9f2`, which includes the RegExp start filter and case-folding changes and the shared classic-script runtime. The compiler emitted different bytecode for React SSR, the CSS linter and the protocol parsers. The other ten files matched. On each platform we compared the original baseline, the validated `8bf3d81e` release and this build in six paired rounds. Each build ran its own bytecode. The 936 timed processes produced the expected application results.
