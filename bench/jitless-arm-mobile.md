@@ -4,6 +4,8 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
+The latest four-platform comparison includes the JSON serialization changes on main and counts how many apps cleared 1.67×. [Current main and call experiments](#property-reads-and-function-calls-on-arm64)
+
 We compared the original interpreter at `e4126815`, the December 17 control at `776e0640`, and the symbol and capability capture decoder at `6ae5a332`. Each platform ran the same 13 applications for 16 paired rounds. The original used bytecode from its own compiler. The two control modes and the capture build used identical bytecode from the current compiler. A ratio of 1.67× means 67% more throughput, or about 40% less elapsed time.
 
 | Platform | Capture build vs. original | Capture build vs. previous release settings | Capture build vs. freshly trained control | Apps at or above 1.67× |
@@ -82,6 +84,47 @@ This follow-up includes 10,452 timed launches across the full suite and 528 in t
 The retained release uses the existing interpreter, compiler and training weights. The reweighted profiles improved fixed-core Android throughput by 0.2–0.4%. Under normal scheduling, the paired intervals for both alternatives on each phone included the shipping profile.
 
 [Application timings, benchmark order, candidate patches, profile weights and checks](results-jitless-arm-67-percent.json)
+
+### Property reads and function calls on ARM64
+
+An instrumented run counted 82,244,826 named property reads. Only 14,372 entered the slow named-read handler. Of 21,742,201 method lookups, 21,864 entered the slow lookup helper. Among 32,570,251 same-module closure calls, 10,254,195 began by loading `this` and 15,117,352 began by loading captured values. These counts include startup and warmup.
+
+| Change from shipping call dispatch | M6 D | Pixel 10a, CPU 7 | Pixel 5, CPU 7 |
+| --- | ---: | ---: | ---: |
+| Dispatch from loading `this` directly to a following named read | 1.002× (1.000–1.004) | 0.992× (0.990–0.994) | 0.988× (0.987–0.989) |
+| Share register initialization and frame entry across calls | 0.995× (0.993–0.997) | 0.996× (0.993–0.999) | 0.986× (0.984–0.988) |
+| Also dispatch directly to three common first instructions | 0.988× (0.985–0.992) | 0.997× (0.995–0.999) | 0.991× (0.990–0.993) |
+
+A separate interpreter recognized three complete function bodies during verification. The first version required a zero flags word and executed no shortcuts in these applications. The revised version accepted ordinary non-constructible methods and checked the live closure, stack space and remaining fuel. It returned the first argument directly 378,336 times, subtracted two cached numeric fields 797,002 times and returned a numeric field plus one 414,104 times. All hits came from Prettier, the codec workload and the spatial workload. Accessors, changed shapes and other cases requiring coercion used the ordinary interpreter.
+
+We then included the JSON serialization changes from `f86643e4` in both builds. The table compares their JIT-less application throughput with the original interpreter at `e4126815`. Android used normal scheduling. The final column counts individual apps reaching 1.67× on current main.
+
+| Platform | Main vs. original | Short calls vs. main | Spatial app, short calls vs. main | Apps ≥1.67× on main |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | 1.454× (1.441–1.468) | 0.987× (0.973–1.002) | 1.003× | 2/13 |
+| Pixel 5 | 1.614× (1.526–1.698) | 1.043× (0.972–1.123) | 0.994× | 3/13 |
+| M6 F, macOS | 1.545× (1.541–1.549) | 1.001× (0.999–1.004) | 1.005× | 3/13 |
+| M6 E, iOS 27.3 Simulator | 1.551× (1.523–1.580) | 1.000× (0.982–1.020) | 1.004× | 4/13 |
+
+One executable also ran with the three recognized bodies enabled and disabled at verification time. Both modes used identical bytecode, build profiles and executable hashes. The following comparisons show the effect of executing the shortcuts with code layout held fixed.
+
+| Platform | All 13 apps, enabled vs. disabled | Spatial | Codecs | Prettier |
+| --- | ---: | ---: | ---: | ---: |
+| M6 D | 1.003× (1.001–1.005) | 1.014× | 1.008× | 1.004× |
+| Pixel 10a, CPU 7 | 1.002× (0.998–1.005) | 1.012× | 1.005× | 0.998× |
+| Pixel 5, CPU 7 | 0.986× (0.973–0.997) | 1.043× | 1.074× | 1.017× |
+
+Three interpreter paths covered 1,522,319 of the 1,589,442 observed shortcuts. Limiting the checks to the one-argument call, two-argument call and getter paths measured 0.999× (0.997–1.003) on M6 D, 1.001× (0.999–1.003) on Pixel 10a and 0.997× (0.990–1.006) on Pixel 5 against current main. Both Android comparisons used CPU 7. This screen retained the existing release profiles.
+
+The source-matched broad call build also measured 1.001× (0.998–1.003) against main on M6 D, 0.997× (0.995–1.000) on Pixel 10a CPU 7 and 0.989× (0.966–1.011) on Pixel 5 CPU 7.
+
+On the Pixel 5, the broad shortcut build reached a point estimate of 1.683× (1.612–1.749) versus the original interpreter. Its paired interval against current main was 0.972–1.123× under normal scheduling. Main retains the shipping dispatch and frame entry. The Pixel 10a still needs 14.9% more throughput to reach 1.67× over all 13 apps.
+
+An independent M6 E run measured main at 1.546× the original (1.535–1.558) and 1.006× the pre-JSON control (1.002–1.011). Across these studies, 11,882 scored processes ran across the 13 workloads in paired rounds. The 95% bootstrap intervals resample complete rounds and weight every app equally. Each scored process checked the result sequence, checksum, iteration count and deterministic fuel. The candidate C profile used 32 additional checked launches on 26 held-out programs per platform. Android trained on the Pixel 10a, and Apple trained on the iOS Simulator. The original and integrated controls retained their release profiles. [Measurements, profiles, source patches and correctness checks](results-jitless-arm-67-percent.json)
+
+The shared native-call handler received 2,711,019 calls to `Array.prototype.push` across all 13 apps. Of those, 1,985,630 came through the one-argument call instruction with an explicit receiver. The existing array helper completed 2,709,155 calls, and 217,069 calls needed more capacity. The time spent entering the helper and growing arrays remains unmeasured.
+
+After the guarded string-loop JIT changes landed at `2c96a31c`, fresh JIT-less builds for macOS, Android and iOS Simulator matched the timed main binaries byte for byte.
 
 ## Confirmation after the RegExp and classic-script changes
 
