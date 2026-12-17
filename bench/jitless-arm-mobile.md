@@ -30,6 +30,20 @@ On the Pixel 10a, MessagePack encoding and decoding consumed 75.9% of the measur
 
 For this revision, extract `bench/profiles-jitless-arm-symbol-captures.tar.gz` in the Android and Apple build commands below. It contains the measured Android and iOS Simulator Clang and Rust profiles. The results file includes executable and bytecode hashes, all timed launches, run order, device conditions, diagnostics, candidate patches and suite checks. [Measured profiles](profiles-jitless-arm-symbol-captures.tar.gz) · [Measurements and validation](results-jitless-arm-67-percent.json)
 
+### Dispatching through a static branch table
+
+On the M6, 9.2–21.9% of exclusive samples from five apps landed on instructions that load an opcode byte, load its handler address or branch to it. These samples identify where execution paused. They do not measure branch misses or the time a different dispatch implementation would save.
+
+We measured a build that replaced each pointer-table lookup with address arithmetic into 256 eight-byte slots. Each slot contains an AArch64 branch-target instruction and a direct branch to the original handler. A matched control used the original pointer lookup at the same sites. The two assembly variants differed only in the dispatch instruction, the table entries and their section. The M6 ran 12 paired rounds. Each physical phone ran nine on CPU 7. All 13 applications ran in each round.
+
+| Platform | Static branches vs. matched pointer lookup | Static branches vs. release |
+|---|---:|---:|
+| M6 mini D | 0.966× (0.963–0.968) | 0.961× (0.957–0.965) |
+| Pixel 5 | 0.916× (0.911–0.921) | 0.904× (0.901–0.907) |
+| Pixel 10a | 0.956× (0.954–0.958) | 0.953× (0.951–0.955) |
+
+All three paired comparisons favored the pointer table. The release retains that implementation. [Dispatch samples, matched assembly comparison and complete timings](results-jitless-arm-67-percent.json)
+
 ## Confirmation after the RegExp and classic-script changes
 
 We rebuilt the JIT-less release at `677cd9f2`, which includes the RegExp start filter and case-folding changes and the shared classic-script runtime. The compiler emitted different bytecode for React SSR, the CSS linter and the protocol parsers. The other ten files matched. On each platform we compared the original baseline, the validated `8bf3d81e` release and this build in six paired rounds. Each build ran its own bytecode. The 936 timed processes produced the expected application results.
