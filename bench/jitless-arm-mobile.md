@@ -2,6 +2,34 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## JIT-less ARM64 throughput against the 1.67× target
+
+We compared the original interpreter at `e4126815`, the December 17 control at `776e0640`, and the symbol and capability capture decoder at `6ae5a332`. Each platform ran the same 13 applications for 16 paired rounds. The original used bytecode from its own compiler. The two control modes and the capture build used identical bytecode from the current compiler. A ratio of 1.67× means 67% more throughput, or about 40% less elapsed time.
+
+| Platform | Capture build vs. original | Capture build vs. previous release settings | Capture build vs. freshly trained control | Apps at or above 1.67× |
+|---|---:|---:|---:|---:|
+| Pixel 10a, Android 16 | 1.442× (1.429–1.455) | 1.018× (1.010–1.027) | 1.005× (0.998–1.012) | 2/13 |
+| Pixel 5, Android 14 | 1.627× (1.550–1.712) | 1.075× (1.005–1.145) | 1.030× (0.982–1.078) | 3/13 |
+| M6 mini D, macOS | 1.529× (1.522–1.534) | 1.007× (1.005–1.010) | 1.006× (1.004–1.008) | 3/13 |
+| M6 mini E, iOS 27.3 Simulator | 1.532× (1.511–1.553) | 1.025× (1.017–1.035) | 1.012× (1.001–1.023) | 4/13 |
+
+Android used normal scheduling for this table. The Apple comparator with previous settings used the existing release profiles. For the freshly trained comparison, each C profile came from the corresponding interpreter source. Apple builds used M6 iOS Simulator training, Android builds used Pixel 10a training, and each platform held its Rust profile fixed across the two freshly trained builds. The canonical profile schedule ran 26 distinct workloads, with all 13 scored applications excluded. Intervals resample complete rounds and give each app equal weight.
+
+| Workload vs. original | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+|---|---:|---:|---:|---:|
+| Delaunay and RBush | 1.105× | 1.147× | 1.051× | 1.067× |
+| MessagePack, XML and CSV | 1.145× | 1.204× | 1.148× | 1.152× |
+| MiniSearch | 1.264× | 1.289× | 1.274× | 1.268× |
+| React server rendering | 1.444× | 1.549× | 1.420× | 1.434× |
+
+Across the four platforms the original fixed-profile decoder experiment increased React server-rendering throughput by 5.1%, 4.7%, 8.1%, 8.6% on Pixel 10a, Pixel 5, macOS and iOS Simulator, respectively. The Android decoder experiment used CPU 7 on each phone. A diagnostic run of the control counted 5,000,454 scalar symbol or capability decodes in React server rendering. Expanding those tags alongside objects and cells in a four-slot group reduced that count to 256,608 with the same workload and output. A differential test checked 1,822,500 expanded registers against the scalar decoder, including both maximum IDs, mixed groups, tails, unsigned pointer offsets and boxed NaN.
+
+Forward branch inversion reduced total bytecode size by 484 bytes across nine changed applications. Guarded Math fast paths, executing a following literal after an indexed read, and BOLT post-link layout each failed to deliver a consistent suite gain. BOLT sampled 128 checked training processes on the Pixel 10a. Its whole-executable rewrite failed on a computed dispatch target. The measured rewrite preserved the dispatcher and changed the layout of 17 other profiled functions.
+
+On the Pixel 10a, MessagePack encoding and decoding consumed 75.9% of the measured codec phases, queries consumed 74.7% of MiniSearch, and triangulation plus nearest-point lookup consumed 73.6% of the spatial workload. On the M6, indexed reads accounted for 883 of 3,892 exclusive CPU samples in the spatial app. See the per-app results for differences across workloads and platforms. These iOS measurements used a simulator. Physical iPhone throughput is unmeasured.
+
+For this revision, extract `bench/profiles-jitless-arm-symbol-captures.tar.gz` in the Android and Apple build commands below. It contains the measured Android and iOS Simulator Clang and Rust profiles. The results file includes executable and bytecode hashes, all timed launches, run order, device conditions, diagnostics, candidate patches and suite checks. [Measured profiles](profiles-jitless-arm-symbol-captures.tar.gz) · [Measurements and validation](results-jitless-arm-67-percent.json)
+
 ## Confirmation after the RegExp and classic-script changes
 
 We rebuilt the JIT-less release at `677cd9f2`, which includes the RegExp start filter and case-folding changes and the shared classic-script runtime. The compiler emitted different bytecode for React SSR, the CSS linter and the protocol parsers. The other ten files matched. On each platform we compared the original baseline, the validated `8bf3d81e` release and this build in six paired rounds. Each build ran its own bytecode. The 936 timed processes produced the expected application results.
