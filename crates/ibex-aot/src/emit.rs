@@ -454,11 +454,11 @@ pub(super) fn emit_function_inner(
         let captured = matches!(counted, Some(CountedLoop::TypedNumericLoop {
             top_test: Some(TopTest::Cell { .. }), ..
         }));
-        let mut emit_loop = |out: &mut String, cl| {
-            emit_counted_loop_with_helpers(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves, Some(&mut helpers));
+        let emit_loop = |out: &mut String, cl, helpers: &mut crate::loop_opt::LoopHelpers| {
+            emit_counted_loop_with_helpers(out, view, &fa.insts, cl, fa.live_in[inst_idx], nregs, frame_backed, prefix, hints.num_leaves, Some(helpers));
         };
         if let Some(cl) = counted && captured {
-            emit_loop(out, cl);
+            emit_loop(out, cl, &mut helpers);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
             crate::loop_opt::affine::emit_preheader_reset(out, inst_idx, plan);
@@ -475,12 +475,13 @@ pub(super) fn emit_function_inner(
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
         if fa.has_loops && counted.is_none() && fa.cfg_label_pcs.contains(&pc) {
             crate::loop_opt_grid::emit(out, fa, inst_idx);
+            crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
             crate::loop_opt::affine::emit_affine_loop(out, &ctx, inst_idx, plan);
         }
         if let Some(cl) = counted && !captured {
-            emit_loop(out, cl);
+            emit_loop(out, cl, &mut helpers);
         }
         if let Some(chunk) = next_chunk.next_if(|chunk| chunk.pc == pc) {
             if chunk.action.is_some() {

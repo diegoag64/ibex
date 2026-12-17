@@ -558,3 +558,139 @@ pub fn emit_string_byte_loop(
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
 }
+
+/// Match the ASCII arm of `charCodeAt(index++)` loops. The ordinary code handles the
+/// first non-ASCII code unit and all paths whose method, storage or fuel guards miss.
+/// @ref LLP 0004#ascii-prefix-loops — only the index and cursor can be live after a skipped run.
+pub(crate) fn emit_ascii_prefix(
+    out: &mut String,
+    helpers: &mut String,
+    ctx: &crate::emit::EmitCtx<'_>,
+    top: usize,
+) {
+    use DecodedOp::*;
+    let fa = ctx.fa;
+    let Some((head, tail)) = fa.insts[top..].split_first_chunk::<7>() else { return };
+    let [
+        GetById { dst: method, obj: string, atom, ic },
+        Mov { dst: old_index, src: index },
+        AddI8N { dst: advanced, src: from, imm: 1 },
+        CallThis1 { dst: value, callee, this_r, a0 },
+        LoadConstF64 { dst: mask, idx },
+        BitAnd { dst: tested, a, b },
+        JStrictNeqI8 { a: condition, imm: 0, target: other },
+    ] = head.each_ref().map(|inst| inst.op) else { return };
+    if (advanced, from, callee, this_r, a0) != (index, old_index, method, string, old_index)
+        || old_index == method || mask == value || condition != tested
+        || !((a == value && b == mask) || (a == mask && b == value))
+        || ctx.view.const_f64(idx) != Some(f64::from(0xffff_ff80u32))
+        || !ctx.view.string_entry(atom.into()).is_some_and(|s| !s.is_two_byte && s.raw == b"charCodeAt")
+    {
+        return;
+    }
+    let Some(step) = tail.first() else { return };
+    let (cursor, output, store_index, jump_at) = if let AddI8N { dst, src, imm: 1 } = step.op {
+        if dst != src {
+            return;
+        }
+        (dst, None, None, 1)
+    } else {
+        let [_, advance, store, ..] = tail else {
+            return;
+        };
+        let IncDec {
+            dst: key,
+            old: cursor,
+            delta: 0,
+        } = step.op
+        else {
+            return;
+        };
+        let IncDec { dst, old, delta: 1 } = advance.op else {
+            return;
+        };
+        let PutByVal {
+            obj,
+            key: store_key,
+            val,
+        } = store.op
+        else {
+            return;
+        };
+        if (dst, old, store_key, val) != (cursor, key, key, value)
+            || key == value
+            || tested == value
+        {
+            return;
+        }
+        (cursor, Some(obj), Some(key), 3)
+    };
+    let Some([jump, next, ..]) = tail.get(jump_at..) else {
+        return;
+    };
+    if next.pc != other {
+        return;
+    }
+    let (Jmp { target } | Jmp32 { target }) = jump.op else {
+        return;
+    };
+    let Ok(latch) = fa.insts.binary_search_by_key(&target, |inst| inst.pc) else {
+        return;
+    };
+    let (JLess {
+        a,
+        b: limit,
+        target: back,
+    }
+    | JLessN {
+        a,
+        b: limit,
+        target: back,
+    }) = fa.insts[latch].op
+    else {
+        return;
+    };
+    if a != index || back != head[0].pc || target <= jump.pc {
+        return;
+    }
+
+    // None of the permanent operands can alias another or a transient result. A transient
+    // result that escapes to either successor of the latch requires the scalar body.
+    let mut permanent = RegSet::EMPTY;
+    for reg in [Some(string), Some(index), Some(limit), Some(cursor), output]
+        .into_iter()
+        .flatten()
+    {
+        if permanent.contains(reg) {
+            return;
+        }
+        permanent.insert(reg);
+    }
+    for reg in [
+        Some(method),
+        Some(old_index),
+        Some(value),
+        Some(mask),
+        Some(tested),
+        store_index,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if permanent.contains(reg) || fa.live_in[latch].contains(reg) {
+            return;
+        }
+    }
+
+    helpers.push_str(include_str!("ascii_prefix.c"));
+    let dest = output.map_or_else(|| "ETAG_UNDEFINED".to_string(), |reg| format!("r{reg}"));
+    let copy = u8::from(output.is_some());
+    let _ = writeln!(
+        out,
+        "    {{ uint32_t n = ibex_aot_ascii_prefix(vm, cage, &ics[{ic}u], r{string}, r{index}, r{limit}, r{cursor}, {dest}, budget, {copy});"
+    );
+    let _ = writeln!(
+        out,
+        "      if (n) {{ r{index} = f64_to_u64(u64_to_f64(r{index}) + n); r{cursor} = f64_to_u64(u64_to_f64(r{cursor}) + n); budget -= n - 1u; goto L_pc_{target}; }} }}"
+    );
+}
