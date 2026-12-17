@@ -210,7 +210,23 @@
             uint64x2_t right = vreinterpretq_u64_u32(vzip2q_u32(low, high));
             if (vminvq_u32(pointers) == 0u) {
                 uint32x4_t smi = vceqq_u32(tags, vdupq_n_u32(STAG_SMI));
-                if (vminvq_u32(vorrq_u32(pointers, smi)) == 0u) break;
+                if (vminvq_u32(vorrq_u32(pointers, smi)) == 0u) {
+                    /* @ref LLP 0001#3.1 — the symbol/capability payload is a 28-bit ID.
+                     * Bit three distinguishes the two register tags. */
+                    _Static_assert((ETAG_SYMBOL | (UINT64_C(1) << 47)) == ETAG_HOST_CAP,
+                                   "symbol and capability tags");
+                    uint32x4_t ids = vceqq_u32(tags, vdupq_n_u32(STAG_SYM_OR_CAP));
+                    if (vminvq_u32(vorrq_u32(pointers, ids)) == 0u) break;
+                    uint32x4_t cap = vshlq_n_u32(vandq_u32(values, vdupq_n_u32(8u)), 12);
+                    uint32x4_t tag = vorrq_u32(vdupq_n_u32((uint32_t)(ETAG_SYMBOL >> 32)), cap);
+                    high = vbslq_u32(ids, tag, high);
+                    low = vbslq_u32(ids, vshrq_n_u32(values, 4), low);
+                    left = vreinterpretq_u64_u32(vzip1q_u32(low, high));
+                    right = vreinterpretq_u64_u32(vzip2q_u32(low, high));
+                    memcpy(dst + i, &left, sizeof(left));
+                    memcpy(dst + i + 2u, &right, sizeof(right));
+                    continue;
+                }
                 int32x4_t integers = vshrq_n_s32(vreinterpretq_s32_u32(values), 3);
                 uint64x2_t first_numbers = vreinterpretq_u64_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(integers))));
                 uint64x2_t last_numbers = vreinterpretq_u64_f64(vcvtq_f64_s64(vmovl_high_s32(integers)));

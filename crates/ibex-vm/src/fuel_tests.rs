@@ -265,7 +265,6 @@ fn wide_captures_preserve_live_cells_and_overlapping_tail_on_resume() {
     }
 }
 
-#[cfg(all(feature = "jit", target_feature = "sse2"))]
 #[test]
 fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
     use ibex_value::{HostCap, MAX_SMALL_ID, SymbolId};
@@ -286,22 +285,19 @@ fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
         read(s, cap, obj, s, cap, obj, s)();
         if (a !== s || b !== cap || c !== obj || d !== s ||
             e !== cap || f !== obj || g !== s) throw 1;
-        // A small integer and boxed number force fallback in the overlapping group.
+        // A small integer and boxed number exercise the mixed capture fallback.
         read(cap, s, s, cap, s, -7, 0.125)();
         "#,
         &Default::default(),
     )
     .unwrap();
-    let run = |vector| {
+    let run = |configure: &dyn Fn(&mut Vm)| {
         let mut vm = Vm::new(VmConfig {
             fuel_budget: 1,
             ..VmConfig::default()
         })
         .unwrap();
-        let stubs = [core::ptr::null(); crate::jit_rt::JIT_STUB_COUNT];
-        if vector {
-            vm.state.jit_stubs = stubs.as_ptr();
-        }
+        configure(&mut vm);
         let cap = HostCap(MAX_SMALL_ID);
         let sym = SymbolId(MAX_SMALL_ID);
         vm.set_global("cap", Value::from_host_cap(cap)).unwrap();
@@ -323,7 +319,13 @@ fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
         assert_eq!(vm.get_global("g").as_f64(), Some(0.125));
         (stops, vm.fuel_spent())
     };
-    assert_eq!(run(true), run(false));
+    let regular = run(&|_| {});
+    assert!(!regular.0.is_empty());
+    #[cfg(all(feature = "jit", target_feature = "sse2"))]
+    {
+        let stubs = [core::ptr::null(); crate::jit_rt::JIT_STUB_COUNT];
+        assert_eq!(regular, run(&|vm| vm.state.jit_stubs = stubs.as_ptr()));
+    }
 }
 
 #[test]
