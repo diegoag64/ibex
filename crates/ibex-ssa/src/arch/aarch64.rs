@@ -28,6 +28,10 @@ use ibex_vm::jit_rt::JitHelperId;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod packed;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod numeric;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod products;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod stencil;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod bilinear;
@@ -563,6 +567,12 @@ impl<'a> Arm64Emitter<'a> {
         let lbl = self.bb_labels[bi];
         self.buf.bind(lbl);
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        if let Some(product) = super::products::select(self.hir, bi)
+            && std::env::var_os("IBEX_JIT_NO_WIDE_PRODUCTS").is_none()
+        {
+            self.wide_product(bi, product);
+        }
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         if let Some(row) = super::distance::select(self.hir, bi)
             && std::env::var_os("IBEX_JIT_NO_DISTANCE").is_none()
         {
@@ -706,6 +716,22 @@ impl<'a> Arm64Emitter<'a> {
                     a.buf.bind(ok);
                 }
                 self.store_gp(dst, X_SCR0);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardNumericStorage { arr, writable, deopt } => {
+                self.numeric_storage(dst, *arr, *writable, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadNumericElem { arr, idx, deopt } => {
+                self.numeric_element(dst, *arr, *idx, *deopt, false);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::StoreIntegerElem { arr, idx, val, deopt } => {
+                self.numeric_element(*val, *arr, *idx, *deopt, true);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardUnsignedInt { val, max, truncate, deopt } => {
+                self.unsigned_int(dst, *val, *max, *truncate, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::GuardPackedDoubleArr { val, deopt } if packed_doubles() => {
