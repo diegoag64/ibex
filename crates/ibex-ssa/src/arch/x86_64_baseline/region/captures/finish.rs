@@ -500,6 +500,19 @@ mod tests {
     }
 
     #[test]
+    fn boxing_a_primitive_resumes_after_the_initial_append() {
+        check(
+            r#"
+            g.walk(out,"az","x",o);
+            g.walk(out,17,"x",o);
+            g.walk(out,null,"x",o);
+            g.walk(out,{a:8},"x",o);
+            print(out.join("|"));
+        "#,
+        );
+    }
+
+    #[test]
     fn guarded_returns_preserve_getters_and_replaced_callbacks() {
         check(
             r#"

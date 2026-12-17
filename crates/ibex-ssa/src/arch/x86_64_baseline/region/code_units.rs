@@ -23,7 +23,7 @@ struct Collect {
     push: u8,
     global: Site,
     method: Site,
-    apply: Site,
+    apply: Option<Site>,
 }
 
 fn unique(regs: &[u8]) -> bool {
@@ -269,7 +269,7 @@ fn select(view: &ModuleView<'_>, meta: &FunctionMeta, code: &[DecodedInst]) -> O
     } else {
         rest
     };
-    let [global, get, create, copy, append, method, call, end @ ..] = finish else {
+    let [global, get, create, copy, append, tail @ ..] = finish else {
         return None;
     };
     let GetGlobalById { dst: g, atom, ic } = global.op else {
@@ -298,26 +298,6 @@ fn select(view: &ModuleView<'_>, meta: &FunctionMeta, code: &[DecodedInst]) -> O
     else {
         return None;
     };
-    let GetById {
-        dst: m,
-        obj: receiver,
-        atom,
-        ic,
-    } = method.op
-    else {
-        return None;
-    };
-    let apply = Site { atom, ic };
-    let CallThis2 {
-        dst: res,
-        callee,
-        this_r,
-        a0,
-        a1,
-    } = call.op
-    else {
-        return None;
-    };
     let v = args.checked_add(1)?;
     if !unique(&[out, g, f, args, v])
         || obj != g
@@ -325,16 +305,33 @@ fn select(view: &ModuleView<'_>, meta: &FunctionMeta, code: &[DecodedInst]) -> O
         || bid != BuiltinId::ArrayAppendIterable as u16
         || base != args
         || [g, f, args].contains(&s)
-        || receiver != f
-        || [g, f, args].contains(&m)
-        || (callee, this_r, a0, a1) != (m, f, g, args)
     {
         return None;
     }
+    // @ref LLP 0032.003#2.3 — spread uses a private argument array.
+    // Only the older lowering performs an observable .apply lookup.
+    let (apply, res, end) = match tail {
+        [call, end @ ..]
+            if let CallBuiltin { dst, bid, base, argc: 3 } = call.op
+                && bid == BuiltinId::ReflectApply as u16
+                && base == f && f.checked_add(1) == Some(g) && g.checked_add(1) == Some(args) =>
+        {
+            (None, dst, end)
+        }
+        [method, call, end @ ..]
+            if let GetById { dst: m, obj, atom, ic } = method.op
+                && obj == f && ![g, f, args].contains(&m) && Some(m) != acc
+                && let CallThis2 { dst, callee, this_r, a0, a1 } = call.op
+                && (callee, this_r, a0, a1) == (m, f, g, args) =>
+        {
+            (Some(Site { atom, ic }), dst, end)
+        }
+        _ => return None,
+    };
     match (acc, end) {
         (None, [ret]) if ret.op == Ret(res) => {}
         (Some(text), [add, ret])
-            if ![out, g, f, args, v, s, m, res].contains(&text)
+            if ![out, g, f, args, v, s, res].contains(&text)
                 && add.op
                     == (Add {
                         dst: text,
@@ -440,9 +437,21 @@ impl Collector {
         a.mov_rr(Gpr::Rdx, SCR0);
         data_property(a, id, plan.method.atom, plan.method.ic, false, miss)?;
         guard_native_fn(a, BuiltinId::StringFromCharCode as u32, miss);
-        a.mov_rr(Gpr::Rdx, SCR0);
-        data_property(a, id, plan.apply.atom, plan.apply.ic, false, miss)?;
-        guard_native_fn(a, BuiltinId::FunctionApply as u32, miss);
+        if let Some(apply) = plan.apply {
+            a.mov_rr(Gpr::Rdx, SCR0);
+            data_property(a, id, apply.atom, apply.ic, false, miss)?;
+            guard_native_fn(a, BuiltinId::FunctionApply as u32, miss);
+        } else {
+            // @ref LLP 0019.003#35-large-argument-lists — the VM owns
+            // the host stack check for a deeply nested Reflect.apply.
+            let (depth, threshold) = Vm::SPREAD_STACK_GUARD;
+            a.mov_rm64(SCR0, R_VM, core::mem::offset_of!(VmState, vm_ptr) as i32);
+            a.test_rr(SCR0, SCR0);
+            a.jcc(Cc::E, miss);
+            a.mov_rm32(SCR0, SCR0, depth as i32);
+            a.cmp32_ri(SCR0, threshold as i32);
+            a.jcc(Cc::Ae, miss);
+        }
         byte_search::index_at(a, arg(plan.count), Gpr::R9, true, miss);
         a.cmp32_ri(Gpr::R9, 128);
         a.jcc(Cc::A, miss);
@@ -597,6 +606,9 @@ mod tests {
                Object.defineProperty(String,"fromCharCode",{get(){ print("from");return old; }});
                print(build(bytes,1,3));"#,
             r#"String.fromCharCode.apply=function(_,a){print(a.length);return "changed";};
+               print(build(bytes,1,3));"#,
+            r#"Object.defineProperty(String.fromCharCode,"apply",{get(){throw "read apply";}});
+               Reflect.apply=function(){throw "read Reflect.apply";};
                print(build(bytes,1,3));"#,
             r#"Array.prototype[Symbol.iterator]=function*(){ print("iter"); yield 87; };
                print(build(bytes,1,3));"#,
