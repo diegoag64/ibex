@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, the ARM64 JIT used **63.11% less CPU on Crypto** and **14.03% less across eight fixed workloads** on three M6 minis. [V8-v7 scores and application timings](#integer-array-updates-on-three-m6-minis)
+
 On December 17, 2026, native iterator calls and integer edit distance loops reduced Ibex CPU time by **32.02% on MiniSearch** and **5.33% across 13 apps** on three M6 minis. [Application timings and V8-v7 scores](#native-iterator-calls-and-edit-distance-on-three-m6-minis)
 
 On December 17, 2026, Ibex took the lead on **NavierStokes** and retained its **RegExp** lead on three M6 minis. Total CPU time fell **1.59%** across eight fixed workloads and rose **0.24%** across 13 apps. [Packed array loops and measurements](#packed-array-loops-on-three-m6-minis)
@@ -968,3 +970,74 @@ We checked three sets of 963 output lines covering byte offsets, overlapping row
 On the combined tree each mini passed 127 SSA tests both normally and under GC stress, ten end-to-end tests and Clippy. On F the measured executable passed 83 conformance tests, five library suites and all 107 active Test262 core cases with and without JIT. Conformance and the libraries also passed under GC stress. Linux x86-64 passed 869 SSA tests, 11 end-to-end tests and Clippy.
 
 [Paired samples, peer runs, screening results and hashes in arm64IteratorRows](results-js-engines-m6-jit.json)
+
+## Integer array updates on three M6 minis
+
+[Ibex 3b9f4684](https://github.com/expo/ibex/commit/3b9f46845b8a4cfa690392b0b73196afbc953c61) with JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **2 of 8** V8-v7 scores, **2 of 13** in-app timings and **6 of 13** whole-process timings. The Ibex Crypto score increased from [11,389](#native-iterator-calls-and-edit-distance-on-three-m6-minis) to **31,493**. Bun scored 167,940 and Node scored 121,330.
+
+The ARM64 JIT now keeps more array updates in integer registers. When a loop splits integers into halves for multiplication and the compiler can prove the ranges, it can replace the split arithmetic with a 64-bit multiply-add. The loop checks each element before writing and can resume the original code from the first unprocessed element. Recompiled property reads also use recorded object layouts to try a direct load before calling the existing helper.
+
+Higher V8-v7 scores are faster. Each score is the median of nine complete runs per engine, with engine order rotating across three hosts and three rounds. The final column compares Ibex CPU time on fixed inputs with [the control at f5198588](https://github.com/expo/ibex/commit/f51985887d7c9371a85af4e85f5991b778e36221). Negative values mean less CPU time.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 5,204 | 103,728 | 89,844 | −0.51% |
+| DeltaBlue | 6,037 | 156,792 | 224,669 | +0.02% |
+| Crypto | 31,493 | 167,940 | 121,330 | −63.11% |
+| RayTrace | 28,728 | 358,451 | 244,714 | −0.44% |
+| EarleyBoyer | 22,852 | 177,982 | 211,880 | +0.28% |
+| RegExp | **49,831** | 44,776 | 28,940 | +0.16% |
+| Splay | 26,705 | 70,777 | 48,610 | +0.04% |
+| NavierStokes | **100,615** | 76,426 | 89,485 | +0.70% |
+| Score | 23,281 | 120,050 | 106,069 | — |
+
+### Application timings with integer array updates
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.125** | 9.887 | 28.149 | −0.16% |
+| react-dom-ssr | 17 | 9 | 12 | 20.472 | 18.028 | 34.809 | −0.06% |
+| edge-api-hono | **2** | 3 | 3 | **4.226** | 8.35 | 21.829 | +0.37% |
+| graphql-engine | 21 | 14 | 14 | 25.567 | 24.896 | 38.742 | +0.27% |
+| search-etl-minisearch | 25 | 15 | 19 | 26.883 | 20.432 | 39.122 | +0.43% |
+| css-linter-postcss | 15 | 7 | 7 | 17.504 | 13.238 | 27.774 | −0.17% |
+| prettier-format-js | 52 | 30 | 28 | 58.356 | 42.255 | 54.977 | −0.06% |
+| async-sse-pipeline | 3 | 2 | 3 | **4.643** | 7.31 | 21.805 | −0.10% |
+| protocols-msgpack-xml-csv | 28 | 13 | 15 | 31.624 | 19.912 | 36.193 | +0.07% |
+| spatial-delaunay-rbush | 20 | 9 | 11 | 22.274 | 14.735 | 30.154 | +0.36% |
+| exact3-shop-page | 0.176 | 0.158 | 0.23 | **4.313** | 7.933 | 22.154 | +0.00% |
+| server-access-log | **0.317** | 0.336 | 0.532 | **6.221** | 10.049 | 26.113 | +0.33% |
+| server-position-feed | 0.679 | 0.534 | 0.604 | **9.554** | 11.89 | 26.787 | −1.19% |
+
+During the first run on E, the one-minute load average reached 61.6. We kept all runs in the table and repeated all three rounds on E in the same order. Substituting that repeat gives overall scores of 23,281 for Ibex, 120,050 for Bun and 106,069 for Node. Both that comparison and the medians on D and F alone give Ibex the same two wins, RegExp and NavierStokes.
+
+Each application result is the median of the three host results. Each mini ran the ten `bench/real-apps.mjs` workloads with 48 samples and the three `bench/run.mjs --apps` workloads with 36 samples. We used the [same harnesses](#adjacent-interpreter-instructions-on-three-m6-minis), verified both peer archives and executables, and checked all application outputs. The Ibex release executable grew by 33,072 bytes.
+
+### CPU time and tradeoffs for integer arrays
+
+Crypto accounted for most of the gain. The other seven fixed workloads together changed by −0.07% (−0.58% to +0.24%). Total application CPU time changed by +0.03% (−0.03% to +0.10%). The position feed used 1.19% less CPU, while MiniSearch used 0.44% more. On the fixed workloads NavierStokes used 0.70% more and Richards used 0.51% less.
+
+| Mini | Crypto | Eight fixed workloads | 13 applications |
+| --- | ---: | ---: | ---: |
+| D | −63.12% (−63.22% to −63.09%) | −14.57% (−15.25% to −13.86%) | −0.02% (−0.08% to +0.08%) |
+| E | −63.13% (−63.25% to −62.96%) | −13.89% (−14.46% to −13.63%) | +0.12% (−0.00% to +0.20%) |
+| F | −63.00% (−63.10% to −62.84%) | −13.95% (−14.26% to −13.71%) | −0.00% (−0.05% to +0.14%) |
+| Pooled | −63.11% (−63.16% to −63.01%) | −14.03% (−14.40% to −13.81%) | +0.03% (−0.03% to +0.10%) |
+
+Each mini ran eight matched fixed rounds and 48 matched application rounds. The two builds ran in fresh processes, with randomized workload order and alternating build order for each workload. The table shows median changes in summed child CPU time per round, with 95% bootstrap intervals from 4,000 resamples of complete rounds. All 4,128 timed launches matched the control's output and fuel total.
+
+### Comparing the alternatives
+
+In four preliminary rounds on D, checked numeric updates and integer arithmetic reduced Crypto CPU time by 40.92%. In six further rounds, the wide multiply-add saved another 36.37% on D. On E it saved 35.98% even with the direct return disabled. With wide products disabled on F, the interval included zero.
+
+Combining the two tag checks and unrolling the loop each increased CPU time. In a separate six-round comparison, trying the recorded property slot first saved 1.98% on E. A second shortcut for pairs of layouts saved only 0.17% on F with an interval spanning zero. We kept the recorded slot probe alone. These trials are separate from the final paired measurements.
+
+### Arithmetic and build checks
+
+Each mini compared 450 cases across the control JIT, the new JIT, the Ibex interpreter, Bun and Node. The cases covered 26-bit and 28-bit results, work after the loop, overlapping arrays, fractional values, holes, negative zero and nonfinite numbers. Every engine printed the same results and destination arrays for each input. All three Ibex configurations spent the same fuel per input.
+
+Each mini passed 137 SSA tests both normally and under GC stress, ten end-to-end tests and Clippy. F also passed the SSA tests with both wide products and the new property probe disabled. On F the release passed 83 conformance tests, five library suites and all 107 active Test262 core cases with and without JIT. Conformance and the libraries also passed under GC stress. Linux x86-64 passed 869 SSA tests, 11 end-to-end tests and Clippy.
+
+[Paired samples, peer runs, screening results and hashes in arm64WideProducts](results-js-engines-m6-jit.json)
