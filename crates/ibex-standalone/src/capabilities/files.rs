@@ -114,6 +114,20 @@ impl Policy {
             })
             .max_by_key(|g| g.name.as_os_str().len())
     }
+    // @ref LLP 0019.004#where-module-loading-stops — Oxc checks the directory
+    // above node_modules before looking for the package. Infer search prefixes
+    // from the grant names alone. Never stat a parent or infer a sibling.
+    #[cfg(feature = "builder")]
+    pub(super) fn module_search_prefix(&self, path: &Path) -> bool {
+        self.paths.iter().any(|grant| {
+            grant.tree
+                && grant.right == Right::Import
+                && grant.name.strip_prefix(path).is_ok_and(|tail| {
+                    !tail.as_os_str().is_empty()
+                        && (tail.starts_with("node_modules") || path.ends_with("node_modules"))
+                })
+        })
+    }
     #[cfg(feature = "builder")]
     pub(crate) fn can_load(&self, path: &Path) -> bool {
         absolute(path).is_ok_and(|name| {

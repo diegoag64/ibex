@@ -440,6 +440,10 @@ impl Operation {
             },
             Stat { big, .. } => Ok(Output::Stat(read()?.metadata()?, big)),
             Access(0 | 4) => read().map(|_| Output::Done),
+            // @ref LLP 0019.004#4-what-a-grant-buys — check W_OK and R_OK | W_OK
+            // through the same pinned descriptors as a write. No create or truncate.
+            Access(2) => p.open(path, libc::O_WRONLY, 0).map(|_| Output::Done),
+            Access(6) => p.open(path, libc::O_RDWR, 0).map(|_| Output::Done),
             Realpath => {
                 read()?;
                 Ok(Output::Path(

@@ -156,6 +156,65 @@ fn launch_boundary_and_policy_files() {
     }
 }
 
+// @ref LLP 0019.004#where-module-loading-stops — a package tree can stand alone.
+#[test]
+fn package_search_starts_at_explicit_module_roots() {
+    let d = tempdir().unwrap();
+    for path in [
+        "app/src",
+        "app/node_modules/tool",
+        "app/node_modules/@lib/utils/dist",
+    ] {
+        fs::create_dir_all(d.path().join(path)).unwrap();
+    }
+    write(&d, "app/private.js", "throw Error('private file loaded')");
+    write(&d, "app/package.json", "not valid JSON");
+    write(
+        &d,
+        "app/node_modules/@lib/utils/package.json",
+        r#"{"type":"module","exports":{"./helpers":"./dist/helpers.js"}}"#,
+    );
+    write(
+        &d,
+        "app/node_modules/@lib/utils/dist/helpers.js",
+        "export const add = n => n + 1",
+    );
+    let entry = "app/node_modules/tool/cli.mjs";
+    write(
+        &d,
+        entry,
+        r#"
+import { add } from '@lib/utils/helpers'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+assert.throws(() => fs.statSync('app'), {code:'ERR_ACCESS_DENIED'})
+assert.throws(() => fs.readFileSync('app/package.json'), {code:'ERR_ACCESS_DENIED'})
+assert.throws(() => fs.readFileSync('app/node_modules/@lib/utils/dist/helpers.js'),
+              {code:'ERR_ACCESS_DENIED'})
+console.log(add(41))
+"#,
+    );
+    for grants in [
+        &["--allow-import=app/node_modules/"][..],
+        &[
+            "--allow-import=app/node_modules/tool/",
+            "--allow-import=app/node_modules/@lib/utils/",
+        ],
+    ] {
+        assert_eq!(
+            ok(launch(&d).args(grants).arg(entry).output().unwrap()),
+            "42\n"
+        );
+    }
+    write(&d, "app/src/bad.mjs", "import '../private.js'");
+    denied(
+        launch(&d)
+            .args(["--allow-import=app/node_modules/", "app/src/bad.mjs"])
+            .output()
+            .unwrap(),
+    );
+}
+
 #[test]
 fn workspace_and_late_imports_do_not_disclose_data() {
     let d = tempdir().unwrap();
@@ -194,6 +253,55 @@ console.log(x)"#,
             .unwrap()),
         "2\n"
     );
+}
+
+// @ref LLP 0019.004#4-what-a-grant-buys — Pi checks both rights before editing.
+#[test]
+fn access_checks_use_the_requested_file_rights_without_mutation() {
+    let d = tempdir().unwrap();
+    for file in ["input", "output", "both"] {
+        write(&d, file, "unchanged");
+    }
+    write(
+        &d,
+        "check.mjs",
+        r#"
+import fs from "node:fs";
+import assert from "node:assert/strict";
+const {R_OK, W_OK, X_OK} = fs.constants;
+const both = R_OK | W_OK;
+for (const [file, mode] of [["input", R_OK], ["output", W_OK], ["both", both]]) {
+  fs.accessSync(file, mode);
+  await fs.promises.access(file, mode);
+}
+for (const [file, mode] of [["input", both], ["output", both], ["output", R_OK],
+                             ["input", W_OK], ["both", X_OK], ["unknown", W_OK]]) {
+  assert.throws(() => fs.accessSync(file, mode), {code:"ERR_ACCESS_DENIED"});
+  await assert.rejects(fs.promises.access(file, mode), {code:"ERR_ACCESS_DENIED"});
+}
+await assert.rejects(fs.promises.access("missing", W_OK), {code:"ENOENT"});
+console.log("ok")
+"#,
+    );
+    let out = launch(&d)
+        .args([
+            "--allow-read=input",
+            "--allow-write=output",
+            "--allow-read=both",
+            "--allow-write=both",
+            "--allow-write=missing",
+            "check.mjs",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ok(out), "ok\n");
+    assert!(!d.path().join("missing").exists());
+    for file in ["input", "output", "both"] {
+        assert_eq!(
+            fs::read_to_string(d.path().join(file)).unwrap(),
+            "unchanged"
+        );
+    }
 }
 
 #[test]
