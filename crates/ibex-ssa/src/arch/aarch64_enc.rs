@@ -240,6 +240,16 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x7100_0000 | (imm12 << 10) | (rn << 5) | rd);
     }
 
+    // @ref LLP 0032.001#2.3 — test equality with a negative high halfword.
+    pub fn cmp_pointer_tag(&mut self, rn: u32, tmp: u32, tag: u64) {
+        const { assert!(crate::abi::VAL_PTAG_MASK == 0xffff << 48) }
+        let magnitude = (tag.wrapping_neg() >> 48) as u32;
+        debug_assert!(tag << 16 == 0 && (1..4096).contains(&magnitude));
+        // ASR Xtmp, Xn, #48 then CMN Wtmp, #magnitude. Only Z is consumed.
+        self.ins(0x9370_FC00 | (rn << 5) | tmp);
+        self.ins(0x3100_001F | (magnitude << 10) | (tmp << 5));
+    }
+
     pub fn cmp_w_imm(&mut self, rn: u32, imm12: u32) {
         self.subs_w_imm(X_ZR, rn, imm12);
     }
@@ -455,6 +465,18 @@ impl<'a> Arm64Asm<'a> {
     pub fn fcvtzs_x_d(&mut self, xd: u32, dn: u32) {
         self.ins(0x9E78_0000 | (dn << 5) | xd);
     }
+}
+
+#[test]
+fn pointer_tags_use_signed_halfword_comparisons() {
+    use crate::abi::{VAL_PTAG_OBJECT, VAL_PTAG_STRING};
+
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    a.cmp_pointer_tag(7, 12, VAL_PTAG_OBJECT);
+    a.cmp_pointer_tag(5, 13, VAL_PTAG_STRING);
+    let words = buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+    assert!(words.eq([0x9370_fcec, 0x3100_099f, 0x9370_fcad, 0x3100_11bf]));
 }
 
 #[test]

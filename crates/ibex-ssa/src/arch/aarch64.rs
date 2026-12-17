@@ -262,8 +262,7 @@ impl<'a> Arm64Emitter<'a> {
     fn load_field_bits(&mut self, obj: ValId, slot: u16, overflow: Option<Label>) {
         self.load_gp(X_SCR0, obj);
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_w(X_SCR0, X_SCR0);
-        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
         let base = if let Some(miss) = overflow {
             a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_OVERFLOW as u32);
             a.cbz_w(X_SCR0, miss);
@@ -447,38 +446,40 @@ impl<'a> Arm64Emitter<'a> {
         }
     }
 
+    // SCR0 comes from a 32-bit load, so bits 32..47 are already clear.
     fn emit_unpack_sv_scr0(&mut self) {
         let lbl_far = self.buf.new_label();
         // @ref LLP 0032.001#2.3 — the low tag selects the high pointer bits.
         const {
-            assert!(SV_TAG_OBJECT == 0 && SV_TAG_STRING == 1);
+            assert!(SV_TAG_MASK == 7 && SV_TAG_OBJECT == 0 && SV_TAG_STRING == 1);
             assert!(VAL_PTAG_OBJECT == (!0u64 << 49));
             assert!(VAL_PTAG_STRING == (!1u64 << 49));
         }
         let non_pointer = self.buf.new_label();
+        let non_object = self.buf.new_label();
         let lbl_done = self.buf.new_label();
         {
             let mut a = Arm64Asm::new(&mut self.buf);
-            a.mov_imm64(X_SCR1, SV_TAG_MASK as u64);
-            a.and_w(X_SCR1, X_SCR0, X_SCR1);
-            a.cmp_w_imm(X_SCR1, SV_TAG_STRING);
-            a.b_cond(ArmCond::Hi, non_pointer);
-            a.mvn_w(X_SCR2, X_SCR1);
-            a.eor_w(X_SCR0, X_SCR0, X_SCR1);
-            a.add_x_lsl(X_SCR0, X_SCR0, X_SCR2, 49);
-            a.b(lbl_done);
+            a.and_w_low_three(X_SCR1, X_SCR0);
+            a.cbnz_w(X_SCR1, non_object);
+            a.movk_x(X_SCR0, (VAL_PTAG_OBJECT >> 48) as u16, 48);
 
+            a.buf.set_section(Section::Far);
+            a.buf.bind(non_object);
+            a.cmp_w_imm(X_SCR1, SV_TAG_STRING);
+            a.b_cond(ArmCond::Ne, non_pointer);
+            a.eor_w(X_SCR0, X_SCR0, X_SCR1);
+            a.movk_x(X_SCR0, (VAL_PTAG_STRING >> 48) as u16, 48);
+            a.b(lbl_done);
             a.buf.bind(non_pointer);
             a.cmp_w_imm(X_SCR1, SV_TAG_SMI);
             a.b_cond(ArmCond::Ne, lbl_far);
             a.asr_w_imm(X_SCR0, X_SCR0, 3);
             a.scvtf_d_w(D_SCR0, X_SCR0);
             a.fmov_x_d(X_SCR0, D_SCR0);
-        }
-        self.buf.set_section(Section::Far);
-        self.buf.bind(lbl_far);
-        {
-            let mut a = Arm64Asm::new(&mut self.buf);
+            a.b(lbl_done);
+
+            a.buf.bind(lbl_far);
             let lbl_not_bd = a.buf.new_label();
             let lbl_imm = a.buf.new_label();
             a.cmp_w_imm(X_SCR1, SV_TAG_BOXED_DOUBLE);
@@ -787,13 +788,9 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *val);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_STRING);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_STRING);
                     a.b_cond(ArmCond::Ne, dlbl);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR1, X_SCR2, 0);
                     a.mov_imm64(X_SCR3, (0xFF | C_FLAG_TWO_BYTE) as u64);
                     a.and_w(X_SCR1, X_SCR1, X_SCR3);
@@ -817,10 +814,7 @@ impl<'a> Arm64Emitter<'a> {
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
                     // @ref LLP 0032.001#2.3 — an exact overflow capacity also bounds inline slots.
-                    const { assert!(VAL_PTAG_MASK == 0xffff << 48) }
-                    a.lsr_x_imm(X_SCR2, X_SCR0, 48);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT >> 48);
-                    a.cmp_w(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
                     a.b_cond(ArmCond::Ne, dlbl);
                     a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldrb_w(X_SCR1, X_SCR2, 0);
@@ -861,13 +855,9 @@ impl<'a> Arm64Emitter<'a> {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_gp(X_SCR0, *val);
                 let mut a = Arm64Asm::new(&mut self.buf);
-                a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                a.cmp_x(X_SCR2, X_SCR1);
+                a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
                 a.b_cond(ArmCond::Ne, dlbl);
-                a.mov_w(X_SCR2, X_SCR0);
-                a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                 a.ldrb_w(X_SCR1, X_SCR2, 0);
                 a.cmp_w_imm(X_SCR1, CELL_NATIVE_FN as u32);
                 a.b_cond(ArmCond::Ne, dlbl);
@@ -880,8 +870,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *s);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, 4);
                 }
                 self.store_gp(dst, X_SCR0);
@@ -893,8 +882,7 @@ impl<'a> Arm64Emitter<'a> {
                 let lbl_done = self.buf.new_label();
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldrb_w(X_SCR3, X_SCR2, 0);
                     a.cmp_w_imm(X_SCR3, CELL_STRING_INLINE as u32);
                     a.b_cond(ArmCond::Ne, lbl_ext);
@@ -1006,8 +994,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *cell);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, UPVAL_OFF_VALUE as u32);
                 }
                 self.emit_unpack_sv_scr0();
@@ -1028,13 +1015,9 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *obj);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_STRING);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_STRING);
                     a.b_cond(ArmCond::Ne, lbl_slow);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, 4);
                     a.scvtf_d_w(D_SCR0, X_SCR0);
                     a.fmov_x_d(X_SCR0, D_SCR0);
@@ -1101,8 +1084,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *ta);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, 4);
                 }
                 self.store_gp(dst, X_SCR0);
@@ -1112,13 +1094,9 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *val);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
                     a.b_cond(ArmCond::Ne, dlbl);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR1, X_SCR2, 0);
                     a.mov_imm64(X_SCR3, 0xFF);
                     a.and_w(X_SCR3, X_SCR1, X_SCR3);
@@ -1192,13 +1170,9 @@ impl<'a> Arm64Emitter<'a> {
                     let mut a = Arm64Asm::new(&mut self.buf);
                     let lbl_false = a.buf.new_label();
                     let lbl_done = a.buf.new_label();
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
                     a.b_cond(ArmCond::Ne, lbl_false);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldrb_w(X_SCR1, X_SCR2, 0);
                     a.cmp_w_imm(X_SCR1, CELL_ARRAY as u32);
                     a.b_cond(ArmCond::Ne, lbl_false);

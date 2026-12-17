@@ -92,11 +92,23 @@ impl Arm64Emitter<'_> {
         debug_assert!(u16::from(ic) < self.hir.num_ics);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.ldr_x(reg, X_VM, VM_OFF_FUNCS as u32);
-        a.mov_imm64(X_SCR0, self.hir.fn_id as u64 * SIZE_FUNC_EXEC_META as u64);
-        a.add_x(reg, reg, X_SCR0);
-        a.ldr_x(reg, reg, FM_OFF_ICS as u32);
-        a.mov_imm64(X_SCR0, u64::from(ic) * SIZE_PIC4 as u64);
-        a.add_x(reg, reg, X_SCR0);
+        // Fold the offset of the live ics pointer into the scaled load when it fits.
+        let off = u64::from(self.hir.fn_id) * SIZE_FUNC_EXEC_META as u64 + FM_OFF_ICS as u64;
+        if off < 4096 * 8 {
+            a.ldr_x(reg, reg, off as u32);
+        } else {
+            a.mov_imm64(X_SCR0, off);
+            a.add_x(reg, reg, X_SCR0);
+            a.ldr_x(reg, reg, 0);
+        }
+        match u32::from(ic) * SIZE_PIC4 as u32 {
+            0 => {}
+            delta @ 1..=4095 => a.add_x_imm(reg, reg, delta),
+            delta => {
+                a.mov_imm64(X_SCR0, u64::from(delta));
+                a.add_x(reg, reg, X_SCR0);
+            }
+        }
     }
 
     pub(super) fn probe_field(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
@@ -137,13 +149,9 @@ impl Arm64Emitter<'_> {
     fn read_slots(&mut self, obj: ValId, slots: &crate::hir::InlineSlots, miss: Label) {
         self.load_gp(X_SCR0, obj);
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-        a.and_x(X_SCR2, X_SCR0, X_SCR1);
-        a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-        a.cmp_x(X_SCR2, X_SCR1);
+        a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
         a.b_cond(ArmCond::Ne, miss);
-        a.mov_w(X_SCR0, X_SCR0);
-        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
         a.ldr_w(X_SCR1, X_SCR0, 0);
         a.mov_imm64(X_SCR2, 0xff);
         a.and_w(X_SCR2, X_SCR1, X_SCR2);
