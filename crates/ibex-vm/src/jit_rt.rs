@@ -756,6 +756,18 @@ unsafe extern "C" {
         dst: u8,
         out_ret: *mut u64,
     ) -> i32;
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    fn ibex_jit_compact_call_site(
+        vm: *mut VmState,
+        fp: *mut CallFrame,
+        fm: *mut crate::abi::FuncExecMeta,
+        site: u64,
+        out_ret: *mut u64,
+        cv: u64,
+        tv: u64,
+        args: *const u64,
+    ) -> i32;
+    #[cfg(not(all(feature = "jit", target_arch = "aarch64", target_os = "macos")))]
     fn ibex_jit_compact_call_noleaf(
         vm: *mut VmState,
         fp: *mut CallFrame,
@@ -1002,6 +1014,9 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_aot_compact_get_by_val as *const core::ffi::c_void),
         SyncPtr(ibex_aot_compact_put_by_val as *const core::ffi::c_void),
         SyncPtr(ibex_jit_compact_call_reg_noleaf as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        SyncPtr(ibex_jit_compact_call_site as *const core::ffi::c_void),
+        #[cfg(not(all(feature = "jit", target_arch = "aarch64", target_os = "macos")))]
         SyncPtr(ibex_jit_compact_call_noleaf as *const core::ffi::c_void),
         SyncPtr(ibex_jit_compact_construct as *const core::ffi::c_void),
         SyncPtr(ibex_try_call_native_fast as *const core::ffi::c_void),

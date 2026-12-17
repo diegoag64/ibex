@@ -180,6 +180,9 @@ static __attribute__((noinline)) int32_t compact_call_general(
 }
 #endif
 
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+IBEX_ALWAYS_INLINE
+#endif
 int32_t ibex_jit_compact_call_noleaf(
     VmState *vm,
     CallFrame *fp,
@@ -235,6 +238,18 @@ general:
     );
 #endif
 }
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0032.002#2.2 — the emitter passes all eight arguments in registers. */
+int32_t ibex_jit_compact_call_site(
+    VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint64_t site,
+    uint64_t *out_ret, uint64_t cv, uint64_t tv, const uint64_t *args
+) {
+    uint32_t pc = AOT_SITE_PC(site);
+    return ibex_jit_compact_call_noleaf(vm, fp, fm, pc, pc + AOT_SITE_LEN(site),
+        cv, tv, args, AOT_SITE_X(site), AOT_SITE_DST(site), out_ret);
+}
+#endif
 
 int32_t ibex_jit_compact_call_reg_noleaf(
     VmState *vm,

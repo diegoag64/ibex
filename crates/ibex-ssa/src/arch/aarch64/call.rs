@@ -1,6 +1,16 @@
 //! @ref LLP 0032.002#2.1 — keep the caller compiled across a compact call.
 use super::*;
 
+// @ref LLP 0032.002#2.2 — AOT_SITE_* in dispatch_abi.h reads these four fields.
+fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
+    let len = u8::try_from(post_pc.checked_sub(pc)?).ok()?;
+    let argc = u16::try_from(argc).ok()?;
+    if len == 0 {
+        return None;
+    }
+    Some(u64::from(pc) | (u64::from(len) << 32) | (u64::from(dst) << 40) | (u64::from(argc) << 48))
+}
+
 impl Arm64Emitter<'_> {
     pub(super) fn guest_call(&mut self, inst: &crate::hir::HirInst, deopt: u32) {
         // @ref LLP 0032.001#2.2 — calling out of an admitted loop is independent of its guards.
@@ -117,6 +127,14 @@ impl Arm64Emitter<'_> {
             }
             _ => return false,
         };
+        let site = if cfg!(target_os = "macos") && this_val.is_some() {
+            let Some(site) = compact_site(bc_pc, post_pc, dst_bc_reg, args.len()) else {
+                return false;
+            };
+            Some(site)
+        } else {
+            None
+        };
         // Only a same-module closure uses the ordinary guest-frame helper.
         let mut a = Arm64Asm::new(&mut self.buf);
         a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);
@@ -162,27 +180,34 @@ impl Arm64Emitter<'_> {
             u64::from(self.hir.fn_id) * SIZE_FUNC_EXEC_META as u64,
         );
         a.add_x(2, 2, X_SCR0);
-        a.mov_imm64(3, u64::from(bc_pc));
-        a.mov_imm64(4, u64::from(post_pc));
-        if this_val.is_some() {
-            // Darwin packs stack arguments at their natural alignment.
-            let stride = if cfg!(target_vendor = "apple") { 4 } else { 8 };
-            a.mov_imm64(X_SCR0, args.len() as u64);
-            a.str_w(X_SCR0, X_SP, 0);
-            a.mov_imm64(X_SCR0, u64::from(dst_bc_reg));
-            a.str_w(X_SCR0, X_SP, stride);
-            a.add_x_imm(X_SCR0, X_SP, 24);
-            a.str_x(X_SCR0, X_SP, 2 * stride);
+        if let Some(site) = site {
+            // X3 carries the call site and X4 the result pointer. X5–X7 stay live.
+            a.mov_imm64(3, site);
+            a.add_x_imm(4, X_SP, 24);
             self.emit_call_helper(JitHelperId::CompactCallNoleaf);
         } else {
-            // @ref LLP 0029#3.2 — constructors create their own receiver.
-            // X6 and X7 hold argv and argc. Both ABIs align the output pointer at SP+8.
-            a.mov_imm64(7, args.len() as u64);
-            a.mov_imm64(X_SCR0, u64::from(dst_bc_reg));
-            a.str_w(X_SCR0, X_SP, 0);
-            a.add_x_imm(X_SCR0, X_SP, 24);
-            a.str_x(X_SCR0, X_SP, 8);
-            self.emit_call_helper(JitHelperId::CompactConstruct);
+            a.mov_imm64(3, u64::from(bc_pc));
+            a.mov_imm64(4, u64::from(post_pc));
+            if this_val.is_some() {
+                // Darwin packs stack arguments at their natural alignment.
+                let stride = if cfg!(target_vendor = "apple") { 4 } else { 8 };
+                a.mov_imm64(X_SCR0, args.len() as u64);
+                a.str_w(X_SCR0, X_SP, 0);
+                a.mov_imm64(X_SCR0, u64::from(dst_bc_reg));
+                a.str_w(X_SCR0, X_SP, stride);
+                a.add_x_imm(X_SCR0, X_SP, 24);
+                a.str_x(X_SCR0, X_SP, 2 * stride);
+                self.emit_call_helper(JitHelperId::CompactCallNoleaf);
+            } else {
+                // @ref LLP 0029#3.2 — constructors create their own receiver.
+                // X6 and X7 hold argv and argc. Both ABIs align the output pointer at SP+8.
+                a.mov_imm64(7, args.len() as u64);
+                a.mov_imm64(X_SCR0, u64::from(dst_bc_reg));
+                a.str_w(X_SCR0, X_SP, 0);
+                a.add_x_imm(X_SCR0, X_SP, 24);
+                a.str_x(X_SCR0, X_SP, 8);
+                self.emit_call_helper(JitHelperId::CompactConstruct);
+            }
         }
         let mut a = Arm64Asm::new(&mut self.buf);
         let failed = a.buf.new_label();
@@ -235,4 +260,17 @@ thread_local! {
     pub(super) static CONSTRUCT_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static METHOD_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static CALL_ARITIES: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn compact_site_keeps_high_pc_bits_and_rejects_truncation() {
+    assert_eq!(
+        compact_site(0xfedc_ba00, 0xfedc_baff, 0x9a, 8),
+        Some(0x0008_9aff_fedc_ba00)
+    );
+    assert_eq!(compact_site(1, 2, 0, 0), Some(0x1_0000_0001));
+    for next in [0, 1, 257] {
+        assert_eq!(compact_site(1, next, 0, 0), None);
+    }
+    assert_eq!(compact_site(1, 2, 0, 65536), None);
 }
