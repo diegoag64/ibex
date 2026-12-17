@@ -55,9 +55,6 @@ IBEX_ALWAYS_INLINE uint32_t inline_ctor_proto(const VmState *vm, const uint8_t *
 #  define TY_COLD
 #  define TY_FASTCC static
 #endif
-/* A function that calls itself in tail position loops for this many calls, then calls for
-   real once, so runaway recursion still reaches the frame limit. */
-#define TY_TAIL 64u
 IBEX_ALWAYS_INLINE int ty_smi(int64_t x, uint32_t *r) {
     if (x < -268435456 || x > 268435455) return 0;
     *r = ((uint32_t)x << 3) | STAG_SMI;

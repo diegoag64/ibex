@@ -575,11 +575,8 @@ impl<'a> Plan<'_, 'a> {
                     if !self.is_var_id(g) {
                         let arg = |j: usize| args.get(j).map_or_else(|| "SV_UNDEFINED".to_owned(), |r| format!("r{r}"));
                         let args_s = format!("{},{},{}", arg(0), arg(1), arg(2));
-                        // @ref LLP 0024#25-self-tail-calls-2026-12-13 — a bounded run of them is a loop
-                        let tail = g == id && !is_var && matches!(fa.insts.get(pos + 1).map(|x| x.op), Some(Ret(r)) if r == dst);
-                        let tail = if tail { format!("if(cl_==tv&&vd_<TY_TAIL&&budget>1u){{budget--;vd_++;a0={};a1={};a2={};goto TT;}}", arg(0), arg(1), arg(2)) } else { String::new() };
                         return Some(format!(
-                            "{{uint32_t cl_=r{callee};{tail}if(__builtin_expect((cl_&7u)!=STAG_OBJECT||!cl_||cage[cl_]!=CELL_CLOSURE||rd_u32(cage+cl_+20u)!=vm->cur_module_id,0))goto D{pc};uint32_t fid_=rd_u32(cage+cl_+4u);if(__builtin_expect(fp>=ty_top||!ty_is_dyn(fid_,{argc}u),0))goto D{pc};TyRet t;if(__builtin_expect(--budget==0u,0)&&!(budget=ibex_slow_budget(vm))){{uint32_t av_[{av_len}]={{{av_init}}};t=ty_pause_v(vm,fp+1,regs+{n},fid_,av_,{argc}u);}}else if(__builtin_expect(fid_=={g}u,1))t=TYF_{g}(vm,cage,{ctx_a}fp+1,regs+{n},budget,cl_,{args_s});else{{uint32_t av_[{av_len}]={{{av_init}}};t=TYDYN(vm,cage,fp+1,regs+{n},budget,fid_,cl_,av_,{argc}u);}}if(__builtin_expect(t.st,0)){{ty_frame_v(vm,fp+1,regs,regs+{n},fid_,PTAG_OBJECT|cl_,{this_expr},vm->funcs[{id}].code+{},{dst}u|{}u<<8,{id}u,{argc}u);{live_s}return (TyRet){{0u,t.st,budget,0u}};}}budget=t.b;r{dst}=t.v;}}",
+                            "{{uint32_t cl_=r{callee};if(__builtin_expect((cl_&7u)!=STAG_OBJECT||!cl_||cage[cl_]!=CELL_CLOSURE||rd_u32(cage+cl_+20u)!=vm->cur_module_id,0))goto D{pc};uint32_t fid_=rd_u32(cage+cl_+4u);if(__builtin_expect(fp>=ty_top||!ty_is_dyn(fid_,{argc}u),0))goto D{pc};TyRet t;if(__builtin_expect(--budget==0u,0)&&!(budget=ibex_slow_budget(vm))){{uint32_t av_[{av_len}]={{{av_init}}};t=ty_pause_v(vm,fp+1,regs+{n},fid_,av_,{argc}u);}}else if(__builtin_expect(fid_=={g}u,1))t=TYF_{g}(vm,cage,{ctx_a}fp+1,regs+{n},budget,cl_,{args_s});else{{uint32_t av_[{av_len}]={{{av_init}}};t=TYDYN(vm,cage,fp+1,regs+{n},budget,fid_,cl_,av_,{argc}u);}}if(__builtin_expect(t.st,0)){{ty_frame_v(vm,fp+1,regs,regs+{n},fid_,PTAG_OBJECT|cl_,{this_expr},vm->funcs[{id}].code+{},{dst}u|{}u<<8,{id}u,{argc}u);{live_s}return (TyRet){{0u,t.st,budget,0u}};}}budget=t.b;r{dst}=t.v;}}",
                             pc + i.len,
                             i.len
                         ));
@@ -1419,9 +1416,6 @@ impl<'a> Plan<'_, 'a> {
             }
         }
         b.code = b.code.replacen("/*S*/", &shapes, 1);
-        if b.code.contains("goto TT;") {
-            b.code = b.code.replacen("{\n", "{\n    uint32_t vd_=0u;TT: ;\n", 1);
-        }
         Some((b, outs))
     }
 }
