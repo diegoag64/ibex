@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across the 13 JIT-less apps, the retained packages measured 1.540× on Pixel 10a, 1.700× on Pixel 5, 1.717× on macOS on M6, 1.674× on iOS Simulator on M6 relative to original Ibex. The number of individual apps reaching 1.67× ranged from 2 to 4 per target. [Per-app results, confidence intervals and package selections](#selecting-native-functions-by-measured-cost)
+The current 13-app JIT-less suite measured 1.530× on Pixel 10a, 1.664× on Pixel 5, 1.723× on macOS on M6, 1.686× on iOS Simulator on M6 relative to original Ibex. Between 2 and 4 of the 13 apps reached 1.67× on each platform. [Latest per-app results and confidence intervals](#batching-ascii-prefixes-in-jit-less-aot-code)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -538,6 +538,75 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 ```
 
 The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
+
+## Batching ASCII prefixes in JIT-less AOT code
+
+The Pixel 10a profile placed 16% of protocol cycles in four already-native functions. The C compiler had inlined character loops into two callers. The Ibex compiler at `4a09d6a8` now recognizes an ASCII branch that counts bytes or writes them to a fixed byte array. One guarded run can replace up to 256 iterations. In the 13 scored applications the compiler found two such loops, both in MessagePack. The other twelve apps reused their verified preceding packages.
+
+| Target | 13-app suite vs. original (95% interval) | Apps ≥1.67× | Protocol app vs. original | Protocol app vs. preceding package (95% interval) |
+|---|---:|---:|---:|---:|
+| Pixel 10a | 1.530× (1.518–1.542) | 2/13 | 1.346× | 1.082× (1.078–1.087) |
+| Pixel 5 | 1.664× (1.575–1.753) | 4/13 | 1.351× | 1.056× (1.031–1.082) |
+| macOS on M6 | 1.723× (1.709–1.732) | 3/13 | 1.491× | 1.099× (1.093–1.106) |
+| iOS Simulator on M6 | 1.686× (1.670–1.700) | 4/13 | 1.494× | 1.097× (1.091–1.105) |
+
+Each row below compares a whole application with original Ibex at `e4126815`. The suite weights each app equally. The four targets ran eighteen balanced rounds against both the original and the preceding packages. The Apple mobile result is from iOS Simulator on M6.
+
+| Workload | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+|---|---:|---:|---:|---:|
+| exact3-shop-page | 1.183× | 1.575× | 1.414× | 1.471× |
+| server-access-log | 1.712× | 2.099× | 2.502× | 2.462× |
+| server-position-feed | 1.479× | 2.494× | 2.141× | 2.059× |
+| react-tsx-native | 1.447× | 1.305× | 1.602× | 1.510× |
+| edge-api-hono | 1.528× | 1.684× | 1.648× | 1.671× |
+| graphql-engine | 1.497× | 1.410× | 1.419× | 1.422× |
+| react-dom-ssr | 1.428× | 1.573× | 1.554× | 1.516× |
+| search-etl-minisearch | 1.569× | 1.559× | 1.519× | 1.490× |
+| css-linter-postcss | 1.409× | 1.377× | 1.630× | 1.612× |
+| prettier-format-js | 1.555× | 1.556× | 1.471× | 1.442× |
+| async-sse-pipeline | 2.592× | 2.880× | 3.171× | 2.771× |
+| protocols-msgpack-xml-csv | 1.346× | 1.351× | 1.491× | 1.494× |
+| spatial-delaunay-rbush | 1.480× | 1.440× | 1.559× | 1.523× |
+
+### Selecting the change
+
+We started with the existing 48 selected functions, the same scored bytecode and the same JIT-less runtime archives. Each changed C guest trained its own LLVM 23 profile on the alternate input. Against a freshly compiled ordinary guest, we measured counting alone, copying alone and both together. We then independently confirmed the compiler-generated package in 24 paired rounds. The acceptance rule required at least 2% improvement with the 95% interval above parity against both the preceding package and the freshly compiled control. The final whole-suite run used separate launches.
+
+| Target | Count only vs. ordinary | Copy only vs. ordinary | Both vs. ordinary | Independent compiler vs. preceding package (95% interval) |
+|---|---:|---:|---:|---:|
+| Pixel 10a | 1.029× | 1.045× | 1.068× | 1.083× (1.080–1.086) |
+| Pixel 5 | 1.059× | 1.045× | 1.048× | 1.053× (1.032–1.076) |
+| macOS on M6 | 1.038× | 1.064× | 1.099× | 1.101× (1.096–1.107) |
+| iOS Simulator on M6 | 1.040× | 1.059× | 1.095× | 1.102× (1.085–1.119) |
+
+Making the guest smaller alone gave little benefit. On Pixel 10a, limiting hot call-site inlining measured 1.001×, disabling automatic function inlining measured 0.986×, and machine outlining measured 0.882×. An ARMv8.3-A guest measured 1.008× on that phone. These options stayed out of the retained build.
+
+After confirmation we sampled the preceding and current binaries on Pixel 10a core 7, with sixteen checked launches of each. Interpreter dispatch accounted for 32.9% of cycles before the change and 36.4% afterward. In the new package, `writeU8` and `readHeadByte` together accounted for 7.3% of cycles.
+
+### Semantics and reproduction
+
+The compiler checks the actual cached `String.prototype.charCodeAt` method, the one-byte string view, integer cursors and remaining fuel. For a copy it also verifies the typed-array kind, writable backing storage, bounds and disjoint byte ranges. On a miss, ordinary JavaScript handles the current code unit. The compiler rejects a loop if a temporary can escape or the two cursors alias. In the scored protocol input a diagnostic build counted 727,032 and copied 727,033 ASCII code units. The regression fixture compares bytecode with native execution for mixed Unicode, overridden methods, proxy writes, resized and detached arrays, live temporaries and aliased cursors. Six grant policies with GC stress on and off matched on output, fuel and pauses. With mutable intrinsics, replacing the warmed string method with a function and then an accessor produced the expected call and getter counts under the same twelve conditions.
+
+The study recorded 3,948 checked scoring processes. Timing intervals use 4,000 complete-round bootstrap resamples. The profile archive contains the input pair, 48 function IDs, guest profile and the helpers for linking the previously profiled VM archives. We re-emitted both inputs with the final compiler and rebuilt all three machine images byte for byte. [Profile and sources](profiles-jitless-arm64-ascii-prefix.tar.gz) · [Raw samples, image hashes and per-app intervals](results-jitless-arm-67-percent.json)
+
+To reproduce the macOS object, use LLVM 23, the macOS SDK and the recorded compiler revision. Set `runtime` to the macOS runtime archive identified in the raw record.
+
+```bash
+study=$(mktemp -d)
+tar -xzf bench/profiles-jitless-arm64-ascii-prefix.tar.gz -C "$study"
+src=/tmp/ibex-off-m6-dec16/expanded/apps/protocols-msgpack-xml-csv.js
+mkdir -p "$(dirname "$src")"
+if ! test -e "$src"; then cp "$study/scored.js" "$src"; fi
+cmp "$study/scored.js" "$src" || exit 1
+ibex3c "$src" --aot-select "$study/native.json" --emit-c "$study/guest.c" -o "$study/app.ibc"
+flags=(-target arm64-apple-macos14 -isysroot "$(xcrun --sdk macosx --show-sdk-path)"
+       -std=gnu11 -ffp-contract=off -fno-fast-math -fno-unwind-tables
+       -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -Icrates/ibex-vm/src)
+/opt/homebrew/opt/llvm@23/bin/clang "${flags[@]}" -O3 -fprofile-instr-use="$study/guest.profdata" \
+  -c "$study/guest.c" -o "$study/mac.o"
+/usr/bin/clang "${flags[@]}" -O2 "$study/mac.o" "$study/provider.c" "$runtime" -Wl,-dead_strip -o "$study/mac"
+"$study/mac" --print-fuel
+```
 
 ## Selecting native functions by measured cost
 
