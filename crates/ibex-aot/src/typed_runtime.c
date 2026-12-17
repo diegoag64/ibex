@@ -1,7 +1,4 @@
 /* C runtime of the typed tier, emitted once per module after its tables (see typed.rs). */
-/* Typed registers hold raw slots, so a number box can have several owners.
-   @ref LLP 0031.020#revised-ownership-boundary — such a module never updates boxes in place. */
-#define AOT_SHARES_SLOTS 1
 extern uint32_t ibex_aot_ty_allowed(const VmState *vm, uint32_t observe_args);
 extern uint32_t ibex_aot_refill_fuel(VmState *vm, uint32_t budget, uint32_t need) IBEX_COLD;
 extern uint32_t ibex_aot_own_slot(VmState *vm, uint32_t obj, uint32_t sid) IBEX_COLD;
@@ -792,8 +789,7 @@ static TY_COLD int32_t ty_resume(VmState *vm, CallFrame *entry, uint64_t *out_re
     if (st == DISPATCH_OK) *out_ret = ret;
     return st;
 }
-/* What one entry did for its method. An exit on a wrong guess, or too little work in the tier to
-   pay for the checks, makes the method wait for this many more refills at its loops. An exit for
-   memory or fuel says nothing. */
+/* An entry that left on a wrong guess, or did too little work to pay for the checks, makes the
+   function wait for this many refills at its loops. */
 #define TY_HOLD 16u
-static void ty_note(FuncExecMeta *fm, int hold) { if (!fm->init_kind) fm->init_data = hold ? TY_HOLD : 1u; }
+static void ty_hold(FuncExecMeta *fm) { if (!fm->init_kind) fm->init_data = TY_HOLD + 1u; }

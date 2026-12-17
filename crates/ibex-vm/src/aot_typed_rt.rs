@@ -61,43 +61,6 @@ pub unsafe extern "C" fn ibex_aot_refill_fuel(
     DEFAULT_FUEL_SLICE
 }
 
-/// Continue in the interpreter after typed AOT code gave up mid-call: the frames from `entry`
-/// up to `vm.fp` are materialized and `vm.cur_ip` is the instruction to retry in the deepest one.
-/// Runs until `entry` returns, like `ibex_aot_dispatch_interpreted`.
-///
-/// @ref LLP 0024#11-typed-tier-2026-12-12 — deopt hands materialized frames to the interpreter
-#[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_aot_resume_interpreted(
-    state: *mut VmState,
-    entry: *mut crate::abi::CallFrame,
-    out_ret: *mut u64,
-) -> i32 {
-    let mut vm = unsafe { crate::slow::vm_from_state(state) };
-    let top = vm.state.fp;
-    let mut f = entry;
-    while f <= top {
-        if vm.ensure_verified(unsafe { (*f).fn_id }).is_err() {
-            vm.state.status = DISPATCH_VERIFY_ERR;
-            return DISPATCH_VERIFY_ERR;
-        }
-        f = unsafe { f.add(1) };
-    }
-    let (ip, regs) = (vm.state.cur_ip, unsafe { (*top).regs });
-    let ics = unsafe { (*vm.state.funcs.add((*top).fn_id as usize)).ics };
-    let budget = vm.state.fuel_budget_left;
-    let prev_entry_fp = vm.state.entry_fp;
-    vm.state.entry_fp = entry;
-    vm.state.status = DISPATCH_OK;
-    let cage = vm.state.cage_base;
-    let status = unsafe { vm.enter_c_dispatch(ip, regs, cage, ics, budget) };
-    vm.state.entry_fp = prev_entry_fp;
-    if status == DISPATCH_OK && !out_ret.is_null() {
-        unsafe { *out_ret = vm.state.return_val.raw() };
-    }
-    status
-}
-
 /// Slot of the own writable data property named by module string `sid` in object `obj`, or
 /// `u32::MAX`. Never allocates, so typed AOT code may call it with unrooted values in C locals.
 #[allow(clippy::missing_safety_doc)]

@@ -1187,7 +1187,7 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv) {{
     }}
     #undef TYC_IS_YOUNG
     #undef TYC_PUSH_FIXED
-    
+
     return (all_young || all_old) && (!{unique_root}u || root_cnt == 1u);
 }}"
     );

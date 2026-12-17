@@ -17,7 +17,6 @@ use crate::typed_emit::{
     Flow, FlowState, NULL_BIT, NULLISH, Src, UNDEF_BIT, VarargInfo, bits, callee_only,
     callee_site, cold, global_def, meet, preds, single_fixed_or_null, smi,
 };
-pub(crate) use crate::typed_emit::helpers;
 use ibex_bc::ModuleView;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;

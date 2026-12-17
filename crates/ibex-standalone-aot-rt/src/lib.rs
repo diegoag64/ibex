@@ -83,7 +83,6 @@ static STANDALONE_AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_allowed as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_refill_fuel as *const ()),
-    Anchor(ibex_vm::aot_typed_rt::ibex_aot_resume_interpreted as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_own_slot as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_layout as *const ()),
     Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_atoms as *const ()),
