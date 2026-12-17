@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, the ARM64 build with fewer register saves and shorter pointer reads used **1.19% less CPU time on eight fixed workloads** and **0.17% less on 13 applications**. [V8-v7 scores and application timings](#arm64-register-saves-and-pointer-expansion-on-three-m6-minis)
+
 On December 17, 2026, the ARM64 JIT reduced CPU time by **6.00% on Splay**, **4.48% on EarleyBoyer** and **3.50% on RayTrace**. [V8-v7 scores and application timings](#record-construction-and-traversal-on-three-m6-minis)
 
 On December 17, 2026, changes to ARM64 fuel handling, writes and method calls cut Ibex CPU time by **13.12% on Richards** and **7.85% on DeltaBlue**. [V8-v7 scores and application timings](#fuel-refills-and-guarded-writes-on-three-m6-minis)
@@ -1359,3 +1361,80 @@ Tests compared each pause and the final output with the interpreter. They covere
 Each mini passed 239 VM tests and 142 SSA tests with JIT, both normally and under GC stress, plus 190 VM tests without JIT and ten end-to-end tests. With and without JIT, F passed 83 conformance cases, five real-library tests and 107 core Test262 cases. The conformance and real-library tests also passed under GC stress. Linux x86-64 passed 241 VM tests with JIT, 190 without, 870 SSA tests and eleven end-to-end tests. Clippy passed on all four machines.
 
 [Raw paired samples, peer measurements, trial summaries and hashes in arm64RecordCalls](results-js-engines-m6-jit.json)
+
+## ARM64 register saves and pointer expansion on three M6 minis
+
+[Ibex 07919623](https://github.com/expo/ibex/commit/0791962325c7fdd2d8a50b66e3d35370ecd22bec) with JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **2 of 8** V8-v7 scores, **3 of 13** application execution times and **6 of 13** whole-process timings.
+
+Short calls used to save and restore five extra pairs of registers even when the compiled function used none of them. The JIT now saves each of those pairs only if the function uses a register in it. All exits restore the same pairs in reverse order. When the function uses none of those pairs, each call saves ten instructions and 80 bytes of stack space. Object and string reads now share one sequence that expands a 32-bit slot into a 64-bit value.
+
+Higher V8-v7 scores are faster. The last column in each table compares Ibex process CPU time with [the control build](https://github.com/expo/ibex/commit/d3bbbace4798b978605120536fc8b63d5bd81d12) using fixed inputs. Negative changes mean less CPU time. We measured the fixed workloads separately from the timed V8-v7 scores.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 5,959 | 103,742 | 90,190 | −0.70% |
+| DeltaBlue | 8,952 | 154,855 | 226,190 | −1.22% |
+| Crypto | 31,475 | 169,025 | 121,249 | +0.063% |
+| RayTrace | 29,940 | 355,343 | 246,712 | −1.07% |
+| EarleyBoyer | 23,044 | 177,454 | 214,202 | −2.72% |
+| RegExp | **49,235** | 45,049 | 29,060 | +0.28% |
+| Splay | 26,468 | 71,248 | 48,748 | +0.35% |
+| NavierStokes | **106,297** | 76,426 | 89,396 | −0.15% |
+| Score | 25,162 | 119,566 | 106,645 | — |
+
+### Application timings with selective register saves
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.224** | 9.917 | 27.864 | +0.41% |
+| react-dom-ssr | 17 | 9 | 12 | 20.999 | 18.088 | 34.72 | −0.12% |
+| edge-api-hono | **2** | 3 | 3 | **4.184** | 8.419 | 22 | +0.025% |
+| graphql-engine | 21 | 14 | 14 | 25.712 | 24.85 | 38.552 | −0.004% |
+| search-etl-minisearch | 25 | 15 | 19 | 27.068 | 20.612 | 39.099 | −0.32% |
+| css-linter-postcss | 15 | 7 | 7 | 17.26 | 13.267 | 27.74 | −0.066% |
+| prettier-format-js | 52 | 30 | 28 | 58.104 | 42.1 | 54.819 | −0.23% |
+| async-sse-pipeline | 3 | 2 | 3 | **4.628** | 7.247 | 21.512 | −0.045% |
+| protocols-msgpack-xml-csv | 28.5 | 13 | 15 | 31.682 | 19.882 | 36.021 | +0.34% |
+| spatial-delaunay-rbush | 20 | 9 | 10.5 | 21.917 | 14.848 | 30.259 | −1.03% |
+| exact3-shop-page | **0.155** | 0.159 | 0.233 | **4.13** | 8.11 | 22.601 | −0.51% |
+| server-access-log | **0.323** | 0.339 | 0.535 | **6.31** | 10.145 | 26.443 | −0.21% |
+| server-position-feed | 0.627 | 0.538 | 0.603 | **9.042** | 11.957 | 27.139 | +0.60% |
+
+V8-v7 scores are medians of nine runs per engine, three per mini with rotating engine order. Application times are medians of three machine results. Each mini used 48 samples per standalone application and 36 for each of the three applications below. We repeated those three with 72 samples per mini, varying engine order across machines.
+
+| Execution time in ms | Main run, Ibex / Bun / Node | Repeat, Ibex / Bun / Node |
+| --- | ---: | ---: |
+| exact3-shop-page | 0.155 / 0.159 / 0.233 | 0.155 / 0.157 / 0.232 |
+| server-access-log | 0.323 / 0.339 / 0.535 | 0.324 / 0.338 / 0.535 |
+| server-position-feed | 0.627 / 0.538 / 0.603 | 0.630 / 0.538 / 0.602 |
+
+The shop page beat Bun by 0.004 ms in the main comparison and 0.002 ms in the repeat. The access log beat both peers in both runs. The position feed finished sooner in a fresh Ibex process but took longer to execute than either peer.
+
+### Comparing Ibex builds with selective register saves
+
+Each mini ran 48 paired rounds per application and eight per fixed workload. We randomized workload order and balanced which binary ran first. All 4,128 launches matched the expected output and exact fuel count. Each percentage is the median change across paired rounds. Totals compare sums within a round. The 95% intervals use 4,000 bootstrap resamples of complete rounds.
+
+| Process CPU time | Change and 95% interval |
+| --- | ---: |
+| EarleyBoyer | −2.72% (−2.92% to −2.59%) |
+| DeltaBlue | −1.22% (−1.48% to −1.02%) |
+| RayTrace | −1.07% (−1.31% to −0.86%) |
+| Richards | −0.70% (−1.09% to −0.46%) |
+| Splay | +0.35% (+0.010% to +0.65%) |
+| Eight fixed workloads | −1.19% (−1.37% to −1.07%) |
+| Ten standalone applications | −0.19% (−0.22% to −0.12%) |
+| All 13 applications | −0.17% (−0.21% to −0.098%) |
+
+EarleyBoyer, DeltaBlue, RayTrace and Richards used less CPU time on all three minis. Splay was 0.35% slower overall. The largest application CPU gain was on the spatial index (1.03%). Position feed, React TSX and the protocol parser used 0.60%, 0.41% and 0.34% more CPU time, respectively.
+
+In-app execution time for the position feed rose 0.71% (95% interval from 0.52% to 0.84%). The shop page improved by 0.56%. In a separate trace on D, neither build compiled a function for the feed, shop page or React TSX. We cannot attribute the timing shifts on those inputs to the new instruction sequences. The standalone application clocks report integer milliseconds, which can hide small changes.
+
+In an earlier comparison on all three minis we isolated the pointer change by keeping the smaller register saves in both builds. That change alone reduced CPU time on EarleyBoyer by 1.21% and on DeltaBlue by 0.69%. It cost 0.615% on Richards and 0.63% on Splay. Across all eight workloads the change was −0.25% (−0.45% to −0.073%). We also tried combining successive interpreter reads, folding null checks and writing small integers directly. The gains varied by workload, so those experiments stayed out of this build.
+
+All 5,400 generated cases produced identical results in Bun, Node, the Ibex interpreter and both JIT builds. The Ibex runs agreed on fuel. The cases exercised floating-point values live across loops, nested calls, mixed slot types and throwing accessors. A separate test checks machine instructions for all 2,048 register masks.
+
+Each mini passed 240 VM tests and 143 SSA tests with JIT, both normally and under GC stress, plus 191 VM tests without JIT and ten end-to-end tests. With and without JIT, F passed 83 conformance cases, five real-library tests and 107 core Test262 cases. The conformance and real-library tests also passed under GC stress. Linux x86-64 passed 241 VM tests with JIT, 191 without, 871 SSA tests and eleven end-to-end tests. Clippy passed on all four machines.
+
+[Raw paired samples, peer measurements, trial summaries and hashes in arm64FrameSaves](results-js-engines-m6-jit.json)
