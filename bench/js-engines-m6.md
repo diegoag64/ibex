@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, native string loops cut position-feed execution time by **10.08%** on three M6 minis. [V8-v7 scores and application timings](#native-string-loops-on-three-m6-minis)
+
 On December 17, 2026, the compact JSON writer cut position-feed execution time by **6.08%** on three M6 minis. [V8-v7 scores and application timings](#compact-json-output-on-three-m6-minis)
 
 On December 17, 2026, the ARM64 build with fewer register saves and shorter pointer reads used **1.19% less CPU time on eight fixed workloads** and **0.17% less on 13 applications**. [V8-v7 scores and application timings](#arm64-register-saves-and-pointer-expansion-on-three-m6-minis)
@@ -1518,3 +1520,79 @@ All 5,400 generated cases agreed across Bun, Node, the Ibex interpreter and both
 Each mini passed 242 VM tests and 143 SSA tests with JIT, both normally and under GC stress, plus 193 VM tests without JIT and ten end-to-end tests. With and without JIT, F passed 83 conformance cases, five real-library tests and 107 core Test262 cases. The conformance and real-library tests also passed under GC stress. Linux x86-64 passed 243 VM tests with JIT, 193 without, 871 SSA tests and eleven end-to-end tests. Clippy passed on all four machines.
 
 [Paired samples, engine comparisons, serialization measurements and hashes in jsonPositionFeed](results-js-engines-m6-jit.json)
+
+## Native string loops on three M6 minis
+
+[Ibex 4a3c8add](https://github.com/expo/ibex/commit/4a3c8addabcffd309c145e784ba39d69c0a41fc8) with JIT beat both [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.0](https://nodejs.org/dist/v26.15.0/) on **2 of 8** V8-v7 scores, **4 of 13** application execution times and **6 of 13** whole-process timings.
+
+The position feed took **0.538 ms** in Ibex, **0.547 ms** in Bun and **0.624 ms** in Node. Ibex finished ahead of both peers on all three minis in both the main comparison and the longer repeat. In the repeat, the shop page tied Bun at 0.157 ms.
+
+The feed computes a hash by sampling characters from each JSON response. A cleanup handler elsewhere in the function kept the JIT from compiling it as a whole. The JIT now recognizes a counted loop that multiplies the running hash by an integer, adds a character code and wraps the result to 32 bits. The loop can run in the current interpreter frame. It checks the input string and both native methods on entry and returns to the interpreter if they change. It also leaves dispatch one tick to handle a fuel refill or pause.
+
+Higher V8-v7 scores are faster. The last column in both tables compares Ibex process CPU time with [the control build](https://github.com/expo/ibex/commit/bbe110b756e6f63a9023dc479e18c2ec8ac3d047) using fixed inputs. Negative changes mean less CPU time. We measured the fixed workloads separately from the timed V8-v7 scores.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 5,980 | 103,647 | 90,182 | −0.76% |
+| DeltaBlue | 8,979 | 156,157 | 226,249 | −0.014% |
+| Crypto | 31,604 | 168,847 | 121,394 | −0.56% |
+| RayTrace | 29,718 | 352,309 | 246,934 | +0.022% |
+| EarleyBoyer | 22,977 | 176,230 | 211,226 | +0.057% |
+| RegExp | **48,738** | 44,912 | 28,667 | +0.40% |
+| Splay | 26,631 | 71,329 | 48,650 | −0.38% |
+| NavierStokes | **106,254** | 76,350 | 89,337 | +0.25% |
+| Score | 25,114 | 119,401 | 106,141 | — |
+
+### Application timings with native string loops
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.246** | 10.086 | 28.306 | +0.052% |
+| react-dom-ssr | 18 | 9 | 12 | 21.517 | 18.526 | 35.565 | +0.54% |
+| edge-api-hono | **2** | 3 | 3 | **4.274** | 8.943 | 22.526 | −0.41% |
+| graphql-engine | 22 | 14 | 14 | 26.098 | 24.925 | 39.087 | +0.031% |
+| search-etl-minisearch | 25 | 15 | 19 | 27.379 | 20.875 | 39.991 | +0.23% |
+| css-linter-postcss | 15 | 7 | 7 | 17.772 | 13.766 | 28.869 | +0.70% |
+| prettier-format-js | 52.5 | 30 | 28 | 58.617 | 42.035 | 55.143 | +0.33% |
+| async-sse-pipeline | 3 | 2 | 3 | **4.645** | 7.214 | 21.873 | −0.19% |
+| protocols-msgpack-xml-csv | 29 | 13 | 15 | 31.912 | 20.205 | 36.362 | −0.078% |
+| spatial-delaunay-rbush | 20 | 9 | 11 | 21.932 | 14.748 | 30.259 | −0.35% |
+| exact3-shop-page | **0.156** | 0.158 | 0.232 | **4.072** | 7.87 | 22.23 | −0.26% |
+| server-access-log | **0.33** | 0.339 | 0.526 | **6.288** | 10.022 | 26.569 | +0.18% |
+| server-position-feed | **0.538** | 0.547 | 0.624 | **8.18** | 11.881 | 27.533 | −6.56% |
+
+V8-v7 scores are medians of nine runs per engine, three per mini with rotating engine order. Application times are medians of three machine results. Each mini used 48 samples per standalone application and 36 for each of the three applications below. We repeated those three with 72 samples per mini, varying engine order across machines.
+
+| Execution time in ms | Main run, Ibex / Bun / Node | Repeat, Ibex / Bun / Node |
+| --- | ---: | ---: |
+| exact3-shop-page | 0.156 / 0.158 / 0.232 | 0.157 / 0.157 / 0.233 |
+| server-access-log | 0.330 / 0.339 / 0.526 | 0.329 / 0.338 / 0.532 |
+| server-position-feed | 0.538 / 0.547 / 0.624 | 0.538 / 0.545 / 0.624 |
+
+### Measuring the string loop
+
+Each mini ran 48 paired rounds per application and eight per fixed workload. We randomized workload order and balanced which binary ran first. All 4,128 launches matched the expected output and exact fuel count. Each percentage is the median change across paired rounds. Totals compare sums within a round. The 95% intervals use 4,000 bootstrap resamples of complete rounds.
+
+| Measurement | Change and 95% interval |
+| --- | ---: |
+| Position feed execution | −10.08% (−10.21% to −9.96%) |
+| Shop page execution | +0.11% (−0.38% to +0.28%) |
+| Access log execution | +0.36% (+0.16% to +0.63%) |
+| Position feed CPU | −6.56% (−6.72% to −6.36%) |
+| Ten standalone applications CPU | +0.16% (+0.12% to +0.21%) |
+| All 13 applications CPU | −0.039% (−0.11% to +0.009%) |
+| Eight fixed workloads CPU | −0.15% (−0.30% to +0.021%) |
+
+The position feed improved by 10.05% on D and E and 10.13% on F. Total CPU intervals for all 13 applications and for the eight fixed workloads include zero. The ten standalone applications together used 0.16% more CPU time. PostCSS, React DOM and Prettier used 0.70%, 0.54% and 0.33% more CPU time. Access-log execution rose 0.36%. The standalone execution clocks report integer milliseconds, which can hide small differences.
+
+Richards and Crypto used 0.76% and 0.56% less CPU time, respectively, and RegExp used 0.40% more. These are measurements of the whole build. The new string loop targets the hash in the position feed.
+
+We compared three implementations on every mini using 32 rounds of the feed per machine. Each process warmed up twelve times and ran 300 measured iterations. The simple loop cut median time by 9.97%, processing four characters at a time saved 9.84%, and a strided iterator saved 9.69%. We kept the simple loop. The final build also preserves existing helper indices on each architecture.
+
+All 5,400 generated cases agreed across Bun, Node, the Ibex interpreter and both JIT builds. Cases included two strides, signed overflow, long and short strings, two-byte characters, coercions, throwing getters and changed methods. All three Ibex runs used the same fuel on each input. The JIT tests also compare suspension and resumption with small fuel grants.
+
+Each mini passed 242 VM tests and 145 SSA tests with JIT, both normally and under GC stress, plus 193 VM tests without JIT and ten end-to-end tests. With and without JIT, F passed 83 conformance cases, five real-library tests and 107 core Test262 cases. The conformance and real-library tests also passed under GC stress. Linux x86-64 passed 243 VM tests with JIT, 193 without, 873 SSA tests and eleven end-to-end tests. Clippy passed on all four machines.
+
+[Paired samples, engine comparisons, prototype measurements and hashes in stringHashRegions](results-js-engines-m6-jit.json)
