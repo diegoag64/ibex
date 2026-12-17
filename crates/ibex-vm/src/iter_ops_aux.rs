@@ -401,7 +401,7 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
                 }
             };
             if proto_ok {
-                let (target_sv, idx_sv, kind_sv, epoch_sv) = unsafe {
+                let (target_sv, idx_sv, kind_sv, slot3_sv) = unsafe {
                     let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
                     (slots[0], slots[1], slots[2], slots[3])
                 };
@@ -411,26 +411,25 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
                     return Ok(Value::UNDEFINED);
                 }
                 if let Some(kind) = iter_kind_from_u8((kind_raw & 0xff) as u8) {
-                    let mut idx = idx_sv.as_smi().unwrap_or(0) as u32;
-                    let iter_epoch = epoch_sv.as_smi().unwrap_or(0) as u32;
+                    let raw_idx = idx_sv.as_smi().unwrap_or(0) as u32;
+                    let cur_ent = if slot3_sv.tag() == ibex_value::STAG_CELL {
+                        slot3_sv.as_ptr().unwrap_or(HeapPtr32::NULL)
+                    } else {
+                        HeapPtr32::NULL
+                    };
                     let target = vm.unpack_small_value(target_sv);
                     let t_root = vm.push_root(target);
                     match kind {
                         IterKind::MapKeys | IterKind::MapValues => {
                             let col = target.as_ptr().unwrap();
-                            let (entries, cur_epoch) = unsafe {
-                                let c = &*(vm.heap.ptr_to_raw(col) as *const CollectionCell);
-                                (c.entries, c.clear_epoch & EPOCH_SMI_MASK)
-                            };
-                            if cur_epoch != iter_epoch {
-                                idx = 0;
-                            }
+                            let (entries, resolved_idx) =
+                                crate::collections::resolve_entries_cursor(vm, col, cur_ent, raw_idx);
                             if !entries.is_null() {
                                 let elen = unsafe {
                                     (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell))
                                         .len as usize
                                 };
-                                let mut i = (idx as usize) * 2;
+                                let mut i = (resolved_idx as usize) * 2;
                                 while i + 2 <= elen {
                                     let col_live = vm.root_at(t_root).as_ptr().unwrap();
                                     let ent_live = unsafe {
@@ -473,19 +472,14 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
                         }
                         IterKind::SetValues => {
                             let col = target.as_ptr().unwrap();
-                            let (entries, cur_epoch) = unsafe {
-                                let c = &*(vm.heap.ptr_to_raw(col) as *const CollectionCell);
-                                (c.entries, c.clear_epoch & EPOCH_SMI_MASK)
-                            };
-                            if cur_epoch != iter_epoch {
-                                idx = 0;
-                            }
+                            let (entries, resolved_idx) =
+                                crate::collections::resolve_entries_cursor(vm, col, cur_ent, raw_idx);
                             if !entries.is_null() {
                                 let elen = unsafe {
                                     (*(vm.heap.ptr_to_raw(entries) as *const SmallValueArrayCell))
                                         .len as usize
                                 };
-                                let mut i = idx as usize;
+                                let mut i = resolved_idx as usize;
                                 while i < elen {
                                     let col_live = vm.root_at(t_root).as_ptr().unwrap();
                                     let ent_live = unsafe {

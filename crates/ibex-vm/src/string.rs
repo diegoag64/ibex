@@ -392,6 +392,8 @@ impl RootVisitor for WithOnePtrRoot<'_> {
     fn begin_major_gc(&mut self) {
         self.inner.begin_major_gc();
     }
+    fn visit_native_cursors(&mut self, f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) { self.inner.visit_native_cursors(f); }
+    fn for_each_active_cursor_col(&self, f: &mut dyn FnMut(HeapPtr32)) { self.inner.for_each_active_cursor_col(f); }
     fn on_live_native_fn(
         &mut self,
         builtin_id: u32,

@@ -511,6 +511,10 @@ impl RootVisitor for VmRoots {
         for p in &mut self.jit_handles {
             v.visit_ptr(p);
         }
+        for (col, entries, _) in &mut self.active_coll_cursors {
+            v.visit_ptr(col);
+            v.visit_ptr(entries);
+        }
     }
 
     fn begin_minor_gc(&mut self) {
@@ -545,6 +549,18 @@ impl RootVisitor for VmRoots {
                 crate::aux_budget::bound_callbacks_preset_bytes(&self.bound_callbacks);
         }
         result
+    }
+
+    fn visit_native_cursors(&mut self, f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {
+        for (_, entries, idx) in &mut self.active_coll_cursors {
+            f(entries, idx);
+        }
+    }
+
+    fn for_each_active_cursor_col(&self, f: &mut dyn FnMut(HeapPtr32)) {
+        for &(col, _, _) in &self.active_coll_cursors {
+            f(col);
+        }
     }
 
     fn begin_major_gc(&mut self) {

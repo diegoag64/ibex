@@ -57,13 +57,6 @@ pub enum BoundCallback {
     ProxyRevoke {
         proxy: HeapPtr32,
     },
-    IteratorNext {
-        kind: IterKind,
-        target: Value,
-        index: u32,
-        clear_epoch: u32,
-        exhausted: bool,
-    },
 }
 
 impl BoundCallback {
@@ -92,7 +85,6 @@ impl BoundCallback {
                 }
             }
             BoundCallback::ProxyRevoke { proxy } => v.visit_ptr(proxy),
-            BoundCallback::IteratorNext { target, .. } => v.visit_value(target),
         }
     }
 }

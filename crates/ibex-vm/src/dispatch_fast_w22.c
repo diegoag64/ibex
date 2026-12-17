@@ -834,10 +834,10 @@ int ibex_try_coll_clear_fast(
     uint8_t *col = cage + (uint32_t)slow_this;
     uint32_t cmeta; memcpy(&cmeta, col, 4);
     uint32_t exp_kind = (bid == BID_MAP_CLEAR) ? CELL_MAP : CELL_SET;
-    if (__builtin_expect((cmeta & 0xffu) != exp_kind, 0)) return 0;
-    uint32_t ent_off, ce;
+    /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — clearing an iterated collection retires its entries in Rust */
+    if (__builtin_expect((cmeta & (0xffu | FLAG_COLL_HAS_ITER)) != exp_kind, 0)) return 0;
+    uint32_t ent_off;
     memcpy(&ent_off, col + OFF_COLL_ENTRIES, 4);
-    memcpy(&ce, col + OFF_COLL_CLEAR_EPOCH, 4);
     if (ent_off != 0u) {
         uint8_t *ent = cage + ent_off;
         uint32_t elen; memcpy(&elen, ent + OFF_SVA_LEN, 4);
@@ -851,10 +851,8 @@ int ibex_try_coll_clear_fast(
     }
     uint32_t new_meta = cmeta & 0x0000ffffu;
     uint32_t zero = 0u;
-    uint32_t new_ce = ce + 1u;
     memcpy(col, &new_meta, 4);
     memcpy(col + OFF_HDR_EXTRA, &zero, 4);
-    memcpy(col + OFF_COLL_CLEAR_EPOCH, &new_ce, 4);
     memcpy(col + OFF_COLL_HT, &zero, 4);
     memcpy(col + OFF_COLL_PAD, &zero, 4);
     *out_res = ETAG_UNDEFINED;

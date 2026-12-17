@@ -422,6 +422,20 @@ pub unsafe extern "C" fn ibex_slow_iter_next(
     done
 }
 
+/// Re-points a built-in Map/Set iterator at its collection's live entries cell. Never allocates.
+///
+/// @ref LLP 0036#22-native-cursors — the pure-C forEach cursor is a rooted iterator object
+#[unsafe(no_mangle)]
+#[allow(clippy::missing_safety_doc)]
+pub unsafe extern "C" fn ibex_slow_coll_cursor_resync(state: *mut VmState, iter_raw: u64) {
+    let mut vm_guard = unsafe { vm_from_state(state) };
+    let vm: &mut Vm = &mut vm_guard;
+    let iter = Value(iter_raw);
+    if let Some(iter_ptr) = iter.as_ptr().filter(|_| iter.is_object()) {
+        crate::collections::resync_iterator_cursor(vm, iter_ptr);
+    }
+}
+
 /// Extract `{ done, value }` from an already-computed iterator `.next()` result object
 /// (used by C `ibex_try_iter_next_closure_fast` when a JS closure iterator returns a non-standard shape).
 #[unsafe(no_mangle)]

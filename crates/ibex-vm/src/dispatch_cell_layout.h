@@ -118,6 +118,8 @@
 #define FLAG_NON_EXTENSIBLE (1u << 13)
 #define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
+#define FLAG_COLL_HAS_ITER  (1u << 13)
+#define FLAG_ENTRIES_TOMBSTONE (1u << 13)
 #define FLAG_AB_SHARED      (1u << 15)
 #define FLAG_TA_CUSTOM_PROTO (1u << 13)
 #define FLAG_TA_AUTO_LEN    (1u << 15)
@@ -224,7 +226,6 @@
 #define OFF_COLL_PROTO              8u
 #define OFF_COLL_ENTRIES            12u
 #define OFF_COLL_PROPS              16u
-#define OFF_COLL_CLEAR_EPOCH        20u
 #define OFF_COLL_HT                 24u
 #define OFF_COLL_PAD                28u
 #define SIZE_COLLECTION_CELL        32u

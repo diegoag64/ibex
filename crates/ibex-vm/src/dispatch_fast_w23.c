@@ -447,11 +447,16 @@ int ibex_try_str_split_capture_w23(
     return 1;
 }
 
+/* Remaps a Map/Set iterator cursor after its entries cell was replaced. Never allocates. */
+extern void ibex_slow_coll_cursor_resync(VmState *vm, uint64_t iter);
+
 /*
  * Pure-C `Set.prototype.forEach(225)` / `Map.prototype.forEach(216)` trampoline.
  * Handles empty collections in O(1) without touching callback frames, and dispatches
- * verified same-module `CELL_CLOSURE` callbacks directly (JIT/AOT/interp) with live
- * `clear_epoch` & GC-safe rooting via holder frame `hfp = fp + 1`.
+ * verified same-module `CELL_CLOSURE` callbacks directly (JIT/AOT/interp), GC-safe rooting
+ * via holder frame `hfp = fp + 1`. The cursor is a private built-in iterator object in the
+ * holder frame, so the collector keeps `FLAG_COLL_HAS_ITER` set and collapses its chain.
+ * @ref LLP 0036#22-native-cursors — the pure-C forEach cursor is a rooted iterator object
  * Returns: 0 = bail before running callback, 1 = completed, 2 = threw/OOM/budget.
  */
 int ibex_try_coll_foreach_fast(
@@ -501,12 +506,33 @@ int ibex_try_coll_foreach_fast(
 
     uint32_t cb_nregs = (cfm->num_regs > 3u) ? (uint32_t)cfm->num_regs : 3u;
     if (__builtin_expect(fp + 2 >= vm->frames_end
-        || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 3u + (size_t)cb_nregs, 0)) return 0;
+        || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 4u + (size_t)cb_nregs, 0)) return 0;
+
+    uint32_t is_map = (nbid == BID_MAP_FOR_EACH);
+    uint32_t col_off = (uint32_t)col_v;
+    uint32_t ent0; memcpy(&ent0, col + OFF_COLL_ENTRIES, 4);
+    /* The cursor object never reaches JS, so a prototype that does not exist yet stays null. */
+    uint32_t iproto = vm->iter_protos[is_map ? 1u : 2u];
+    if (__builtin_expect(ent0 == 0u || vm->iter_obj_shape == 0u || col_off < 65536u
+        || vm->nursery_ptr > vm->nursery_end || vm->nursery_end - vm->nursery_ptr < 32u, 0)) return 0;
+    uint32_t it_off = vm->nursery_ptr;
+    vm->nursery_ptr = it_off + 32u;
+    {
+        uint8_t *io = cage + it_off;
+        uint64_t iw0 = (uint64_t)(CELL_OBJECT | (4u << 16)) | ((uint64_t)vm->iter_obj_shape << 32);
+        uint64_t iw1 = ((uint64_t)iproto) << 32;
+        uint64_t iw2 = (uint64_t)col_off | ((uint64_t)STAG_SMI << 32);
+        uint64_t iw3 = (uint64_t)(((is_map ? 6u : 7u) << 3) | STAG_SMI) | ((uint64_t)(ent0 | STAG_CELL) << 32);
+        memcpy(io, &iw0, 8); memcpy(io + 8, &iw1, 8); memcpy(io + 16, &iw2, 8); memcpy(io + 24, &iw3, 8);
+        uint32_t marked = cmeta | FLAG_COLL_HAS_ITER;
+        memcpy(cage + col_off, &marked, 4);
+    }
 
     uint64_t *hregs = fp->regs + fp->num_regs;
     hregs[0] = col_v;
     hregs[1] = cb_v;
     hregs[2] = (argc >= 2u) ? args[1] : ETAG_UNDEFINED;
+    hregs[3] = PTAG_OBJECT | (uint64_t)it_off;
 
     CallFrame *hfp = fp + 1;
     hfp->saved_ip = ret_ip;
@@ -515,7 +541,7 @@ int ibex_try_coll_foreach_fast(
     hfp->regs = hregs;
     hfp->closure = fp->closure;
     hfp->this_val = fp->this_val;
-    uint64_t hfmeta = (uint64_t)fp->fn_id | ((uint64_t)3u << 32);
+    uint64_t hfmeta = (uint64_t)fp->fn_id | ((uint64_t)4u << 32);
     memcpy(&hfp->fn_id, &hfmeta, 8);
     hfp->argc = 0u;
     hfp->mod_id = fp->mod_id;
@@ -523,33 +549,31 @@ int ibex_try_coll_foreach_fast(
     CallFrame *prev_entry_fp = vm->entry_fp;
     const uint8_t *prev_cur_ip = vm->cur_ip;
     uint32_t budget = *io_budget;
-    uint32_t is_map = (nbid == BID_MAP_FOR_EACH);
     uint32_t stride = is_map ? 2u : 1u;
-    uint32_t idx = 0u;
-    uint32_t last_epoch;
-    memcpy(&last_epoch, col + OFF_COLL_CLEAR_EPOCH, 4);
 
     CallFrame *cb_fp = hfp + 1;
-    uint64_t *cb_regs = hregs + 3;
+    uint64_t *cb_regs = hregs + 4;
 
     for (;;) {
         cage = vm->cage_base;
         const uint8_t *c_live = cage + (uint32_t)hregs[0];
-        uint32_t ent_off, cur_epoch;
+        uint32_t *isl = (uint32_t *)(cage + (uint32_t)hregs[3] + 16);
+        uint32_t ent_off;
         memcpy(&ent_off, c_live + OFF_COLL_ENTRIES, 4);
-        memcpy(&cur_epoch, c_live + OFF_COLL_CLEAR_EPOCH, 4);
-        if (cur_epoch != last_epoch) {
-            idx = 0u;
-            last_epoch = cur_epoch;
-        }
         if (ent_off == 0u) break;
+        if (__builtin_expect(isl[3] != (ent_off | STAG_CELL), 0)) {
+            /* The callback grew, compacted or cleared the collection: remap the cursor. */
+            ibex_slow_coll_cursor_resync(vm, hregs[3]);
+            if (isl[3] != (ent_off | STAG_CELL)) break;
+        }
+        uint32_t idx = (isl[1] >> 3) * stride;
         const uint8_t *ent = cage + ent_off;
         uint32_t elen; memcpy(&elen, ent + OFF_SVA_LEN, 4);
         if (idx + stride > elen) break;
         const uint32_t *esl = (const uint32_t *)(ent + OFF_SVA_SLOTS);
         uint32_t sk = esl[idx];
         uint32_t sv = is_map ? esl[idx + 1u] : sk;
-        idx += stride;
+        isl[1] = ((idx / stride + 1u) << 3) | STAG_SMI;
         if (sk == SV_EMPTY) continue;
 
         uint64_t kv = unpack_sv(cage, sk);

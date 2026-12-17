@@ -324,16 +324,14 @@ int ibex_try_call_coll_fast(
                         uint32_t cmeta; memcpy(&cmeta, col, 4);
                         uint32_t exp_kind = (kind_raw == 7) ? CELL_SET : CELL_MAP;
                         if ((cmeta & 0xffu) != exp_kind) return 0;
-                        uint32_t ent_off, cur_ep;
+                        uint32_t ent_off;
                         memcpy(&ent_off, col + 12, 4);
-                        memcpy(&cur_ep, col + 20, 4);
-                        cur_ep &= 0x0fffffffu;
+                        /* Bail to Rust tombstone resolver whenever col.entries was replaced or cleared. */
+                        if (ent_off == 0u || isl[3] != (ent_off | STAG_CELL)) return 0;
                         uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
-                        uint32_t it_ep = ((isl[3] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[3] >> 3) : 0u;
-                        if (cur_ep != it_ep) { idx = 0u; it_ep = cur_ep; }
                         uint32_t stride = (kind_raw == 7) ? 1u : 2u;
                         uint32_t found = 0u;
-                        if (ent_off != 0u) {
+                        {
                             const uint8_t *ent = cage + ent_off;
                             uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
                             if (elen > ecap) return 0;
@@ -360,7 +358,6 @@ int ibex_try_call_coll_fast(
                                         res_done_sv = SV_FALSE;
                                         uint32_t ni = i / stride + 1u;
                                         isl[1] = (ni << 3) | STAG_SMI;
-                                        isl[3] = (it_ep << 3) | STAG_SMI;
                                         found = 1u;
                                         break;
                                     }
@@ -369,7 +366,11 @@ int ibex_try_call_coll_fast(
                                 }
                             }
                         }
-                        if (!found) isl[2] = ((uint32_t)(kind_raw | 256) << 3) | STAG_SMI;
+                        if (!found) {
+                            isl[0] = SV_UNDEFINED;
+                            isl[2] = ((uint32_t)(kind_raw | 256) << 3) | STAG_SMI;
+                            isl[3] = SV_UNDEFINED;
+                        }
                         handled = 1;
                     }
                 }

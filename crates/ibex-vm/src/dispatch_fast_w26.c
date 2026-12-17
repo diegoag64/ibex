@@ -40,24 +40,27 @@ int ibex_try_coll_iter_create_fast(
         || (vm->nursery_end - vm->nursery_ptr) < 32u, 0)) {
         return 0;
     }
-    const uint8_t *tgt = cage + (uint32_t)slow_this;
+    uint32_t toff = (uint32_t)slow_this;
+    uint8_t *tgt = cage + toff;
     uint32_t tmeta; memcpy(&tmeta, tgt, 4);
     uint32_t tk = tmeta & 0xffu;
-    uint32_t ikind = 255u, ep = 0u, iproto = 0u;
-    if (bid == BID_MAP_KEYS && tk == CELL_MAP) {
-        ikind = 4u; iproto = vm->iter_protos[1];
-        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
-    } else if (bid == BID_MAP_VALUES && tk == CELL_MAP) {
-        ikind = 5u; iproto = vm->iter_protos[1];
-        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
-    } else if (bid == BID_MAP_ENTRIES && tk == CELL_MAP) {
-        ikind = 6u; iproto = vm->iter_protos[1];
-        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
-    } else if (bid == BID_SET_VALUES && tk == CELL_SET) {
-        ikind = 7u; iproto = vm->iter_protos[2];
-        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
-    } else if (bid == BID_ARRAY_VALUES && tk == CELL_ARRAY) {
+    uint32_t ikind = 255u, iproto = 0u, s3 = STAG_SMI;
+    if (bid == BID_ARRAY_VALUES && tk == CELL_ARRAY) {
         ikind = 0u; iproto = vm->iter_protos[0];
+    } else if (toff >= 65536u
+        && ((tk == CELL_MAP && (bid == BID_MAP_KEYS || bid == BID_MAP_VALUES || bid == BID_MAP_ENTRIES))
+            || (tk == CELL_SET && bid == BID_SET_VALUES))) {
+        /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — slot 3 pins the entries cell the cursor indexes */
+        uint32_t ent_off; memcpy(&ent_off, tgt + OFF_COLL_ENTRIES, 4);
+        if (ent_off == 0u) return 0;
+        if (bid == BID_MAP_KEYS) { ikind = 4u; iproto = vm->iter_protos[1]; }
+        else if (bid == BID_MAP_VALUES) { ikind = 5u; iproto = vm->iter_protos[1]; }
+        else if (bid == BID_MAP_ENTRIES) { ikind = 6u; iproto = vm->iter_protos[1]; }
+        else { ikind = 7u; iproto = vm->iter_protos[2]; }
+        if (iproto == 0u) return 0;
+        s3 = ent_off | STAG_CELL;
+        tmeta |= FLAG_COLL_HAS_ITER;
+        memcpy(tgt, &tmeta, 4);
     }
     if (__builtin_expect(ikind == 255u || iproto == 0u, 0)) return 0;
     uint32_t off = vm->nursery_ptr;
@@ -65,8 +68,8 @@ int ibex_try_coll_iter_create_fast(
     uint8_t *io = cage + off;
     uint64_t w0 = (uint64_t)(CELL_OBJECT | (4u << 16)) | ((uint64_t)vm->iter_obj_shape << 32);
     uint64_t w1 = ((uint64_t)iproto) << 32;
-    uint32_t s0 = (uint32_t)slow_this, s1 = STAG_SMI;
-    uint32_t s2 = (ikind << 3) | STAG_SMI, s3 = (ep << 3) | STAG_SMI;
+    uint32_t s0 = toff, s1 = STAG_SMI;
+    uint32_t s2 = (ikind << 3) | STAG_SMI;
     uint64_t w2 = (uint64_t)s0 | ((uint64_t)s1 << 32);
     uint64_t w3 = (uint64_t)s2 | ((uint64_t)s3 << 32);
     memcpy(io, &w0, 8);
@@ -733,10 +736,10 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
         sl[2] != ((4u << 3) | STAG_SMI)) return 0;
     const uint8_t *map = cage + sl[0];
     if (*map != CELL_MAP) return 0;
-    uint32_t entries, epoch;
+    /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — a replaced or cleared entries cell is resolved in Rust */
+    uint32_t entries;
     memcpy(&entries, map + OFF_COLL_ENTRIES, 4);
-    memcpy(&epoch, map + OFF_COLL_CLEAR_EPOCH, 4);
-    if (!entries || sl[3] != (((epoch & 0x0fffffffu) << 3) | STAG_SMI)) return 0;
+    if (!entries || sl[3] != (entries | STAG_CELL)) return 0;
     const uint8_t *ent = cage + entries;
     uint32_t cap;
     memcpy(&cap, ent + OFF_HDR_EXTRA, 4);

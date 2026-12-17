@@ -710,6 +710,8 @@ mod tests {
 
     struct Root(HeapPtr32);
     impl RootVisitor for Root {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor) {
             visitor.visit_ptr(&mut self.0);
         }

@@ -613,6 +613,20 @@ fn open_keys(
     a.mov_rm32(SCR0, R_VM, VM_OFF_NURSERY_END as i32);
     a.cmp_rr(SCR1, SCR0);
     a.jcc(Cc::A, miss);
+    // @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — slot 3 pins the entries cell; a map without one opens in Rust
+    a.mov_rm32(SCR0, REGS, offset(obj));
+    // Like ibex_try_coll_iter_create_fast, leave a template-region map to Rust.
+    a.cmp32_ri(SCR0, ibex_heap::TEMPLATE_END as i32);
+    a.jcc(Cc::B, miss);
+    a.mov_rm32_sib(
+        SCR2,
+        R_CAGE,
+        SCR0,
+        1,
+        offset_of!(ibex_heap::CollectionCell, entries) as i32,
+    );
+    a.test32_rr(SCR2, SCR2);
+    a.jcc(Cc::E, miss);
     // @ref LLP 0001#3.1 — publish the same four inline iterator
     // slots as ibex_try_coll_iter_create_fast. No safepoint intervenes.
     a.mov_mr32(R_VM, VM_OFF_NURSERY_PTR as i32, SCR1);
@@ -629,17 +643,12 @@ fn open_keys(
         u64::from(SV_TAG_SMI) | (u64::from((4 << 3) | SV_TAG_SMI) << 32),
     );
     a.mov_mr64_sib(R_CAGE, Gpr::R8, 1, 20, SCR1);
-    a.mov_rm32_sib(
-        SCR0,
-        R_CAGE,
-        SCR0,
-        1,
-        offset_of!(ibex_heap::CollectionCell, clear_epoch) as i32,
-    );
-    a.and32_ri(SCR0, 0x0fff_ffff);
-    a.shl32_imm(SCR0, 3);
-    a.or32_ri(SCR0, SV_TAG_SMI);
-    a.mov_mr32_sib(R_CAGE, Gpr::R8, 1, 28, SCR0);
+    a.or32_ri(SCR2, SV_TAG_CELL);
+    a.mov_mr32_sib(R_CAGE, Gpr::R8, 1, 28, SCR2);
+    // The map now has an iterator: growth and clear must retire its entries cell.
+    a.mov_rm32_sib(SCR2, R_CAGE, SCR0, 1, 0);
+    a.or32_ri(SCR2, ibex_heap::FLAG_COLL_HAS_ITER);
+    a.mov_mr32_sib(R_CAGE, SCR0, 1, 0, SCR2);
     a.mov_ri64(SCR0, VAL_PTAG_OBJECT);
     a.or_rr(Gpr::R8, SCR0);
     a.mov_mr64(REGS, offset(dst), Gpr::R8);
@@ -906,20 +915,13 @@ fn iter_string_key(a: &mut X64Asm<'_>, miss: Label, done: Label) {
     );
     a.test32_rr(SCR2, SCR2);
     a.jcc(Cc::E, miss);
-    a.add_rr(SCR2, R_CAGE);
-    a.mov_rm32_sib(
-        SCR1,
-        R_CAGE,
-        SCR0,
-        1,
-        offset_of!(ibex_heap::CollectionCell, clear_epoch) as i32,
-    );
-    a.and32_ri(SCR1, 0x0fff_ffff);
-    a.shl32_imm(SCR1, 3);
-    a.or32_ri(SCR1, SV_TAG_SMI);
+    // @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — a replaced or cleared entries cell is resolved in Rust
+    a.mov32_rr(SCR1, SCR2);
+    a.or32_ri(SCR1, SV_TAG_CELL);
     a.mov_rm32(SCR0, SCR3, AT + 12);
     a.cmp32_rr(SCR1, SCR0);
     a.jcc(Cc::Ne, miss);
+    a.add_rr(SCR2, R_CAGE);
     // A nonnegative SMI cursor plus one must still fit a signed SMI.
     let idx = Gpr::Rdi;
     a.mov_rm32(idx, SCR3, AT + 4);
@@ -1004,6 +1006,45 @@ fn string_key_steps_keep_mutation_and_fallback_order() {
             })
         };
         let expected = run(false, false);
+        for stress in [true, false] {
+            assert_eq!(expected, run(true, stress));
+        }
+    }
+}
+
+// @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — every tier follows a replaced entries cell
+// The baseline JIT does not compile this walker, so unlike its neighbours this test asserts no
+// compiled wrapper: only that a VM with the JIT installed agrees with the interpreter, fuel
+// included, when a callee compacts and grows the Map under a live iterator. The inline step's
+// own miss on a replaced entries cell is covered by the `clear()` in
+// `string_key_steps_keep_mutation_and_fallback_order`.
+#[test]
+fn jit_and_interpreter_agree_when_a_map_is_compacted_under_a_live_iterator() {
+    let source = r#"
+        function churn(node) {
+            node.delete('a');
+            for (let j = 0; j < 20; j++) { node.set(j, j); node.delete(j); }
+            node.set('zzzzz', 1);
+        }
+        function walk(node, flip) {
+            let seen = 0;
+            for (const key of node.keys()) {
+                if (typeof key !== "string") continue;
+                for (let i = 0; i < key.length; i++) seen = seen * 7 + i + key.length;
+                if (key === 'bb' && flip) { flip = false; churn(node); }
+            }
+            return seen;
+        }
+        const mk = () => new Map([['a',1],['bb',2],['ccc',3],['dddd',4]]);
+        const m = mk();
+        for (let n=0; n<10; n++) print(walk(m,false));
+        for (let n=0; n<4; n++) { const c = mk(); print(walk(c,true), walk(c,false), c.size); }
+    "#;
+    for step in [5, 23, u64::MAX] {
+        let run = |jit, stress| super::tests::run_probing(source, step, jit, stress, None);
+        let expected = run(false, false);
+        // 'bb' stays, so the cursor moves from pair 2 to pair 1: a stale 2 would skip 'ccc'.
+        assert!(expected.0.contains("920816619459 242593546610 4"), "{}", expected.0);
         for stress in [true, false] {
             assert_eq!(expected, run(true, stress));
         }
