@@ -104,6 +104,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_iter_next.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_abi.h");
     println!("cargo:rerun-if-changed=src/dispatch_jit_cache.h");
+    println!("cargo:rerun-if-changed=src/dispatch_decimal.h");
     println!("cargo:rerun-if-changed=src/dispatch_direct.h");
     println!("cargo:rerun-if-changed=src/dispatch_initializer.h");
     println!("cargo:rerun-if-changed=src/dispatch_parent.h");

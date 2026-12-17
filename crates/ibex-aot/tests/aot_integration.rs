@@ -257,6 +257,20 @@ fn assert_selected_fuel_parity(ibc: &[u8], names: &[&[u8]], cases: &[(&[&str], &
 }
 
 #[test]
+fn decimal_calls_preserve_rounding_lookup_and_fuel() {
+    let ibc = compile_js(include_str!("fixtures/decimal_builtins.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(generated.contains("&& try_short_decimal(vm, r"));
+    assert!(generated.contains("&& try_to_fixed_two(vm, cage, _tv, r"));
+    let base = concat!(
+        "0|9.5|999999.99|-0|2.5|NaN|NaN|16|0.00|-0.00|0.00|0.01|0.01|0.13|",
+        "1.00|2.67|9.99|10.00|100.00|1000000.00|1000000.00|NaN|Infinity|3|3.8|RangeError|2"
+    );
+    let unlocked = format!("{base}|overridden:1.25|getter:2|4");
+    assert_selected_fuel_parity(&ibc, &[b"parse", b"format"], &[(&[], base), (&["--no-lockdown"], &unlocked)]);
+}
+
+#[test]
 fn ascii_prefix_preserves_code_units_stores_and_backedge_fuel() {
     let ibc = compile_js(include_str!("fixtures/ascii_prefix.js"));
     let view = ibex_bc::verify_module_header(&ibc).unwrap();

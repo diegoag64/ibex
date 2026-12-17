@@ -92,6 +92,34 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) entry_upval_regs: Option<[Option<(u8, u32)>; 256]>,
 }
 
+/// Use the preceding load as a code-size hint. The generated C checks the actual callee.
+fn decimal_call(ctx: &EmitCtx<'_>, index: usize) -> Option<(&'static str, String)> {
+    let named = |atom: u16, name: &[u8]| {
+        ctx.view.string_entry(atom.into()).is_some_and(|s| !s.is_two_byte && s.raw == name)
+    };
+    match ctx.fa.insts[index].op {
+        DecodedOp::CallProp1 { atom, a0, .. } if named(atom, b"toFixed") => {
+            Some(("BID_NUMBER_TO_FIXED", format!("try_to_fixed_two(vm, cage, _tv, r{a0}, &_nret)")))
+        }
+        DecodedOp::Call1 { callee, a0, .. } => {
+            for inst in ctx.fa.insts[index.saturating_sub(12)..index].iter().rev() {
+                if let DecodedOp::GetGlobalById { dst, atom, .. } = inst.op
+                    && dst == callee && named(atom, b"Number")
+                {
+                    return Some(("BID_NUMBER_CTOR", format!("try_short_decimal(vm, r{a0}, &_nret)")));
+                }
+                if crate::analyze::op_use_def(inst.op, ctx.fa.meta.num_regs).1.contains(callee)
+                    || ctx.fa.label_pcs.contains(&inst.pc)
+                {
+                    break;
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Pack a call site for the `ibex_aot_compact_*` helpers (`AOT_SITE_*` in `dispatch_abi.h`).
 /// `x` is the argument count, the atom for `compact_get_id_slow`, or the slot for `store_slot_slow`.
 pub(crate) fn call_site(pc: usize, len: usize, dst: u8, x: usize) -> String {
