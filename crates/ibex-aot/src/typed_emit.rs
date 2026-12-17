@@ -140,11 +140,10 @@ fn emit(
     let mut defaults = Vec::new();
     let mut extras = Vec::new();
     for (c, class) in plan.classes.iter().enumerate().filter(|(c, _)| used >> c & 1 == 1) {
-        for (k, f) in class.fields.iter().enumerate().skip(class.base) {
-            if class.defaults.contains(f.0) {
+        for (k, f) in class.fields.iter().enumerate() {
+            extras.push(format!("{{{c},{}}}", f.1));
+            if k >= class.base && class.defaults.contains(f.0) {
                 defaults.push(format!("{{{c},{k},{}}}", f.1));
-            } else {
-                extras.push(format!("{{{c},{}}}", f.1));
             }
         }
     }

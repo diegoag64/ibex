@@ -134,6 +134,36 @@ fn method_graph_never_stores_to_a_prototype() {
     "#, 0, 1);
 }
 
+#[test]
+fn method_graph_constructs_past_prototypes_that_intercept_a_field() {
+    for (k, change) in [
+        "Object.defineProperty(P.prototype, 'x', { set: function(v) { seen += v; }, get: function() { return 7; } });",
+        "Object.defineProperty(Object.prototype, 'x', { set: function(v) { seen += v; }, get: function() { return 7; } });",
+        "Object.defineProperty(P.prototype, 'x', { value: 7, writable: false });",
+    ].into_iter().enumerate() {
+        let source = format!(r#"
+            var seen = 0;
+            function P(x, y) {{ this.x = x; this.y = y; }}
+            P.prototype.sum = function() {{ return this.x + this.y; }};
+            function R() {{ this.i = 0; }}
+            R.prototype.make = function(i) {{ return new P(i, 1); }};
+            R.prototype.run = function(n) {{
+                var s = 0;
+                this.i = 0;
+                while (this.i < n) {{ this.i = this.i + 1; s = s + this.make(this.i).sum(); }}
+                return s;
+            }};
+            var r = new R();
+            console.log(r.run(300), r.run(300));
+            {change}
+            try {{ console.log(r.run(300), r.run(300)); }} catch (e) {{ console.log(e.name); }}
+            console.log(r.i, seen);
+        "#);
+        // The first run leaves the graph: no instance has the final shape yet.
+        check_graph(&format!("graph_intercept{k}"), &source, 1, 1);
+    }
+}
+
 // @ref LLP 0024#11-typed-tier-2026-12-12 — other cells keep a length where objects keep a shape
 #[test]
 fn method_graph_accepts_only_plain_objects() {
