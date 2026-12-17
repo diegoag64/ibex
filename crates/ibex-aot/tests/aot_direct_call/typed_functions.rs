@@ -412,3 +412,21 @@ fn dynamic_dispatch_and_unrolled_calls_preserve_the_stack_boundary() {
         compare_paths(path, &body, &["descend"], Some(path));
     }
 }
+
+#[test]
+fn calls_in_tail_position_count_towards_the_stack_limit() {
+    compare(
+        "tail_call",
+        r#"
+        function run(d,n){
+            var count=0,tail;
+            tail=function tailImpl(n){count=count+1;if(n<=0)return count;return tail(n-1)};
+            while(n>0){tail(d);n=n-1}
+            return count;
+        }
+        for(var i=251;i<=257;i++) try {print(i,run(i,3))} catch(e){print(i,e.name)}
+        try {print(run(12000,3))} catch(e){print(e.name)}
+    "#,
+        &["run", "tailImpl"],
+    );
+}
