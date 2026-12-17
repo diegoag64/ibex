@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-The current 13-app JIT-less suite measured 1.530× on Pixel 10a, 1.664× on Pixel 5, 1.723× on macOS on M6, 1.686× on iOS Simulator on M6 relative to original Ibex. Between 2 and 4 of the 13 apps reached 1.67× on each platform. [Latest per-app results and confidence intervals](#batching-ascii-prefixes-in-jit-less-aot-code)
+Relative to original Ibex, the 13-app JIT-less suite measured 1.581× on Pixel 10a, 1.755× on Pixel 5, 1.741× on macOS on M6 and 1.685× on iOS Simulator on M6. Two of the 13 apps reached 1.67× on all four targets. [Current results by app](#decimal-calls-and-native-function-selection)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -538,6 +538,87 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 ```
 
 The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
+
+## Decimal calls and native function selection
+
+On the physical Pixel 10a, the shop page previously measured 1.183× original Ibex. Sixteen checked launches on CPU 7 put 53.6% of process cycles in interpreter dispatch, 12.1% in JSON object parsing, 6.7% in string addition and 5.2% in the numeric formatter. On separate training data, the outer loop and the card callback accounted for nearly all shop bytecode dispatches. We tried compiling each function alone, both together and the previous six-function selection.
+
+Commit `285a52aa` lets compiled code parse short two-place decimal strings at resolved calls to `Number` and format nonnegative numbers below one million at resolved calls to `toFixed(2)`. The compiler still performs property lookup and checks the live native function. Ties close enough to be affected by multiplication rounding use the general formatter. The selected shop package compiles the outer loop and the card callback. On the scored input, instrumentation counted 167,616 decimal parses and 111,744 formatted strings on these paths.
+
+| Target | Shop vs. preceding package on archived runtime, 95% interval | Shop vs. original in final suite | 13-app suite vs. original, 95% interval | Apps ≥1.67× |
+|---|---:|---:|---:|---:|
+| Pixel 10a | 1.101× (1.068–1.136) | 1.432× | 1.581× (1.565–1.598) | 2/13 |
+| Pixel 5 | 1.095× (1.003–1.191) | 1.949× | 1.755× (1.675–1.838) | 5/13 |
+| macOS on M6 | 1.111× (1.101–1.120) | 1.587× | 1.741× (1.726–1.751) | 3/13 |
+| iOS Simulator on M6 | 1.083× (1.039–1.129) | 1.587× | 1.685× (1.668–1.703) | 4/13 |
+
+The shop acceptance test used normal scheduling and 160 paired rounds on Pixel 10a, 360 on Pixel 5 and 100 on each Apple target. An earlier 90-round test included two entries for the identical preceding package. A separate CPU-7 diagnostic on each phone compared parsing alone, formatting alone and both changes. After compiling both functions, a second Pixel 10a profile attributed 22.8% of cycles to the card callback, 19.1% to the outer loop and 15.5% to JSON object parsing.
+
+### Results by application
+
+Each cell measures whole-app throughput relative to original Ibex at `e4126815`. The final comparison ran 18 balanced rounds of original, preceding and selected packages on all four targets. The suite weights apps equally. Unchanged packages were timed again.
+
+| Workload | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+|---|---:|---:|---:|---:|
+| exact3-shop-page | 1.432× | 1.949× | 1.587× | 1.587× |
+| server-access-log | 1.846× | 3.090× | 2.518× | 2.414× |
+| server-position-feed | 1.535× | 2.037× | 2.156× | 1.960× |
+| react-tsx-native | 1.501× | 1.646× | 1.609× | 1.496× |
+| edge-api-hono | 1.614× | 1.754× | 1.655× | 1.671× |
+| graphql-engine | 1.492× | 1.382× | 1.418× | 1.424× |
+| react-dom-ssr | 1.438× | 1.504× | 1.535× | 1.524× |
+| search-etl-minisearch | 1.563× | 1.563× | 1.523× | 1.489× |
+| css-linter-postcss | 1.412× | 1.360× | 1.631× | 1.615× |
+| prettier-format-js | 1.564× | 1.574× | 1.472× | 1.443× |
+| async-sse-pipeline | 2.633× | 3.386× | 3.163× | 2.785× |
+| protocols-msgpack-xml-csv | 1.352× | 1.341× | 1.502× | 1.470× |
+| spatial-delaunay-rbush | 1.488× | 1.342× | 1.555× | 1.526× |
+
+### Smaller native selections
+
+On ten other workloads we ranked eligible functions by dispatch counts on the separate training input. We tested the single hottest function, up to four averaging at least 128 dispatches per entry and up to four averaging fewer. Each function had to account for at least 1% of training dispatches. We skipped duplicate selections. A screen that averaged a gain of at least 2% qualified a package for a rebuild with the new compiler and a 24-round independent comparison. Acceptance required a mean gain of at least 2% and a lower 95% bound above parity.
+
+| Target | Workload | Selected functions | Gain over preceding package, 95% interval |
+|---|---|---:|---:|
+| Pixel 10a | edge-api-hono | 1 | 1.033× (1.013–1.054) |
+| Pixel 5 | protocols-msgpack-xml-csv | 4 | 1.048× (1.025–1.073) |
+
+### Shop package on the merged runtime
+
+The initial 13-app comparison held the runtime libraries fixed so changes in the compiler and function selections could be measured against the preceding packages. We also rebuilt the JIT-less runtime at `285a52aa`, including the concurrent macOS ARM64 minor-GC changes, and relinked both two-function shop guests. These supplementary runs used normal scheduling on every target.
+
+| Target | Decimal fast paths vs. ordinary calls on merged runtime | Merged vs. archived runtime with same optimized guest |
+|---|---:|---:|
+| Pixel 10a | 1.060× (1.022–1.099) | 1.054× (1.009–1.101) |
+| Pixel 5 | 1.022× (0.902–1.159) | 0.938× (0.830–1.062) |
+| macOS on M6 | 1.108× (1.098–1.120) | 0.994× (0.980–1.007) |
+| iOS Simulator on M6 | 1.113× (1.044–1.188) | 1.008× (0.962–1.057) |
+
+A merged shop package had to gain at least 2% over the optimized guest on the archived runtime with a 95% lower bound above parity. Qualifying results received a fresh three-way test against that guest and the preceding package. No runtime replacement cleared both tests. The final suite uses the archived libraries.
+
+The independent merged-runtime test on Pixel 10a measured 0.986× (0.954–1.019) against the same optimized guest on the archived runtime and 1.092× (1.062–1.123) against the preceding shop package.
+
+### Reproducing the comparison
+
+The study checked the full result sequence, iteration count, checksum and deterministic fuel for 11,444 scored app launches. The archived package inputs include both JavaScript datasets, the native function lists, the per-package LLVM profiles and the provider used with the preceding runtime library. Every retained guest object and executable reproduced byte for byte on Android, macOS and iOS Simulator. The Apple mobile measurements used iOS Simulator.
+
+For the shop package, use the recorded source pathname with the compiler revision above and the LLVM 23 target flags from the preceding build instructions. For another retained package, substitute its workload name and selection directory from the archive.
+
+```sh
+app=exact3-shop-page
+src=/tmp/ibex-off-m6-dec16/expanded/apps/$app.js
+mkdir -p "$(dirname "$src")"
+cp "$app/scored.js" "$src"
+pkg="$app/automatic"
+ibex3c "$src" --aot-select "$pkg/native.json" --emit-c guest.c -o scored.ibc
+cflags='-std=gnu11 -ffp-contract=off -fno-fast-math -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections'
+clang $target_flags $cflags -O3 -fprofile-instr-use="$pkg/guest.profdata" -c guest.c -o guest.o
+"$driver" $target_flags $cflags -O2 -I"$vm_headers" guest.o provider.c "$runtime_archive" $link_flags -o "$platform"
+```
+
+For the merged-runtime comparison, link the guest object directly against the JIT-less `ibex-aot-rt` built at the compiler revision above. The archive also includes the ordinary two-function control in `exact3-shop-page/pair`, generated by the preceding compiler at `4a09d6a8`.
+
+The optimizer passed a UBSan test covering method replacement, a prototype getter, coercion, negative zero, rounding boundaries, both GC stress modes and finite fuel grants. Each target ran the same 24 bytecode and native checks with matching output, fuel and pauses. An independent program compared 67,072 results against Node, with bytecode and AOT agreeing on fuel. [Archive of retained profiles and sources](profiles-jitless-arm64-shop-decimals.tar.gz) · [Timings, selections, samples and image hashes](results-jitless-arm-67-percent.json)
 
 ## Batching ASCII prefixes in JIT-less AOT code
 
