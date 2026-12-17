@@ -137,6 +137,8 @@ pub const OP_IS_TTY: u16 = 8;
 pub const OP_READ_STDIN_ALL: u16 = 9;
 pub const OP_OS_INFO: u16 = 22;
 pub const OP_HR_TIME_NS: u16 = 23;
+pub const OP_IDLE_TIME_NS: u16 = 180;
+pub const OP_LOOP_START_MS: u16 = 181;
 pub const OP_PID: u16 = 29;
 pub const OP_TTY_SIZE: u16 = 30;
 pub const OP_TIMER_SCHEDULE: u16 = 31;
@@ -1118,6 +1120,12 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
             set_res?;
             Ok(out)
         }
+        OP_LOOP_START_MS => Ok(Value::from_f64(
+            EVENT_LOOP.with_borrow(|el| el.loop_start_ms.unwrap_or(-1.0)),
+        )),
+        OP_IDLE_TIME_NS => Ok(Value::from_f64(
+            EVENT_LOOP.with_borrow(|el| el.idle.as_nanos() as f64),
+        )),
         OP_HR_TIME_NS => {
             let ns = START_INSTANT.with(|c| {
                 c.borrow()

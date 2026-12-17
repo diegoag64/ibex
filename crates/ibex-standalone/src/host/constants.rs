@@ -228,6 +228,24 @@ const PRIORITY: Group = &[
     ("PRIORITY_HIGHEST", -20),
 ];
 
+// libuv maps a few platform codes that Node does not publish in os.constants.errno.
+const UV_ERRNO: Group = &[
+    #[cfg(unix)]
+    ("EHOSTDOWN", libc::EHOSTDOWN),
+    #[cfg(unix)]
+    ("ESHUTDOWN", libc::ESHUTDOWN),
+    #[cfg(unix)]
+    ("ESOCKTNOSUPPORT", libc::ESOCKTNOSUPPORT),
+    #[cfg(target_os = "macos")]
+    ("EFTYPE", libc::EFTYPE),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    ("ENONET", libc::ENONET),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    ("EREMOTEIO", libc::EREMOTEIO),
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    ("EUNATCH", libc::EUNATCH),
+];
+
 const GROUPS: &[(&str, Group)] = &[
     ("fs", FS),
     #[cfg(unix)]
@@ -270,7 +288,7 @@ pub(super) fn get(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let group = GROUPS
         .iter()
         .find(|(key, _)| *key == name)
-        .map_or(&[][..], |(_, group)| *group);
+        .map_or(if name == "uv" { UV_ERRNO } else { &[][..] }, |(_, group)| *group);
     let obj = alloc_object_with_proto(vm, HeapPtr32::NULL, group.len() as u16)
         .map_err(|_| throw_io(vm, "Out of memory allocating constants"))?;
     let root = vm.push_root(Value::from_object(obj));
