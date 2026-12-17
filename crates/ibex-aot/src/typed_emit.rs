@@ -157,6 +157,14 @@ pub(crate) fn emit(
         .enumerate()
         .flat_map(|(c, class)| class.methods.values().filter(|m| live.contains(&m.1)).map(move |m| (c, m.0, m.1)))
         .collect();
+    // Dependency indices in the generated tables are uint16_t.
+    if nc * 6 + gtab.len() + methods.len() + defaults.len() > usize::from(u16::MAX)
+        || view.header.num_functions > u32::from(u16::MAX)
+    {
+        return;
+    }
+    let observes_args = live.iter().any(|id| plan.varargs.get(id).is_some_and(|va| va.is_args));
+    let _ = writeln!(out, "#define TY_ARGS {}u", u8::from(observes_args));
     let mut offsets = vec![0];
     for class in &plan.classes {
         offsets.push(offsets.last().unwrap() + class.fields.len());

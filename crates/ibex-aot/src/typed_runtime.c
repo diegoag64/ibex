@@ -2,6 +2,7 @@
 /* Typed registers hold raw slots, so a number box can have several owners.
    @ref LLP 0031.020#revised-ownership-boundary — such a module never updates boxes in place. */
 #define AOT_SHARES_SLOTS 1
+extern uint32_t ibex_aot_ty_allowed(const VmState *vm, uint32_t observe_args);
 extern uint32_t ibex_aot_refill_fuel(VmState *vm, uint32_t budget, uint32_t need) IBEX_COLD;
 extern uint32_t ibex_aot_own_slot(VmState *vm, uint32_t obj, uint32_t sid) IBEX_COLD;
 extern uint32_t ibex_aot_ty_layout(VmState *vm, uint32_t shape, const uint16_t *sids, uint32_t n, uint8_t *out) IBEX_COLD;
@@ -548,7 +549,7 @@ static TY_COLD int ty_enter(VmState *vm, CallFrame *fp) {
 /* Entry check of one root: room for the typed frames, then either nothing moved or changed
    shape since the last full check and this root's witnesses still hold, or a full check. */
 IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, unsigned n, int need_dyn) {
-    if (vm->gc_stress || !vm->fuel_budget_left || vm->frames_end - fp < 66 ||
+    if (vm->gc_stress || !vm->fuel_budget_left || !ibex_aot_ty_allowed(vm, TY_ARGS) || vm->frames_end - fp < 66 ||
         vm->reg_stack_end - (fp->regs + fp->num_regs) < 64 * 40 || vm->aot_depth + 64u > IBEX_AOT_MAX_DEPTH) return 0;
     uint32_t lim = 256u;
     uint32_t rf = (uint32_t)(vm->frames_end - fp - 2);

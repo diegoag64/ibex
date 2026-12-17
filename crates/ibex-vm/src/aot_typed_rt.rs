@@ -9,6 +9,33 @@ use crate::slow::vm_from_state;
 use crate::vm::Vm;
 use ibex_value::Value;
 
+// A nested graph frame is published only on exit. Host callbacks and
+// sampling at a slice boundary must see the ordinary frame instead.
+fn observable_boundary(vm: &Vm) -> bool {
+    vm.profiler.is_some() || vm.interrupt_handle.is_some() || vm.deadline.is_some()
+        || vm.preempt_check.is_some() || vm.timed_out || vm.overdraw_slice_active
+}
+
+/// # Safety
+/// The state belongs to this active VM and the call cannot collect.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_aot_ty_allowed(state: *const VmState, observe_args: u32) -> u32 {
+    let vm = unsafe { &*((*state).vm_ptr.cast::<Vm>()) };
+    if observable_boundary(vm) { return 0; }
+    if observe_args == 0 { return 1; }
+    // TagArgumentsObj reads Array.prototype.values. A missing property,
+    // inherited lookup or getter must run at the original instruction.
+    let Some(atom) = vm.roots.atoms.lookup("values") else { return 0 };
+    let proto = vm.roots.intrinsics.array_proto;
+    if proto.is_null() { return 0; }
+    let shape = unsafe { (vm.heap.ptr_to_raw(proto) as *const ibex_heap::CellHeader).read().extra };
+    u32::from(vm.shapes.is_valid_id(shape) && !vm.shapes.is_dict(shape)
+        && vm.shapes.lookup(shape, atom).is_some_and(|d| d.attrs & crate::shape::PROP_ACCESSOR == 0))
+}
+
+/// # Safety
+/// The state belongs to the active VM and budget is its current unspent grant.
+///
 /// Top up an active fuel slice before a bounded acyclic step in typed AOT code so inner calls
 /// decrement `budget` without per-call slice-boundary branches.
 /// Returns a fresh budget `> need` when unlimited fuel is active and no deadline/profiler/interrupt
@@ -23,10 +50,7 @@ pub unsafe extern "C" fn ibex_aot_refill_fuel(
     let mut vm = unsafe { vm_from_state(state) };
     if vm.state.fuel_remaining_u64 != u64::MAX
         || need >= DEFAULT_FUEL_SLICE
-        || vm.profiler.is_some()
-        || vm.interrupt_handle.is_some()
-        || vm.overdraw_slice_active
-        || vm.check_deadline()
+        || observable_boundary(&vm)
     {
         return 0;
     }
@@ -82,7 +106,7 @@ pub unsafe extern "C" fn ibex_aot_own_slot(state: *mut VmState, obj: u32, sid: u
     let vm = unsafe { crate::slow::vm_from_state(state) };
     let atom = vm.modules[vm.active_module as usize].mod_str_atoms.get(sid as usize).copied().unwrap_or(u32::MAX);
     let shape = unsafe { (vm.state.cage_base.add(obj as usize + 4) as *const u32).read_unaligned() };
-    if atom == u32::MAX || shape == 0 || vm.shapes.is_dict(shape) {
+    if atom == u32::MAX || shape == 0 || !vm.shapes.is_valid_id(shape) || vm.shapes.is_dict(shape) {
         return u32::MAX;
     }
     match vm.shapes.lookup(shape, atom) {
@@ -255,4 +279,100 @@ pub unsafe extern "C" fn ibex_aot_ty_fix_varargs(
     }
     scope.vm().state.status = saved_status;
     scope.vm().sync_state_from_heap();
+}
+
+#[cfg(test)]
+mod graph_refill_tests {
+    use super::*;
+    use crate::{InterruptHandle, InterruptKind, VmConfig};
+    use std::{cell::Cell, rc::Rc, time::Instant};
+
+    use crate::inspect_hooks::{JsBoundaryKind, NativeCallee, ProfilerSink};
+
+    struct SliceCounter(usize);
+
+    impl ProfilerSink for SliceCounter {
+        fn on_js_boundary(&mut self, _: &Vm, _: JsBoundaryKind, _: Instant, _: u64) {
+            self.0 += 1;
+        }
+        fn on_native_enter(&mut self, _: &Vm, _: NativeCallee, _: Instant, _: u64) {}
+        fn on_native_exit(&mut self, _: &Vm, _: NativeCallee, _: Instant, _: u64) {}
+        fn as_any(&self) -> &dyn core::any::Any { self }
+        fn into_any(self: Box<Self>) -> Box<dyn core::any::Any> { self }
+    }
+
+    fn attempt(vm: &mut Vm) -> u32 {
+        let ptr = core::ptr::NonNull::from(&mut *vm);
+        let state = vm.state.as_ptr();
+        // Keep the active VM pinned for the duration of this synchronous call.
+        unsafe {
+            (*state).vm_ptr = ptr.as_ptr().cast();
+            if vm.profiler.is_some() || vm.interrupt_handle.is_some() || vm.preempt_check.is_some() {
+                assert_eq!(ibex_aot_ty_allowed(state, 0), 0);
+            }
+            ibex_aot_refill_fuel(state, 1, 1)
+        }
+    }
+
+    fn decline(vm: &mut Vm) {
+        let before = (vm.state.fuel_spent, vm.state.fuel_slice_granted, vm.slow_budget_cnt, vm.state.status);
+        assert_eq!(attempt(vm), 0);
+        assert_eq!(before, (vm.state.fuel_spent, vm.state.fuel_slice_granted, vm.slow_budget_cnt, vm.state.status));
+    }
+
+    #[test]
+    fn graph_refill_charges_only_spent_fuel() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.state.fuel_slice_granted = 20;
+        vm.state.fuel_spent = 40;
+        vm.state.fuel_remaining_u64 = 10;
+        decline(&mut vm);
+        vm.state.fuel_remaining_u64 = u64::MAX;
+        vm.overdraw_slice_active = true;
+        decline(&mut vm);
+        vm.overdraw_slice_active = false;
+        assert_eq!(attempt(&mut vm), DEFAULT_FUEL_SLICE);
+        assert_eq!(vm.state.fuel_spent, 59);
+        assert_eq!(vm.state.fuel_slice_granted, DEFAULT_FUEL_SLICE);
+        vm.state.fuel_spent = u64::MAX - 2;
+        assert_eq!(attempt(&mut vm), DEFAULT_FUEL_SLICE);
+        assert_eq!(vm.state.fuel_spent, u64::MAX);
+    }
+
+    #[test]
+    fn graph_refill_leaves_interrupts_and_host_checks_to_normal_boundaries() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.state.fuel_remaining_u64 = u64::MAX;
+        vm.state.fuel_slice_granted = DEFAULT_FUEL_SLICE;
+        vm.set_profiler(Some(Box::new(SliceCounter(0))));
+        decline(&mut vm);
+        assert_eq!(unsafe { crate::slow::ibex_slow_budget(vm.state.as_ptr()) }, DEFAULT_FUEL_SLICE);
+        let sink = vm.take_profiler().unwrap();
+        assert_eq!(sink.as_any().downcast_ref::<SliceCounter>().unwrap().0, 1);
+        let handle = InterruptHandle::new();
+        vm.set_interrupt_handle(Some(handle.clone()));
+        decline(&mut vm);
+        handle.request_pause();
+        decline(&mut vm);
+        assert_eq!(vm.poll_interrupt(), InterruptKind::Pause);
+        handle.request_abort();
+        decline(&mut vm);
+        assert_eq!(vm.poll_interrupt(), InterruptKind::Abort);
+        vm.set_interrupt_handle(None);
+        vm.set_deadline(Some(Instant::now()));
+        decline(&mut vm);
+        assert!(!vm.timed_out());
+        vm.set_deadline(None);
+        let polls = Rc::new(Cell::new(0));
+        let counter = polls.clone();
+        vm.set_preempt_check(Some(Box::new(move || {
+            counter.set(counter.get() + 1);
+            true
+        })));
+        decline(&mut vm);
+        assert_eq!(polls.get(), 0);
+        assert_eq!(unsafe { crate::slow::ibex_slow_budget(vm.state.as_ptr()) }, 0);
+        assert_eq!(polls.get(), 1);
+        assert!(vm.timed_out());
+    }
 }
