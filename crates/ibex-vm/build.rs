@@ -303,7 +303,6 @@ fn main() {
             if compiler.is_like_clang()
                 && target_triple == "aarch64-apple-darwin"
                 && opt_level == "3"
-                && env::var_os("CARGO_FEATURE_JIT").is_none()
                 && pgo_gen.is_none()
                 && pgo_use.is_none()
                 && build.is_flag_supported(KEEP_TAILS).unwrap_or(false)
