@@ -118,6 +118,8 @@
 #define FLAG_NON_EXTENSIBLE (1u << 13)
 #define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
+#define FLAG_COLL_HAS_ITER  (1u << 13)
+#define FLAG_ENTRIES_TOMBSTONE (1u << 13)
 #define FLAG_AB_SHARED      (1u << 15)
 #define FLAG_TA_CUSTOM_PROTO (1u << 13)
 #define FLAG_TA_AUTO_LEN    (1u << 15)

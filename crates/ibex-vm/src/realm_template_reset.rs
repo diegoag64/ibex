@@ -638,6 +638,7 @@ impl Vm {
                 jit_root_stack,
                 jit_root_active_len,
                 jit_handles,
+                active_coll_cursors,
             } = roots;
 
             *active_frames = 0;
@@ -646,6 +647,7 @@ impl Vm {
             jit_handles.clear();
             #[cfg(feature = "host-source-text")]
             { *explicit_gc = None; }
+            active_coll_cursors.clear();
             handles.clear();
             if handles.capacity() > 256 {
                 handles.shrink_to(64);

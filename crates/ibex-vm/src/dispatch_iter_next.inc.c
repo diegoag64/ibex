@@ -70,14 +70,12 @@ int ibex_try_iter_next_raw(
         const uint8_t *col = cage + (tgt_sv & ~7u);
         uint32_t cmeta; memcpy(&cmeta, col, 4);
         if (__builtin_expect((cmeta & 0xffu) != CELL_MAP, 0)) return 0;
-        uint32_t ent_off, cur_ep;
+        uint32_t ent_off;
         memcpy(&ent_off, col + 12, 4);
-        memcpy(&cur_ep, col + 20, 4);
-        cur_ep &= 0x0fffffffu;
+        /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — a replaced or cleared entries cell is resolved in Rust */
+        if (__builtin_expect(ent_off == 0u || isl[3] != (ent_off | STAG_CELL), 0)) return 0;
         uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
-        uint32_t it_ep = ((isl[3] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[3] >> 3) : 0u;
-        if (__builtin_expect(cur_ep != it_ep, 0)) { idx = 0u; it_ep = cur_ep; }
-        if (__builtin_expect(ent_off != 0u, 1)) {
+        {
             const uint8_t *ent = cage + ent_off;
             uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
             if (__builtin_expect(elen > ecap, 0)) return 0;
@@ -94,7 +92,6 @@ int ibex_try_iter_next_raw(
                         vm->map_key_slot = i;
 #endif
                         isl[1] = (((i >> 1) + 1u) << 3) | STAG_SMI;
-                        isl[3] = (it_ep << 3) | STAG_SMI;
                         return 1;
                     }
                     i += 2u;
@@ -102,7 +99,9 @@ int ibex_try_iter_next_raw(
                 }
             }
         }
+        isl[0] = SV_UNDEFINED;
         isl[2] = ((4u | 256u) << 3) | STAG_SMI;
+        isl[3] = SV_UNDEFINED;
         return 2;
     }
     if (kind_raw == 5 || kind_raw == 6 || kind_raw == 7) {
@@ -113,16 +112,13 @@ int ibex_try_iter_next_raw(
         uint32_t cmeta; memcpy(&cmeta, col, 4);
         uint32_t exp_kind = (kind_raw == 7) ? CELL_SET : CELL_MAP;
         if ((cmeta & 0xffu) != exp_kind) return 0;
-        uint32_t ent_off, cur_ep;
+        uint32_t ent_off;
         memcpy(&ent_off, col + 12, 4);
-        memcpy(&cur_ep, col + 20, 4);
-        cur_ep &= 0x0fffffffu;
+        if (ent_off == 0u || isl[3] != (ent_off | STAG_CELL)) return 0;
         uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
-        uint32_t it_ep = ((isl[3] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[3] >> 3) : 0u;
-        if (cur_ep != it_ep) { idx = 0u; it_ep = cur_ep; }
         /* @ref LLP 0032.004#2.2 — keep the cursor in logical entries. */
         const uint32_t entry_shift = kind_raw != 7;
-        if (ent_off != 0u) {
+        {
             const uint8_t *ent = cage + ent_off;
             uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
             if (elen > ecap) return 0;
@@ -149,13 +145,14 @@ int ibex_try_iter_next_raw(
                         *out_val = unpack_sv(cage, sv);
                     }
                     isl[1] = ((idx + 1u) << 3) | STAG_SMI;
-                    isl[3] = (it_ep << 3) | STAG_SMI;
                     return 1;
                 }
                 if (++skips > 64u) return 0;
             }
         }
+        isl[0] = SV_UNDEFINED;
         isl[2] = ((uint32_t)(kind_raw | 256) << 3) | STAG_SMI;
+        isl[3] = SV_UNDEFINED;
         return 2;
     }
     return 0;

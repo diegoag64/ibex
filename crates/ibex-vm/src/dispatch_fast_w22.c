@@ -834,7 +834,8 @@ int ibex_try_coll_clear_fast(
     uint8_t *col = cage + (uint32_t)slow_this;
     uint32_t cmeta; memcpy(&cmeta, col, 4);
     uint32_t exp_kind = (bid == BID_MAP_CLEAR) ? CELL_MAP : CELL_SET;
-    if (__builtin_expect((cmeta & 0xffu) != exp_kind, 0)) return 0;
+    /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — clearing an iterated collection retires its entries in Rust */
+    if (__builtin_expect((cmeta & (0xffu | FLAG_COLL_HAS_ITER)) != exp_kind, 0)) return 0;
     uint32_t ent_off, ce;
     memcpy(&ent_off, col + OFF_COLL_ENTRIES, 4);
     memcpy(&ce, col + OFF_COLL_CLEAR_EPOCH, 4);

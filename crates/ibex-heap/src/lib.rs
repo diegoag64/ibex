@@ -27,13 +27,14 @@ pub use shared_mem::{AtomicRmwOp, SharedBacking};
 pub use cell::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
     CollectionCell, DoubleArrayCell, ElementsKind, FLAG_AB_RESIZABLE, FLAG_AB_SHARED,
-    FLAG_ARRAY_HAS_INDEX_PROPS, FLAG_CAP_DENIED, FLAG_CELL_IS_PROTO, FLAG_COW, FLAG_DATAVIEW,
-    FLAG_EXTERNAL,
+    FLAG_ARRAY_HAS_INDEX_PROPS, FLAG_CAP_DENIED, FLAG_CELL_IS_PROTO, FLAG_COLL_HAS_ITER, FLAG_COW, FLAG_DATAVIEW,
+    FLAG_ENTRIES_TOMBSTONE, FLAG_EXTERNAL,
     FLAG_FN_LENGTH_DELETED, FLAG_FN_NAME_DELETED, FLAG_FORWARDED, FLAG_FROZEN, FLAG_HOST_ARENA,
     FLAG_IMMUTABLE_PROTO, FLAG_MARKED, FLAG_NF_BOUND_PTR, FLAG_NON_EXTENSIBLE, FLAG_OBJ_NON_CONFIG,
     FLAG_PROMISE_UNHANDLED, FLAG_REMEMBERED, FLAG_TA_AUTO_LEN, FLAG_TA_CUSTOM_PROTO,
     FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell,
-    SmallValueArrayCell, StringExternalCell, StringInlineCell, StringSliceCell, TypedArrayCell,
+    SmallValueArrayCell, StringExternalCell, StringInlineCell, StringSliceCell, TOMBSTONE_KIND_CLEAR,
+    TOMBSTONE_KIND_COMPACT, TOMBSTONE_KIND_GROW, TypedArrayCell,
     TypedArrayKind, UpvalCell, WeakRefCell, align8, cell_byte_size, checked_cell_byte_size,
     closure_size, double_array_size, object_size, string_inline_size, sv_array_size,
 };
@@ -41,7 +42,9 @@ pub use gc::{
     DEFAULT_MAX_HEAP_BYTES, DEFAULT_NURSERY_BYTES, Heap, HeapLayout, HostArena,
     LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, SlotVisitor, TEMPLATE_END,
 };
-pub use gc_telemetry::{GC_HIST_BUCKETS, HeapStats, pause_bucket_index, scan_cell_pointers};
+pub use gc_telemetry::{
+    GC_HIST_BUCKETS, HeapStats, pause_bucket_index, resolve_tombstone_chain, scan_cell_pointers,
+};
 
 #[cfg(test)]
 mod tests {

@@ -221,7 +221,6 @@ pub(super) fn verify_host_caps(
                     || this_arg.is_host_cap()
                     || preset_args.iter().any(|a| a.is_host_cap())
             }
-            BoundCallback::IteratorNext { target, .. } => target.is_host_cap(),
             _ => false,
         })
         || vm.roots.obj_tmpl_slots.iter().any(|mod_slots| {

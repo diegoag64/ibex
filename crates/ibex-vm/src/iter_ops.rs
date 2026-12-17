@@ -22,7 +22,6 @@ use ibex_value::{HeapPtr32, SmallValue, Value};
 use std::sync::Arc;
 
 const ITER_EXHAUSTED_BIT: i32 = 1 << 8;
-const EPOCH_SMI_MASK: u32 = 0x0fff_ffff;
 
 fn iter_kind_from_u8(v: u8) -> Option<IterKind> {
     match v {
@@ -98,6 +97,13 @@ fn ensure_iter_proto_and_shape(vm: &mut Vm) -> Result<(HeapPtr32, u32), OutOfMem
             crate::object::freeze_intrinsic(vm, proto_live);
         }
     }
+    ensure_iter_obj_shape(vm);
+    Ok((vm.roots.iter_proto, vm.iter_obj_shape))
+}
+
+/// Make the reserved-slot iterator shape exist. Builds no prototype object and never allocates
+/// on the heap, so the pure-C `forEach` trampoline can lay out its private cursor object.
+pub(crate) fn ensure_iter_obj_shape(vm: &mut Vm) {
     if vm.iter_obj_shape == 0 {
         vm.iter_obj_shape = vm
             .shapes
@@ -105,7 +111,6 @@ fn ensure_iter_proto_and_shape(vm: &mut Vm) -> Result<(HeapPtr32, u32), OutOfMem
         vm.state.iter_obj_shape = vm.iter_obj_shape;
         let _ = ensure_iter_result_shape(vm);
     }
-    Ok((vm.roots.iter_proto, vm.iter_obj_shape))
 }
 
 #[inline]
@@ -259,6 +264,8 @@ fn ensure_kind_iter_proto(vm: &mut Vm, kind: IterKind) -> Result<(HeapPtr32, u32
 }
 
 /// Create a zero-leak heap-resident JS iterator object with its kind-specific prototype.
+///
+/// @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — 4-slot iterator storing entries_sv in slots[3]
 pub fn make_iterator_obj(vm: &mut Vm, kind: IterKind, target: Value) -> Result<Value, OutOfMemory> {
     let saved = vm.push_root(target);
     let (proto_ptr, shape_id) = ensure_kind_iter_proto(vm, kind)?;
@@ -266,20 +273,25 @@ pub fn make_iterator_obj(vm: &mut Vm, kind: IterKind, target: Value) -> Result<V
     let ptr = vm.alloc_gc(object_size(4))?;
     let proto_live = vm.root_at(r_proto).as_ptr().unwrap();
     let t_live = vm.root_at(saved);
-    let clear_epoch = if matches!(
+    let is_coll = matches!(
         kind,
         IterKind::MapKeys
             | IterKind::MapValues
             | IterKind::MapEntries
             | IterKind::SetValues
             | IterKind::SetEntries
-    ) && t_live.is_object()
-    {
-        unsafe {
-            (*(vm.heap.ptr_to_raw(t_live.as_ptr().unwrap()) as *const CollectionCell)).clear_epoch
+    ) && t_live.is_object();
+    let slot3_sv = if is_coll {
+        let col_ptr = t_live.as_ptr().unwrap();
+        crate::collections::mark_collection_iterated(vm, col_ptr);
+        let ent = unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
+        if ent.is_null() {
+            SmallValue::UNDEFINED
+        } else {
+            SmallValue::from_cell(ent)
         }
     } else {
-        0
+        SmallValue::from_smi(0).unwrap()
     };
     unsafe {
         let raw = vm.heap.ptr_to_raw(ptr);
@@ -291,7 +303,10 @@ pub fn make_iterator_obj(vm: &mut Vm, kind: IterKind, target: Value) -> Result<V
         slots[0] = SmallValue::UNDEFINED;
         slots[1] = SmallValue::from_smi(0).unwrap();
         slots[2] = SmallValue::from_smi(kind as u8 as i32).unwrap();
-        slots[3] = SmallValue::from_smi((clear_epoch & EPOCH_SMI_MASK) as i32).unwrap();
+        slots[3] = slot3_sv;
+    }
+    if slot3_sv.tag() == ibex_value::STAG_CELL {
+        vm.heap.write_barrier_sv(ptr, slot3_sv);
     }
     let obj_root = vm.push_root(Value::from_object(ptr));
     let t_live = vm.root_at(saved);
@@ -324,7 +339,7 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
     if hdr.kind() != Some(CellKind::Object) || !vm.shapes.is_iterator(hdr.extra) {
         return Err(vm.make_type_error("Invalid iterator"));
     }
-    let (target_sv, idx_sv, kind_sv, epoch_sv) = unsafe {
+    let (target_sv, idx_sv, kind_sv, slot3_sv) = unsafe {
         let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
         (slots[0], slots[1], slots[2], slots[3])
     };
@@ -335,8 +350,7 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
     let Some(kind) = iter_kind_from_u8((kind_raw & 0xff) as u8) else {
         return Err(vm.make_type_error("Invalid iterator"));
     };
-    let mut idx = idx_sv.as_smi().unwrap_or(0) as u32;
-    let mut iter_epoch = epoch_sv.as_smi().unwrap_or(0) as u32;
+    let idx = idx_sv.as_smi().unwrap_or(0) as u32;
     let target = vm.unpack_small_value(target_sv);
 
     match kind {
@@ -475,15 +489,14 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
         }
         IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries => {
             let col = target.as_ptr().unwrap();
-            let (entries, cur_epoch) = unsafe {
-                let c = &*(vm.heap.ptr_to_raw(col) as *const CollectionCell);
-                (c.entries, c.clear_epoch & EPOCH_SMI_MASK)
+            let cur_ent = if slot3_sv.tag() == ibex_value::STAG_CELL {
+                slot3_sv.as_ptr().unwrap_or(HeapPtr32::NULL)
+            } else {
+                HeapPtr32::NULL
             };
-            if cur_epoch != iter_epoch {
-                idx = 0;
-                iter_epoch = cur_epoch;
-            }
-            let mut i = (idx as usize).saturating_mul(2);
+            let (entries, resolved_idx) =
+                crate::collections::resolve_entries_cursor(vm, col, cur_ent, idx);
+            let mut i = (resolved_idx as usize).saturating_mul(2);
             let mut found = None;
             if !entries.is_null() {
                 let raw = vm.heap.ptr_to_raw(entries);
@@ -515,10 +528,14 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
                 mark_exhausted(vm, iter_ptr, kind_raw);
                 return Ok(None);
             };
+            let new_ent_sv = SmallValue::from_cell(entries);
             unsafe {
                 let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
                 slots[1] = SmallValue::from_smi(ni as i32).unwrap();
-                slots[3] = SmallValue::from_smi(iter_epoch as i32).unwrap();
+                slots[3] = new_ent_sv;
+            }
+            if new_ent_sv != slot3_sv {
+                vm.heap.write_barrier_sv(iter_ptr, new_ent_sv);
             }
             let out_v = match kind {
                 IterKind::MapKeys => k,
@@ -553,15 +570,14 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
         }
         IterKind::SetValues | IterKind::SetEntries => {
             let col = target.as_ptr().unwrap();
-            let (entries, cur_epoch) = unsafe {
-                let c = &*(vm.heap.ptr_to_raw(col) as *const CollectionCell);
-                (c.entries, c.clear_epoch & EPOCH_SMI_MASK)
+            let cur_ent = if slot3_sv.tag() == ibex_value::STAG_CELL {
+                slot3_sv.as_ptr().unwrap_or(HeapPtr32::NULL)
+            } else {
+                HeapPtr32::NULL
             };
-            if cur_epoch != iter_epoch {
-                idx = 0;
-                iter_epoch = cur_epoch;
-            }
-            let mut i = idx as usize;
+            let (entries, resolved_idx) =
+                crate::collections::resolve_entries_cursor(vm, col, cur_ent, idx);
+            let mut i = resolved_idx as usize;
             let mut found = None;
             if !entries.is_null() {
                 let raw = vm.heap.ptr_to_raw(entries);
@@ -589,10 +605,14 @@ pub fn step_iterator_raw(vm: &mut Vm, this: Value) -> Result<Option<Value>, Valu
                 mark_exhausted(vm, iter_ptr, kind_raw);
                 return Ok(None);
             };
+            let new_ent_sv = SmallValue::from_cell(entries);
             unsafe {
                 let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
                 slots[1] = SmallValue::from_smi(ni as i32).unwrap();
-                slots[3] = SmallValue::from_smi(iter_epoch as i32).unwrap();
+                slots[3] = new_ent_sv;
+            }
+            if new_ent_sv != slot3_sv {
+                vm.heap.write_barrier_sv(iter_ptr, new_ent_sv);
             }
             let out_v = if kind == IterKind::SetEntries {
                 let vr = vm.push_root(v);
@@ -626,6 +646,7 @@ fn mark_exhausted(vm: &mut Vm, iter_ptr: HeapPtr32, kind_raw: i32) {
         let slots = object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
         slots[0] = SmallValue::UNDEFINED;
         slots[2] = SmallValue::from_smi(kind_raw | ITER_EXHAUSTED_BIT).unwrap();
+        slots[3] = SmallValue::UNDEFINED;
     }
 }
 

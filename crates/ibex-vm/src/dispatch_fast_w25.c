@@ -347,17 +347,18 @@ int ibex_try_array_from_fast(
         const uint8_t *col = cage + (tgt_sv & ~7u);
         uint32_t cmeta; memcpy(&cmeta, col, 4);
         if ((cmeta & 0xffu) != ((kind_raw == 7) ? CELL_SET : CELL_MAP)) return 0;
-        uint32_t cur_ep; memcpy(&cur_ep, col + 20, 4);
-        cur_ep &= 0x0fffffffu;
+        /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — a replaced or cleared entries cell is resolved in Rust */
+        uint32_t cur_ent; memcpy(&cur_ent, col + OFF_COLL_ENTRIES, 4);
+        if (cur_ent == 0u || isl[3] != (cur_ent | STAG_CELL)) return 0;
         uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
-        uint32_t it_ep = ((isl[3] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[3] >> 3) : 0u;
-        if (cur_ep != it_ep) idx = 0u;
         uint32_t svs[256], cnt = 0u;
         uint32_t stride = (kind_raw == 7) ? 1u : 2u;
         uint32_t pick = (kind_raw == 5) ? 1u : 0u;
         if (!w25_collect_coll_svs(cage, col, stride, pick, idx, svs, &cnt)) return 0;
         if (!w25_alloc_sv_array_from_buf(vm, cage, svs, cnt, out_res)) return 0;
+        isl[0] = SV_UNDEFINED;
         isl[2] = ((uint32_t)(kind_raw | 256) << 3) | STAG_SMI;
+        isl[3] = SV_UNDEFINED;
         return 1;
     }
 

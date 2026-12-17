@@ -8,7 +8,7 @@
 use crate::builtins::BuiltinId;
 use crate::collections::{
     PRIVATE_KEY_PREFIX, SYM_ITERATOR, make_iterator_obj,
-    prop_key_to_atom, same_value, step_iterator, symbol_to_prop_key,
+    prop_key_to_atom, same_value, symbol_to_prop_key,
 };
 use crate::object::{
     alloc_array, alloc_native_fn, alloc_object_with_proto, array_get, array_has, array_len,
@@ -77,7 +77,6 @@ pub fn invoke_bound_callback(
             }
             Ok(Value::UNDEFINED)
         }
-        BoundCallback::IteratorNext { .. } => step_iterator(vm, cb_id),
     }
 }
 

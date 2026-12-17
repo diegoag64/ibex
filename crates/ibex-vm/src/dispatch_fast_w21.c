@@ -931,7 +931,8 @@ int ibex_try_iter_open_fast(
         || (src & PTAG_MASK) != PTAG_OBJECT, 0)) {
         return 0;
     }
-    const uint8_t *obj = cage + (uint32_t)src;
+    uint32_t src_off = (uint32_t)src;
+    uint8_t *obj = cage + src_off;
     uint64_t hdr;
     memcpy(&hdr, obj, 8);
     uint32_t kind = (uint32_t)hdr & 0xffu;
@@ -981,12 +982,13 @@ int ibex_try_iter_open_fast(
         || vm->nursery_end - vm->nursery_ptr < 32u, 0)) {
         return 0;
     }
-    uint32_t ikind = 255u, iproto = 0u, ep = 0u;
-    if (kind == CELL_MAP) {
-        uint32_t proto, props;
+    uint32_t ikind = 255u, iproto = 0u, s3 = STAG_SMI;
+    if (kind == CELL_MAP && src_off >= 65536u) {
+        uint32_t proto, props, ent_off;
         memcpy(&proto, obj + 8, 4);
         memcpy(&props, obj + 16, 4);
-        if (props == 0u && vm->iter_protos[1] != 0u) {
+        memcpy(&ent_off, obj + 12, 4);
+        if (props == 0u && ent_off != 0u && vm->iter_protos[1] != 0u) {
             int proto_ok = (proto == vm->map_proto);
             if (!proto_ok && proto != 0u) {
                 /* 1-level Map subclass (e.g. `class AccumulatorMap extends Map`): check `proto->proto == map_proto`
@@ -1002,19 +1004,23 @@ int ibex_try_iter_open_fast(
             if (proto_ok) {
                 ikind = 6u;
                 iproto = vm->iter_protos[1];
-                memcpy(&ep, obj + 20, 4);
-                ep &= 0x0fffffffu;
+                /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — slot 3 pins the entries cell the cursor indexes */
+                s3 = ent_off | STAG_CELL;
+                uint32_t cmeta = ((uint32_t)hdr) | FLAG_COLL_HAS_ITER;
+                memcpy(obj, &cmeta, 4);
             }
         }
-    } else if (kind == CELL_SET) {
-        uint32_t proto, props;
+    } else if (kind == CELL_SET && src_off >= 65536u) {
+        uint32_t proto, props, ent_off;
         memcpy(&proto, obj + 8, 4);
         memcpy(&props, obj + 16, 4);
-        if (props == 0u && proto == vm->set_proto && vm->iter_protos[2] != 0u) {
+        memcpy(&ent_off, obj + 12, 4);
+        if (props == 0u && ent_off != 0u && proto == vm->set_proto && vm->iter_protos[2] != 0u) {
             ikind = 7u;
             iproto = vm->iter_protos[2];
-            memcpy(&ep, obj + 20, 4);
-            ep &= 0x0fffffffu;
+            s3 = ent_off | STAG_CELL;
+            uint32_t cmeta = ((uint32_t)hdr) | FLAG_COLL_HAS_ITER;
+            memcpy(obj, &cmeta, 4);
         }
     } else if (kind == CELL_ARRAY) {
         uint32_t proto, props;
@@ -1031,7 +1037,7 @@ int ibex_try_iter_open_fast(
     uint8_t *io = cage + off;
     uint64_t w0 = (uint64_t)(CELL_OBJECT | (4u << 16)) | ((uint64_t)vm->iter_obj_shape << 32);
     uint64_t w1 = ((uint64_t)iproto) << 32;
-    uint32_t s0 = (uint32_t)src, s1 = STAG_SMI, s2 = (ikind << 3) | STAG_SMI, s3 = (ep << 3) | STAG_SMI;
+    uint32_t s0 = src_off, s1 = STAG_SMI, s2 = (ikind << 3) | STAG_SMI;
     uint64_t w2 = (uint64_t)s0 | ((uint64_t)s1 << 32);
     uint64_t w3 = (uint64_t)s2 | ((uint64_t)s3 << 32);
     memcpy(io, &w0, 8);
