@@ -4,9 +4,9 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-The latest four-platform comparison covers the Unicode and source-loader changes and counts how many applications reach 1.67×. [Current release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
+With profile-guided native packages or ordinary bytecode selected per app, throughput relative to original Ibex reached 1.516× on Pixel 10a, 1.768× on Pixel 5, 1.644× on macOS M6, and 1.631× on iOS Simulator. Async SSE and server access logs reached 1.67× on all four targets. [All 13 apps, package choices and intervals](#profile-guided-packages-across-all-13-apps)
 
-The suite-wide native-package comparison includes the bytecode fallback and per-app results on every target. [All 13 apps with held-out confirmation](#profile-guided-packages-across-all-13-apps)
+The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
 For the spatial workload, profiling a different point set and compiling the hot functions ahead of time increased throughput on both Android phones, macOS and iOS Simulator. [Integrated spatial package measurements and budgets](#integrated-native-spatial-packages-on-arm64)
 
