@@ -1000,7 +1000,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.store_cell(*cell, *val, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-            HirOp::StoreObjSlot { obj, slot, val, deopt } if self.direct_stores => {
+            HirOp::StoreObjSlot { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
                 self.store_field(*obj, *slot, *val, *deopt);
             }
             HirOp::LoadCell(cell) => {
@@ -1222,14 +1222,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::ChargeCallFuel { count, deopt } => {
-                let c = (*count).max(1) as u32;
-                let dlbl = self.alloc_deopt_stub(*deopt);
-                let mut a = Arm64Asm::new(&mut self.buf);
-                a.ldr_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
-                a.cmp_w_imm(X_SCR0, c);
-                a.b_cond(ArmCond::Ls, dlbl);
-                a.sub_w_imm(X_SCR0, X_SCR0, c);
-                a.str_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+                self.charge_call_fuel(*count, *deopt);
             }
             HirOp::F64Cmp { op, a: va, b: vb } => {
                 self.load_fp(D_SCR0, *va);
@@ -1389,8 +1382,14 @@ impl<'a> Arm64Emitter<'a> {
                 let registers = &self.hir.deopts[*deopt as usize].reg_map;
                 self.emit_fuel_check(*target_pc, registers);
             }
-            // @ref LLP 0032.001#2.2 — calling out is a planned exit,
-            // independent of speculation at the array guards.
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::CallProp { deopt, args, .. } if !self.iterators && args.is_empty() => {
+                let miss = self.alloc_deopt_stub(*deopt);
+                if !self.compact_call(inst, miss) {
+                    Arm64Asm::new(&mut self.buf).b(miss);
+                }
+            }
+            // @ref LLP 0032.001#2.2 — calling out is independent of the array guards.
             HirOp::Call { deopt, .. } if self.cold_calls => {
                 let miss = self.exit_stub(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
                 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]

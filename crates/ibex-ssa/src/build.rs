@@ -922,8 +922,7 @@ pub fn build_hir(
                     let deopt = mk_deopt(&mut hir, &regs, pc);
                     let hint = snap.ic_hints.get(&ic).copied()
                         .filter(|_| cfg.specialize_pic_shapes && !cfg.despec_pcs.contains(&pc));
-                    // @ref LLP 0032.002#2.4 — a cached own global write has the
-                    // same shape, capacity, frozen and barrier checks as PutById.
+                    // @ref LLP 0032.002#2.4 — cached own global writes reuse PutById checks.
                     let to = match di.op {
                         DecodedOp::PutById { obj, .. } => ensure_tagged(&mut hir, bb, pc, regs[obj as usize]),
                         _ if snap.live_realm && matches!(hint,
@@ -944,6 +943,8 @@ pub fn build_hir(
                         Some(IcHint::MonoOwnInline { shape_id, slot }) if shape_id != 0 => {
                             let obj = hir.emit(bb, pc, ValueType { shape_id, ..ValueType::TAGGED_OBJECT },
                                 HirOp::GuardObjShape { val: to, shape_id, min_inline_cap: slot + 1, deopt });
+                            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+                            hir.own_store_pcs.push(pc);
                             HirOp::StoreObjSlot { obj, slot, val: tv, deopt }
                         }
                         Some(IcHint::MonoOwnOverflow { shape_id, ov_slot }) if shape_id != 0 => {

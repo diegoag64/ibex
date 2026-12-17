@@ -19,6 +19,18 @@ impl Arm64Emitter<'_> {
         lbl
     }
 
+    pub(super) fn charge_call_fuel(&mut self, count: u8, deopt: u32) {
+        let c = u32::from(count.max(1));
+        // @ref LLP 0032.000#2.3 — the unpaid call can retry without retiring the guard.
+        let dlbl = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_FUEL);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.ldr_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        a.cmp_w_imm(X_SCR0, c);
+        a.b_cond(ArmCond::Ls, dlbl);
+        a.sub_w_imm(X_SCR0, X_SCR0, c);
+        a.str_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+    }
+
     pub(super) fn emit_backedge_fuel(&mut self, target_pc: u32, target_bb: usize) {
         let params = &self.hir.blocks[target_bb].params;
         let pregs = self.hir.block_param_bc_regs.get(target_bb);
@@ -120,7 +132,7 @@ impl Arm64Emitter<'_> {
                 a.mov_x(3, X_OUT);
             }
             #[cfg(feature = "jit")]
-            if reason == ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP {
+            if reason != ibex_vm::jit_exit::JIT_EXIT_REASON_SPEC_GUARD {
                 let mut a = Arm64Asm::new(&mut self.buf);
                 a.mov_x(4, X_OUT);
                 a.mov_imm64(3, u64::from(reason));

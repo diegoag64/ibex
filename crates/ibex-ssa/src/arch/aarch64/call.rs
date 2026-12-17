@@ -3,28 +3,45 @@ use super::*;
 
 impl Arm64Emitter<'_> {
     pub(super) fn compact_call(&mut self, inst: &crate::hir::HirInst, miss: Label) -> bool {
-        let HirOp::Call {
-            callee,
-            this_val,
-            ref args,
-            dst_bc_reg,
-            bc_pc,
-            post_pc,
-            deopt,
-        } = inst.op
-        else {
-            return false;
-        };
-        if self.hir.has_exc_handlers
-            || args.len() > 5
-            || std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_some()
-        {
+        if self.hir.has_exc_handlers || std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_some() {
             return false;
         }
+        let (this_val, args, dst_bc_reg, bc_pc, post_pc, deopt) = match &inst.op {
+            HirOp::Call {
+                callee,
+                this_val,
+                args,
+                dst_bc_reg,
+                bc_pc,
+                post_pc,
+                deopt,
+            } if args.len() <= 5 => {
+                self.load_gp(5, *callee);
+                (*this_val, args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)
+            }
+            // @ref LLP 0032.002#2.1 — only a data hit can proceed. A getter
+            // or replacement must still see the original receiver at the call PC.
+            HirOp::CallProp {
+                obj,
+                atom,
+                ic,
+                args,
+                dst_bc_reg,
+                bc_pc,
+                post_pc,
+                deopt,
+            } if args.is_empty() && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
+                self.probe_field(*obj, *atom, *ic, miss);
+                Arm64Asm::new(&mut self.buf).ldr_x(5, X_SP, 0);
+                #[cfg(test)]
+                METHOD_EMITTED.set(true);
+                (*obj, args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)
+            }
+            _ => return false,
+        };
         #[cfg(test)]
         CALL_ARITIES.set(CALL_ARITIES.get() | (1 << args.len()));
         // Only a same-module closure uses the ordinary guest-frame helper.
-        self.load_gp(5, callee);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
         a.and_x(X_SCR2, 5, X_SCR1);
@@ -111,5 +128,6 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static METHOD_EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static CALL_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }

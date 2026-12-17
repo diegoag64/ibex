@@ -138,6 +138,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn run(src: &str, step: u64, jit: bool) -> (String, Vec<u64>) {
+        run_checked(src, step, jit, |_| {})
+    }
+
+    fn run_checked(src: &str, step: u64, jit: bool, check: impl FnOnce(&Vm)) -> (String, Vec<u64>) {
         let code = ibex_compile::compile_source(
             src,
             &ibex_compile::CompileOptions {
@@ -185,6 +189,7 @@ mod tests {
             assert_eq!(roots, vm.state.jit_root_sp);
         }
         pauses.push(vm.fuel_spent());
+        check(&vm);
         (result.lock().unwrap().clone(), pauses)
     }
 
@@ -487,6 +492,73 @@ mod tests {
         }
         if std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none() {
             assert_eq!(iteration::EMITTED.get(), 7);
+        }
+    }
+
+    #[test]
+    fn unpaid_inline_calls_keep_their_guards_across_refills() {
+        let src = r#"
+          var mode={left:1};
+          function Pair(a,b){this.a=a;this.b=b;this.d=1;}
+          Pair.prototype.dest=function(){return this.d==mode.left?this.a:this.b;};
+          Pair.prototype.src=function(){return this.d==mode.left?this.b:this.a;};
+          Pair.prototype.copy=function(){this.dest().x=this.src().x;};
+          var a={x:0}, b={x:1}, p=new Pair(a,b);
+          for(var i=0;i<ROUNDS;i++){b.x=i;p.copy();if(i%5==1)p.copy();}
+          print(a.x,b.x);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            slot::INLINE_CALLER.set(None);
+            // Vary call alignment across internal fuel slices. With a large
+            // grant dispatch can finish the unpaid call without a host pause.
+            let src = src.replace("ROUNDS", if step == u64::MAX { "92000" } else { "320" });
+            let actual = run_checked(&src, step, true, |vm| {
+                if step == u64::MAX && slot::enabled() {
+                    let id = slot::INLINE_CALLER.get().expect("expected caller write") as usize;
+                    let m = &vm.modules[0];
+                    assert!(m.jit_despec_pcs[id].is_empty());
+                    assert_eq!(m.jit_evictions[id], 0);
+                    assert!(m.jit_fns[id].is_some());
+                }
+            });
+            assert_eq!(actual, run(&src, step, false), "step {step}");
+        }
+    }
+
+    #[test]
+    fn method_calls_keep_receiver_and_effects_across_refills() {
+        let src = r#"
+          var calls=0, reads=0, blocked=2;
+          function Item(n){this.n=n;this.flag=0;this.next=null;}
+          Item.prototype.skip=function(){return (this.flag & blocked)!=0 || this.flag==1;};
+          function inc(){++calls; ++this.n;return this.next;}
+          Item.prototype.go=inc;
+          function Walk(head){this.head=head;this.item=null;this.last=0;}
+          Walk.prototype.run=function(){
+            this.item=this.head;
+            while(this.item!=null){
+              if(this.item.skip()) this.item=this.item.next;
+              else {this.last=this.item.n;this.item=this.item.go();}
+            }
+          };
+          var box=new Item(1), w=new Walk(box);
+          box.next=new Item(2);
+          for(var j=0;j<120;j++) w.run();
+          print(w.last,box.n,calls);
+          Item.prototype.go=function(){++calls;--this.n;return this.next;};
+          w.run(); print(w.last,box.n,calls);
+          Object.defineProperty(Item.prototype,'go',{get:function(){
+            if(++reads===2) throw this.n;
+            return inc;
+          }});
+          try{w.run();}catch(e){print(e,reads,calls,box.n);}
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            call::METHOD_EMITTED.set(false);
+            assert_eq!(run(src, step, true), run(src, step, false), "step {step}");
+        }
+        if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none() {
+            assert!(call::METHOD_EMITTED.get());
         }
     }
 

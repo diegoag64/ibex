@@ -7,6 +7,13 @@ pub(super) fn enabled() -> bool {
 }
 
 impl Arm64Emitter<'_> {
+    // @ref LLP 0032.001#2.3 — a miss must never replay a charged inline body.
+    pub(super) fn can_store_field(&self, deopt: u32) -> bool {
+        self.direct_stores
+            || (enabled()
+                && self.hir.own_store_pcs.contains(&self.hir.deopts[deopt as usize].bc_pc))
+    }
+
     // W2 holds the checked cage offset. A miss leaves the slot untouched.
     fn put_slot(&mut self, offset: u32, val: ValId, miss: Label) {
         self.load_gp(4, val);
@@ -47,7 +54,11 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Ne, miss);
         self.put_slot(OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot), val, miss);
         #[cfg(test)]
-        EMITTED.set(EMITTED.get() | 1);
+        if self.direct_stores {
+            EMITTED.set(EMITTED.get() | 1);
+        } else {
+            INLINE_CALLER.set(Some(self.hir.fn_id));
+        }
     }
 
     pub(super) fn store_cell(&mut self, cell: ValId, val: ValId, deopt: u32) {
@@ -73,4 +84,5 @@ impl Arm64Emitter<'_> {
 #[cfg(test)]
 thread_local! {
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    pub(super) static INLINE_CALLER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
