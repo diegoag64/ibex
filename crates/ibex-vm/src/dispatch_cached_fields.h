@@ -44,7 +44,12 @@ static __attribute__((noinline)) const uint8_t *unpack_fields(
 /* @ref LLP 0001#3.4 — a chain of own object reads starting at a global.
  * Keep intermediate receivers in registers for any later call or miss.
  * A closure's own slots belong to its separate properties object. */
-static __attribute__((noinline)) const uint8_t *global_chain(
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+IBEX_ALWAYS_INLINE
+#else
+static __attribute__((noinline))
+#endif
+const uint8_t *global_chain(
     uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint32_t off, uint8_t dst
 ) {
     while (*ip == OP_GET_BY_ID8 && ip[2] == dst) {
