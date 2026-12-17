@@ -649,11 +649,52 @@ mod tests {
           try{w.run();}catch(e){print(e,reads,calls,box.n);}
         "#;
         for step in [1, 7, 19, 53, u64::MAX] {
-            call::METHOD_EMITTED.set(false);
+            call::METHOD_ARITIES.set(0);
             assert_eq!(run(src, step, true), run(src, step, false), "step {step}");
         }
         if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none() {
-            assert!(call::METHOD_EMITTED.get());
+            assert_ne!(call::METHOD_ARITIES.get() & 1, 0);
+        }
+    }
+
+    #[test]
+    fn conditional_method_updates_keep_arguments_and_committed_writes() {
+        let src = r#"
+          var calls=0, reads=0, active=1;
+          function Target(n) { this.n=n; }
+          Target.prototype.send=function(a,b) {
+            ++calls;
+            return this.n+a.k*10+(b ? b.k : 0);
+          };
+          function Gate(t) { this.state=1; this.count=0; this.target=t; }
+          Gate.prototype.one=function(a) {
+            if (this.state==active) this.count++;
+            return this.target.send(a);
+          };
+          Gate.prototype.two=function(a,b) {
+            if (this.state==active) this.count++;
+            return this.target.send(a,b);
+          };
+          var t=new Target(3), g=new Gate(t), x={k:5}, y={k:2}, sum=0;
+          for(var j=0;j<90;j++) sum+=g.one(x)+g.two(x,y);
+          print(sum,g.count,calls);
+          Target.prototype.send=function(a,b){ ++calls; return this.n+a.k-b.k; };
+          print(g.two(y,x),g.count,calls);
+          Object.defineProperty(Target.prototype,"send",{get:function(){
+            if (++reads==2) throw this.n;
+            return function(a){++calls;return a.k;};
+          }});
+          print(g.one(x),reads,g.count,calls);
+          try{g.two(x,y);}catch(e){print(e,reads,g.count,calls);}
+        "#;
+        for step in [1, 3, 7, 19, 53, u64::MAX] {
+            call::METHOD_ARITIES.set(0);
+            assert_eq!(run(src, step, true), run(src, step, false), "step {step}");
+        }
+        if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+            && std::env::var_os("IBEX_JIT_NO_METHOD_UPDATES").is_none()
+        {
+            assert_eq!(call::METHOD_ARITIES.get() & 6, 6);
         }
     }
 

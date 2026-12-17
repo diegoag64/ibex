@@ -103,11 +103,11 @@ impl Arm64Emitter<'_> {
                 bc_pc,
                 post_pc,
                 deopt,
-            } if args.is_empty() && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
+            } if args.len() <= 2 && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
                 self.probe_field(*obj, *atom, *ic, miss);
                 Arm64Asm::new(&mut self.buf).ldr_x(5, X_SP, 0);
                 #[cfg(test)]
-                METHOD_EMITTED.set(true);
+                METHOD_ARITIES.set(METHOD_ARITIES.get() | (1 << args.len()));
                 (Some(*obj), args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)
             }
             _ => return false,
@@ -217,6 +217,6 @@ impl Arm64Emitter<'_> {
 thread_local! {
     pub(super) static TYPE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static CONSTRUCT_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-    pub(super) static METHOD_EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static METHOD_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static CALL_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }

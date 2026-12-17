@@ -1400,7 +1400,7 @@ fn preincrement_at_signed_max_replays_the_positive_key() {
     });
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn integer_fields_restore_boxed_values_and_replay_coercions() {
     // Fill the global inline slots to force the mask into overflow storage.

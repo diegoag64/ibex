@@ -199,7 +199,7 @@ pub(crate) fn call_heavy(code: &[DecodedInst], probe: CallProbe) -> bool {
 /// This predicts compilation cost only. Use live feedback to check the slot accesses.
 pub(crate) fn returns_method_update(insts: &[DecodedInst]) -> bool {
     use DecodedOp::*;
-    cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+    RECORD_JIT
         && insts.len() <= 32
         && matches!(insts, [.., call, ret] if matches!((call.op, ret.op),
             (CallProp0 { dst, .. } | CallProp1 { dst, .. } | CallProp2 { dst, .. }, Ret(r)) if dst == r))

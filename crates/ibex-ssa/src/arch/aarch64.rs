@@ -256,6 +256,26 @@ impl<'a> Arm64Emitter<'a> {
         a.ret();
     }
 
+    fn load_field_bits(&mut self, obj: ValId, slot: u16, overflow: Option<Label>) {
+        self.load_gp(X_SCR0, obj);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_w(X_SCR0, X_SCR0);
+        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        let base = if let Some(miss) = overflow {
+            a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_OVERFLOW as u32);
+            a.cbz_w(X_SCR0, miss);
+            a.add_x(X_SCR0, X_CAGE, X_SCR0);
+            a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
+            a.mov_imm64(X_SCR2, u64::from(slot));
+            a.cmp_w(X_SCR1, X_SCR2);
+            a.b_cond(ArmCond::Ls, miss);
+            SVA_OFF_DATA
+        } else {
+            OBJ_OFF_SLOTS
+        };
+        a.ldr_w(X_SCR0, X_SCR0, base as u32 + 4 * u32::from(slot));
+    }
+
     fn load_gp(&mut self, dst: u32, v: ValId) {
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as u32;
@@ -699,17 +719,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.store_fp(dst, D_SCR0);
             }
             HirOp::BoxF64(val) => {
-                self.load_fp(D_SCR0, *val);
-                let ok = self.buf.new_label();
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.fmov_x_d(X_SCR0, D_SCR0);
-                    a.mov_imm64(X_SCR1, VAL_FIRST_TAG_BITS);
-                    a.cmp_x(X_SCR0, X_SCR1);
-                    a.b_cond(ArmCond::Cc, ok);
-                    a.mov_imm64(X_SCR0, VAL_CANONICAL_NAN);
-                    a.buf.bind(ok);
-                }
+                self.materialize_val_to_scr0(*val);
                 self.store_gp(dst, X_SCR0);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
@@ -955,32 +965,18 @@ impl<'a> Arm64Emitter<'a> {
             HirOp::LoadObjSlotF64 { obj, slot, deopt } => {
                 self.numeric_field(dst, *obj, *slot, *deopt);
             }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadObjSlotI32 { obj, slot, overflow, deopt } => {
+                self.integer_field(dst, *obj, *slot, *overflow, *deopt);
+            }
             HirOp::LoadObjSlot { obj, slot } => {
-                self.load_gp(X_SCR0, *obj);
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
-                    a.ldr_w(X_SCR0, X_SCR0, (OBJ_OFF_SLOTS + (*slot as usize) * 4) as u32);
-                }
+                self.load_field_bits(*obj, *slot, None);
                 self.emit_unpack_sv_scr0();
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::LoadObjOverflowSlot { obj, ov_slot, deopt } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
-                self.load_gp(X_SCR0, *obj);
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
-                    a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_OVERFLOW as u32);
-                    a.cbz_w(X_SCR0, dlbl);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
-                    a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
-                    a.cmp_w_imm(X_SCR1, (*ov_slot as u32) + 1);
-                    a.b_cond(ArmCond::Cc, dlbl);
-                    a.ldr_w(X_SCR0, X_SCR0, (SVA_OFF_DATA + (*ov_slot as usize) * 4) as u32);
-                }
+                self.load_field_bits(*obj, *ov_slot, Some(dlbl));
                 self.emit_unpack_sv_scr0();
                 self.store_gp(dst, X_SCR0);
             }
@@ -1000,7 +996,11 @@ impl<'a> Arm64Emitter<'a> {
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::StoreObjSlot { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
-                self.store_field(*obj, *slot, *val, *deopt);
+                self.store_field(*obj, *slot, *val, *deopt, false);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::StoreObjSlotI32 { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
+                self.store_field(*obj, *slot, *val, *deopt, true);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::PutById { obj, atom, ic, val, deopt } if self.direct_stores => {
