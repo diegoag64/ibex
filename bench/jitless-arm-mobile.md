@@ -44,6 +44,45 @@ We measured a build that replaced each pointer-table lookup with address arithme
 
 All three paired comparisons favored the pointer table. The release retains that implementation. [Dispatch samples, matched assembly comparison and complete timings](results-jitless-arm-67-percent.json)
 
+### Indexed reads, loop constants and profile weights
+
+In one checked spatial run, the interpreter completed 17,047,665 indexed reads from typed arrays. Multiplication immediately preceded 3.6 million of them, and subtraction immediately followed 3.0 million. We tested handling a literal multiplier and optional offset together, and handling a subtraction or a second indexed read after the first typed read. Each variant preserves the ordinary element checks and register writes. The two Android interpreter variants each used a Clang profile collected on the Pixel 10a from that variant. Each profile used the same 32 training runs and excluded the 13 scored apps. macOS used the existing release profile.
+
+| Change vs. shipping interpreter and bytecode | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 | iOS Simulator |
+|---|---:|---:|---:|---:|
+| Literal multiply and offset | 1.000× | 0.997× | 1.000× | — |
+| Subtraction or second read | 0.997× | 0.999× | 1.002× | — |
+| Hoist repeated loop constants | 0.999× | 1.002× | 0.986× | 0.982× |
+| Reuse an existing register constant | 1.000× | 1.000× | 0.988× | — |
+
+Loop hoisting saved 1,221 bytes across 11 applications and widened 182 function frames. Reusing constants within a basic block saved 136 bytes across eight applications without widening any frames. In checked runs the two compilers removed 26.3 million and 8.0 million interpreter dispatches respectively. Both produced slower MiniSearch bytecode on the M6.
+
+On two M6 minis we isolated two loads of the number one in the MiniSearch inner loop. Redirecting three additions to an existing register preserved throughput. Replacing both dead loads with zero at the same positions also preserved throughput. Moving both loads after the additions kept the loop the same size and lowered throughput by 14.5% and 16.3%. Removing the loads lowered throughput by 14.1% and 15.3% in the first 24-round comparison. Instruction placement mattered even with identical useful arithmetic, output and fuel.
+
+On M6 E and F, moving only the second dead literal one instruction earlier, with the original registers and the rest of the loop held fixed, reduced MiniSearch throughput by 10.5% and 9.3%. Handling a numeric addition directly after a successful typed read gave 0.998× (0.995–1.000) on the full suite with stock bytecode. Extending the JIT-less macOS interpreter to handle up to two numeric additions immediately after loading the number one gave 1.001× (0.999–1.004), 1.002× (0.999–1.005), 1.001× (0.999–1.004) on D, E and F respectively.
+
+A separate experiment kept the interpreter source and Rust profile fixed. One byte-array training program contributed 27.3% of Android dispatcher block counts. We used those counts to give shorter non-boot programs more weight in the existing Android and Apple C profiles. The two schemes weighted runs by the square root or the full inverse of their relative count, rounded and capped at 64. Boot runs kept their original weights. The measurements record all 32 weights in schedule order.
+
+| C training weights vs. shipping profile | Pixel 10a, CPU 7 | Pixel 5, CPU 7 | macOS M6 |
+|---|---:|---:|---:|
+| Square root | 1.002× (1.000–1.004) | 1.004× (1.002–1.006) | 0.995× (0.989–1.000) |
+| Full inverse | 1.004× (1.003–1.005) | 1.002× (1.001–1.004) | 0.994× (0.990–0.999) |
+
+With normal device scheduling, each phone ran 16 paired rounds of the original build, the shipping build and both profile variants. M6 mini F ran a fresh 16-round comparison of the two releases. The iOS Simulator figures come from the 12-round loop-constant study on M6 mini E. The last column counts individual applications meeting 1.67× on the shipping build.
+
+| Platform | Shipping vs. original | Square root vs. shipping | Full inverse vs. shipping | Apps at 1.67× |
+|---|---:|---:|---:|---:|
+| Pixel 10a | 1.431× (1.421–1.441) | 1.004× (0.996–1.012) | 1.003× (0.993–1.012) | 2/13 |
+| Pixel 5 | 1.520× (1.434–1.610) | 1.034× (0.967–1.102) | 1.005× (0.947–1.064) | 3/13 |
+| macOS M6 F | 1.531× (1.526–1.535) | — | — | 3/13 |
+| iOS 27.3 Simulator | 1.522× (1.502–1.546) | — | — | 4/13 |
+
+This follow-up includes 10,452 timed launches across the full suite and 528 in the MiniSearch controls. The Pixel 5 point estimate varied from 1.627× in the earlier release comparison to 1.520× here using the same executable. The two paired intervals overlap.
+
+The retained release uses the existing interpreter, compiler and training weights. The reweighted profiles improved fixed-core Android throughput by 0.2–0.4%. Under normal scheduling, the paired intervals for both alternatives on each phone included the shipping profile.
+
+[Application timings, benchmark order, candidate patches, profile weights and checks](results-jitless-arm-67-percent.json)
+
 ## Confirmation after the RegExp and classic-script changes
 
 We rebuilt the JIT-less release at `677cd9f2`, which includes the RegExp start filter and case-folding changes and the shared classic-script runtime. The compiler emitted different bytecode for React SSR, the CSS linter and the protocol parsers. The other ten files matched. On each platform we compared the original baseline, the validated `8bf3d81e` release and this build in six paired rounds. Each build ran its own bytecode. The 936 timed processes produced the expected application results.
