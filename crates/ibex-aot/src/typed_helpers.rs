@@ -89,7 +89,7 @@ impl<'a> Plan<'_, 'a> {
                 if self.root_cls == Some(c) && self.fixed(c) {
                     let _ = write!(
                         code,
-                        "if(__builtin_expect(r{reg}!=ctx->root_tv,0)){{if(__builtin_expect((r{reg}&7u)||!r{reg},0))goto D{pc};q{reg}=ty_shape(cage,r{reg});while(__builtin_expect(!(q{reg}==ctx->s[{c}]),0)){{if(!ty_learn(vm,r{reg},q{reg},{cands}u))goto D{pc};ctx->s[{c}]=ty_s[{c}];}}}}"
+                        "if(__builtin_expect(r{reg}!=ctx->root_tv,0)){{if(__builtin_expect((r{reg}&7u)||!r{reg},0))goto D{pc};q{reg}=ty_header(cage,r{reg});while(__builtin_expect(!(q{reg}==ctx->s[{c}]),0)){{if(!ty_learn(vm,r{reg},q{reg},{cands}u))goto D{pc};ctx->s[{c}]=ty_s[{c}];}}}}"
                     );
                     no_q.insert(reg);
                     return cands;
@@ -101,6 +101,7 @@ impl<'a> Plan<'_, 'a> {
                 "if(__builtin_expect((r{reg}&7u)||!r{reg},0))goto D{pc};{}while(__builtin_expect(!({}),0)){{if(!ty_learn(vm,r{reg},q{reg},{cands}u))goto D{pc};{}}}",
                 match family {
                     Some(c) => load_shape(reg, c),
+                    None if bits(cands).all(|c| self.fixed(c)) => format!("q{reg}=ty_header(cage,r{reg});"),
                     None => format!("q{reg}=ty_shape(cage,r{reg});"),
                 },
                 match family {

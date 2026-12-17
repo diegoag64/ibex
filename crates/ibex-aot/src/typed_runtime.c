@@ -74,11 +74,14 @@ IBEX_ALWAYS_INLINE uint32_t ty_truthy(VmState *vm, const uint8_t *cage, uint32_t
 /* Header of the object v without the mutable GC remembered bit. Typed code only asks this of
    object pointers; fixed classes compare against the exact header learned from the first instance,
    while shape families still test the inline-capacity range via ty_qe / ty_hs. */
-IBEX_ALWAYS_INLINE uint64_t ty_shape(const uint8_t *cage, uint32_t v) {
+IBEX_ALWAYS_INLINE uint64_t ty_header(const uint8_t *cage, uint32_t v) {
     uint64_t h; memcpy(&h, cage + v, 8);
+    return h & ~(uint64_t)FLAG_REMEMBERED;
+}
+IBEX_ALWAYS_INLINE uint64_t ty_shape(const uint8_t *cage, uint32_t v) {
+    uint64_t h = ty_header(cage, v);
     /* Range comparisons on the capacity must not absorb a different
        kind or flags in the low word. UINT64_MAX matches no valid shape. */
-    h &= ~(uint64_t)FLAG_REMEMBERED;
     return (uint16_t)h == CELL_OBJECT ? h : UINT64_MAX;
 }
 static TY_COLD int ty_get_index_double(const uint8_t *data, uint32_t idx, uint32_t *out) {
