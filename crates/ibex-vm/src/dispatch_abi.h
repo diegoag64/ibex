@@ -429,6 +429,7 @@ extern int ibex_aot_compact_put_by_val(VmState *vm, uint8_t *cage, uint64_t ov, 
 extern int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, const uint64_t *args, uint64_t site, uint64_t *out_ret);
 extern int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t site, uint64_t *out_ret);
 extern int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, uint64_t ov, Pic4 *pic, int gk, uint64_t site, uint64_t *io_cr);
+extern int32_t ibex_aot_finish_interpreted(VmState *vm, uint64_t *out_ret);
 extern int32_t ibex_aot_compact_construct(VmState *vm, CallFrame *fp, uint64_t cv, const uint64_t *args, uint64_t site, uint64_t *out_ret);
 extern int ibex_try_create_data_prop_fast(VmState *vm, uint8_t *cage, uint64_t obj_v, uint64_t key_v, uint64_t val_v);
 extern int ibex_try_construct_promise_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t exec_v, uint32_t *io_budget, uint64_t *out_res);
@@ -1470,7 +1471,6 @@ extern int ibex_try_get_by_val_int_fast(const VmState *vm, const uint8_t *cage, 
 extern int ibex_try_put_by_val_int_fast(VmState *vm, uint8_t *cage, uint64_t ov, uint64_t kv, uint64_t vv);
 extern int ibex_try_array_join_double_fast(VmState *vm, uint8_t *cage, const uint8_t *st, uint32_t alen, const uint8_t *sep_p, uint32_t sep_len, uint64_t *out_res);
 extern int ibex_try_construct_coll_fast(VmState *vm, uint8_t *cage, uint32_t nbid, const uint64_t *args, uint32_t argc, uint64_t *out_res);
-
 /* Single-source ES2024 Array.isArray / Object.is inline fast paths shared by dispatch_native.c and AOT leaves. */
 IBEX_ALWAYS_INLINE int inline_try_array_is_array(const VmState *vm, const uint8_t *cage, uint64_t a0, uint64_t *out_res) {
     if ((a0 & PTAG_MASK) != PTAG_OBJECT) { *out_res = ETAG_FALSE; return 1; }

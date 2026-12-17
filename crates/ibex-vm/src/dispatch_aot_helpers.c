@@ -947,6 +947,18 @@ extern int32_t ibex_dispatch_enter(
     uint32_t budget
 );
 
+/* @ref LLP 0004#super-constructor-calls — this frame already paid its entry charge. */
+int32_t ibex_aot_finish_interpreted(VmState *vm, uint64_t *out_ret) {
+    CallFrame *fp = vm->fp;
+    CallFrame *previous_entry = vm->entry_fp;
+    vm->entry_fp = fp;
+    int32_t status = ibex_dispatch_enter(vm, vm->cur_ip, fp->regs, vm->cage_base,
+                                         vm->funcs[fp->fn_id].ics, vm->fuel_budget_left);
+    vm->entry_fp = previous_entry;
+    if (status == DISPATCH_OK) *out_ret = vm->return_val;
+    return status;
+}
+
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
 #include "ibex_isa_gen.h"
 

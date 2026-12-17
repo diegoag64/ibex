@@ -1015,6 +1015,13 @@ fn emit_inst(
             emit_construct(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after);
         }
         DecodedOp::CallBuiltin { dst, bid, base, argc } => {
+            if matches!(bid, 412 | 413 | 415) && argc >= 2 {
+                // @ref LLP 0004#super-constructor-calls — only an object receiver invokes the base.
+                let receiver = base + 1;
+                let _ = write!(out, "    if ((r{receiver} & PTAG_MASK) == PTAG_OBJECT) {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = writeln!(out, " return ibex_aot_finish_interpreted(vm, out_ret); }}");
+            }
             if bid == 550 && argc == 2 {
                 let b1 = base + 1;
                 let _ = write!(

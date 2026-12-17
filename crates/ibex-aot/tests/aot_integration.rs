@@ -229,6 +229,77 @@ fn aot_custom_length_getter_matches_bytecode_fuel_and_exceptions() {
 }
 
 #[test]
+fn selective_super_calls_match_interpreted_fuel_and_pauses() {
+    let ibc = compile_js(
+        r#"
+        let trace = 0;
+        class Base {
+          constructor(x, y) {
+            trace++;
+            if (x < 0) throw x;
+            this.val = x + (y || 0);
+          }
+        }
+        class Direct extends Base { constructor(x, y) { super(x, y); this.val *= 2; } }
+        class Spread extends Base { constructor(...args) { super(...args); this.val++; } }
+        class Forward extends Base {}
+        class Replace { constructor(x) { return {val:x+70}; } }
+        class Replaced extends Replace { constructor(x) { super(x); this.val++; } }
+        class InnerCatch extends Base { constructor(x) { try { super(x); } catch (e) { return {val:100-e}; } } }
+        let sum = 0;
+        for (let i = 0; i < 16; i++) {
+         sum += new Direct(i, 4).val + new Spread(i, 3).val + new Forward(i, 2).val;
+         sum += new Replaced(i).val + new InnerCatch(-i - 1).val;
+         try { new Spread(-1, i); } catch (e) { sum += e; }
+        }
+        console.log(sum, trace);
+    "#,
+    );
+    let (expected, fuel) = run_interpreted(&ibc);
+    assert_eq!(expected.trim(), "3680 80");
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let names: &[&[u8]] = &[b"Direct", b"Spread", b"Forward", b"Replaced", b"InnerCatch"];
+    let mask: Vec<_> = (0..view.header.num_functions)
+        .map(|id| {
+            view.function_meta(id)
+                .and_then(|meta| view.string_entry(meta.name_str))
+                .is_some_and(|name| names.contains(&name.raw))
+        })
+        .collect();
+    assert_eq!(mask.iter().filter(|&&enabled| enabled).count(), names.len());
+    let dir = TempDir::new("super-fuel");
+    let bin = dir.path().join("super").with_extension(EXE_EXTENSION);
+    compile_aot_binary_with_emit(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ..Default::default()
+        },
+        &EmitOptions {
+            compile_mask: Some(mask),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for grant in [0, 1, 2, 5, 12, 24, 113] {
+        let mut command = Command::new(&bin);
+        if grant > 0 {
+            command.args(["--step-fuel", &grant.to_string()]);
+        }
+        let run = command.arg("--print-fuel").output().unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), expected);
+        let (spent, pauses) = parse_fuel_from_stderr(&stderr);
+        assert_eq!(spent, fuel, "grant {grant}");
+        if grant > 0 {
+            assert_eq!(pauses, Some(fuel / grant), "grant {grant}");
+        }
+    }
+}
+
+#[test]
 fn aot_stepped_osr_pause_resume_exact_fuel() {
     let rt = ensure_aot_rt_lib();
     let dir = TempDir::new("osr");

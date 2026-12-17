@@ -788,6 +788,14 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
             }
             d.insert(dst);
         }
+        DecodedOp::CallBuiltin { dst, bid: 415, .. } => {
+            // CallSuperForward also reads incoming arguments from the frame.
+            // argc is dynamic. Extra arguments beyond the bytecode locals are already there.
+            for r in 0..num_regs {
+                u.insert(r as u8);
+            }
+            d.insert(dst);
+        }
         DecodedOp::CallBuiltin { dst, base, argc, .. } => {
             for k in 0..argc {
                 let r = (base as u16) + (k as u16);
@@ -975,6 +983,14 @@ fn compute_liveness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarded_super_keeps_implicit_argument_slots_live() {
+        let op = DecodedOp::CallBuiltin { dst: 17, bid: 415, base: 70, argc: 2 };
+        let (reads, writes) = op_use_def(op, 80);
+        assert_eq!(reads.iter().collect::<Vec<_>>(), (0u8..80).collect::<Vec<_>>());
+        assert_eq!(writes.iter().collect::<Vec<_>>(), [17]);
+    }
 
     #[test]
     fn regset_ops_and_iter() {
