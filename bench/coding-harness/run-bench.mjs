@@ -528,11 +528,12 @@ function buildArm(arm, buildDir, cfg) {
   } else if (arm === "ibex-interp" || arm === "ibex-leaves" || arm === "ibex-hybrid-128") {
     const baseArgs =
       arm === "ibex-interp"
-        ? ["build", "--profile", "sqlite", "--stub", ibexStub, path.join(__dirname, "entry-ibex.ts"), "-o", outBin]
+        ? ["build", "--allow-all", "--profile", "sqlite", "--stub", ibexStub, path.join(__dirname, "entry-ibex.ts"), "-o", outBin]
         : arm === "ibex-leaves"
-          ? ["build", "--aot", "--aot-leaves-only", "--profile", "sqlite", "--aot-rt", ibexAotRt, path.join(__dirname, "entry-ibex.ts"), "-o", outBin]
+          ? ["build", "--allow-all", "--aot", "--aot-leaves-only", "--profile", "sqlite", "--aot-rt", ibexAotRt, path.join(__dirname, "entry-ibex.ts"), "-o", outBin]
           : [
               "build",
+              "--allow-all",
               "--aot",
               "--aot-select",
               "auto",

@@ -5,6 +5,9 @@ mod launch;
 pub use launch::Launch;
 mod files;
 pub(crate) use files::absolute;
+#[cfg(unix)]
+pub(crate) use files::directory_entries;
+pub use files::read_stub_entry;
 #[cfg(feature = "builder")]
 pub(crate) mod resolver;
 
@@ -36,7 +39,7 @@ pub struct Policy {
     #[cfg(any(feature = "builder", feature = "net"))]
     pub(crate) fetch: BTreeSet<(String, u16)>,
     #[cfg(feature = "builder")]
-    report: Option<Mutex<(File, usize)>>,
+    report: Option<Arc<Mutex<(File, usize)>>>,
 }
 
 // Mirrors the lifetime of the thread's standalone event loop. Workers

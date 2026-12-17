@@ -48,13 +48,14 @@ It's easy to move between these tiers, and you don't have to carefully plan out 
 
 ## Built-in Capability Security
 
-Ibex has a capability security model built into its core. For every module/package, you can specify exactly which capabilities it is granted.
+The standalone Node runner starts with one set of permissions for the
+whole invocation. Give a report generator read access to the input and
+write access to the report. Its dependencies share those permissions.
+It has no network access unless you grant it.
 
-If `left-pad` gets compromised by hackers, it still shouldn't be able to read your env vars and make a network request to exfiltrate them to a remote server, because your agent wouldn't have granted those capabilities to `left-pad`.
-
-This concept has been around for a long time, but no one had ever built per-package capability security into the core of a mainstream language — doing the bookkeeping for grants was a pain for people to author by hand, and malware in libraries was never an actual big problem.
-
-All of those things are different now. Your agent can write the grants easily, and we find out about malware in npm modules every week.
+Ibex's [agent runtime](./llp/0013-agent-authored-capability-grants.rfc.md)
+can assign capabilities per package. Use that separate model when
+dependencies need different levels of access.
 
 ## Built for Agents
 

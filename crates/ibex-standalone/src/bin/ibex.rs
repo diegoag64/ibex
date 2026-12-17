@@ -1446,8 +1446,8 @@ fn main() {
                 _ => None,
             };
             let package = launch.package;
-            if package && entry.is_none()
-                || launch.limited() && (!opts.embeds.is_empty() || opts.bundler == BundlerMode::Bun)
+            if package && (entry.is_none() || !opts.embeds.is_empty())
+                || launch.limited() && opts.bundler == BundlerMode::Bun
             {
                 eprintln!("ibex: unsupported launch options");
                 process::exit(EXIT_USAGE_OR_IO);

@@ -32,12 +32,13 @@ function installWarnings(ctx) {
   }
   ctx.resetWarnings = () => {
     disabled.clear();
-    redirect = ctx.standalone ? proc.env.NODE_REDIRECT_WARNINGS : undefined;
-    ctx.pendingDeprecation = proc.env.NODE_PENDING_DEPRECATION === "1";
+    const ambient = !ctx.getOsInfo().restricted;
+    redirect = ambient && ctx.standalone ? proc.env.NODE_REDIRECT_WARNINGS : undefined;
+    ctx.pendingDeprecation = ambient && proc.env.NODE_PENDING_DEPRECATION === "1";
   };
   ctx.configureWarnings = () => {
     proc.off("warning",onWarning);
-    if (!proc.noProcessWarnings && proc.env.NODE_NO_WARNINGS !== "1") proc.on("warning",onWarning);
+    if (!proc.noProcessWarnings && (ctx.getOsInfo().restricted || proc.env.NODE_NO_WARNINGS !== "1")) proc.on("warning",onWarning);
   };
   // @ref LLP 0019.003#6-source-loader — validate environment and explicit
   // options separately, then apply them in effective startup order.

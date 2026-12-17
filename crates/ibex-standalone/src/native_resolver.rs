@@ -880,13 +880,15 @@ throw err;"#
                         });
                     }
                     Err(_) => {
-                        if let Some(policy) = crate::capabilities::current() {
-                            let candidate = importer_dir.join(spec);
-                            if !policy.can_load(&candidate) {
-                                let err = policy.deny("module.load", spec);
-                                self.fatal_error = Some(NativeCompileError::from(err.to_string()));
-                                return Err(ResolveError::new(err.to_string()));
+                        if let Some(policy) = crate::capabilities::current()
+                            && !policy.may_resolve(importer_dir, spec)
+                        {
+                            let err = policy.deny("module.load", spec);
+                            if let Some(id) = req.importer_id {
+                                policy.report_siblings(id, importer_dir, spec);
                             }
+                            self.fatal_error = Some(NativeCompileError::from(err.to_string()));
+                            return Err(ResolveError::new(err.to_string()));
                         }
                         self.unresolved_reason = Some(format!("cannot resolve {spec:?}: {e}"));
                         return Err(ResolveError::new(format!("cannot resolve {spec:?}: {e}")));

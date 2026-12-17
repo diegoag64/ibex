@@ -2,7 +2,7 @@
 // Opt-in live npm SDK compatibility smoke runner for `ibex-standalone`.
 //
 // Installs real unmodified npm packages into a disposable temp directory and verifies
-// every SDK end-to-end against `Ibex.serve` under `ibex run --bundler native` (plus
+// every SDK end-to-end against `Ibex.serve` under `ibex run --allow-all --bundler native` (plus
 // optional `--build` for standalone stub and `--aot-leaves-only` verification).
 //
 // Usage:
@@ -198,21 +198,21 @@ try {
   for (const [name, src] of Object.entries(cases)) {
     const file = path.join(tmp, name);
     fs.writeFileSync(file, src);
-    const out = execFileSync(IBEX, ["run", "--bundler", "native", file], { encoding: "utf8", timeout: 25000 }).trim();
+    const out = execFileSync(IBEX, ["run", "--allow-all", "--bundler", "native", file], { encoding: "utf8", timeout: 25000 }).trim();
     const parsed = JSON.parse(out);
     if (!parsed.ok) throw new Error(`${name} failed: ${out}`);
     console.log(`PASS [run native]  ${name}: ${out}`);
 
     if (DO_BUILD && fs.existsSync(STUB)) {
       const bin = path.join(tmp, name.replace(".ts", "_stub"));
-      execFileSync(IBEX, ["build", "--bundler", "native", "--stub", STUB, file, "-o", bin], { stdio: "pipe" });
+      execFileSync(IBEX, ["build", "--allow-all", "--bundler", "native", "--stub", STUB, file, "-o", bin], { stdio: "pipe" });
       const bout = execFileSync(bin, [], { encoding: "utf8", timeout: 25000 }).trim();
       if (!JSON.parse(bout).ok) throw new Error(`${name} stub failed: ${bout}`);
       console.log(`PASS [build stub]  ${name}: ${bout}`);
     }
     if (DO_BUILD && fs.existsSync(AOT_RT)) {
       const bin = path.join(tmp, name.replace(".ts", "_aot"));
-      execFileSync(IBEX, ["build", "--bundler", "native", "--aot-leaves-only", "--aot-rt", AOT_RT, file, "-o", bin], { stdio: "pipe" });
+      execFileSync(IBEX, ["build", "--allow-all", "--bundler", "native", "--aot-leaves-only", "--aot-rt", AOT_RT, file, "-o", bin], { stdio: "pipe" });
       const aout = execFileSync(bin, [], { encoding: "utf8", timeout: 25000 }).trim();
       if (!JSON.parse(aout).ok) throw new Error(`${name} aot failed: ${aout}`);
       console.log(`PASS [build aot]   ${name}: ${aout}`);

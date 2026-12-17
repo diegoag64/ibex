@@ -94,6 +94,12 @@ fn report_error(vm: &Vm, err: &VmError) {
     }
 }
 
+/// @ref LLP 0019.004#packaged-tools — required by restricted AOT drivers.
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_standalone_restrict_v1() -> i32 {
+    i32::from(ibex_standalone::capabilities::install(Default::default()).is_err())
+}
+
 /// Standalone CLI C-ABI entry point invoked by `ibex build --aot` generated `main()` (`LLP 0020.027 §3.3`).
 /// @ref LLP 0020.027#33-aot-runtime--multi-tu-certified-clang-link-ibex-standalone-aot-rt--ibex-aot — C-ABI leaf install
 #[unsafe(no_mangle)]

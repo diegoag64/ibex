@@ -515,7 +515,7 @@ const rlLines = [];
 const rl = readline.createInterface({{ input: Readable.from(["first\nsecond\nthird"]) }});
 rl.on("line", (l) => rlLines.push(l));
 
-const child = cp.spawn({ibex:?}, ["-e", "import fs from 'node:fs'; process.stdout.write(fs.readFileSync(0));"]);
+const child = cp.spawn({ibex:?}, ["--allow-stdin", "-e", "import fs from 'node:fs'; process.stdout.write(fs.readFileSync(0));"]);
 let childOut = "";
 child.stdout.setEncoding("utf8");
 child.stdout.on("data", (d) => {{ childOut += d; }});

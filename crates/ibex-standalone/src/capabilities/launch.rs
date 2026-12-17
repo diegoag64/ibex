@@ -56,7 +56,7 @@ fn endpoint(s: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 impl Policy {
-    fn add(&mut self, grant: Grant) -> Result<(), String> {
+    fn add(&mut self, grant: Grant, ceiling: Option<&Policy>) -> Result<(), String> {
         use files::Right;
         match grant {
             Grant::Stdin {} => self.stdin = true,
@@ -66,13 +66,13 @@ impl Policy {
             }
             Grant::Read { file, tree } => {
                 let (p, t) = path(file, tree)?;
-                self.grant(&p, t, Right::Read)?;
+                self.grant(&p, t, Right::Read, ceiling)?;
             }
             Grant::Write { file, tree } => {
                 let (p, t) = path(file, tree)?;
-                self.grant(&p, t, Right::Write)?;
+                self.grant(&p, t, Right::Write, ceiling)?;
             }
-            Grant::Import { tree } => self.grant(&tree, true, Right::Import)?,
+            Grant::Import { tree } => self.grant(&tree, true, Right::Import, ceiling)?,
             Grant::Listen { address } if cfg!(feature = "net") => {
                 self.listen.insert(endpoint(&address)?);
             }
@@ -140,6 +140,16 @@ fn narrow(s: &str) -> Result<Grant, String> {
     })
 }
 
+fn document(bytes: &[u8]) -> Result<Vec<Grant>, String> {
+    let doc: Document =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid grant policy: {e}"))?;
+    if doc.version != 1 {
+        return Err("unsupported grant version".into());
+    }
+    Ok(doc.grants)
+}
+
+/// A trusted launch choice. Parse before building the VM or loading application code.
 pub struct Launch {
     policy: Option<Policy>,
     pub package: bool,
@@ -195,27 +205,51 @@ impl Launch {
                 if unsafe { libc::fcntl(copy, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDONLY {
                     return Err("report fd is read-only".into());
                 }
-                policy.report = Some(Mutex::new((f, 0)));
+                policy.report = Some(Arc::new(Mutex::new((f, 0))));
             }
             #[cfg(not(unix))]
             return Err(format!("unsupported report fd {s}"));
         }
         if let Some(p) = file {
-            let doc: Document =
-                serde_json::from_slice(&std::fs::read(p).map_err(|e| e.to_string())?)
-                    .map_err(|e| format!("invalid grant policy: {e}"))?;
-            if doc.version != 1 {
-                return Err("unsupported grant version".into());
-            }
-            flags = doc.grants;
+            flags = document(&std::fs::read(p).map_err(|e| e.to_string())?)?;
         }
         for g in flags {
-            policy.add(g)?;
+            policy.add(g, None)?;
         }
         args.drain(start..end);
         Ok(Self {
             policy: (!full).then_some(policy),
             package,
+        })
+    }
+    /// @ref LLP 0019.004#3-who-can-grant — let a supervisor select the
+    /// maximum authority, then grant only a requested subset. The caller
+    /// still selects the entry, package mode and private reporting channel.
+    /// The request is data, never a pathname or a second CLI.
+    pub fn delegate(&self, request: &[u8]) -> Result<Self, String> {
+        let bound = self
+            .policy
+            .as_ref()
+            .ok_or("delegation requires a restricted ceiling")?;
+        let mut child = Policy {
+            report: bound.report.clone(),
+            ..Policy::default()
+        };
+        for grant in document(request)? {
+            child.add(grant, Some(bound))?;
+        }
+        if child.stdin && !bound.stdin
+            || child.worker && !bound.worker
+            || !child.env.is_subset(&bound.env)
+            || !child.listen.is_subset(&bound.listen)
+            || !child.connect.is_subset(&bound.connect)
+            || !child.fetch.is_subset(&bound.fetch)
+        {
+            return Err("request outside host ceiling".into());
+        }
+        Ok(Self {
+            policy: Some(child),
+            package: self.package,
         })
     }
     pub fn empty(&self) -> bool {
@@ -240,6 +274,7 @@ impl Launch {
                     entry.to_str().ok_or("invalid entry")?,
                     false,
                     files::Right::Entry,
+                    None,
                 )?;
             }
             install(Arc::new(policy))?;
@@ -248,4 +283,53 @@ impl Launch {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn supervisor_selects_only_requested_rights_on_the_original_directory() {
+    use std::{fs, io::Read};
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("project");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("input"), "original").unwrap();
+    let ceiling = Launch::parse(&mut vec![
+        format!("--allow-read={}/", root.display()),
+        "--allow-env=LANG".into(),
+    ])
+    .unwrap();
+    fs::rename(&root, d.path().join("saved")).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("input"), "replacement").unwrap();
+    let request = |op: &str, file: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "version":1, "grants":[{"op":op, "file":root.join(file)}]
+        }))
+        .unwrap()
+    };
+    let selected = ceiling
+        .delegate(&request("fs.read", "input"))
+        .unwrap()
+        .policy
+        .unwrap();
+    let mut data = String::new();
+    selected
+        .open(root.join("input").to_str().unwrap(), libc::O_RDONLY, 0)
+        .unwrap()
+        .read_to_string(&mut data)
+        .unwrap();
+    assert_eq!(data, "original");
+    assert!(!selected.allows_env("LANG"));
+    assert!(
+        selected
+            .open(root.to_str().unwrap(), libc::O_RDONLY, 0)
+            .is_err()
+    );
+    assert!(ceiling.delegate(&request("fs.write", "input")).is_err());
+    assert!(ceiling.delegate(&request("fs.read", "../other")).is_err());
+    assert!(
+        ceiling
+            .delegate(br#"{"version":1,"grants":[{"op":"env.read","name":"HOME"}]}"#)
+            .is_err()
+    );
 }

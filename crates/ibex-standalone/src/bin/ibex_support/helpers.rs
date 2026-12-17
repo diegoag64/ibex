@@ -600,6 +600,11 @@ pub(super) fn build_aot_cli_binary(
     c_src.push_str(
         "extern int ibex_standalone_aot_main(const uint8_t *ibc_ptr, size_t ibc_len, uint64_t expected_hash, uint32_t abi_version, const void *fns_ptr, size_t num_fns, uint32_t flags, const void *const *leaves_ptr, size_t num_leaves);\nint main(void) {\n",
     );
+    // @ref LLP 0019.004#packaged-tools — an older static runtime must fail
+    // at link time if it does not understand the publisher's restriction.
+    if flags & trailer::FLAG_RESTRICTED != 0 {
+        c_src.push_str("    extern int ibex_standalone_restrict_v1(void);\n    if (ibex_standalone_restrict_v1()) return 1;\n");
+    }
     let (hash_expr, abi_expr, fns_expr, num_fns_expr) = if empty_aot {
         (
             format!("UINT64_C(0x{ibc_hash:016x})"),

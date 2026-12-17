@@ -245,6 +245,7 @@ export function init(host, handle, listenerAccess, comparisons) {
 
   let debugSections;
   function configureDebug() {
+    if (handle._ctx.getOsInfo().restricted) { debugSections = []; return; }
     debugSections = (proc.env.NODE_DEBUG || "").split(",").filter(Boolean).map(part => {
       const escaped = part.replace(/[|\\{}()[\]^$+?.]/g, "\\$&").replace(/\*/g, ".*");
       return new RegExp("^" + escaped + "$", "i");

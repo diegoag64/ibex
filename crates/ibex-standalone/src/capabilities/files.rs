@@ -42,17 +42,50 @@ fn source(p: &Path) -> bool {
 }
 const DENIED: io::ErrorKind = io::ErrorKind::PermissionDenied;
 
+/// An unpackaged compiler-free stub still has only its named entry.
+pub fn read_stub_entry(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    if !TRUSTED.get() && !restricted() {
+        #[cfg(unix)]
+        {
+            let entry = Grant::pin(absolute(path)?, false, Right::Entry)?;
+            let policy = Policy {
+                paths: vec![entry],
+                ..Policy::default()
+            };
+            install(Arc::new(policy)).map_err(io::Error::other)?;
+        }
+        #[cfg(not(unix))]
+        return Err(DENIED.into());
+    }
+    let mut bytes = Vec::new();
+    entry_file(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl Policy {
     #[cfg(feature = "builder")]
-    pub(super) fn grant(&mut self, raw: &str, tree: bool, right: Right) -> Result<(), String> {
+    pub(super) fn grant(
+        &mut self,
+        raw: &str,
+        tree: bool,
+        right: Right,
+        ceiling: Option<&Policy>,
+    ) -> Result<(), String> {
         if raw.is_empty() || raw.contains(['*', '\0']) {
             return Err("invalid path grant".into());
         }
         let name = absolute(Path::new(raw)).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
-            let mut grant =
-                Grant::pin(name, tree, right).map_err(|e| format!("cannot pin {raw}: {e}"))?;
+            let mut grant = match ceiling {
+                Some(parent) => parent
+                    .find(&name, right)
+                    .ok_or("path outside host ceiling")?
+                    .narrow(name, tree),
+                None => Grant::pin(name, tree, right),
+            }
+            .map_err(|e| format!("cannot pin {raw}: {e}"))?;
             // The first exclusive create also binds a matching read grant.
             if let Some(old) = self
                 .paths
@@ -68,7 +101,7 @@ impl Policy {
         }
         #[cfg(not(unix))]
         {
-            let _ = (name, tree, right);
+            let _ = (name, tree, right, ceiling);
             Err("restricted files require a supported Unix host".into())
         }
     }
@@ -257,7 +290,6 @@ mod unix {
     }
     #[cfg(not(target_os = "linux"))]
     use open_component as at;
-    #[cfg(any(feature = "builder", not(target_os = "linux")))]
     fn open_component(dir: &File, name: &CString, flags: i32, mode: u32) -> io::Result<File> {
         // SAFETY: the name and parent stay live and openat returns an owned descriptor.
         let fd = unsafe {
@@ -295,7 +327,6 @@ mod unix {
             self.identity = old.identity.clone();
             Ok(())
         }
-        #[cfg(feature = "builder")]
         pub(super) fn pin(name: PathBuf, tree: bool, right: Right) -> io::Result<Self> {
             let parent = if tree {
                 &name
@@ -316,6 +347,36 @@ mod unix {
                     dir = open_component(&dir, &c(s)?, libc::O_DIRECTORY, 0)?;
                 }
             }
+            Self::at_dir(dir, name, tree, right)
+        }
+        // Derive from the held object. Never re-resolve a supervisor's root
+        // from a potentially changed launch directory or replacement name.
+        #[cfg(feature = "builder")]
+        pub(super) fn narrow(&self, name: PathBuf, tree: bool) -> io::Result<Self> {
+            if name == self.name && tree == self.tree {
+                return Ok(Self {
+                    name,
+                    tree,
+                    right: self.right,
+                    dir: self.dir.try_clone()?,
+                    identity: self.identity.clone(),
+                });
+            }
+            if !self.tree || name == self.name {
+                return Err(DENIED.into());
+            }
+            let parent = if tree {
+                name.as_path()
+            } else {
+                name.parent().ok_or(DENIED)?
+            };
+            let (dir, resolved) = self.open(parent, libc::O_DIRECTORY, 0)?;
+            if resolved != parent || !dir.metadata()?.is_dir() {
+                return Err(DENIED.into());
+            }
+            Self::at_dir(dir, name, tree, self.right)
+        }
+        fn at_dir(dir: File, name: PathBuf, tree: bool, right: Right) -> io::Result<Self> {
             let identity = if tree {
                 None
             } else {
@@ -332,7 +393,9 @@ mod unix {
                             },
                             0,
                         )?;
-                        if id(&file)? != (st.st_dev as u64, st.st_ino as u64) {
+                        if id(&file)? != (st.st_dev as u64, st.st_ino as u64)
+                            || id(&file)?.0 != id(&dir)?.0
+                        {
                             return Err(DENIED.into());
                         }
                         Some(file)
@@ -486,4 +549,39 @@ mod unix {
             Err(DENIED.into())
         }
     }
+}
+
+/// Enumerate the held directory without opening it again by name.
+#[cfg(unix)]
+pub(crate) fn directory_entries(file: File) -> io::Result<Vec<(String, u8)>> {
+    use std::os::fd::IntoRawFd;
+    let fd = file.into_raw_fd();
+    let mut entries = Vec::new();
+    // SAFETY: fdopendir owns this file on success. The guard closes it once.
+    let dir = unsafe { libc::fdopendir(fd) };
+    if dir.is_null() {
+        let e = io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    struct Dir(*mut libc::DIR);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let dir = Dir(dir);
+    // SAFETY: copy each name before readdir reuses its buffer.
+    while let Some(e) = unsafe { libc::readdir(dir.0).as_ref() } {
+        let name = unsafe { std::ffi::CStr::from_ptr(e.d_name.as_ptr()) }
+            .to_str()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        entries.push((name.to_owned(), e.d_type));
+    }
+    Ok(entries)
 }

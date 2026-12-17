@@ -10,7 +10,7 @@
 //!     payload_len:    u64 LE
 //!     flags:          u32 LE  (bit 0 = gzip, bit 1 = no_lockdown, bit 2 = web_fetch)
 //!     reserved:       u32 LE  (0)
-//!     magic:          [u8; 8] = *b"IBEXBIN1"
+//!     magic:          [u8; 8] = *b"IBEXBIN1" (trusted) or *b"IBEXBIN2" (restricted)
 //! ]
 //! ```
 //!
@@ -30,6 +30,7 @@ static TRAILER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // @ref LLP 0019.004#packaged-tools — older launchers must never run
 // a restricted payload with their implicit full-trust default.
+pub const RESTRICTED_STUB_MARKER: &[u8] = b"ibex-standalone:restricted-host-v1";
 const RESTRICTED_MAGIC: [u8; 8] = *b"IBEXBIN2";
 pub const TRAILER_MAGIC: [u8; 8] = *b"IBEXBIN1";
 pub const FOOTER_LEN: usize = 32;
@@ -104,6 +105,11 @@ pub fn append_payload(
 ) -> Result<PackageStats, String> {
     let stub_bytes = fs::read(stub_path)
         .map_err(|e| format!("failed to read stub {}: {e}", stub_path.display()))?;
+    if extra_flags & FLAG_RESTRICTED != 0
+        && !stub_bytes.windows(RESTRICTED_STUB_MARKER.len()).any(|w| w == RESTRICTED_STUB_MARKER)
+    {
+        return Err("this stub predates restricted packages, rebuild ibex-stub".into());
+    }
     let payload_offset = stub_bytes.len() as u64;
 
     let (stored, flags) = if gzip {

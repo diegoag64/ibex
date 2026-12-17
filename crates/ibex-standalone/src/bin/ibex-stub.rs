@@ -14,7 +14,6 @@ use ibex_standalone::trailer::{
 };
 use ibex_vm::{Vm, VmConfig, VmError};
 use std::env;
-use std::fs;
 use std::process;
 
 struct TtyRestoreGuard;
@@ -160,6 +159,8 @@ fn report_error(vm: &Vm, err: &VmError) {
 }
 
 fn main() {
+    // Preserve the build-time compatibility marker even in stripped stubs.
+    std::hint::black_box(ibex_standalone::trailer::RESTRICTED_STUB_MARKER);
     let exe_path = match env::current_exe() {
         Ok(p) => p.canonicalize().unwrap_or(p),
         Err(e) => {
@@ -237,7 +238,7 @@ fn main() {
                 idx += 1;
             }
             "-h" | "--help" => {
-                eprintln!("Usage: ibex-stub [--no-lockdown] <app.ibc> [app-args...]");
+                eprintln!("Usage: ibex-stub [--allow-all] [--no-lockdown] <app.ibc> [app-args...]");
                 process::exit(0);
             }
             _ => break,
@@ -245,12 +246,12 @@ fn main() {
     }
 
     if idx >= raw_args.len() {
-        eprintln!("Usage: ibex-stub [--no-lockdown] <app.ibc> [app-args...]");
+        eprintln!("Usage: ibex-stub [--allow-all] [--no-lockdown] <app.ibc> [app-args...]");
         process::exit(2);
     }
 
     let ibc_path = &raw_args[idx];
-    let ibc_bytes = match fs::read(ibc_path) {
+    let ibc_bytes = match ibex_standalone::capabilities::read_stub_entry(ibc_path.as_ref()) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("ibex-stub: failed to read {ibc_path}: {e}");

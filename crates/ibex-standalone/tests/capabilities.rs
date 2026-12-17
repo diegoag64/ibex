@@ -66,6 +66,7 @@ input.then(rows=>fs.promises.writeFile('report.txt',String(rows.split('\n').redu
     );
     let report = fs::read_to_string(dir.path().join("report.jsonl")).unwrap();
     assert!(!report.contains("private-value") && !report.contains("fake"));
+    assert!(!report.contains("NODE_REDIRECT_WARNINGS") && !report.contains("NODE_DEBUG"));
     let events = report
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
@@ -242,6 +243,18 @@ console.log("closed")
 #[test]
 fn package_argv_cannot_grant_authority() {
     let d = tempdir().unwrap();
+    write(&d, "old-stub", "legacy");
+    assert!(
+        ibex_standalone::trailer::append_payload(
+            &d.path().join("old-stub"),
+            &d.path().join("legacy-app"),
+            b"payload",
+            false,
+            ibex_standalone::trailer::FLAG_RESTRICTED,
+        )
+        .is_err()
+    );
+    assert!(!d.path().join("legacy-app").exists());
     write(&d, "input", "42");
     write(
         &d,
@@ -355,5 +368,195 @@ fetch("https://example.invalid/").catch(e=>console.error(e.code));
     assert!(
         out.status.success() && String::from_utf8_lossy(&out.stderr).contains("ERR_ACCESS_DENIED"),
         "{out:?}"
+    );
+}
+
+#[test]
+fn packages_bytecode_and_snapshots_rebind_permissions() {
+    let d = tempdir().unwrap();
+    write(&d, "data", "42");
+    write(
+        &d,
+        "entry.mjs",
+        r#"
+import fs from "node:fs";
+console.log(fs.readFileSync('data','utf8'));
+"#,
+    );
+    ok(launch(&d)
+        .args([
+            "build",
+            "--allow-all",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+            "entry.mjs",
+            "-o",
+            "trusted",
+        ])
+        .output()
+        .unwrap());
+    assert_eq!(
+        ok(Command::new(d.path().join("trusted"))
+            .current_dir(d.path())
+            .output()
+            .unwrap()),
+        "42\n"
+    );
+    denied(
+        launch(&d)
+            .args(["run", "--package", "trusted"])
+            .output()
+            .unwrap(),
+    );
+    let payload = ibex_standalone::trailer::read_embedded_payload(&d.path().join("trusted"))
+        .unwrap()
+        .unwrap();
+    fs::write(d.path().join("app.ibc"), payload.ibc_bytes).unwrap();
+    denied(launch(&d).arg("app.ibc").output().unwrap());
+    denied(
+        Command::new(env!("CARGO_BIN_EXE_ibex-stub"))
+            .current_dir(d.path())
+            .args(["app.ibc", "--allow-all"])
+            .output()
+            .unwrap(),
+    );
+    symlink("app.ibc", d.path().join("link.ibc")).unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_ibex-stub"))
+        .current_dir(d.path())
+        .arg("link.ibc")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("failed to read"));
+
+    assert_eq!(
+        ok(launch(&d)
+            .args(["--allow-read=data", "app.ibc"])
+            .output()
+            .unwrap()),
+        "42\n"
+    );
+
+    write(
+        &d,
+        "restore.mjs",
+        r#"
+import fs from "node:fs";
+const hidden = process.env.IBEX_HIDDEN;
+export function main() {
+  try { fs.readFileSync("data"); } catch (e) { console.log(hidden, process.env.IBEX_HIDDEN, e.code); }
+}
+"#,
+    );
+    ok(launch(&d)
+        .args([
+            "build",
+            "--snapshot",
+            "--stub",
+            env!("CARGO_BIN_EXE_ibex-stub"),
+            "restore.mjs",
+            "-o",
+            "snapshot",
+        ])
+        .output()
+        .unwrap());
+    let output = Command::new(d.path().join("snapshot"))
+        .current_dir(d.path())
+        .env("IBEX_HIDDEN", "new value")
+        .arg("--allow-all")
+        .output()
+        .unwrap();
+    assert_eq!(ok(output), "undefined undefined ERR_ACCESS_DENIED\n");
+    let out = launch(&d)
+        .args(["run", "--allow-read=data", "--package", "snapshot"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+}
+
+#[test]
+fn authorized_assets_and_file_modes() {
+    let d = tempdir().unwrap();
+    fs::create_dir(d.path().join("assets")).unwrap();
+    write(&d, "assets/in", "42");
+    write(
+        &d,
+        "app.cjs",
+        r#"
+const fs=require('node:fs'), assert=require('node:assert/strict');
+assert.equal(fs.readFileSync('/$ibex/assets/in','utf8'),'42');
+assert.throws(()=>fs.readFileSync('/$ibex/assets/missing'),{code:'ERR_ACCESS_DENIED'});
+const fd=fs.openSync('out','w+');
+fs.writeSync(fd,'42');
+fs.closeSync(fd);
+const r=fs.openSync('out','r');
+assert.throws(()=>fs.writeSync(r,'oops'),{code:'ERR_ACCESS_DENIED'});
+fs.closeSync(r);
+const w=fs.openSync('out','a');
+assert.throws(()=>fs.readFileSync(w),{code:'ERR_ACCESS_DENIED'});
+fs.closeSync(w);
+console.log(fs.readFileSync('out','utf8'));
+"#,
+    );
+    denied(
+        launch(&d)
+            .args(["--embed", "assets", "app.cjs"])
+            .output()
+            .unwrap(),
+    );
+    let out = launch(&d)
+        .args([
+            "--allow-read=assets/",
+            "--allow-read=out",
+            "--allow-write=out",
+            "--embed",
+            "assets",
+            "app.cjs",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ok(out), "42\n");
+    assert_eq!(fs::read_to_string(d.path().join("out")).unwrap(), "42");
+}
+
+#[test]
+fn denied_module_requests_are_distinct_from_authorized_misses() {
+    let d = tempdir().unwrap();
+    write(
+        &d,
+        "entry.mjs",
+        "import './one.js'; import 'node:fs'; import './two.js';",
+    );
+    let out = Command::new("/bin/sh")
+        .current_dir(d.path())
+        .args([
+            "-c",
+            r#"exec "$1" --grant-report-fd=3 entry.mjs 3>denials"#,
+            "sh",
+            env!("CARGO_BIN_EXE_ibex"),
+        ])
+        .output()
+        .unwrap();
+    denied(out);
+    let events = fs::read_to_string(d.path().join("denials")).unwrap();
+    assert!(
+        events.contains("./one.js") && events.contains("./two.js") && !events.contains("node:fs"),
+        "{events}"
+    );
+    write(
+        &d,
+        "optional.cjs",
+        "try {require('absent')} catch(e){console.log(e.code)}",
+    );
+    assert_eq!(
+        ok(launch(&d).arg("optional.cjs").output().unwrap()),
+        "ERR_ACCESS_DENIED\n"
+    );
+    assert_eq!(
+        ok(launch(&d)
+            .args(["--allow-import=./", "optional.cjs"])
+            .output()
+            .unwrap()),
+        "MODULE_NOT_FOUND\n"
     );
 }

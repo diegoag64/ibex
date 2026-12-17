@@ -270,8 +270,12 @@ fn run(
     .map_err(|e| e.to_string())?;
     vm.host_env.time_zone = parent.zone.clone();
     vm.set_interrupt_handle(Some(stop.interrupt.clone()));
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut argv = vec![exe.to_string_lossy().into_owned()];
+    let exe = if crate::capabilities::restricted() {
+        "ibex".to_owned()
+    } else {
+        std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().into_owned()
+    };
+    let mut argv = vec![exe];
     if !path.as_os_str().is_empty() {
         argv.push(path.to_string_lossy().into_owned());
     }

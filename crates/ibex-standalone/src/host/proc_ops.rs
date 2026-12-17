@@ -944,7 +944,11 @@ pub fn dispatch_proc(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
         }
         OP_TTY_SIZE => {
             #[cfg(windows)]
-            let (cols,rows)=super::windows_console::size().unwrap_or((80,24));
+            let (cols, rows) = if crate::capabilities::restricted() {
+                (80, 24)
+            } else {
+                super::windows_console::size().unwrap_or((80, 24))
+            };
             #[cfg(not(windows))]
             #[allow(unused_mut)]
             let (mut cols, mut rows) = (80u16, 24u16);

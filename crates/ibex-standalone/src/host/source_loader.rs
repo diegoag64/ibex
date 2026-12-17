@@ -619,7 +619,14 @@ fn dispatch(vm: &mut Vm, _: Value, args: &[Value], op: u16) -> Result<Value, Val
                 }
                 return Ok(Value::UNDEFINED);
             }
-            Err(_) => return Ok(Value::UNDEFINED),
+            Err(_) => {
+                if let Some(policy) = crate::capabilities::current()
+                    && !policy.may_resolve(Path::new(&path), &spec)
+                {
+                    return Err(crate::capabilities::denied(vm, "module.load", &spec));
+                }
+                return Ok(Value::UNDEFINED);
+            }
         };
         return alloc_str_val(vm, &found.path().to_string_lossy());
     }

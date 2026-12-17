@@ -346,46 +346,22 @@ fn checked_entries(
     recursive: bool,
     entries: &mut Vec<Entry>,
 ) -> io::Result<()> {
-    use std::os::fd::IntoRawFd;
     let path = Path::new(root).join(prefix);
     let parent = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
-    let fd = p.open(parent, libc::O_DIRECTORY, 0)?.into_raw_fd();
-    // SAFETY: fdopendir owns this file on success. The guard closes it once.
-    let dir = unsafe { libc::fdopendir(fd) };
-    if dir.is_null() {
-        let e = io::Error::last_os_error();
-        unsafe { libc::close(fd) };
-        return Err(e);
-    }
-    struct Dir(*mut libc::DIR);
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            unsafe {
-                libc::closedir(self.0);
-            }
-        }
-    }
-    let dir = Dir(dir);
-    // SAFETY: copy each name before readdir reuses its buffer.
-    while let Some(e) = unsafe { libc::readdir(dir.0).as_ref() } {
-        let name = unsafe { std::ffi::CStr::from_ptr(e.d_name.as_ptr()) }
-            .to_str()
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-        if matches!(name, "." | "..") {
-            continue;
-        }
+    let dir = p.open(parent, libc::O_DIRECTORY, 0)?;
+    for (name, kind) in crate::capabilities::directory_entries(dir)? {
         let relative = if prefix.is_empty() {
-            name.into()
+            name.clone()
         } else {
             format!("{prefix}/{name}")
         };
-        let folder = e.d_type == libc::DT_DIR;
+        let folder = kind == libc::DT_DIR;
         entries.push((
-            if types { name.into() } else { relative.clone() },
+            if types { name } else { relative.clone() },
             parent.to_owned(),
-            e.d_type == libc::DT_REG,
+            kind == libc::DT_REG,
             folder,
-            e.d_type == libc::DT_LNK,
+            kind == libc::DT_LNK,
         ));
         if recursive && folder {
             checked_entries(p, root, &relative, types, true, entries)?;
@@ -445,6 +421,9 @@ impl Operation {
             ReadDir(_, rec) if vfs.readdir(path, rec).is_some() => {
                 self.execute(path, "", vfs, syscall)
             }
+            Access(0 | 4) if vfs.exists(path) => Ok(Output::Done),
+            Realpath if vfs.exists(path) => Ok(Output::Path(EmbeddedVfs::normalize_path(path))),
+            _ if vfs.shadows(path) => Err(p.deny("fs.mount", path)),
             Open(flags, mode) => p
                 .open(path, flags, mode)
                 .map(|f| Output::File(self::Descriptor::Disk(f))),

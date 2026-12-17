@@ -27,7 +27,7 @@ jobs:
 
       - name: Run dogfood coding agent self-test
         run: |
-          ./target/release/ibex run --bundler native examples/coding-agent-dogfood.ts -- --self-test
+          ./target/release/ibex run --allow-all --bundler native examples/coding-agent-dogfood.ts -- --self-test
 
       - name: Run live unmodified npm SDK suite (run + stub build)
         run: |
