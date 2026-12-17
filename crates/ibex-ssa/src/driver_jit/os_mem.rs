@@ -22,6 +22,7 @@ unsafe extern "C" {
         fd: i32,
         offset: isize,
     ) -> *mut c_void;
+    #[cfg(not(target_os = "macos"))]
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     fn munmap(addr: *mut c_void, len: usize) -> i32;
     #[cfg(target_os = "macos")]

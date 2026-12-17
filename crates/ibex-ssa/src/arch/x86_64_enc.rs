@@ -1054,12 +1054,14 @@ impl<'a> X64Asm<'a> {
         self.buf.emit_u8(0xC0 | (((dst as u8) & 7) << 3) | ((src as u8) & 7));
     }
 
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(super) fn movdqu_rm(&mut self, dst: Xmm, base: Gpr, disp: i32) {
         self.buf.emit_u8(0xf3);
         self.rex(false, dst as u8, 0, self.gpr_code(base));
         self.buf.emit_bytes(&[0x0f, 0x6f]);
         self.emit_modrm_disp(dst as u8, base, disp);
     }
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(super) fn movdqu_rm_sib(&mut self, dst: Xmm, base: Gpr, idx: Gpr, disp: i32) {
         self.buf.emit_u8(0xf3);
         self.rex(false, dst as u8, self.gpr_code(idx), self.gpr_code(base));
@@ -1073,6 +1075,7 @@ impl<'a> X64Asm<'a> {
         self.buf
             .emit_u8(0xc0 | (((dst as u8) & 7) << 3) | (src as u8 & 7));
     }
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(super) fn pmovmskb(&mut self, dst: Gpr, src: Xmm) {
         self.buf.emit_u8(0x66);
         self.rex(false, self.gpr_code(dst), 0, src as u8);
@@ -1109,6 +1112,7 @@ impl<'a> X64Asm<'a> {
     pub(super) fn pcmpeqd(&mut self, dst: Xmm, src: Xmm) {
         self.packed_op(0x76, dst, src);
     }
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(super) fn pand(&mut self, dst: Xmm, src: Xmm) {
         self.packed_op(0xdb, dst, src);
     }

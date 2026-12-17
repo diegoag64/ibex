@@ -75,6 +75,7 @@ impl JitEngine {
 
     fn new_with_heap(config: CompileConfig, heap: Option<&mut ibex_heap::Heap>) -> Self {
         let vm_owned = heap.is_some();
+        #[cfg_attr(not(all(unix, target_arch = "x86_64")), allow(unused_mut))]
         let mut stub_table = Box::new([core::ptr::null(); ibex_vm::jit_rt::JIT_STUB_COUNT]);
         #[cfg(all(unix, target_arch = "x86_64"))]
         let stub_slab = {
