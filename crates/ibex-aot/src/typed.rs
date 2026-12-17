@@ -234,6 +234,11 @@ impl<'a> Plan<'_, 'a> {
         };
         let batch_need = self.batch_need.get(&id).copied();
         b.code.push_str(&cells.decls());
+        // Keep ordinary counted loops at entry and on large or numeric arrays.
+        if let Some(obj) = crate::typed_emit::tagged_fill(fa) {
+            deopts.insert(0);
+            let _ = writeln!(b.code, "    if (!r{obj} || (r{obj}&STAG_MASK)!=STAG_OBJECT || cage[r{obj}]!=CELL_ARRAY || (rd_u32(cage+r{obj})>>16)!=2u || rd_u32(cage+r{obj}+4)>1024u) goto D0;");
+        }
         for (pos, i) in fa.insts.iter().enumerate() {
             let pc = i.pc;
             if fa.label_pcs.contains(&pc) {

@@ -772,6 +772,30 @@ pub(crate) fn ctor_inits(fa: &FuncAnalysis, class: &crate::closed_world::Class<'
     None
 }
 
+pub(crate) fn tagged_fill(fa: &FuncAnalysis) -> Option<u8> {
+    use crate::analyze::{CountedLoop, TopTest, op_use_def};
+    if fa.counted_loops.len() != 1 {
+        return None;
+    }
+    let CountedLoop::TypedNumericLoop {
+        top_test: Some(TopTest::Length(obj)),
+        arr_regs,
+        math_calls,
+        ..
+    } = fa.counted_loops.values().next()?
+    else {
+        return None;
+    };
+    (arr_regs.as_slice() == [(*obj, true)]
+        && math_calls.is_empty()
+        && u16::from(*obj) < fa.meta.num_params
+        && !fa
+            .insts
+            .iter()
+            .any(|i| op_use_def(i.op, fa.meta.num_regs).1.contains(*obj)))
+    .then_some(*obj)
+}
+
 /// Detect functions whose rest array / `arguments` object never escapes and is only read via
 /// `.length` and `[i]`, so typed code can keep arguments on the stack without allocating.
 pub(crate) fn vararg_info(fa: &FuncAnalysis) -> Option<VarargInfo> {
@@ -1215,10 +1239,35 @@ pub(crate) fn helpers(
                 }
             }
         }
-        if bodies.len() == ids.len() {
+        if bodies.len() != ids.len() {
+            continue;
+        }
+        // A possible typed array hoist can also describe virtual arguments
+        // or a normal array. Preserve ordinary scalar loops even when called
+        // by another graph. Real typed arrays exit before the indexed access.
+        let scalar = |id: &u32| {
+            let b = &bodies[id];
+            b.classes == 0 && !b.has_dyn && plan.plain.contains(id) && !plan.varargs.contains_key(id)
+        };
+        let excluded: Vec<_> = bodies
+            .iter()
+            .filter_map(|(&id, b)| {
+                let fa = all[id as usize].as_ref()?;
+                (fa.has_loops
+                    && scalar(&id)
+                    && b.callees.iter().all(|c| scalar(c) && bodies[c].callees.is_empty())
+                    && !crate::ta_opt::plan_ta_opt(fa).loops.is_empty())
+                .then_some(id)
+            })
+            .collect();
+        if excluded.is_empty() {
             break;
         }
+        for id in excluded {
+            plan.plain.remove(&id);
+        }
     }
+
     let any_dyn = bodies.values().any(|b| b.has_dyn);
     let reaches = |from: u32, to: u32| {
         let (mut seen, mut todo) = (BTreeSet::new(), vec![from]);
@@ -1250,7 +1299,8 @@ pub(crate) fn helpers(
         .keys()
         .copied()
         .filter(|&id| {
-            all[id as usize].as_ref().unwrap().has_loops
+            let fa = all[id as usize].as_ref().unwrap();
+            fa.has_loops && fa.counted_loops.is_empty()
         })
         .collect();
     let root_set: BTreeSet<u32> = roots.iter().copied().collect();
