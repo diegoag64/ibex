@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, using the assigned ARM64 floating-point registers sped up numerical code on two M6 minis and two physical Android phones. On the merged revision, M6 throughput rose 3.5% across eight fixed-work benchmarks. The measured 0.4% gain across 13 applications was within timing uncertainty. [M6 and Pixel measurements](#arm64-registers-on-m6-and-pixel)
+
 On December 17, 2026, direct comparisons and shorter constant loads reduced Ibex JIT CPU time by **0.31%** across 13 apps and **6.6%** on fixed-work NavierStokes. Ibex beat both peers on **2 of 13** in-app timings, **6 of 13** whole-process timings and **0 of 8** V8-v7 scores. [Results from three M6 minis](#direct-comparisons-and-constant-loads-on-three-m6-minis)
 
 December 16, 2026. Seven engines ran 13 project applications and four additional library workloads. Five engines also ran with their native JIT enabled. All scored timings passed an output check on every iteration.
@@ -577,3 +579,44 @@ The release passed 12 native ARM tests with and without GC stress. With the JIT 
 The peer runs used the [same setup](#arm64-jit-dispatch-on-three-m6-minis) with 48 samples per standalone application and 36 for each of the three additional applications on each host. We report the median across hosts of each harness result.
 
 [Samples and hashes in arm64Comparisons](results-js-engines-m6-jit.json) · [Earlier typed array and slot results](#typed-arrays-and-guarded-writes-on-three-m6-minis)
+
+## ARM64 registers on M6 and Pixel
+
+Ibex’s ARM64 JIT now emits binary floating-point arithmetic using the registers chosen by its allocator. Previously it moved operands into d0 and d1 and copied the result back. A spilled operand still needs a load. The remainder helper uses the existing calling convention. On the mixed-arithmetic regression case, the hot code for the same function shrank from 784 to 672 bytes. [Implementation](https://github.com/expo/ibex/commit/84d819a68b42a808dcffda6ca4370035112bbb03)
+
+| Device | Paired rounds, apps / fixed | 13 applications | 8 V8-v7 workloads | Navier–Stokes |
+| --- | ---: | ---: | ---: | ---: |
+| M6 mini D | 12 / 6 | +0.3% (−0.1% to +0.6%) | +3.8% (+2.7% to +5.2%) | +27.0% |
+| M6 mini F | 12 / 6 | +0.1% (−0.2% to +0.3%) | +3.3% (+1.9% to +4.3%) | +27.4% |
+| Pixel 5 | 6 / 6 | +0.2% (−5.1% to +6.4%) | +9.8% (+5.2% to +13.8%) | +47.7% |
+| Pixel 10a | 6 / 6 | +2.0% (−0.6% to +4.5%) | +11.6% (+8.9% to +13.6%) | +76.1% |
+
+Each column gives the throughput change against the same revision with the previous ARM64 emitter. The two suite columns show equal-weight geometric means and 95% paired bootstrap intervals. The application score uses time per iteration inside the VM. The fixed-work score uses process CPU time. Each round shuffled workload and build order. The four additional library workloads, individual timings, hashes and thermal observations are in the [raw measurements](results-arm64-jit-registers.json).
+
+The control was `8e898718`, including the typed array and guarded slot improvements. All 17 application and library outputs, iteration counts and fuel totals matched. All eight fixed-work cases matched their reference fuel. The JIT compiled at least one function in eight of the 17 application and library workloads. On each phone, the control compiled 11 functions on the ray-tracing smoke test before timing began.
+
+The Android builds used NDK r29 and the same experimental host changes for all variants. The private CLI enabled AArch64 JIT installation on Android, mapped code pages writable before making them executable, and flushed the instruction cache when publishing machine code. The release JIT supports Linux and macOS hosts. Both phones reported thermal status 0 at every block boundary. The main table uses Android’s default scheduler and frequency policy. A second run pinned both builds to the CPU with the highest advertised maximum frequency. Each workload ran six more balanced pairs, with the same output and fuel checks. Android continued to govern frequency.
+
+| Device | CPU | Navier–Stokes | Ray tracing | Spatial index / triangulation |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel 5 | 7 | +49.1% (+48.5% to +50.0%) | +3.8% (+3.4% to +4.2%) | +4.9% (+4.7% to +5.0%) |
+| Pixel 10a | 7 | +80.5% (+79.4% to +81.7%) | +2.1% (+1.0% to +3.3%) | +3.5% (+2.8% to +4.1%) |
+
+The floating-point change passed all 111 SSA unit tests on Apple Silicon, 83 conformance cases and five real-library cases with and without GC stress, and 107 Test262 core cases. The SSA integration suite passed 8 of 10 tests on both the control and the optimized build. Both failures were pre-existing ARM64 coverage gaps in the exception and object-lowering probes. The broader floating-point and integer variants and compiler experiments are recorded alongside the paired measurements. The string-literal trial changed PostCSS fuel by 780 ticks and was excluded.
+
+A separate M6 D build compiled the C runtime with Homebrew LLVM Clang 23. With the register change already enabled, this changed 13-app throughput by +1.4% (+1.1% to +1.7%) against Apple Clang 21. The combined change measured +1.7% (+1.2% to +2.1%) against the Apple Clang control. This is a build-time option. The table above uses the same compiler for both builds on each device.
+
+```sh
+CC="$(brew --prefix llvm@23)/bin/clang" cargo build --locked --release -p ibex-cli --bin ibex3 --features jit
+```
+
+### Confirmation on the merged release
+
+The release also includes the direct tagged-value comparisons and shorter constant loads from `86e12492`. Against that updated control at `e374a28b`, the register change measured +0.4% (−0.1% to +0.9%) on the 13 applications on M6 D (12 rounds) and +3.5% (+2.0% to +4.9%) on the eight fixed workloads on M6 F (6 rounds). Navier–Stokes gained 25.1% on M6 F. All 17 application and library cases matched the updated control’s output and fuel. All 113 SSA unit tests passed on the merged source. The two integration-test failures also reproduced on the updated control.
+
+Each phone ran four additional pairs using the merged source and its matched control on the same core. Both builds compiled the numerical probe and returned its reference output and fuel.
+
+| Device | Navier–Stokes | Ray tracing | Spatial index / triangulation |
+| --- | ---: | ---: | ---: |
+| Pixel 5 | +50.7% (+50.3% to +51.0%) | +0.9% (+0.4% to +1.4%) | +2.8% (+2.6% to +2.9%) |
+| Pixel 10a | +81.2% (+80.4% to +82.0%) | +1.7% (+1.0% to +2.3%) | +3.7% (+2.6% to +5.2%) |
