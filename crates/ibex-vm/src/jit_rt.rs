@@ -91,6 +91,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
     + 15 * cfg!(feature = "jit") as usize
+    + cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
 
 /// Number of position-independent shared x86-64 VM stub entries exposed in `VmState::jit_stubs`
@@ -227,6 +228,9 @@ pub enum JitHelperId {
     ParentEntry = 77,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     PaidContinue = 78,
+    // @ref LLP 0032.001#2.3 — the target-specific suffix starts after TryOldBatch.
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    TryStoreSlot = 75,
 }
 
 #[cfg(feature = "jit")]
@@ -699,6 +703,8 @@ extern "C" fn ibex_jit_format_decimal(n: f64, buf: &mut [u8; 24], state: &mut Vm
 }
 
 unsafe extern "C" {
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    fn ibex_aot_store_slot(vm: *mut VmState, cage: *mut u8, off: u32, slot: u32, v: u64) -> i32;
     fn ibex_aot_compact_get_by_id(
         vm: *const VmState,
         cage: *const u8,
@@ -1043,6 +1049,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_aot_parent_entry as *const core::ffi::c_void),
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         SyncPtr(ibex_aot_paid_continue as *const core::ffi::c_void),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        SyncPtr(ibex_aot_store_slot as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }
