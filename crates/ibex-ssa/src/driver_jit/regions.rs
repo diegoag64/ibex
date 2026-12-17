@@ -29,12 +29,16 @@ pub(super) fn try_loop_region(
         let meta = view.function_meta(id)?;
         let special =
             ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR;
-        if meta.exc_count != 0 || meta.flags & special != 0 || m.funcs[index].code.is_null() {
+        if meta.flags & special != 0 || m.funcs[index].code.is_null() {
             return None;
         }
-        let regions = crate::arch::regexp_scan::select(code, sampled_pc, view, |scan| {
-            crate::arch::aarch64::regexp::emit(id, scan)
-        })?;
+        let regions = crate::arch::regexp_scan::select(
+            code,
+            sampled_pc,
+            view,
+            meta.exc_count == 0,
+            |scan| crate::arch::aarch64::regexp::emit(id, scan),
+        )?;
         publish_regions(vm, module, id, regions, started)
     }
     #[cfg(target_arch = "x86_64")]

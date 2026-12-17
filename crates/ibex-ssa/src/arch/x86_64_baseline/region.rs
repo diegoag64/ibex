@@ -463,7 +463,7 @@ fn emit(mut baseline: Baseline<'_>, id: u32, scan: Scan<'_>) -> Option<CompiledC
 
 type Region = (u32, CompiledCode);
 
-fn compile_regexp(
+fn compile_scan(
     vm: &Vm,
     module: u32,
     id: u32,
@@ -471,7 +471,8 @@ fn compile_regexp(
     sampled_pc: Option<u32>,
     view: ModuleView<'_>,
 ) -> Option<Vec<Option<Region>>> {
-    crate::arch::regexp_scan::select(code, sampled_pc, view, |scan| {
+    let allow_regexp = view.function_meta(id)?.exc_count == 0;
+    crate::arch::regexp_scan::select(code, sampled_pc, view, allow_regexp, |scan| {
         let mut baseline = Baseline::new(vm, module, view);
         baseline.prologue(false, false);
         let mut a = X64Asm::new(&mut baseline.buf);
@@ -479,11 +480,11 @@ fn compile_regexp(
         a.mov_rr(Gpr::Rdi, R_VM);
         a.mov_rr(Gpr::Rsi, R_FP);
         a.mov_ri64(Gpr::Rdx, scan.layout);
-        a.mov_ri32(Gpr::Rcx, scan.call as i32);
+        a.mov_ri32(Gpr::Rcx, scan.operand as i32);
         a.mov_ri32(Gpr::R8, scan.names as i32);
         a.mov_ri32(Gpr::R9, scan.outputs as i32);
         a.mov_rm64(SCR0, R_VM, VM_OFF_JIT_HELPERS as i32);
-        a.mov_rm64(SCR0, SCR0, JitHelperId::RegExpScan as i32 * 8);
+        a.mov_rm64(SCR0, SCR0, scan.helper as i32 * 8);
         a.call_r(SCR0);
         a.test32_rr(SCR0, SCR0);
         a.jcc(Cc::E, miss);
@@ -512,9 +513,7 @@ pub(crate) fn compile(
     {
         return Some(reductions.into());
     }
-    if meta.exc_count == 0
-        && let Some(scans) = compile_regexp(vm, module, id, code, sampled_pc, view)
-    {
+    if let Some(scans) = compile_scan(vm, module, id, code, sampled_pc, view) {
         return Some(scans);
     }
     let scan = compile_loop(vm, module, id, code, sampled_pc, view, &meta);

@@ -90,7 +90,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + 15 * cfg!(feature = "jit") as usize
+    + 16 * cfg!(feature = "jit") as usize
     + cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
 
@@ -231,10 +231,15 @@ pub enum JitHelperId {
     // @ref LLP 0032.001#2.3 — the target-specific suffix starts after TryOldBatch.
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     TryStoreSlot = 75,
+    // @ref LLP 0032.003#2.3 — append after the target-specific helpers.
+    #[cfg(feature = "jit")]
+    StringFold,
 }
 
 #[cfg(feature = "jit")]
 pub(crate) mod regexp_scan;
+#[cfg(feature = "jit")]
+mod string_fold;
 
 #[cfg(feature = "jit")]
 mod batch;
@@ -1051,6 +1056,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_aot_paid_continue as *const core::ffi::c_void),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         SyncPtr(ibex_aot_store_slot as *const core::ffi::c_void),
+        #[cfg(feature = "jit")]
+        SyncPtr(string_fold::run as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

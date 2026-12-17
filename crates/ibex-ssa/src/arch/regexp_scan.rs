@@ -8,7 +8,8 @@ use ibex_vm::builtin_ids::BuiltinId;
 pub(crate) struct Scan {
     pub header: u32,
     pub test: u32,
-    pub call: u32,
+    pub helper: ibex_vm::jit_rt::JitHelperId,
+    pub operand: u32,
     pub layout: u64,
     pub names: u32,
     pub outputs: u32,
@@ -20,9 +21,15 @@ pub(crate) fn select(
     code: &[DecodedInst],
     sampled_pc: Option<u32>,
     view: ModuleView<'_>,
+    allow_regexp: bool,
     emit: impl Fn(Scan) -> Option<CompiledCode>,
 ) -> Option<Vec<Option<Region>>> {
-    if std::env::var_os("IBEX_JIT_NO_REGEXP_SCAN").is_some() {
+    if let Some(pc) = sampled_pc
+        && let Some(scan) = super::string_fold::select(code, pc, view)
+    {
+        return Some(vec![None, Some((pc, emit(scan)?))]);
+    }
+    if !allow_regexp || std::env::var_os("IBEX_JIT_NO_REGEXP_SCAN").is_some() {
         return None;
     }
     let candidate = |body: &[DecodedInst]| {
@@ -363,7 +370,8 @@ fn one(view: ModuleView<'_>, body: &[DecodedInst]) -> Option<Scan> {
     Some(Scan {
         header: header.pc as u32,
         test: test.pc as u32,
-        call: call.pc as u32,
+        helper: ibex_vm::jit_rt::JitHelperId::RegExpScan,
+        operand: call.pc as u32,
         layout,
         names,
         outputs,
