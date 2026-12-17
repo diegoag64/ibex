@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 17, 2026, the ARM64 JIT used **1.40% less CPU on RayTrace** and stopped charging twice for some method calls. RegExp CPU changed by +1.45% and application CPU by +0.11% including repeats. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Results and repeats](#indexed-method-calls-on-two-m6-minis)
+
 On December 17, 2026, passing call details in registers on macOS ARM64 reduced CPU time by **0.865% across the eight fixed workloads**. Application CPU changed by +0.085% including the repeat. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Results and repeats](#packed-call-sites-on-two-m6-minis)
 
 On December 17, 2026, compact collection of four-slot records and numeric arrays on macOS ARM64 changed process CPU by **−6.48% on Splay** and **−2.02% on EarleyBoyer**. Across all eight fixed inputs the change was −0.81%. Across the 13 applications it was +0.077% including the repeat. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Measurements](#compact-minor-collection-on-two-m6-minis)
@@ -3210,3 +3212,66 @@ Each mini ran 48 samples per standalone application and 36 per additional applic
 | server-position-feed | 0.5245 | 0.5380 | 0.6005 |
 
 The [data](results-js-engines-m6-jit.json) under `arm64CallSite` include hashes, samples, load, trial results and test counts. A separate diagnostic run across the 21 workloads reported 262,752 bytes of hot code before and 261,200 after, counting each function compilation. Both minis passed VM and compiler tests with and without GC stress. Linux x86-64 on 450b passed the VM and compiler suites and Clippy. Across 3,600 generated output lines, both JIT builds, the interpreter and the new JIT under GC stress matched Node and Bun. Ibex also agreed across 19 fuel budgets and one deadline per mini.
+
+## Indexed method calls on two M6 minis
+
+**December 17, 2026.** [ac0ca214](https://github.com/expo/ibex/commit/ac0ca214d4348883ee21f67747a980427238c09c) checks object identity when a loop reads an array element, compares it with an object to skip and calls a method on it. It also keeps methods that write named fields in their own frame on ARM64. Previously, a failed inlined store could restart a call whose entry fuel had already been charged. A counter that calls a method 2,048 times used 6,154 units with [2e49b5f4](https://github.com/expo/ibex/commit/2e49b5f46cc27c748b9d28db671a879dac520879). The new JIT matches the interpreter at 6,145 units with and without GC stress. With just one unit above the interpreter cost of each generated test, the old JIT stopped one output line early on both minis. The new JIT finished both tests.
+
+Process CPU time changed by **−1.40% (−1.89% to −1.04%) on RayTrace** and −0.14% (−0.40% to −0.068%) across all eight fixed inputs. D and F ran eight pairs per fixed input and 48 per application on each mini. We alternated first position across consecutive pairs on identical bytecode. 95% intervals use 4,000 bootstrap resamples of the paired rounds. A negative change means less time.
+
+| Process CPU | First measurement | Including repeat |
+| --- | ---: | ---: |
+| All applications | +0.12% (+0.075% to +0.16%) | +0.11% (+0.065% to +0.15%) |
+| NavierStokes | −1.13% (−1.46% to −0.59%) | −1.13% (−1.295% to −1.04%) |
+| RegExp | +1.34% (+1.02% to +1.55%) | +1.45% (+1.25% to +1.55%) |
+| Richards | +0.23% (+0.075% to +0.45%) | +0.22% (+0.155% to +0.36%) |
+
+The repeat added 64 pairs per application and 16 for each fixed input listed above per mini. Across both batches, total execution time measured inside the applications changed by +0.002% (0.00% to +0.54%). Ten applications report whole milliseconds. The shop page took 0.51% longer on its internal timer. RegExp used more CPU on each mini in both batches. The [regression issue](../issues/20261217-regexp-and-application-cpu-rise-after.md) tracks the affected workloads.
+
+On mini E, a separate 18-round comparison measured −2.09% (−2.45% to −1.66%) on RayTrace against the original build and −1.89% (−2.17% to −1.54%) against the same executable with `IBEX_JIT_NO_INDEX_EQ=1`. That switch disables both indexed identity paths. E also compared the changes separately. The later five-way comparison reached a one-minute load of 87.6, so we discarded its timings and retained the raw observations for audit. We excluded E from the two-mini estimates and peer results.
+
+### V8-v7 scores with indexed method calls
+
+D and F each rotated Ibex JIT, [Bun 1.4.5](https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5) and [Node 26.15.1](https://nodejs.org/dist/index.json) through three runs per engine. Higher scores are faster. Each cell gives the median of six scores. The last column in both tables gives the Ibex CPU change against the control in the first paired run.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 8,666.5 | 102,949.5 | 90,311.5 | +0.23% |
+| DeltaBlue | 13,504.5 | 155,836.5 | 224,203 | +0.28% |
+| Crypto | 43,710.5 | 168,809 | 121,237.5 | +0.084% |
+| RayTrace | 34,042 | 353,493 | 243,308 | −1.40% |
+| EarleyBoyer | 25,082 | 176,376.5 | 210,102 | +0.014% |
+| RegExp | **48,418.5** | 44,319.5 | 29,002 | +1.34% |
+| Splay | 28,302 | 71,869 | 48,715.5 | −0.12% |
+| NavierStokes | **105,682.5** | 76,350 | 88,669 | −1.13% |
+| Score | 29,846.5 | 119,282 | 106,133 | — |
+
+### Application timings with indexed method calls
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.2197** | 9.8937 | 28.1259 | −0.13% |
+| react-dom-ssr | 16 | 9 | 12 | 20.0064 | 18.0341 | 34.9987 | +0.235% |
+| edge-api-hono | **2** | 3 | 3 | **4.2538** | 8.3847 | 22.0064 | +0.40% |
+| graphql-engine | 21 | 14 | 14 | 25.3387 | 24.9 | 38.8226 | +0.23% |
+| search-etl-minisearch | 22 | 15 | 19 | 24.2796 | 20.5898 | 39.4215 | −0.017% |
+| css-linter-postcss | 15 | 7 | 7.5 | 17.6333 | 13.6961 | 28.4936 | +0.49% |
+| prettier-format-js | 52 | 29.5 | 28 | 58.0522 | 41.9492 | 54.8348 | +0.043% |
+| async-sse-pipeline | 2.75 | 2 | 3 | **4.6248** | 7.2162 | 21.5611 | +0.59% |
+| protocols-msgpack-xml-csv | 28 | 12.5 | 14.75 | 31.2952 | 19.8366 | 36.0921 | +0.11% |
+| spatial-delaunay-rbush | 19 | 9 | 11 | 20.7173 | 14.6946 | 29.8752 | −0.205% |
+| exact3-shop-page | **0.153** | 0.1585 | 0.2325 | **4.0985** | 8.053 | 22.516 | −0.74% |
+| server-access-log | **0.331** | 0.338 | 0.5395 | **6.4135** | 10.2235 | 26.6565 | −0.19% |
+| server-position-feed | **0.5255** | 0.5385 | 0.605 | **8.1025** | 11.9185 | 26.917 | +0.022% |
+
+Each mini ran 48 samples per standalone application and 36 per additional application. The table gives the median of the two host medians. Ibex beat both peers on 2 of eight V8-v7 tests, 4 of 13 in-app times and 6 of 13 wall times. We repeated the three additional applications in a different engine order.
+
+| 72-sample repeat | Ibex JIT (ms) | Bun (ms) | Node (ms) |
+| --- | ---: | ---: | ---: |
+| exact3-shop-page | 0.1540 | 0.1555 | 0.2315 |
+| server-access-log | 0.3290 | 0.3390 | 0.5365 |
+| server-position-feed | 0.5250 | 0.5400 | 0.6010 |
+
+The [data](results-js-engines-m6-jit.json) under `arm64IndexedMethods` include hashes, samples, load, trial results and test counts. Diagnostic runs on the 21 workloads reported 261,200 bytes of hot code before and 266,112 after, counting each function compilation. Both minis passed VM and compiler tests with and without GC stress. Linux x86-64 on 450b passed the VM and compiler suites and Clippy. Across 3,600 generated output lines, both builds matched Node and Bun. The new JIT matched interpreter output, exit status and reported fuel across 19 fuel budgets and one deadline per mini.
