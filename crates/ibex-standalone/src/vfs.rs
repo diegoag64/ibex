@@ -322,10 +322,12 @@ impl EmbeddedVfs {
         if self.is_empty() {
             return false;
         }
-        let Some(norm) = self.lookup_path(path) else {
-            return false;
-        };
-        self.files.contains_key(&norm) || self.dirs.contains(&norm)
+        self.realpath(path).is_some()
+    }
+
+    pub(crate) fn realpath(&self, path: &str) -> Option<String> {
+        self.lookup_path(path)
+            .filter(|key| self.files.contains_key(key) || self.dirs.contains(key))
     }
 
     /// Returns `Some((byte_len, is_dir))` if `path` exists in the VFS.
@@ -566,4 +568,15 @@ impl EmbeddedVfs {
         }
         Ok((ibc_bytes, vfs))
     }
+}
+
+#[test]
+fn windows_realpath_returns_the_matched_mount_key() {
+    let mut vfs = EmbeddedVfs::new().for_snapshot(true);
+    vfs.insert_file("/$ibex/assets/a.txt", vec![]);
+    let key = "/$ibex/assets/a.txt";
+    assert_eq!(vfs.realpath(r"C:\$ibex\assets\a.txt").as_deref(), Some(key));
+    assert_eq!(vfs.realpath(r"\$ibex\assets\a.txt").as_deref(), Some(key));
+    assert_eq!(vfs.realpath(r"C:$ibex\assets\a.txt"), None);
+    assert_eq!(vfs.realpath(r"\\host\share\$ibex\assets\a.txt"), None);
 }

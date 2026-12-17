@@ -222,6 +222,21 @@ const SIGNALS: Group = &[
     ("SIGSYS", libc::SIGSYS),
 ];
 
+// The extra Windows signal names use libuv's include/uv/win.h values.
+#[cfg(windows)]
+const SIGNALS: Group = &[
+    ("SIGHUP", 1),
+    ("SIGINT", libc::SIGINT),
+    ("SIGILL", libc::SIGILL),
+    ("SIGFPE", libc::SIGFPE),
+    ("SIGKILL", 9),
+    ("SIGSEGV", libc::SIGSEGV),
+    ("SIGTERM", libc::SIGTERM),
+    ("SIGBREAK", 21),
+    ("SIGABRT", libc::SIGABRT),
+    ("SIGWINCH", 28),
+];
+
 const PRIORITY: Group = &[
     ("PRIORITY_LOW", 19),
     ("PRIORITY_BELOW_NORMAL", 10),
@@ -237,7 +252,7 @@ const GROUPS: &[(&str, Group)] = &[
     ("dlopen", DLOPEN),
     #[cfg(unix)]
     ("errno", ERRNO),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     ("signals", SIGNALS),
     ("priority", PRIORITY),
     #[cfg(feature = "crypto")]

@@ -424,7 +424,7 @@ impl Operation {
                 self.execute(path, "", vfs, syscall)
             }
             Access(0 | 4) if vfs.exists(path) => Ok(Output::Done),
-            Realpath if vfs.exists(path) => Ok(Output::Path(EmbeddedVfs::normalize_path(path))),
+            Realpath if let Some(key) = vfs.realpath(path) => Ok(Output::Path(key)),
             _ if vfs.shadows(path) => Err(p.deny("fs.mount", path)),
             Open(flags, mode) => p
                 .open(path, flags, mode)
@@ -495,7 +495,7 @@ impl Operation {
                 }
                 if matches!(vfs.stat(path), Some((_, true))) {
                     *syscall = "read";
-                    return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                    return Err(io::ErrorKind::IsADirectory.into());
                 }
                 let file = open(path, flags, 0o666)?;
                 *syscall = "read";
@@ -532,7 +532,7 @@ impl Operation {
                         .map(|(n, p, f, d)| (n, p, f, d, false))
                         .collect();
                 } else if vfs.read_file(path).is_some() {
-                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    return Err(io::ErrorKind::NotADirectory.into());
                 } else {
                     let root = Path::new(path);
                     collect_readdir(root, root, recursive, &mut entries)?;
@@ -584,7 +584,7 @@ impl Operation {
                     }
                     Ok(meta) if meta.is_dir() => {
                         *syscall = "rm";
-                        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+                        return Err(io::ErrorKind::IsADirectory.into());
                     }
                     Ok(_) => {
                         *syscall = "unlink";
@@ -608,8 +608,8 @@ impl Operation {
             }
             Self::Rmdir => fs::remove_dir(path)?,
             Self::Realpath => {
-                if vfs.exists(path) {
-                    return Ok(Output::Path(EmbeddedVfs::normalize_path(path)));
+                if let Some(key) = vfs.realpath(path) {
+                    return Ok(Output::Path(key));
                 }
                 return Ok(Output::Path(
                     fs::canonicalize(path)?.to_string_lossy().into_owned(),

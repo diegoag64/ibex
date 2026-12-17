@@ -221,7 +221,7 @@ export function init(host, handle, files) {
       return new URL("file://" + hostname + encodePath(full.slice(end).replaceAll("\\","/")));
     }
     full = full.replaceAll("\\","/");
-    if (/[\\/]$/.test(path)) full += "/";
+    if (/[\\/]$/.test(path) && !full.endsWith("/")) full += "/";
     return new URL("file://" + (full.startsWith("/") ? "" : "/") + encodePath(full));
   }
 
@@ -1265,6 +1265,10 @@ export function init(host, handle, files) {
   };
   ctx.parseURL = parseURL;
   ctx.fileURLToPath = fileURLToPath;
+  // @ref LLP 0019.003#6-source-loader — virtual graph IDs have no Windows drive.
+  ctx.graphURL = path => pathToFileURL(path, path.startsWith("/__ibex_hooks/") ? {windows:false} : undefined).href;
+  ctx.graphFile = url => url.startsWith("file:///__ibex_node/") || url.startsWith("file:///__ibex_hooks/")
+    ? fileURLToPath(url,{windows:false}) : fileURLToPath(url);
   ctx.pathToFileURL = pathToFileURL;
   if (proc.argv[1]) globalThis.__ibex_main_url = pathToFileURL(proc.argv[1]).href;
   return files;

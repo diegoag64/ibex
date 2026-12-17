@@ -289,7 +289,13 @@ fn stat_value(vm: &mut Vm, meta: &fs::Metadata, big: bool) -> Result<Value, Valu
             #[cfg(unix)]
             ("mode", u64::from(meta.mode())),
             #[cfg(not(unix))]
-            ("mode", if meta.is_dir() { 0o40755 } else { 0o100644 }),
+            ("mode", if meta.is_symlink() {
+                0o120777
+            } else if meta.is_dir() {
+                0o40755
+            } else {
+                0o100644
+            }),
             #[cfg(unix)]
             ("dev", meta.dev()),
             #[cfg(unix)]

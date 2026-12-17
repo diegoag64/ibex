@@ -6,6 +6,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   ctx.assertionSites = assertionSites;
   const { modules, pathDirname, pathResolve, fileURLToPath, proc, readFileSync } = ctx;
   const Module = modules["node:module"];
+  const {isAbsolute, sep} = modules["node:path"];
   // @ref LLP 0019.003#45-worker-threads — a worker program may arrive as
   // source text or a data URL. Neither is an on-disk main module.
   let workerEntry = ctx.workerEntry;
@@ -166,7 +167,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
   }
   function findPath(spec,dirs,isMain,conditions = undefined,base = undefined) {
     if (!spec) return false;
-    const absolute = spec.startsWith("/");
+    const absolute = isAbsolute(spec);
     if (!absolute && !dirs?.length) return false;
     const exts = Object.keys(extensions).filter(ext => ext !== ".js" && ext !== ".json" && ext !== ".node");
     const override = conditions == null ? undefined : Array.from(conditions);
@@ -186,7 +187,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       }
       return false;
     }
-    const roots = absolute ? undefined : dirs.map(dir => dir.startsWith("/") ? dir : pathResolve(dir));
+    const roots = absolute ? undefined : dirs.map(dir => isAbsolute(dir) ? dir : pathResolve(dir));
     return search(base || proc.cwd(),roots) || false;
   }
   Module._findPath = findPath;
@@ -293,7 +294,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
         Module._findPath !== findPath) return true;
     const saved = bindings.get(parent);
     if (!saved || parent.require !== saved.require) return true;
-    if (relative(spec) || spec.startsWith("/") || Module.isBuiltin(spec)) return false;
+    if (relative(spec) || isAbsolute(spec) || Module.isBuiltin(spec)) return false;
     const before = saved.paths, now = parent.paths;
     if (!before || before.length !== now?.length) return true;
     for (let i=0; i<before.length; i++) if (before[i] !== now[i]) return true;
@@ -306,13 +307,13 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     if (base instanceof URL || (typeof base === "string" && base.startsWith("file:"))) {
       try { name = fileURLToPath(base); } catch { name = null; }
     }
-    if (typeof name !== "string" || !name.startsWith("/")) {
+    if (typeof name !== "string" || !isAbsolute(name)) {
       const err = new TypeError("The argument 'filename' must be a file URL object, file URL string, or absolute path string. Received " +
         modules["node:util"].inspect(base));
       err.code = "ERR_INVALID_ARG_VALUE";
       throw err;
     }
-    const filename = name.endsWith("/") ? name + "noop.js" : name;
+    const filename = name.endsWith("/") || name.endsWith(sep) ? name + "noop.js" : name;
     const parent = new Module(filename);
     if (name !== base) ctx.requireURLs.set(parent, String(base));
     parent.filename = filename;
@@ -409,7 +410,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     Module._cache[path] = mod;
     try {
       mod.filename = path;
-      if (!path.startsWith("/")) ctx.requireURLs.set(mod, path);
+      if (!isAbsolute(path)) ctx.requireURLs.set(mod, path);
       mod.paths = searchPaths(mod.path);
       Object.defineProperty(mod, "require", { value: bindRequire(mod), writable: true, configurable: true });
       if (record) {
@@ -892,7 +893,10 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     const info = stat(path);
     const file = info?.isFile() ? path : withExtension(path) || (info?.isDirectory() && directory());
     if (!file) throw missing(path);
-    return preserveMain ? file : realpathSync(file);
+    if (preserveMain) return file;
+    const real = realpathSync(file);
+    // Windows canonicalization can return a verbatim drive or UNC path.
+    return proc.platform === "win32" ? fileURLToPath(ctx.pathToFileURL(real)) : real;
   }
   function executeUserEntryPoint(filename = proc.argv[1]) {
     const file = resolveMain(filename);
@@ -982,6 +986,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     }
   }
 
+  const {graphFile} = ctx;
   function link(paths, initializers, mods, asyncFlags, hints, resolutions) {
     const count = paths.length;
     const original = mods[count];
@@ -991,7 +996,7 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
     // so an error reaches require() itself and no partial graph survives.
     if (root) {
       for (let id = 0; id < count; id++) {
-        if (paths[id]?.startsWith("file:") && fileURLToPath(paths[id]) === root.path)
+        if (paths[id]?.startsWith("file:") && graphFile(paths[id]) === root.path)
           checkRequire(root.path, asyncFlags[id], root.parent);
       }
     }
@@ -1005,8 +1010,8 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       for (let i = 0; i < resolutions.length; i += 3) {
         const base = paths[resolutions[i]], file = paths[resolutions[i+2]];
         if (!base?.startsWith("file:") || !file) continue;
-        const path = file.startsWith("/") ? file :
-          file.startsWith("file:") && !/[?#]/.test(file) ? fileURLToPath(file) : undefined;
+        const path = isAbsolute(file) ? file :
+          file.startsWith("file:") && !/[?#]/.test(file) ? graphFile(file) : undefined;
         if (path) rememberImport(path.endsWith(".json") ? jsonResolutions : importResolutions,
           ctx.originalModuleURL(base),resolutions[i+1],path);
       }
@@ -1022,12 +1027,12 @@ export function init(nativeLoad, entry, loadAddon, preloads, sourceMapInfo, comp
       // @ref LLP 0019.003#6-source-loader — the URL loader and static
       // graph must use the same slot for a query-qualified import.
       const qualified = path.startsWith("file:") && /[?#]/.test(path);
-      if (qualified && fileURLToPath(path).endsWith(".json")) {
+      if (qualified && graphFile(path).endsWith(".json")) {
         path = paths[id] = ctx.moduleIdentity(path, "json");
       }
       if (path.startsWith("file:") || path.startsWith("data:")) {
         const file = path.startsWith("data:") ? path :
-          qualified ? ctx.moduleIdentity(path,"module") : fileURLToPath(path);
+          qualified ? ctx.moduleIdentity(path,"module") : graphFile(path);
         if (file === entry || (command && file === inline)) ctx.esmEntry = true;
         const prefix = "/__ibex_node/";
         const key = file.startsWith(prefix) ? file.slice(prefix.length, -".mjs".length) : file;

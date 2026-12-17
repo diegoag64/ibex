@@ -1312,6 +1312,12 @@ export function init(host, standalone, buffers, createEvents) {
     handle._ctx.resetWarnings?.();
     handle._ctx.configureWarnings?.();
     handle._ctx.restoreIpc?.();
+    // Snapshot listeners survive, but the Windows console watches are new.
+    if (osInfo.platform === "win32" && !osInfo.restricted) {
+      for (const name of ["SIGINT","SIGBREAK"])
+        if (proc.listenerCount(name)) host.signalWatch(name,true);
+      syncSigwinchWatch();
+    }
     const sz = host.ttySize();
     stdinStream.isTTY = host.isTty(0);
     stdoutStream.isTTY = host.isTty(1); stdoutStream.columns = sz.columns; stdoutStream.rows = sz.rows;
