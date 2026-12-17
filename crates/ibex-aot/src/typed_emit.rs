@@ -96,6 +96,7 @@ fn emit(
     plan: &Plan<'_, '_>,
     bodies: &BTreeMap<u32, Body>,
     roots: Vec<u32>,
+    live: BTreeSet<u32>,
     cert: Option<(&CertPlan, &BTreeMap<u32, Body>)>,
 ) -> Graph {
     let mut graph = Graph { roots: roots.iter().copied().collect(), decls: include_str!("typed_entry.h").to_owned(), code: String::new() };
@@ -113,23 +114,8 @@ fn emit(
         }
         false
     };
-    let dyn_targets: Vec<u32> = bodies
-        .keys()
-        .copied()
-        .filter(|id| !plan.owner.contains_key(id))
-        .collect();
-    let mut live = BTreeSet::new();
-    let mut todo = roots.clone();
-    let mut any_dyn = false;
-    while let Some(f) = todo.pop() {
-        if live.insert(f) {
-            todo.extend(&bodies[&f].callees);
-            if bodies[&f].has_dyn && !any_dyn {
-                any_dyn = true;
-                todo.extend(&dyn_targets);
-            }
-        }
-    }
+    let any_dyn = live.iter().any(|f| bodies[f].has_dyn);
+    let dyn_targets: Vec<u32> = live.iter().copied().filter(|id| !plan.owner.contains_key(id)).collect();
     if roots.is_empty() {
         return Graph::default();
     }
@@ -307,9 +293,6 @@ static CallFrame *ty_top;
         let mut dt_entries = Vec::new();
         let mut dtd: Vec<usize> = Vec::new();
         for &id in &dyn_targets {
-            if !live.contains(&id) {
-                continue;
-            }
             let fa = all[id as usize].as_ref().unwrap();
             let lim: u8 = if plan.varargs.contains_key(&id) {
                 (fa.meta.num_regs.min(16) as u8).saturating_add(1)
@@ -443,9 +426,6 @@ static CallFrame *ty_top;
                 "TY_FASTCC TyRet {v}_dyn(VmState * __restrict vm, uint8_t * __restrict cage, CallFrame *fp, uint64_t *regs, uint32_t budget, uint32_t fid, uint32_t cl, const uint32_t *argv, uint32_t argc) {{\n    switch (fid) {{"
             );
             for &id in &dyn_targets {
-                if !live.contains(&id) {
-                    continue;
-                }
                 let fa = all[id as usize].as_ref().unwrap();
                 if plan.is_var_abi(id, fa) {
                     let _ = writeln!(out, "    case {id}u: return {v}_{id}(vm,cage,fp,regs,budget,cl,argv,argc);");
@@ -1354,7 +1334,7 @@ pub(crate) fn helpers(
             (id, (text, cost))
         })
         .collect();
-    let roots = affordable(&plan, &bodies, &copies, roots, 30_000 + ordinary() / 2);
+    let (roots, live) = affordable(&plan, &bodies, &copies, roots, 30_000 + ordinary() / 2);
     let cert = infer_cert(view, &all, &plan, &bodies, &roots);
     let cbodies: BTreeMap<u32, Body> = cert
         .as_ref()
@@ -1365,15 +1345,25 @@ pub(crate) fn helpers(
                 .collect()
         })
         .unwrap_or_default();
-    emit(prefix, &copies, view, &all, &plan, &bodies, roots, cert.as_ref().map(|cp| (cp, &cbodies)))
+    emit(prefix, &copies, view, &all, &plan, &bodies, roots, live, cert.as_ref().map(|cp| (cp, &cbodies)))
 }
 
 /// The roots whose call trees fit into `left` bytes of C. Measured with Clang: next to a byte of
 /// ordinary C, a byte of the tier takes up to 1.5 times as long to compile, and a byte of a loop
 /// that starts in the middle up to 2.5 times. An empty module takes as long as 60,000 bytes.
-fn affordable(plan: &Plan<'_, '_>, bodies: &BTreeMap<u32, Body>, copies: &BTreeMap<u32, (String, usize)>, roots: Vec<u32>, mut left: usize) -> Vec<u32> {
+fn affordable(plan: &Plan<'_, '_>, bodies: &BTreeMap<u32, Body>, copies: &BTreeMap<u32, (String, usize)>, roots: Vec<u32>, mut left: usize) -> (Vec<u32>, BTreeSet<u32>) {
+    // When the whole module does not fit, reserve space for the predicted
+    // cell targets. Other live functions remain available to the checked
+    // dispatch. Calls outside this set leave at the original call PC.
+    let cost_of = |f: &u32| 2 * bodies[f].code.len() + copies.get(f).map_or(0, |c| c.1);
+    let fits = bodies.keys().map(cost_of).sum::<usize>() <= left;
+    let dynamic: BTreeSet<u32> = if fits {
+        bodies.keys().copied().filter(|id| !plan.owner.contains_key(id)).collect()
+    } else {
+        plan.guesses.values().copied().filter(|id| plan.closures.contains(id)).collect()
+    };
     let mut live = BTreeSet::new();
-    roots
+    let roots = roots
         .into_iter()
         .filter(|&id| {
             let (mut new, mut todo, mut cost) = (BTreeSet::new(), vec![id], 0);
@@ -1383,10 +1373,10 @@ fn affordable(plan: &Plan<'_, '_>, bodies: &BTreeMap<u32, Body>, copies: &BTreeM
                 }
                 todo.extend(&bodies[&f].callees);
                 if bodies[&f].has_dyn {
-                    todo.extend(bodies.keys().filter(|id| !plan.owner.contains_key(id)));
+                    todo.extend(&dynamic);
                 }
                 // Each body is emitted twice, for small integers and for every value.
-                cost += 2 * bodies[&f].code.len() + copies.get(&f).map_or(0, |c| c.1);
+                cost += cost_of(&f);
                 if cost > left {
                     return false;
                 }
@@ -1395,5 +1385,6 @@ fn affordable(plan: &Plan<'_, '_>, bodies: &BTreeMap<u32, Body>, copies: &BTreeM
             live.append(&mut new);
             true
         })
-        .collect()
+        .collect();
+    (roots, live)
 }
