@@ -8,6 +8,19 @@ The integrated JIT delivered **1.007× (0.991–1.025)** the throughput of main 
 
 The eight-round follow-up included the Linux heap change that landed during the shootout. At main `ea7f7dde`, the JIT delivered **1.33×** interpreter throughput across all 17 workloads and 1.47× on the original 13 applications. Merging the RayTrace branch with that revision (`f21025df`) gave **0.999× (0.997–1.002)** that main revision’s JIT throughput on the 17 workloads and **1.012× (0.976–1.040)** its RayTrace score across eight additional rotations pinned to CPU 1, the original branch’s RayTrace setting. [Linux heap change](https://github.com/expo/ibex/commit/ea7f7dde74d46ac4cd4b86bc2de24141abddfb29)
 
+## Bounded JSON parsing and short field serialization
+
+The candidate parses a short flat ASCII JSON object in one nursery reservation and writes a short JSON field name and string value together. The control uses Linux runtime code on main at `5a0daa82`. The JIT-less comparison ran all three interpreters on the 13 applications. Current and candidate interpreters also ran the four library workloads. The separate JIT comparison covered all 17. Both series ran 12 paired rounds, with both hardware threads on the selected core at least 95% idle before every round.
+
+| Throughput comparison | 13 applications | All 17 workloads |
+| --- | ---: | ---: |
+| Shipping JIT-less / original interpreter | 1.548× (1.532–1.563) | — |
+| JSON candidate JIT-less / original interpreter | 1.556× (1.550–1.564) | — |
+| JSON candidate JIT-less / shipping JIT-less | 1.005× (0.994–1.016) | 1.004× (0.998–1.010) |
+| JSON candidate JIT / current default JIT | 1.009× (1.006–1.012) | 1.006× (1.004–1.009) |
+
+The 95% intervals resample complete rounds. The original interpreter used its own bytecode. The 13 applications were held out of training. The Linux PGO and BOLT release used the four libraries during training. All 972 timed processes passed their iteration-count, sequence and checksum checks. [Raw measurements, experimental patch and executable hashes](results-js-engines-linux-450b-followup.json)
+
 ## JIT throughput over the portable JIT-less release
 
 The 450b ran the default JIT, the BOLT JIT and the PGO + BOLT JIT-less release in the same 12 rounds. These executables match the archived release hashes. Main at `9f523645` has the same Linux interpreter and JIT dispatcher inputs as the timed revisions. Every application used each launch order twice, on a core with both SMT siblings at least 95% idle before the round.
