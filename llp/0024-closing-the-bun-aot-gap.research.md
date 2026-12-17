@@ -162,7 +162,7 @@ Ordinary AOT compiles each function alone. Every call builds a frame and every p
 
 ### 11.1 Entry
 
-Loops of ordinary code stay as they are, because even one extra compare in a small loop changes its time noticeably. A function enters its graph only where it starts, and only after it has shown that it does long work. The initializer word of `FuncExecMeta`, unused outside module initializers, holds that state. A refill of fuel at one of the function's own loops marks it. Recursive and indirect calls can use up a slice without a refill in their own frame, so roots of that kind also count their calls and try the graph on the eighth. A failed guard, or a run too short to pay for the entry checks, makes the function wait for 16 more such events. All paths have the same effects, fuel and stack limit, so this state changes only speed.
+Loops of ordinary code stay as they are, because even one extra compare in a small loop changes its time noticeably. A function enters its graph only where it starts, and only after a sample suggests that the entry will pay. The initializer word of `FuncExecMeta`, unused outside module initializers, holds that state. A refill of fuel at one of the function's own loops marks it. Functions that call themselves or an unknown target can use up a slice without a refill in their own frame, so roots of that kind that are not methods also try the graph on their eighth call, even when the calls are short. A failed guard, or a run too short to pay for the entry checks, makes the function wait for 16 more such events. All paths have the same effects, fuel and stack limit, so this state changes only speed.
 
 A function with a loop that ordinary AOT already replaces, such as a counted, affine or record loop, keeps that loop and gets no graph. One exception is a single loop that fills an array parameter. Other typed functions may call it for a tagged array of at most 1024 elements.
 
@@ -188,9 +188,9 @@ A root method without parameters that allocates nothing, calls no closure and re
 
 ### 11.5 Closures and arguments
 
-A call through a cell has a predicted target. The call compares the closure, module, function and argument count. Another live target goes through a checked dispatch, and a target outside the graph leaves at the call. Until a closure captures a cell, only its own activation can read it, so its value stays in a C local and is written to the cell at the capture or on exit.
+A call through a cell may have a predicted target. The call compares the closure, module, function and argument count. Another live target goes through a checked dispatch, and a target outside the graph leaves at the call. Until a closure captures a cell, only its own activation can read it, so its value stays in a C local and is written to the cell at the capture or on exit.
 
-A rest array or `arguments` that only serves `.length` and element reads stays on the C stack, for at most 16 arguments. Ordinary code must have built the arguments shape of that length first, and an `Array.prototype.values` that a script can observe disables this. An exit builds the array for every live alias after rooting all values.
+A rest array or `arguments` that only serves `.length` and element reads stays on the C stack, for at most 16 arguments that also fit the frame. For `arguments`, ordinary code must have built the shape of that length first, and `Array.prototype.values` must be a plain property. An exit builds one array for all live aliases after rooting all values.
 
 ### 11.6 Exits
 
@@ -200,4 +200,4 @@ The stack limit counts every activation, also a closure that calls itself last, 
 
 ### 11.7 Compile time
 
-The graph is limited by C text: 30,000 bytes plus half of the module's ordinary C. A body counts twice for its two copies, and a copy that starts at loop headers counts 1.7 times. When everything does not fit, the roots with more callees come first, and a function that is left out runs as ordinary code. A build with several C files compiles the graph in one of them. Reports do not emit graphs.
+The graph is limited by C text: 30,000 bytes plus half of the module's ordinary C, not counting the first 1,800 bytes of each function. A body counts twice for its two copies, however many roots share it, and a copy that starts at loop headers counts 1.7 times. When everything does not fit, the roots with more callees come first, then those with indirect calls, then module order, and a function that is left out runs as ordinary code. A build with several C files compiles the graph in one of them. Reports do not emit graphs.
