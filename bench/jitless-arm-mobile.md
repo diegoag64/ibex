@@ -2,6 +2,29 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Standalone merge and embedded interpreter
+
+At `3caaac37`, the Node standalone merge also changed the embedded runtime and bytecode compiler. We rebuilt the interpreter with JIT disabled for all four targets and recompiled all 13 held-out JavaScript applications. Eight bytecode files changed. Each release ran its own compiler output and produced the same checksums, iteration counts and complete result sequences.
+
+| Merged interpreter with inherited profiles | Compared with original `e4126815` | Compared with ordinary merged build | Compared with previous optimized build |
+|---|---:|---:|---:|
+| M6 mini D, macOS | 1.464× (1.461–1.467) | 1.029× (1.026–1.031) | 0.973× (0.969–0.978) |
+| Pixel 5, Android 14 | 1.658× (1.541–1.796) | 1.085× (1.009–1.167) | 1.025× (0.971–1.082) |
+| Pixel 10a, Android 16 | 1.397× (1.389–1.406) | 1.104× (1.089–1.118) | 0.991× (0.980–1.000) |
+| M6 mini E, iOS 27.3 Simulator | 1.459× (1.453–1.465) | 1.038× (1.027–1.052) | 0.975× (0.959–0.991) |
+
+These are normal-scheduling application throughput ratios and paired 95% bootstrap intervals. macOS used twelve rounds and the mobile targets used eight. The original and ordinary columns use controls run in the same rounds. The previous optimized control used the earlier M6 macOS release or the previous mobile package. In a separate simulator crossover, running the merged interpreter on its own compiler output gave 1.006× (1.000–1.012) relative to running it on the previous bytecode.
+
+Android selected the inherited C and Rust profiles. The strongest candidate in the initial paired screen used fresh C and Rust profiles and scored 1.004× (0.962–1.054). The independent repeat gave 1.021× (0.994–1.048) for the candidate relative to the inherited profiles.
+
+iOS Simulator selected the fresh C and Rust profiles. The strongest candidate in the initial paired screen used fresh C and Rust profiles and scored 1.025× (1.018–1.032). The independent repeat gave 1.017× (1.000–1.033) for the candidate relative to the inherited profiles.
+
+Use these profiles with the Android and Apple build commands below. [Selected profiles for the merge](profiles-jitless-arm-3caaac37.tar.gz)
+
+The access-log workload exposed a collision in the merged runtime's persistent JSON key predictor. The root shape (1) and the parent shape for the fourth field (1089) both selected entry 1. In the trace, `method` and `ms` repeatedly evicted each other. A separate parsing-only test retained 46.7% of previous throughput on M6 macOS and 60.4% on the Pixel 10a's CPU 7. On both, splitting lines, replacing the path regexes and aggregating with a Map were close to their previous rates. Commit `ecce5160` subsequently reserved the root entry.
+
+Both physical phones passed 83 conformance, 107 Test262-core and five library cases with the selected interpreter. The conformance and library cases also passed under GC stress. Both GC modes exercised iterator helpers, Set union, hexadecimal conversion and nested `Reflect.apply`. The iOS 26.5 Simulator installed the selected app, launched all 13 bundled workloads and passed the same fixture suite. A separate Android build from the packaged instructions reproduced the selected executable byte for byte. The physical iPhone still requires Xcode device support, a development signing identity and provisioning before timing. [Merged builds, device checks, controls and raw timings](results-jitless-arm-merged.json)
+
 ## Which baseline?
 
 The original interpreter is `e4126815`, the baseline in the earlier M6 studies. The ordinary release at the beginning of this mobile study is `b57da40a`. The original ran bytecode produced at its own revision. The new runtime changes and all contemporary build variants used identical inputs. Recompiling all 13 source fixtures at integrated revision `48d021bc` with their recorded filenames reproduced every timed bytecode file byte for byte. Comparing directly with both baselines distinguishes earlier gains from this change.
