@@ -719,6 +719,7 @@ pub(crate) fn length_hint(
 }
 
 // @ref LLP 0032.003#2.3 — the method cache suggests a receiver for a length read.
+#[cfg(feature = "jit")]
 pub(crate) fn length_hint_for_receiver(vm: &Vm, method: &Pic4) -> Option<(usize, IcHint)> {
     let shape = method.entries[0].shape_id;
     // @ref LLP 0007.015#2.1 — object length has a reserved key in the two-way cache.
