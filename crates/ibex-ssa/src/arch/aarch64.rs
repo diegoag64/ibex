@@ -72,6 +72,7 @@ struct Arm64Emitter<'a> {
     deopt_stubs: Vec<(Label, u32, u8)>,
     frame_bytes: u32,
     use_jscvt: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     cold_calls: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     direct_stores: bool,
@@ -108,9 +109,10 @@ pub fn emit_aarch64(
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         iterators: hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::IterNext { .. }))
             && std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none(),
-        cold_calls: packed_doubles()
-            && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))
-            && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none(),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
+            && (crate::build_cfg::compares_records(hir) || packed_doubles()
+                && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
     };
     em.emit_prologue();
     for bi in 0..hir.blocks.len() {
@@ -1003,6 +1005,14 @@ impl<'a> Arm64Emitter<'a> {
             HirOp::StoreObjSlot { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
                 self.store_field(*obj, *slot, *val, *deopt);
             }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::PutById { obj, atom, ic, val, deopt } if self.direct_stores => {
+                self.cached_store(*obj, *atom, *ic, *val, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::StoreObjOverflowSlot { obj, ov_slot, val, deopt } if self.direct_stores => {
+                self.store_overflow(*obj, *ov_slot, *val, *deopt);
+            }
             HirOp::LoadCell(cell) => {
                 self.load_gp(X_SCR0, *cell);
                 {
@@ -1383,27 +1393,21 @@ impl<'a> Arm64Emitter<'a> {
                 self.emit_fuel_check(*target_pc, registers);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-            HirOp::CallProp { deopt, args, .. } if !self.iterators && args.is_empty() => {
-                let miss = self.alloc_deopt_stub(*deopt);
-                if !self.compact_call(inst, miss) {
-                    Arm64Asm::new(&mut self.buf).b(miss);
-                }
+            HirOp::TaggedInstanceOf { lhs, rhs, inline_regs: 0, deopt } => {
+                self.instance_of(dst, *lhs, *rhs, *deopt);
             }
-            // @ref LLP 0032.001#2.2 — calling out is independent of the array guards.
-            HirOp::Call { deopt, .. } if self.cold_calls => {
-                let miss = self.exit_stub(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
-                #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-                if self.compact_call(inst, miss) {
-                    return Ok(());
-                }
-                Arm64Asm::new(&mut self.buf).b(miss);
-            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadStr(sid) => self.load_string(dst, *sid),
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             // These instructions always hand execution to dispatch. Their
             // presence after a step is independent of the iterator guards.
             HirOp::CallProp { deopt, .. } | HirOp::AllocArr { deopt, .. } if self.iterators => {
                 let miss = self.exit_stub(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
                 Arm64Asm::new(&mut self.buf).b(miss);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::Call { deopt, .. } | HirOp::CallProp { deopt, .. } | HirOp::Construct { deopt, .. } => {
+                self.guest_call(inst, *deopt);
             }
             HirOp::ArrayPushRet { deopt, .. }
             | HirOp::CallBuiltinOp { deopt, .. }

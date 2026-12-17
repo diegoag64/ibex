@@ -209,6 +209,16 @@ pub(crate) fn returns_method_update(insts: &[DecodedInst]) -> bool {
         && std::env::var_os("IBEX_JIT_NO_METHOD_UPDATES").is_none()
 }
 
+// @ref LLP 0032.002#2.4 — retain the same cost limits on backends with compact calls.
+const RECORD_JIT: bool = cfg!(all(feature = "jit", unix, any(target_arch = "aarch64", target_arch = "x86_64")));
+const MAX_FACTORY_ARGS: usize = if cfg!(target_arch = "aarch64") { 5 } else { 8 };
+
+pub(crate) fn compares_records(hir: &HirFunction) -> bool {
+    hir.insts.iter().filter(|i| !i.dead && matches!(
+        i.op, crate::hir::HirOp::TaggedInstanceOf { .. }
+    )).nth(1).is_some()
+}
+
 /// Decline cold glue before allocating SSA, liveness sets or live cache snapshots.
 pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
     if insts.is_empty() {
@@ -334,14 +344,15 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             return true;
         }
         // @ref LLP 0032.002#2.4 — check numeric factory arguments and inlined work again in HIR.
-        if cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+        if RECORD_JIT
             && insts.len() <= 40 && pre_compute_ops >= 2
             && matches!(insts, [.., ctor, ret] if matches!((ctor.op, ret.op),
-                (DecodedOp::Construct { dst, argc: 2..=8, .. }, DecodedOp::Ret(v)) if v == dst))
+                (DecodedOp::Construct { dst, argc, .. }, DecodedOp::Ret(v))
+                    if v == dst && (2..=MAX_FACTORY_ARGS).contains(&(argc as usize))))
             && (pre_unsupported_ops == 0 || (pre_unsupported_ops == 1
                 && insts.iter().any(|d| matches!(d.op, DecodedOp::Throw(_)))))
             && (pre_call_ops <= 2 && std::env::var_os("IBEX_JIT_NO_NUMERIC_FACTORY").is_none()
-                || num_branches == 0 && (3..=4).contains(&pre_call_ops) && pre_unsupported_ops == 0
+                || cfg!(target_arch = "x86_64") && num_branches == 0 && (3..=4).contains(&pre_call_ops) && pre_unsupported_ops == 0
                     && std::env::var_os("IBEX_JIT_NO_DERIVED_RECORD").is_none())
         {
             return true;
@@ -419,7 +430,7 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
     }
     // @ref LLP 0032.002#2.4 — a pair of type tests can guard a
     // traversal of two records. Require a cheap loop body after lowering.
-    if cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+    if RECORD_JIT
         && has_back_branch && insts.len() <= 96 && pre_call_ops > 0
         && insts.iter().filter(|d| matches!(d.op, DecodedOp::InstanceOf { .. })).nth(1).is_some()
         && std::env::var_os("IBEX_JIT_NO_RECORD_COMPARE").is_none()
@@ -449,7 +460,7 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
         && !(has_back_branch && pre_call_ops == 0 && insts.len() <= 96 && compares_indexed_values(insts))
     {
         // @ref LLP 0032.002#2.4 — count remaining helpers after field specialization.
-        let field_loop = cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+        let field_loop = RECORD_JIT
             && has_back_branch && insts.len() <= 96 && pre_unsupported_ops == 0
             && pre_compute_ops >= 3 && pre_call_ops <= 2
             && insts.iter().filter(|d| matches!(d.op, DecodedOp::PutById { .. })).nth(3).is_some()
@@ -952,6 +963,14 @@ pub(crate) fn is_hir_worth_compiling(
     {
         return false;
     }
+    // @ref LLP 0032.002#2.4 — a literal can be on a factory's cold validation arm.
+    // Elsewhere the extra compilation cost outweighed the work saved on ARM64.
+    if cfg!(all(unix, feature = "jit", target_arch = "aarch64"))
+        && hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::LoadStr(_)))
+        && !hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::Construct { .. }))
+    {
+        return false;
+    }
     let has_native_loop = hir.blocks.iter().any(|b| match b.term {
         Terminator::Jump { is_backedge, .. } => is_backedge,
         Terminator::Branch { then_backedge, else_backedge, .. } => then_backedge || else_backedge,
@@ -1115,12 +1134,12 @@ pub(crate) fn is_hir_worth_compiling(
             || crate::build_calls::derived_record(hir, code_len, helper_ops, pure_compute_ops) {
             return true;
         }
-        if cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+        if RECORD_JIT
             && code_len <= 160 && call_ops <= 2 && pure_compute_ops >= 2
             && hir.blocks.iter().any(|b| {
                 let Terminator::Return(v) = b.term else { return false };
                 let HirOp::Construct { args, .. } = &hir.inst(v).op else { return false };
-                (2..=8).contains(&args.len()) && args.iter().all(|&a| {
+                (2..=MAX_FACTORY_ARGS).contains(&args.len()) && args.iter().all(|&a| {
                     let HirOp::BoxF64(x) = hir.inst(a).op else { return false };
                     matches!(hir.inst(x).op, HirOp::F64Bin { .. })
                 })
@@ -1159,10 +1178,10 @@ pub(crate) fn is_hir_worth_compiling(
     if has_native_loop && code_len <= 180 && loop_native_ops >= 4 && loop_helper_ops == 2
         && loop_call_ops == 2 && rebuild::typed_visit(hir, &loop_block_set) { return true; }
     // @ref LLP 0032.002#2.4 — a single comparison on two guarded fields in a direct traversal.
-    if cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+    if RECORD_JIT
         && has_native_loop && code_len <= 320 && loop_call_ops == 1
         && loop_helper_ops == 1 && loop_native_ops >= 4 && compares_fields
-        && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, HirOp::TaggedInstanceOf { .. })).nth(1).is_some()
+        && compares_records(hir)
         && std::env::var_os("IBEX_JIT_NO_RECORD_COMPARE").is_none()
     {
         return true;

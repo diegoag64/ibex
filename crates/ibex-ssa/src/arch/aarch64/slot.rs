@@ -25,6 +25,85 @@ impl Arm64Emitter<'_> {
         Arm64Asm::new(&mut self.buf).cbz_w(0, miss);
     }
 
+    // X2 retains the receiver for the cache probe. X_SCR2 and X_SCR1
+    // hold the object address and its current inline capacity.
+    fn writable_header(&mut self, obj: ValId, probe_cache: bool, miss: Label) {
+        self.load_gp(2, obj);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        if probe_cache {
+            // Inline and overflow slots already have a dominating shape guard.
+            a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
+            a.and_x(X_SCR2, 2, X_SCR1);
+            a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
+            a.cmp_x(X_SCR2, X_SCR1);
+            a.b_cond(ArmCond::Ne, miss);
+        }
+        a.mov_w(X_SCR2, 2);
+        a.add_x(X_SCR2, X_CAGE, X_SCR2);
+        a.ldr_w(X_SCR1, X_SCR2, 0);
+        let mut mask = C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | 0xff;
+        if probe_cache {
+            mask |= ibex_heap::FLAG_NON_EXTENSIBLE;
+        }
+        a.mov_imm64(X_SCR3, u64::from(mask));
+        a.and_w(X_SCR3, X_SCR1, X_SCR3);
+        a.cmp_w_imm(X_SCR3, u32::from(CELL_OBJECT));
+        a.b_cond(ArmCond::Ne, miss);
+        a.lsr_w_imm(X_SCR1, X_SCR1, 16);
+    }
+
+    // @ref LLP 0032.002#2.3 — the live cache owns layout and transition checks.
+    pub(super) fn cached_store(&mut self, obj: ValId, atom: u16, ic: u8, val: ValId, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        if u16::from(ic) >= self.hir.num_ics {
+            Arm64Asm::new(&mut self.buf).b(miss);
+            return;
+        }
+        self.writable_header(obj, true, miss);
+        self.load_gp(3, val);
+        self.load_pic(5, ic);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_x(0, X_VM);
+        a.mov_x(1, X_CAGE);
+        a.mov_imm64(4, u64::from(atom));
+        self.emit_call_helper(JitHelperId::CompactPutById);
+        Arm64Asm::new(&mut self.buf).cbz_w(0, miss);
+        #[cfg(test)]
+        RECORD_STORES.set(RECORD_STORES.get() | 1);
+    }
+
+    // @ref LLP 0032.001#2.3 — the overflow array owns the write barrier.
+    pub(super) fn store_overflow(&mut self, obj: ValId, slot: u16, val: ValId, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        let HirOp::GuardObjShape { shape_id, .. } = self.hir.inst(obj).op else {
+            Arm64Asm::new(&mut self.buf).b(miss);
+            return;
+        };
+        let Some(&cap) = self.hir.overflow_caps.get(&shape_id) else {
+            Arm64Asm::new(&mut self.buf).b(miss);
+            return;
+        };
+        self.writable_header(obj, false, miss);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_imm64(X_SCR3, u64::from(cap));
+        a.cmp_w(X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(X_SCR1, X_SCR2, 4);
+        a.mov_imm64(X_SCR3, u64::from(shape_id));
+        a.cmp_w(X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(2, X_SCR2, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(2, miss);
+        a.add_x(X_SCR0, X_CAGE, 2);
+        a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
+        a.mov_imm64(X_SCR3, u64::from(slot));
+        a.cmp_w(X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Ls, miss);
+        self.put_slot(SVA_OFF_DATA as u32 + 4 * u32::from(slot), val, miss);
+        #[cfg(test)]
+        RECORD_STORES.set(RECORD_STORES.get() | 2);
+    }
+
     pub(super) fn store_field(&mut self, obj: ValId, slot: u16, val: ValId, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
         let HirOp::GuardObjShape { shape_id, min_inline_cap, .. } = self.hir.inst(obj).op else {
@@ -35,16 +114,9 @@ impl Arm64Emitter<'_> {
             Arm64Asm::new(&mut self.buf).b(miss);
             return;
         }
-        self.load_gp(2, obj);
+        self.writable_header(obj, false, miss);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.mov_w(2, 2);
-        a.add_x(X_SCR2, X_CAGE, 2);
-        a.ldr_w(X_SCR1, X_SCR2, 0);
-        a.mov_imm64(X_SCR3, u64::from(C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | 0xff));
-        a.and_w(X_SCR3, X_SCR1, X_SCR3);
-        a.cmp_w_imm(X_SCR3, u32::from(CELL_OBJECT));
-        a.b_cond(ArmCond::Ne, miss);
-        a.lsr_w_imm(X_SCR1, X_SCR1, 16);
         a.mov_imm64(X_SCR3, u64::from(slot));
         a.cmp_w(X_SCR1, X_SCR3);
         a.b_cond(ArmCond::Ls, miss);
@@ -83,6 +155,7 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static RECORD_STORES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static INLINE_CALLER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }

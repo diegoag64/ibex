@@ -30,6 +30,17 @@ impl Arm64Emitter<'_> {
         EMITTED.set(EMITTED.get() | 1);
     }
 
+    pub(super) fn load_pic(&mut self, reg: u32, ic: u8) {
+        debug_assert!(u16::from(ic) < self.hir.num_ics);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.ldr_x(reg, X_VM, VM_OFF_FUNCS as u32);
+        a.mov_imm64(X_SCR0, self.hir.fn_id as u64 * SIZE_FUNC_EXEC_META as u64);
+        a.add_x(reg, reg, X_SCR0);
+        a.ldr_x(reg, reg, FM_OFF_ICS as u32);
+        a.mov_imm64(X_SCR0, u64::from(ic) * SIZE_PIC4 as u64);
+        a.add_x(reg, reg, X_SCR0);
+    }
+
     pub(super) fn probe_field(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
         if u16::from(ic) >= self.hir.num_ics {
             Arm64Asm::new(&mut self.buf).b(miss);
@@ -40,12 +51,8 @@ impl Arm64Emitter<'_> {
         a.mov_x(0, X_VM);
         a.mov_x(1, X_CAGE);
         a.mov_imm64(3, u64::from(atom));
-        a.ldr_x(4, X_VM, VM_OFF_FUNCS as u32);
-        a.mov_imm64(X_SCR0, self.hir.fn_id as u64 * SIZE_FUNC_EXEC_META as u64);
-        a.add_x(4, 4, X_SCR0);
-        a.ldr_x(4, 4, FM_OFF_ICS as u32);
-        a.mov_imm64(X_SCR0, u64::from(ic) * SIZE_PIC4 as u64);
-        a.add_x(4, 4, X_SCR0);
+        self.load_pic(4, ic);
+        let mut a = Arm64Asm::new(&mut self.buf);
         // The first sixteen bytes below the spills are reserved scratch.
         a.add_x_imm(5, X_SP, 0);
         self.emit_call_helper(JitHelperId::CompactGetById);

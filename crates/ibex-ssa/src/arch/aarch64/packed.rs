@@ -495,6 +495,101 @@ mod tests {
         }
     }
 
+    fn check_records(src: &str) {
+        for step in [1, 7, 19, 53, u64::MAX] {
+            let expected = run(src, step, false);
+            assert!(!expected.0.is_empty());
+            assert_eq!(run(src, step, true), expected, "step {step}");
+        }
+    }
+
+    #[test]
+    fn record_factory_keeps_argument_order_and_constructor_result() {
+        call::CONSTRUCT_ARITIES.set(0);
+        check_records(r#"
+          var calls=0;
+          function Point(x,y,z){++calls;this.value=x+10*y+100*z;}
+          function subtract(a,b){
+            if(!a || !b) throw "missing point";
+            return new Point(a.x-b.x,a.y-b.y,a.z-b.z);
+          }
+          var a={x:9,y:2,z:5},b={x:4,y:3,z:7},sum=0;
+          for(var i=0;i<80;i++) sum+=subtract(a,b).value;
+          print(sum,calls);
+          try{subtract(null,b);}catch(e){print(e,calls);}
+          Point=function(x,y,z){
+            var o={value:x+y+z};
+            for(var k=0;k<4;k++) o.value+=k;
+            if(++calls===83) throw o.value;
+            return o;
+          };
+          try{for(var j=0;j<4;j++) print(subtract(b,a).value,calls);}
+          catch(e){print(e,calls);}
+        "#);
+        if std::env::var_os("IBEX_JIT_NO_NUMERIC_FACTORY").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+        {
+            assert_ne!(call::CONSTRUCT_ARITIES.get() & (1 << 3), 0);
+        }
+    }
+
+    #[test]
+    fn record_comparison_retries_a_custom_type_test_once() {
+        call::TYPE_TEST.set(false);
+        check_records(r#"
+          var checks=0, calls=0;
+          function Cell(key,tail){this.key=key;this.tail=tail;}
+          function same(x,y){++calls;return x===y;}
+          function equal(a,b){
+            if(!(a instanceof Cell) || !(b instanceof Cell)) return false;
+            while(a && b){
+              if(!same(a.key,b.key)) return false;
+              a=a.tail;b=b.tail;
+            }
+            return a===b;
+          }
+          var a=new Cell(1,new Cell(3,null)),b=new Cell(1,new Cell(3,null));
+          for(var i=0;i<80;i++) if(!equal(a,b)) throw i;
+          print(equal(a,null),calls);
+          Object.defineProperty(Cell,Symbol.hasInstance,{value:function(x){
+            ++checks;if(x===b) throw "right";return true;
+          }});
+          try{equal(a,b);}catch(e){print(e,checks,calls);}
+        "#);
+        if std::env::var_os("IBEX_JIT_NO_RECORD_COMPARE").is_none() {
+            assert!(call::TYPE_TEST.get());
+        }
+    }
+
+    #[test]
+    fn record_writes_keep_overflow_values_and_live_descriptors() {
+        slot::RECORD_STORES.set(0);
+        check_records(r#"
+          "use strict";
+          function save(dst,wide,k){
+            for(var i=0;i<3;i++){
+              dst.x=wide.tail;
+              wide.tail=k;
+              k=(k*3+1)|0;
+            }
+          }
+          var a={x:0}, b={y:1,x:0}, wide={}, hits=0;
+          for(var i=0;i<36;i++) wide["p"+i]=i;
+          wide.tail=0;
+          for(var j=0;j<80;j++) save(j&1?a:b,wide,j);
+          print(a.x,b.x,wide.tail);
+          Object.defineProperty(b,"x",{set:function(v){hits+=v;}});
+          save(b,wide,42);print(hits,wide.tail);
+          Object.freeze(a);
+          try{save(a,wide,8);}catch(e){print(e instanceof TypeError,a.x,wide.tail);}
+          Object.freeze(wide);
+          try{save(b,wide,9);}catch(e){print(e instanceof TypeError,hits,wide.tail);}
+        "#);
+        if slot::enabled() {
+            assert_eq!(slot::RECORD_STORES.get(), 3);
+        }
+    }
+
     #[test]
     fn unpaid_inline_calls_keep_their_guards_across_refills() {
         let src = r#"
