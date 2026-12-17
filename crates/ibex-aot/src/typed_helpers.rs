@@ -78,6 +78,10 @@ impl<'a> Plan<'_, 'a> {
         cands: u32,
         pc: usize,
     ) -> Option<u32> {
+        // Every check and dispatch is a chain over the classes. Like an inline cache, stop at 4.
+        if cands.count_ones() > 4 {
+            return None;
+        }
         *used |= cands;
         let full = |code: &mut String, no_q: &mut BTreeSet<u8>| {
             if self.use_ctx && cands.count_ones() == 1 {
@@ -143,7 +147,9 @@ impl<'a> Plan<'_, 'a> {
         (0..self.classes.len()).filter(|&c| has(c)).fold(0, |m, c| m | 1 << c)
     }
 
+    /// The method `n` of class `c`, unless some instance has an own property of that name.
     pub(super) fn method(&self, c: usize, n: &[u8]) -> Option<u32> {
+        self.slot(c, n).is_none().then_some(())?;
         self.classes[c].methods.get(n).map(|m| m.1).filter(|id| self.owner.get(id) == Some(&c))
     }
 

@@ -229,6 +229,8 @@ pub struct Vm {
     pub nested_overdraw_cap: u64,
     pub(crate) nested_rust_depth: u32,
     pub(crate) overdraw_slice_active: bool,
+    /// Tells this VM apart from every other one, for the caches of typed AOT code.
+    pub(crate) aot_serial: u32,
     pub(crate) overdraw_exceeded: bool,
     pub(crate) restore_unlimited_after_drain: bool,
     pub(crate) null_proto_root_shape: u32,
@@ -608,6 +610,7 @@ impl Vm {
             nested_overdraw_cap: cfg.nested_overdraw_cap,
             nested_rust_depth: 0,
             overdraw_slice_active: false,
+            aot_serial: crate::aot_typed_rt::next_serial(),
             overdraw_exceeded: false,
             restore_unlimited_after_drain: false,
             null_proto_root_shape: 0,

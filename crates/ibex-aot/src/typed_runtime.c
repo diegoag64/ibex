@@ -106,7 +106,8 @@ static TY_COLD int ty_put_index_hole(VmState *vm, uint8_t *p, uint8_t *sva, uint
     return 1;
 }
 /* Store into an existing element, or fill a hole below the length the way the interpreter's
-   fast path does. Neither the length nor the element kind changes. */
+   fast path does. Neither the length nor the element kind changes. Like inline_arr_sv_put_fast,
+   leave the stores after which ordinary code may repack the elements as numbers. */
 IBEX_ALWAYS_INLINE int ty_put_index(VmState *vm, uint8_t *cage, uint32_t array, uint32_t key, uint32_t val) {
     if (__builtin_expect((array&STAG_MASK)!=STAG_OBJECT || !array || (key&STAG_MASK)!=STAG_SMI || ty_int(key)<0, 0)) return 0;
     uint8_t *p=cage+array;
@@ -121,9 +122,11 @@ IBEX_ALWAYS_INLINE int ty_put_index(VmState *vm, uint8_t *cage, uint32_t array, 
         return 1;
     }
     if (__builtin_expect(ek>2 || idx>=rd_u32(sva+4), 0)) return 0;
+    int boxed=(val&STAG_MASK)==STAG_BOXED_DOUBLE;
     if (__builtin_expect(idx>=sl || rd_u32(sva+16+(size_t)idx*4u)==SV_EMPTY, 0)) {
+        if (idx==sl && idx>=255u && idx+1u==rd_u32(p+4) && (boxed || (val&STAG_MASK)==STAG_SMI)) return 0;
         if (!ty_put_index_hole(vm, p, sva, ek, sl, idx)) return 0;
-    }
+    } else if (__builtin_expect(ek==2 && boxed && (idx&31u)==31u, 0)) return 0;
     memcpy(sva+16+(size_t)idx*4u,&val,4);
     check_write_barrier(vm,cage,st,val);
     return 1;
@@ -256,6 +259,8 @@ static TY_COLD uint32_t ty_shape_entry(VmState *vm, unsigned c, uint32_t sh) {
     uint32_t pc = ibex_aot_ty_layout(vm, sh, &ty_f[ty_fo[c]], n, ty_sl[e]);
     if (pc > 255u) return 0;
     for (unsigned j = 0; j < ty_base[c]; j++) if (ty_sl[e][j] != j) return 0;
+    /* An own property the module does not name could hide a method. */
+    for (unsigned j = 0, known = 0; j < n; j++) { known += ty_sl[e][j] != 255u; if (j + 1u == n && known != pc) return 0; }
     memset(ty_ad[e], 0, TY_NF);
     ty_ec[e] = (uint8_t)(c + 1u); ty_en[e] = (uint16_t)pc; ty_sh[e] = sh; ty_map[sh] = (uint8_t)e; ty_ne++;
     return e;
@@ -543,11 +548,20 @@ static TY_COLD int ty_enter(VmState *vm, CallFrame *fp) {
     ty_ok = 1;
     return 1;
 }
+static uint32_t ty_serial, ty_module;
 /* Entry check of one root: room for the typed frames, then either nothing moved or changed
    shape since the last full check and this root's witnesses still hold, or a full check. */
 IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, unsigned n, int need_dyn) {
-    if (vm->gc_stress || !vm->fuel_budget_left || !ibex_aot_ty_allowed(vm, TY_ARGS) || vm->frames_end - fp < 66 ||
+    if (vm->gc_stress || !vm->fuel_budget_left || vm->frames_end - fp < 66 ||
         vm->reg_stack_end - (fp->regs + fp->num_regs) < 64 * 40 || vm->aot_depth + 64u > IBEX_AOT_MAX_DEPTH) return 0;
+    uint32_t serial = ibex_aot_ty_allowed(vm, TY_ARGS);
+    if (!serial) return 0;
+    if (__builtin_expect(serial != ty_serial || vm->cur_module_id != ty_module, 0)) {
+        /* What follows was learned from another VM or another instance of this module. */
+        ty_ok = 0; ty_interned = 0;
+        memset(ty_prkey, 0, sizeof ty_prkey); memset(ty_stat, 0, sizeof ty_stat);
+        ty_serial = serial; ty_module = vm->cur_module_id;
+    }
     uint32_t lim = 256u;
     uint32_t rf = (uint32_t)(vm->frames_end - fp - 2);
     uint32_t rr = (uint32_t)((vm->reg_stack_end - (fp->regs + fp->num_regs)) / 40);
@@ -615,7 +629,11 @@ static TY_COLD int ty_learn(VmState *vm, uint32_t v, uint64_t q, uint32_t mask) 
         }
         pv = ty_proto(vm, c);
         if (!pv || rd_u32(cage + v + OFF_OBJ_PROTO) != pv || (uint16_t)(q >> 16) < n) continue;
-        while (j < n && ibex_aot_own_slot(vm, v, ty_f[ty_fo[c] + j]) == j) j++;
+        /* Exactly the fields, and neither a prototype nor frozen: no own property hides a method,
+           and a store cannot replace one. */
+        uint8_t slots[TY_NF];
+        if (ibex_aot_ty_layout(vm, (uint32_t)(q >> 32), &ty_f[ty_fo[c]], n, slots) != n) continue;
+        while (j < n && slots[j] == j) j++;
         if (j == n) { ty_s[c] = q; return 1; }
     }
     return 0;
@@ -769,6 +787,11 @@ static TY_COLD TyRet ty_pause_v(VmState *vm, CallFrame *nf, uint64_t *nregs, uin
     vm->fuel_budget_left = 0u;
     return (TyRet){0u, 2u, 0u, 0u};
 }
+/* The tables above belong to one VM at a time. Another thread runs ordinary code meanwhile. */
+static uint32_t ty_busy;
+#define TY_LOCK() (!__atomic_exchange_n(&ty_busy, 1u, __ATOMIC_ACQUIRE))
+#define TY_UNLOCK() __atomic_store_n(&ty_busy, 0u, __ATOMIC_RELEASE)
+#define TY_EXIT (INT32_MIN + 1)
 static int32_t ty_continue(VmState *vm, CallFrame *f, uint64_t *ret);
 /* Finish the materialized frames in ordinary code, innermost first. Each runs at the native
    depth it would have had there, so a callee overflows the stack at the same call. */

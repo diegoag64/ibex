@@ -132,11 +132,8 @@ impl<'a> Plan<'_, 'a> {
                 }
             })
             .collect();
-        let mut st = FlowState {
-            facts: this.iter().map(|&r| (r, b.classes)).collect(),
-            no_q: this.iter().copied().collect(),
-            ..FlowState::default()
-        };
+        // Before that load the register can still hold an argument.
+        let mut st = FlowState::default();
         if let Some(pfs) = self.param_facts.get(&id) {
             for (k, &m) in pfs.iter().enumerate() {
                 if m != 0 && k < usize::from(fa.meta.num_params) {
@@ -161,6 +158,7 @@ impl<'a> Plan<'_, 'a> {
             })
             .collect();
         let preds = preds(fa);
+        let cold = cold(fa);
         let cells = crate::typed_cells::PrivateCells::new(fa);
         let mut typeofs = BTreeMap::<usize, u8>::new();
         let mut funs = BTreeMap::<u8, (usize, u32)>::new();
@@ -324,7 +322,7 @@ impl<'a> Plan<'_, 'a> {
                 let mut live = fa.live_after[pos];
                 live.remove(dst);
                 let live_s = boxes(live);
-                let poly_fixed = cands.count_ones() > 1 && bits(cands).all(|c| self.fixed(c));
+                let poly_fixed = (2..=4).contains(&cands.count_ones()) && bits(cands).all(|c| self.fixed(c));
                 if poly_fixed {
                     b.classes |= cands;
                     let cert_mask = cert.is_some().then(|| st.facts.get(&recv).copied()).flatten().filter(|&km| (km & NULLISH) == 0 && (km & cands) == km && km != 0);
@@ -1018,6 +1016,8 @@ impl<'a> Plan<'_, 'a> {
                     if let Some(at) = callee_site(fa, pos, dst, obj) {
                         let m = self.receiver(&mut pre, &mut st.facts, &mut st.no_q, &mut b.classes, obj, narrow(obj, self.mask(|c| self.method(c, nm).is_some())), pc)?;
                         loaded.insert(at, atom);
+                        // The call can narrow the classes, yet entry must check the method of each one here.
+                        b.callees.extend(bits(m).map(|c| self.method(c, nm).unwrap()));
                         return Some(format!("r{dst}=255u|{}<<10;", self.pick(obj, m, |c| format!("{}u", self.method(c, nm).unwrap()))));
                     }
                     if let Some(&src) = st.fields.get(&(obj, nm)) {
@@ -1121,7 +1121,7 @@ impl<'a> Plan<'_, 'a> {
             let typed = line.is_some();
             let line = match line {
                 Some(line) => format!("{pre}{line}"),
-                None if cold(fa, pos) => format!("goto D{pc};"),
+                None if cold[pos] => format!("goto D{pc};"),
                 None => return None,
             };
             if line.contains(&format!("goto D{pc};")) {
@@ -1195,6 +1195,7 @@ impl<'a> Plan<'_, 'a> {
                 }
             }
             match i.op {
+                LoadThis(d) if own.is_some() => { st.facts.insert(d, 1 << own.unwrap()); st.no_q.insert(d); }
                 LoadNull(d) => { st.facts.insert(d, NULL_BIT); st.no_q.insert(d); }
                 LoadUndef(d) => { st.facts.insert(d, UNDEF_BIT); st.no_q.insert(d); }
                 _ => {}

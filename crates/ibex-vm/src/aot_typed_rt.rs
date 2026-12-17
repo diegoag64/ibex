@@ -4,7 +4,7 @@
 //! @ref LLP 0024#11-typed-tier-2026-12-12 — typed bodies, entry validation and deopt
 
 use crate::vm::DEFAULT_FUEL_SLICE;
-use crate::abi::{DISPATCH_OK, DISPATCH_VERIFY_ERR, VmState};
+use crate::abi::VmState;
 use crate::slow::vm_from_state;
 use crate::vm::Vm;
 use ibex_value::Value;
@@ -16,21 +16,30 @@ fn observable_boundary(vm: &Vm) -> bool {
         || vm.preempt_check.is_some() || vm.timed_out || vm.overdraw_slice_active
 }
 
+/// A number no other VM of the process has, also after that VM is gone.
+pub(crate) fn next_serial() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The serial of the VM when it may enter typed code now, else 0.
+///
 /// # Safety
 /// The state belongs to this active VM and the call cannot collect.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_aot_ty_allowed(state: *const VmState, observe_args: u32) -> u32 {
     let vm = unsafe { &*((*state).vm_ptr.cast::<Vm>()) };
     if observable_boundary(vm) { return 0; }
-    if observe_args == 0 { return 1; }
+    if observe_args == 0 { return vm.aot_serial; }
     // TagArgumentsObj reads Array.prototype.values. A missing property,
     // inherited lookup or getter must run at the original instruction.
     let Some(atom) = vm.roots.atoms.lookup("values") else { return 0 };
     let proto = vm.roots.intrinsics.array_proto;
     if proto.is_null() { return 0; }
     let shape = unsafe { (vm.heap.ptr_to_raw(proto) as *const ibex_heap::CellHeader).read().extra };
-    u32::from(vm.shapes.is_valid_id(shape) && !vm.shapes.is_dict(shape)
-        && vm.shapes.lookup(shape, atom).is_some_and(|d| d.attrs & crate::shape::PROP_ACCESSOR == 0))
+    let plain = vm.shapes.is_valid_id(shape) && !vm.shapes.is_dict(shape)
+        && vm.shapes.lookup(shape, atom).is_some_and(|d| d.attrs & crate::shape::PROP_ACCESSOR == 0);
+    if plain { vm.aot_serial } else { 0 }
 }
 
 /// # Safety

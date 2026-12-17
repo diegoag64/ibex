@@ -505,11 +505,14 @@ static CallFrame *ty_top;
             out,
             "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret);
 IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
-    uint32_t misses=ty_stat[{r}].misses, budget=vm->fuel_budget_left;
+    if(!TY_LOCK())return INT32_MIN;
+    uint32_t budget=vm->fuel_budget_left;
     uint64_t spent=vm->fuel_spent;
+    ty_cur=&ty_stat[{r}]; ty_cur->misses=0u;
     int32_t st=ty_try_{id}(vm,fp,out_ret);
-    if(st==INT32_MIN||ty_stat[{r}].misses!=misses||(vm->fuel_spent==spent&&budget-vm->fuel_budget_left<{pays}u))ty_hold(&vm->funcs[{id}]);
-    return st;
+    if(st==INT32_MIN||ty_cur->misses||(vm->fuel_spent==spent&&budget-vm->fuel_budget_left<{pays}u))ty_hold(&vm->funcs[{id}]);
+    TY_UNLOCK();
+    return st==TY_EXIT?ty_resume(vm,fp,out_ret):st;
 }}"
         );
         let is_var = plan.is_var_abi(id, fa);
@@ -577,10 +580,10 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
     uint32_t a[16]; uint32_t argc=fp->argc;
     if(argc>{lim}u||!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd}))return INT32_MIN;
     for(uint32_t i=0;i<argc;i++)if(!pack_sv_noalloc(fp->regs[i],&a[i]))return INT32_MIN;
-    {fuel_guard}ty_cur=&ty_stat[{r}];
+    {fuel_guard}
     TyRet t=ty_stat[{r}].general?tgr_{id}(vm,fp,(uint32_t)fp->closure,a,argc):tyr_{id}(vm,fp,(uint32_t)fp->closure,a,argc);
     if(!t.st){{vm->fuel_budget_left=t.b;*out_ret=unpack_sv(vm->cage_base,t.v);return DISPATCH_OK;}}
-    {fix_va}return t.st==2u?vm->status:ty_resume(vm,fp,out_ret);
+    {fix_va}return t.st==2u?vm->status:TY_EXIT;
 }}"
                 );
             } else {
@@ -591,10 +594,10 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
                     "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
     uint32_t a[{np}]={{SV_UNDEFINED}};
     if(!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd}){args})return INT32_MIN;
-    {fuel_guard}ty_cur=&ty_stat[{r}];
+    {fuel_guard}
     TyRet t=ty_stat[{r}].general?tgr_{id}(vm,fp,(uint32_t)fp->closure,a,{}u):tyr_{id}(vm,fp,(uint32_t)fp->closure,a,{}u);
     if(!t.st){{vm->fuel_budget_left=t.b;*out_ret=unpack_sv(vm->cage_base,t.v);return DISPATCH_OK;}}
-    {fix_va}return t.st==2u?vm->status:ty_resume(vm,fp,out_ret);
+    {fix_va}return t.st==2u?vm->status:TY_EXIT;
 }}",
                     fa.meta.num_params, fa.meta.num_params
                 );
@@ -631,10 +634,10 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
                 "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
     uint32_t a[3]={{SV_UNDEFINED,SV_UNDEFINED,SV_UNDEFINED}};
     if(!ty_fast(vm,fp,ty_dep_{id},TY_DEPS_{id},{nd}){args})return INT32_MIN;
-{pchecks}    {fuel_guard}ty_cur=&ty_stat[{r}];
+{pchecks}    {fuel_guard}
     TyRet t=ty_stat[{r}].general?tgr_{id}(vm,fp,{tv_arg},a):tyr_{id}(vm,fp,{tv_arg},a);
     if(!t.st){{vm->fuel_budget_left=t.b;*out_ret=unpack_sv(vm->cage_base,t.v);return DISPATCH_OK;}}
-    {fix_va}return t.st==2u?vm->status:ty_resume(vm,fp,out_ret);
+    {fix_va}return t.st==2u?vm->status:TY_EXIT;
 }}"
             );
             continue;
@@ -652,10 +655,10 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
     if((tv&7u)||!tv)return INT32_MIN;
     uint64_t q=ty_shape(vm->cage_base,tv);
     while(!({}))if(!ty_learn(vm,tv,q,{}u))return INT32_MIN;
-{pchecks}    {fuel_guard}ty_cur=&ty_stat[{r}];
+{pchecks}    {fuel_guard}
     TyRet t={call_expr};
     if(!t.st){{vm->fuel_budget_left=t.b;*out_ret=unpack_sv(vm->cage_base,t.v);return DISPATCH_OK;}}
-    {fix_va}return t.st==2u?vm->status:ty_resume(vm,fp,out_ret);
+    {fix_va}return t.st==2u?vm->status:TY_EXIT;
 }}",
             if plan.fixed(c) {
                 format!("q==ty_s[{c}]")
@@ -869,17 +872,25 @@ pub(crate) fn basic(fa: &FuncAnalysis, allow_upvals: bool, allow_varargs: bool) 
         && (!need_argc || (allow_varargs && vararg_info(fa).is_some()))
 }
 
-pub(crate) fn cold(fa: &FuncAnalysis, pos: usize) -> bool {
-    use crate::analyze::DecodedOp::*;
-    for (j, i) in fa.insts.iter().enumerate().skip(pos) {
-        match i.op {
-            Throw(_) => return true,
-            Jmp { .. } | Jmp32 { .. } | Ret(_) | RetUndef => return false,
-            _ if j > pos && fa.label_pcs.contains(&i.pc) => return false,
-            _ => {}
-        }
+/// Per instruction: does every path from it throw? An unsupported one is fine there, it deopts.
+pub(crate) fn cold(fa: &FuncAnalysis) -> Vec<bool> {
+    let mut cold = vec![false; fa.insts.len()];
+    let mut after = false;
+    for (j, i) in fa.insts.iter().enumerate().rev() {
+        cold[j] = match i.op {
+            Throw(_) => true,
+            Ret(_) | RetUndef => false,
+            op => {
+                let jumps = matches!(op, Jmp { .. } | Jmp32 { .. });
+                (jumps || after)
+                    && op
+                        .jump_target()
+                        .is_none_or(|t| t > i.pc && cold[fa.pc_to_idx[&t]])
+            }
+        };
+        after = cold[j];
     }
-    false
+    cold
 }
 
 pub(crate) fn callee_site(fa: &FuncAnalysis, pos: usize, dst: u8, obj: u8) -> Option<usize> {
