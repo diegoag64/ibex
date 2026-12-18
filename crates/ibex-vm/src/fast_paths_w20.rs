@@ -845,6 +845,58 @@ mod tests {
     }
 
     #[test]
+    fn native_character_reads_handle_utf16_and_index_coercion() {
+        let src = r#"
+            function arg(i) { return i; }
+            function read(s, i) { return s.charCodeAt(arg(i)); }
+            function at(s, i) { return s.charAt(arg(i)); }
+            const big = 'a'.repeat(8192) + 'z';
+            let seen = '';
+            const index = { valueOf() { seen += 'i'; return 1.8; } };
+            const text = { charCodeAt: String.prototype.charCodeAt,
+                toString() { seen += 's'; return 'AB'; } };
+            globalThis.__out = [
+                read('abc', -0.5), read('abc', 1.99), read('abc', NaN),
+                read('abc', undefined), read('abc', 2 ** 32),
+                read('', -0.5), read('abc', -Infinity), read('abc', Infinity),
+                read('é', -0), read('😀', 0), read('😀', 1),
+                read(big, 8192), read(big.slice(5), 8187), read(text, index), seen,
+                at('abc', -0.5), at('abc', -1).length, at('abc', NaN),
+                at('abc', undefined), at('abc', index), at('é', 0), seen
+            ].join('/');
+        "#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(
+                vm.format_value(val),
+                "97/98/97/97/NaN/NaN/NaN/NaN/233/55357/56832/122/122/66/si/a/0/a/a/b/é/sii",
+                "gc_stress={gc_stress}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_number_tests_skip_coercion() {
+        let src = r#"
+            function checks(x) {
+                return [Number.isFinite, Number.isNaN, Number.isInteger, Number.isSafeInteger]
+                    .map(f => +f(x)).join('');
+            }
+            const values = [NaN, Infinity, -0, 0.125, 2 ** 53 - 1, -(2 ** 53), 1n, '3',
+                { valueOf() { throw 'coercion'; } }];
+            globalThis.__out = values.map(checks).join('/');
+        "#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(
+                vm.format_value(val),
+                "0100/0000/1011/1000/1011/1010/0000/0000/0000",
+                "gc_stress={gc_stress}"
+            );
+        }
+    }
+
+    #[test]
     fn saved_min_and_max_observe_arguments_and_signed_zero() {
         let src = r#"
             const ops = {lo: Math.min, hi: Math.max};
