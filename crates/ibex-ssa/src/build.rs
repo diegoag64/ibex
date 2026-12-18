@@ -9,7 +9,7 @@
 
 mod factory;
 use crate::abi::{
-    BID_MATH_ABS, BID_MATH_FLOOR, BID_MATH_SQRT, VAL_ETAG_FALSE, VAL_ETAG_NULL, VAL_ETAG_TRUE, VAL_ETAG_UNDEFINED,
+    VAL_ETAG_FALSE, VAL_ETAG_NULL, VAL_ETAG_TRUE, VAL_ETAG_UNDEFINED,
 };
 use crate::build_calls::{
     ensure_tagged, lower_call_prop0, lower_call_prop1, lower_call_prop2, try_lower_known_math_call, unbox_f64,
@@ -943,8 +943,6 @@ pub fn build_hir(
                         Some(IcHint::MonoOwnInline { shape_id, slot }) if shape_id != 0 => {
                             let obj = hir.emit(bb, pc, ValueType { shape_id, ..ValueType::TAGGED_OBJECT },
                                 HirOp::GuardObjShape { val: to, shape_id, min_inline_cap: slot + 1, deopt });
-                            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-                            hir.own_store_pcs.push(pc);
                             HirOp::StoreObjSlot { obj, slot, val: tv, deopt }
                         }
                         Some(IcHint::MonoOwnOverflow { shape_id, ov_slot }) if shape_id != 0 => {
@@ -954,6 +952,9 @@ pub fn build_hir(
                         }
                         _ => HirOp::PutById { obj: to, val: tv, atom, ic, deopt },
                     };
+                    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+                    // @ref LLP 0032.001#2.3 — include cached writes at original caller PCs.
+                    hir.own_store_pcs.push(pc);
                     hir.emit(bb, pc, ValueType::VOID, store);
                 }
                 DecodedOp::GetGlobalById { dst, atom, ic } => {
@@ -1314,16 +1315,11 @@ pub fn build_hir(
                         regs[dst as usize] = cu;
                     } else if cfg.specialize_math
                         && let Some(bid) = known_native_fn[callee as usize]
-                        && matches!(bid, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT)
+                        && let Some(result) = crate::build_calls::lower_unary_math(
+                            &mut hir, bb, pc, tc, bid, regs[a0 as usize], dst, deopt,
+                        )
                     {
-                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: tc, builtin_id: bid, deopt });
-                        let fa = unbox_f64(&mut hir, bb, pc, regs[a0 as usize], deopt);
-                        let res = match bid {
-                            BID_MATH_ABS => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Abs(fa)),
-                            BID_MATH_FLOOR => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Floor(fa)),
-                            _ => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Sqrt(fa)),
-                        };
-                        regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(res));
+                        regs[dst as usize] = result;
                     } else {
                         let tt = ensure_tagged(&mut hir, bb, pc, regs[this_r as usize]);
                         let va0 = ensure_tagged(&mut hir, bb, pc, regs[a0 as usize]);

@@ -164,13 +164,13 @@ thread_local! {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{CompileConfig, driver_jit::install_runtime_jit};
     use ibex_vm::{RunOutcome, Vm, VmConfig};
     use std::sync::{Arc, Mutex};
 
-    fn run(src: &str, step: u64, jit: bool) -> (String, Vec<u64>) {
+    pub(in super::super) fn run(src: &str, step: u64, jit: bool) -> (String, Vec<u64>) {
         run_checked(src, step, jit, |_| {})
     }
 
@@ -224,6 +224,152 @@ mod tests {
         pauses.push(vm.fuel_spent());
         check(&vm);
         (result.lock().unwrap().clone(), pauses)
+    }
+
+    // @ref LLP 0032.003#2.3 — exercise dispatch while the JIT is warming.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn literal_owners_survive_collection_mutation_and_snapshot() {
+        use ibex_heap::{ArrayCell, ElementsKind, ObjectCell};
+        use ibex_value::Value;
+        use ibex_vm::{restore_snapshot, save_snapshot};
+
+        let src = r#"
+          var a,b,c,p,q;
+          function array() { return [-268435456,0,1,2,268435455] }
+          function pair(x,y) { return {x:x,y:y} }
+          function build(f,g) {
+            f(); f();
+            let first=f(), second=f(), third=f();
+            a=first; b=second; c=third;
+            p=g(0.5,a); q=g(a,b);
+          }
+          build(array,pair);
+          function edit() { a.pop(); b[3]={key:7}; p.z=3; q.z=8; p.u=2; q.u=4 }
+          function check() {
+            a.length=5;
+            return a!==b && a!==c && c!==b && !(4 in a) && b[3].key===7 &&
+              c[3]===2 && c[4]===268435455 && c[0]===-268435456 && p.x===0.5 &&
+              q.x===a && p.y===a && q.y===b && p.z===3 && q.z===8 && p.u+q.u===6;
+          }
+        "#;
+        let code = ibex_compile::compile_source(
+            src,
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let config = || VmConfig {
+            lockdown: false,
+            ..Default::default()
+        };
+        let storage = |vm: &mut Vm, name| {
+            let ptr = vm.get_global(name).as_ptr().unwrap();
+            // SAFETY: build assigned array literals. Copy the offsets before any allocation.
+            let arr = unsafe { &*vm.heap.ptr_to_raw(ptr).cast::<ArrayCell>() };
+            (arr.header.aux(), arr.storage)
+        };
+        // The module has an entry table even when no JIT has been installed.
+        let mut plain = Vm::new(config()).unwrap();
+        plain.run_module(code.clone()).unwrap();
+        assert_ne!(storage(&mut plain, "a").1, storage(&mut plain, "b").1);
+        drop(plain);
+
+        let mut vm = Vm::new(config()).unwrap();
+        install_runtime_jit(&mut vm, CompileConfig::default(), 5000);
+        vm.run_module(code).unwrap();
+        vm.collect_major().unwrap();
+        if !vm.heap.gc_stress && std::env::var_os("IBEX_JIT_NO_ARM_LITERALS").is_none() {
+            if std::env::var_os("IBEX_JIT_NO_SHARED_LITERALS").is_none() {
+                let [a, b, c] = ["a", "b", "c"].map(|name| storage(&mut vm, name));
+                assert_eq!(a.0, ElementsKind::SharedSmis as u16);
+                assert_eq!([a, b], [c, c]);
+            }
+            if std::env::var_os("IBEX_JIT_NO_TEMPLATE_TWO").is_none() {
+                let ptr = vm.get_global("q").as_ptr().unwrap();
+                // SAFETY: q holds the fresh object returned by pair.
+                let obj = unsafe { &*vm.heap.ptr_to_raw(ptr).cast::<ObjectCell>() };
+                assert_eq!(obj.header.aux(), 2);
+            }
+        }
+        vm.heap.gc_stress = true;
+        vm.state.gc_stress = 1;
+        vm.call_global("edit", &[]).unwrap();
+        vm.collect_minor().unwrap();
+        let bytes = save_snapshot(&mut vm).unwrap();
+        let mut copy = restore_snapshot(&bytes, config()).unwrap();
+        for engine in [&mut vm, &mut copy] {
+            let [a, b, c] = ["a", "b", "c"].map(|name| storage(engine, name).1);
+            assert!(a != b && b != c && a != c);
+            assert_eq!(engine.call_global("check", &[]).unwrap(), Value::TRUE);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn repeated_literals_preserve_coercion_and_pause_points() {
+        let src = r#"
+          var hits=0, hook={valueOf(){++hits; return "x"}};
+          function make(x) { return {v:[1,-0,3,4],text:"["+x+"]"} }
+          for(let i=0;i<80;i++) {
+            let a=make(i%8===7 ? hook : "x");
+            print(a.text,1/a.v[1],hits);
+          }
+        "#;
+        for step in [7, 19, 4096] {
+            assert_eq!(run(src, step, true), run(src, step, false));
+        }
+    }
+
+    // @ref LLP 0032.003#2.3 — force a slice boundary inside each level.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recursive_pairs_replay_calls_and_live_globals_at_fuel_boundaries() {
+        let src = r#"
+          function make(n, x) {
+            if (n === 0) return {text:"<"+x+">", data:[-3,1,7]};
+            return {a:make(n-2,x), b:make(n-2,x)};
+          }
+          make(0, "init"); make(2, "init");
+          for (let i=0; i<5; ++i) {
+            let t=make(10,"x"+i), v=t.b.a.b.a;
+            v.a.data.push(i); v.b.data[1]=i;
+            print(v.a.text, v.b.text, v.a.data[1], v.a.data[3], v.b.data.length,
+                  v.b.data[1], v.a!==v.b, t.a.a.a.a.a.data!==v.a.data);
+          }
+          let count=0;
+          const obj={toString(){if(++count===3)throw 7; return count;}};
+          try {make(6,obj)} catch(e){print(e,count)}
+          print(make(6,"long".repeat(20)).a.b.a.text);
+          const old=make;
+          make=(n,x)=>({n:n,x:x,c:++count});
+          print(JSON.stringify(old(4,"new")));
+        "#;
+        for step in [7, 19, 62, 63, 64, 4096] {
+            assert_eq!(run(src, step, true), run(src, step, false));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recursive_pairs_keep_signed_zero_and_distinct_subtrees() {
+        let src = r#"
+          function make(n,x) {
+            if(n==0) return {data:[1,-0,3,4], text:"["+x+"]"};
+            return {a:make(n-1,x), b:make(n-1,x)};
+          }
+          function other(n,x) {
+            if(n==0) return {data:[1,2,3,4], text:"["+x+"]"};
+            return {a:other(n-1,x), b:other(n-1,"new")};
+          }
+          for(let i=0;i<5;i++) {
+            let t=make(4,"x"),v=other(3,"y");
+            print(1/t.a.a.a.a.data[1],v.a.a.a.text,v.a.b.a.text,v.b.a.a.text);
+          }
+        "#;
+        assert_eq!(run(src, 4096, true), run(src, 4096, false));
     }
 
     #[test]
@@ -428,6 +574,83 @@ mod tests {
                     assert_eq!(indexed::EMITTED.get(), 3);
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn call_supplied_arrays_preserve_effects_and_literal_fields_across_refills() {
+        let src = r#"
+          var hits=0, items=[2,4,8,16,32];
+          function supply(i) {
+            hits++;
+            if (i===46) throw i;
+            return items;
+          }
+          function measure(source,i) {
+            var a=source(i), sum=0, squares=0;
+            for(var k=0;k<a.length;k++) {
+              var x=a[k];
+              sum+=x;
+              squares+=x*x;
+            }
+            return {sum:sum, squares:squares, last:a[a.length-1], items:a};
+          }
+          for(var j=0;j<68;j++) {
+            if (j===37) items[1]=0.5;
+            if (j===42) items[2]=-0;
+            if (j===51) items=[3,6,9,12];
+            if (j===55) Object.defineProperty(items,"2",{
+              get:function(){++hits;return 7;}
+            });
+            try {
+              var r=measure(supply,j);
+              print(hits,r.sum,r.squares,r.last,r.items===items);
+            } catch(e) { print(e,hits); }
+          }
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            call::CALL_ARITIES.set(0);
+            slot::TEMPLATE.set(false);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if indexed::enabled() && slot::enabled() && [
+            "IBEX_JIT_NO_ARM_ARRAY_CALL", "IBEX_JIT_NO_ARM_CALL",
+            "IBEX_JIT_NO_ARM_COLD", "IBEX_JIT_NO_ARM_TEMPLATE",
+        ].iter().all(|key| std::env::var_os(key).is_none()) {
+            assert_ne!(call::CALL_ARITIES.get() & 2, 0);
+            assert!(slot::TEMPLATE.get());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn captured_keys_reload_and_fall_back_before_observable_reads() {
+        let src = r#"
+          function make(key) {
+            return function(a) {
+              var sum=0;
+              for(var i=0;i<5;i++) sum+=a[key]*i;
+              return sum;
+            };
+          }
+          var calls=0, sym=Symbol(), read=make(sym), other=make("x"), row={x:12};
+          row[sym]=3;
+          for(var n=0;n<56;n++) {
+            if(n===33) row[sym]=4;
+            if(n===37) Object.defineProperty(row,sym,{
+              get:function(){if (++calls===8) throw calls;return calls;}
+            });
+            try { print(read(row),other(row),calls); } catch(e) { print(e,calls); }
+          }
+          print(make(0)([7]),make({toString:function(){calls++;return "x";}})(row),calls);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            indexed::CAPTURED_READ.set(false);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if indexed::enabled() && std::env::var_os("IBEX_JIT_NO_ARM_CAPTURED_READ").is_none() {
+            assert!(indexed::CAPTURED_READ.get());
         }
     }
 
@@ -684,6 +907,41 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pair_constructor_preserves_hooks_charges_and_live_arguments() {
+        call::PAIR_SITE.set(false);
+        check_records(r#"
+          var calls=0, writes=0;
+          function Pair(h,t) { this.head=h; this.tail=t; }
+          function change(x) { ++calls; return x; }
+          function map(p) {
+            if (p===null) return null;
+            var t=p.tail;
+            return new Pair(change(p.head),
+              t===null ? null : new Pair(change(t.head),map(t.tail)));
+          }
+          var x=new Pair(2,new Pair(4,new Pair(6,null))), total=0;
+          for(var i=0;i<60;i++){
+            var y=map(x);
+            total+=y.head+y.tail.head+y.tail.tail.head;
+          }
+          print(total,calls);
+          x.head=-0;
+          print(Object.is(map(x).head,-0),calls);
+          Pair.prototype={};
+          print(Object.getPrototypeOf(map(x))===Pair.prototype,calls);
+          Object.defineProperty(Pair.prototype,"head",{set:function(v){++writes;throw v;}});
+          try{map(x);}catch(e){print(e,writes,calls);}
+          Pair=function(a,b){return {head:a+10,tail:b};};
+          print(map(x).tail.head,calls,writes);
+        "#);
+        if ["IBEX_JIT_NO_ARM_PAIR", "IBEX_JIT_NO_ARM_CALL", "IBEX_JIT_NO_ARM_COLD",
+            "IBEX_JIT_NO_RECORD_REBUILD"].iter().all(|k| std::env::var_os(k).is_none()) {
+            assert!(call::PAIR_SITE.get());
+        }
+    }
+
     #[test]
     fn rebuilding_a_pair_keeps_evaluated_arguments_and_throws_once() {
         let src = r#"
@@ -881,6 +1139,59 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn type_predicate_preserves_rebinding_overflow_stores_and_fuel() {
+        let src = r#"
+          function numeric(x) { return typeof x === "number"; }
+          function save(wide, v, k) {
+            for (var i=0; i<3; ++i) {
+              if (numeric(v)) k=(k*7+1)|0;
+              else k=(k*5-1)|0;
+              wide.tail=k;
+            }
+            return k;
+          }
+          var obj={}, calls=0;
+          for (var i=0; i<32; ++i) obj["p"+i]=i;
+          obj.tail=0;
+          for (var j=0; j<80; ++j) save(obj,j%2?j:"3",j);
+          print(obj.tail,save(obj,NaN,4),save(obj,null,4));
+          Object.defineProperty(obj,"tail",{set(v){calls++;}});
+          print(save(obj,3,7),calls);
+          numeric=function(x){calls++;return x===null;};
+          print(save(obj,null,5),save(obj,1,6),calls);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            call::TYPE_LEAF.set(false);
+            slot::RECORD_STORES.set(0);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if std::env::var_os("IBEX_JIT_NO_ARM_TYPE_LEAF").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CLOSURE").is_none()
+        {
+            assert!(call::TYPE_LEAF.get());
+            if slot::enabled() {
+                assert_ne!(slot::RECORD_STORES.get() & 2, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn caller_does_not_pay_again_for_a_method_that_writes_a_field() {
+        let src = r#"
+          function Counter() { this.value = 0; }
+          Counter.prototype.bump = function () { this.value = this.value + 1; };
+          Counter.prototype.next = function () { this.bump(); return this.value; };
+          var c = new Counter(), total = 0;
+          for (var i = 0; i < 128; i++) total += c.next();
+          print(c.value, total);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+    }
+
     #[test]
     fn unpaid_inline_calls_keep_their_guards_across_refills() {
         let src = r#"
@@ -1008,6 +1319,7 @@ mod tests {
 
     #[test]
     fn compact_calls_reset_missing_arguments_on_return_throw_and_resume() {
+        call::ENTRY_ARITIES.set(0);
         let src = r#"
           function take(a,b,c) {
             var sum=b;
@@ -1051,8 +1363,62 @@ mod tests {
             assert_eq!(run(src, step, false), actual, "step {step}");
         }
         if expect_compiled {
+            if cfg!(target_os = "macos") && std::env::var_os("IBEX_JIT_NO_ARM_ENTRY").is_none() {
+                assert_ne!(call::ENTRY_ARITIES.get() & (1 << 2), 0);
+            }
             let expected = (1 << 2) | (1 << 3);
             assert_eq!(call::CALL_ARITIES.get() & expected, expected);
+        }
+    }
+
+    #[test]
+    fn installed_calls_clear_partial_groups_without_overwriting_arguments() {
+        // The three-argument call leaves a box where the next call needs
+        // undefined. Vary the frame size while reusing the same stack range.
+        for missing in [1, 2, 3, 4, 5, 6, 7, 8, 9, 17] {
+            let params = (0..missing).map(|i| format!(",p{i}")).collect::<String>();
+            let src = format!(r#"
+                function take(a,b{params}) {{
+                    var sum=b;
+                    for(var k=0;k<8;k++) sum+=k;
+                    return p0===undefined ? sum+a : sum+p0.value;
+                }}
+                function change(a,op,n,box) {{
+                    for(var k=0;k<2;k++) a[k]=a[k]+0.5;
+                    var x=op(a[0],n,box);
+                    return x+op(a[1],n)+box.value;
+                }}
+                var a=[0.25,1.25], s=0;
+                for(var i=0;i<32;i++) s+=change(a,take,i,{{value:i*3}});
+                print(s,a[0],a[1]);
+            "#);
+            for step in [7, u64::MAX] {
+                let expected = run(&src, step, false);
+                let actual = run(&src, step, true);
+                assert_eq!(expected, actual, "missing {missing}, step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn installed_calls_reload_the_target_and_keep_its_receiver_across_refills() {
+        let src = r#"
+          function A(n) { this.n=n; }
+          function B(n) { this.n=n; }
+          A.prototype.read=function(x) { return this.n+x; };
+          B.prototype.read=function(x) { return this.n-x; };
+          function twice(a,b,i) { return a.read(i)+b.read(i); }
+          var a=new A(3), b=new B(9), s=0;
+          for(var i=0;i<96;i++) {
+            if(i===41) a.read=b.read;
+            if(i===67) B.prototype.read=function(x) { if (x===85) throw this.n; return x*2; };
+            try { s+=twice(a,b,i); } catch(e) { s-=e; }
+          }
+          print(s,a.n,b.n);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            let actual = run_checked(src, step, true, |vm| assert_eq!(vm.state.jit_depth, 0));
+            assert_eq!(run(src, step, false), actual, "step {step}");
         }
     }
 

@@ -338,6 +338,10 @@ fn main() {
                 && build.is_flag_supported(DUP_INDIRECT).unwrap_or(false)
             {
                 build.flag(KEEP_TAILS).flag(DUP_INDIRECT);
+                // @ref LLP 0001#3.4 — avoid extra calls on hot dispatch and helper paths.
+                if target_triple == "aarch64-apple-darwin" && env::var_os("CARGO_FEATURE_JIT").is_some() {
+                    build.flag_if_supported("-mno-outline");
+                }
             }
             add_helpers(&mut build);
         }

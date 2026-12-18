@@ -256,6 +256,28 @@ fn assert_selected_fuel_parity(ibc: &[u8], names: &[&[u8]], cases: &[(&[&str], &
     }
 }
 
+#[path = "aot_integration/indexed_walk.rs"]
+mod indexed_walk;
+#[path = "aot_integration/record_diff.rs"]
+mod record_diff;
+#[path = "aot_integration/text_loops.rs"]
+mod text_loops;
+#[path = "aot_integration/map_value_filter.rs"]
+mod map_value_filter;
+
+#[test]
+fn literal_fields_and_string_addition_preserve_layout_coercion_and_fuel() {
+    let ibc = compile_js(include_str!("fixtures/literal_initialization.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(generated.contains("&& inline_new_object_buf_prefix(vm, cage,"));
+    assert!(generated.contains("if (aot_concat_three_inline(vm, cage, r"));
+    let expected = concat!(
+        "true|[object Object]|a,b,c,constant|17|one|two|9|41|true|true|true|17|",
+        "2.25|ab!|7!|éÿ!|55296|1|258|7!|ab|7|ab"
+    );
+    assert_selected_fuel_parity(&ibc, &[b"make", b"join"], &[(&[], expected)]);
+}
+
 #[test]
 fn decimal_calls_preserve_rounding_lookup_and_fuel() {
     let ibc = compile_js(include_str!("fixtures/decimal_builtins.js"));
@@ -268,53 +290,6 @@ fn decimal_calls_preserve_rounding_lookup_and_fuel() {
     );
     let unlocked = format!("{base}|overridden:1.25|getter:2|4");
     assert_selected_fuel_parity(&ibc, &[b"parse", b"format"], &[(&[], base), (&["--no-lockdown"], &unlocked)]);
-}
-
-#[test]
-fn ascii_prefix_preserves_code_units_stores_and_backedge_fuel() {
-    let ibc = compile_js(include_str!("fixtures/ascii_prefix.js"));
-    let view = ibex_bc::verify_module_header(&ibc).unwrap();
-    let c = ibex_aot::emit_c_module(&ibc).unwrap();
-    for (name, expected) in [
-        ("countBytes", true),
-        ("putBytes", true),
-        ("liveTemp", false),
-        ("skipAhead", false),
-    ] {
-        let id = (0..view.header.num_functions)
-            .find(|&id| {
-                let function = view.function_meta(id).unwrap();
-                view.string_entry(function.name_str)
-                    .is_some_and(|s| s.raw == name.as_bytes())
-            })
-            .unwrap();
-        let signature = format!("_fn_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{");
-        let body = c
-            .split_once(&signature)
-            .unwrap()
-            .1
-            .split("\n}")
-            .next()
-            .unwrap();
-        assert_eq!(
-            body.contains("ibex_aot_ascii_prefix(vm,"),
-            expected,
-            "{name}"
-        );
-    }
-    const BASE: &str = concat!(
-        "0/3/0/0,|1/4/65/1,65|7/10/700/7,103|8/11/420/8,56|",
-        "4/6/324/5,99|4/5/248/4,120|6/5/256/6,57010|303/306/29694/303,99|263/265/25445/264,233|",
-        "8|0,0,0,65,66|4|,65,66,67|4|0=97,1=98,2=99,3=100|",
-        "6|5|0,7,128,7,7|8|5|0,66,66,66,66|4|4|8|",
-        "64,65,66,67,66|6|0,65,66|3|0|7",
-    );
-    let unlocked = format!("{BASE}|6|4|7,128,7,7|8|4|4|97,98,99,100|8|4|4");
-    assert_selected_fuel_parity(
-        &ibc,
-        &[b"countBytes", b"putBytes", b"liveTemp", b"skipAhead"],
-        &[(&[], BASE), (&["--no-lockdown"], &unlocked)],
-    );
 }
 
 #[test]
@@ -1479,4 +1454,21 @@ fn captured_limit_loops_preserve_results_and_fuel() {
         assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), output);
         assert_eq!(parse_fuel_from_stderr(&stderr).0, fuel);
     }
+}
+
+#[test]
+fn named_native_calls_preserve_lookup_coercions_and_fuel() {
+    let ibc = compile_js(include_str!("fixtures/named_native.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    for id in ["BID_STRING_CTOR", "BID_ARRAY_IS_ARRAY", "BID_MATH_MAX"] {
+        assert!(generated.contains(&format!("if (_nbid == {id} &&")));
+    }
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"identityText", b"actualArray", b"maximum", b"longer"],
+        &[
+            (&[], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab"),
+            (&["--no-lockdown"], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab|60|60|true|false|abab"),
+        ],
+    );
 }

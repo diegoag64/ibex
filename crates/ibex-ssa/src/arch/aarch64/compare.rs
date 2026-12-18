@@ -138,3 +138,32 @@ fn compare_numbers(a: &mut Arm64Asm<'_>) {
     a.fmov_d_x(D_SCR1, 2);
     a.fcmp_d(D_SCR0, D_SCR1);
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn comparing_cold_fields_preserves_left_to_right_effects() {
+    use super::packed::tests::run;
+    let src = r#"
+      function Link(key,tail){this.key=key;this.tail=tail;}
+      var calls=0, reads=0;
+      function same(x,y){calls++;return x===y;}
+      function match(a,b){
+        if(!(a instanceof Link)) return same(a,b);
+        if(!(b instanceof Link)) return false;
+        while(a!==null && b!==null){
+          if(!same(a.key,b.key)) return false;
+          a=a.tail; b=b.tail;
+        }
+        return a===b;
+      }
+      var x=new Link(1,new Link(2,null)),y=new Link(1,new Link(2,null));
+      for(var i=0;i<32;i++) print(match(x,i),match(i,i),calls);
+      for(var j=0;j<32;j++) print(match(x,y),calls);
+      Object.defineProperty(x,"key",{get:function(){++reads;return 1;}});
+      Object.defineProperty(y,"key",{get:function(){throw reads;}});
+      try{match(x,y);}catch(e){print(e,reads,calls);}
+    "#;
+    for step in [1, 13, 19, 67, u64::MAX] {
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+}

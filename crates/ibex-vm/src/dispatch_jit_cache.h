@@ -17,7 +17,15 @@ typedef struct { uint16_t enabled; uint8_t inline_child, value_list;
 _Static_assert(sizeof(MixedRecipe) == 64, "MixedRecipe size mismatch");
 _Static_assert(sizeof(ForwardCache) == 272, "ForwardCache size mismatch");
 
-#if defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0032.003#2.3 — matches LiteralCache in abi.rs. */
+typedef struct {
+    uint32_t module, backing;
+    uint16_t template_id;
+    uint8_t arrays, pairs, concat;
+} LiteralCache;
+_Static_assert(sizeof(LiteralCache) == 16, "LiteralCache size mismatch");
+#elif defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
 struct PairProof {
     uint32_t constructor, initial, props, props_shape, prototype_slot, prototype;
     uint64_t header;

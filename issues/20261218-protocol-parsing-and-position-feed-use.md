@@ -1,0 +1,24 @@
+# Protocol parsing and position feed use more CPU after ARM64 literal changes
+
+**Status:** Open
+**Systems:** VM, JIT, ARM64
+**Author:** Codex
+**Date:** 2026-12-18
+
+On M6 minis D and F, `bbc74b2c` used 1.143% more CPU on `protocols-msgpack-xml-csv` than `0ec54732` (95% interval +1.016% to +1.278%). Across the same 168 pairs, CPU time rose 0.610% for `server-position-feed` and 0.147% for `server-access-log`. Their in-app times rose 0.956% and 0.787% respectively. All three applications produced the expected checks and fuel totals.
+
+Build both revisions with `cargo build --release --locked -p ibex-cli --bin ibex3 --features jit`. Stage the protocol input with `bench/real-apps.mjs` and the other two applications with `bench/run.mjs --apps` using two warmups and eight timed iterations. Run identical bytecode with `--jit --print-fuel`. Rotate both binaries and the new binary with `IBEX_JIT_NO_ARM_LITERALS=1`. Compare CPU time per process, in-app timings, output and fuel. See `arm64RepeatedLiterals` in the [data](../bench/results-js-engines-m6-jit.json).
+
+The fixed inputs also show CPU increases on DeltaBlue (+0.633%), NavierStokes (+0.528%) and RayTrace (+0.483%). Compiled function counts, total hot bytes, loop region counts and traced exit counts were unchanged for these three inputs and the three applications in separate diagnostic runs. These counts do not identify the cause of the timing changes.
+
+Check Splay and the full application set when testing a fix. The [fuel loss](20261217-arm64-jit-drops-two-fuel-ticks.md) required a separate experiment that forced compilation on the original build.
+
+In a separate 192-round repeat across the two minis, protocol CPU rose 0.862% and position feed CPU rose 0.283%. On the in-app timer the position feed was 0.957% slower and the access log was 0.549% slower. In the 32-round repeat of the fixed inputs DeltaBlue CPU rose 0.709% and NavierStokes rose 0.844%.
+
+We ran the same executable under five settings for another 100 rounds per application per mini. Enabling the compact record path raised position feed execution time by 1.03% (+0.93% to +1.12%). Enabling the string probe raised access log time by 0.36% (+0.19% to +0.51%) and shop page time by 0.43% (+0.12% to +0.78%). Each comparison kept the other two paths enabled. On the protocol workload the CPU interval included zero for every switch. These comparisons measure the cost of checking eligibility as well as running a fast path.
+
+Start with the order of the guards on the object template path. The position feed constructs nested pairs without an immediate return, so it can pay the cost of a failed check repeatedly. Compare with `IBEX_JIT_NO_TEMPLATE_TWO=1` for objects and `IBEX_JIT_NO_REPEAT_CONCAT=1` for strings. See `applicationSwitches` for samples.
+
+At `eb11f88e`, dispatch checks the first store before reading the object template and JIT flags. The same change added a recursive construction path used by Splay. Against `ef2ba68c`, 168 paired runs measured CPU changes of −0.748% for protocols, −0.711% for the position feed and −0.345% for the access log. An independent 192-round repeat measured −0.831%, −1.054% and −0.719% respectively. The position feed took 0.842% less time and the access log took 0.247% less time on their in-app timers in that repeat.
+
+Against the original `0ec54732` control, protocols still used 0.385% more CPU (+0.281% to +0.474%). The position feed changed by −0.155% (−0.320% to +0.029%) and the access log by −0.226% (−0.437% to −0.010%). The in-app timer for the access log still rose 0.451% (+0.261% to +0.526%) and the position feed changed by +0.064% (−0.049% to +0.202%). Keep the issue open for protocols and access log execution. See `arm64RecordTrees.targetedRepeat` in the [data](../bench/results-js-engines-m6-jit.json).

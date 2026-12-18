@@ -52,6 +52,7 @@ mod distance;
 mod exit;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod slot;
+mod type_test;
 mod typed;
 mod math;
 
@@ -84,6 +85,8 @@ struct Arm64Emitter<'a> {
     last_store: Option<(ValId, StoreSource, (usize, usize))>,
     use_jscvt: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    result_branch: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     cold_calls: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     indexed_calls: bool,
@@ -109,6 +112,8 @@ pub fn emit_aarch64(
     let bb_labels: Vec<Label> = (0..hir.blocks.len()).map(|_| buf.new_label()).collect();
     let total_spills = (lir.num_int_stack as u32) + (lir.num_fp_stack as u32);
     let frame_bytes = (32 + total_spills * 8 + 15) & !15;
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    let result_branch = crate::build_cfg::rebuild::branches_on_result(hir);
     let mut em = Arm64Emitter {
         hir,
         lir,
@@ -132,8 +137,11 @@ pub fn emit_aarch64(
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         indexed_calls: indexed::adds_call_result(hir),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        result_branch,
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
-            && (crate::build_cfg::compares_records(hir)
+            && (result_branch || indexed::reads_call_result(hir)
+                || crate::build_cfg::compares_records(hir)
                 || crate::build_cfg::updates_fields(hir) || crate::build_cfg::rebuilds_pair(hir)
                 || packed_doubles()
                 && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
@@ -1013,11 +1021,12 @@ impl<'a> Arm64Emitter<'a> {
                 self.store_field(*obj, *slot, *val, *deopt, true);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-            HirOp::PutById { obj, atom, ic, val, deopt } if self.direct_stores => {
+            HirOp::PutById { obj, atom, ic, val, deopt }
+                if self.direct_stores || self.result_branch && self.can_store_field(*deopt) => {
                 self.cached_store(*obj, *atom, *ic, *val, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-            HirOp::StoreObjOverflowSlot { obj, ov_slot, val, deopt } if self.direct_stores => {
+            HirOp::StoreObjOverflowSlot { obj, ov_slot, val, deopt } if self.can_store_field(*deopt) => {
                 self.store_overflow(*obj, *ov_slot, *val, *deopt);
             }
             HirOp::LoadCell(cell) => {
@@ -1224,6 +1233,8 @@ impl<'a> Arm64Emitter<'a> {
                 }
                 self.store_gp(dst, X_SCR0);
             }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardClosureFn { val, fn_id, deopt } => self.guard_closure(*val, *fn_id, *deopt),
             HirOp::ChargeCallFuel { count, deopt } => {
                 self.charge_call_fuel(*count, *deopt);
             }
@@ -1303,48 +1314,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.emit_call_helper(JitHelperId::SlowTypeof);
                 self.store_gp(dst, 0);
             }
-            HirOp::TaggedIsTypeOf { val, tag } => {
-                use ibex_bc::spec::*;
-                let negate = (*tag & TYPEOF_TAG_NEGATE) != 0;
-                let base_tag = *tag & !TYPEOF_TAG_NEGATE;
-                self.load_gp(X_SCR0, *val);
-                let mut a = Arm64Asm::new(&mut self.buf);
-                match base_tag {
-                    TYPEOF_TAG_NUMBER => {
-                        a.mov_imm64(X_SCR1, VAL_FIRST_TAG_BITS);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Cs } else { ArmCond::Cc });
-                    }
-                    TYPEOF_TAG_UNDEFINED => {
-                        a.mov_imm64(X_SCR1, VAL_ETAG_UNDEFINED);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    TYPEOF_TAG_BOOLEAN => {
-                        a.mov_imm64(X_SCR1, !1u64);
-                        a.and_x(X_SCR0, X_SCR0, X_SCR1);
-                        a.mov_imm64(X_SCR1, VAL_ETAG_FALSE);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    TYPEOF_TAG_STRING => {
-                        a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                        a.and_x(X_SCR0, X_SCR0, X_SCR1);
-                        a.mov_imm64(X_SCR1, VAL_PTAG_STRING);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    TYPEOF_TAG_IS_OBJECT => {
-                        a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                        a.and_x(X_SCR0, X_SCR0, X_SCR1);
-                        a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    _ => a.mov_imm64(X_SCR0, u64::from(negate)),
-                }
-                self.store_gp(dst, X_SCR0);
-            }
+            HirOp::TaggedIsTypeOf { val, tag } => self.type_test(dst, *val, *tag),
             HirOp::TaggedStrictEq { a: va, b: vb } | HirOp::TaggedStrictNeq { a: va, b: vb } => {
                 let is_neq = matches!(inst.op, HirOp::TaggedStrictNeq { .. });
                 self.load_gp(1, *va);
@@ -1405,6 +1375,23 @@ impl<'a> Arm64Emitter<'a> {
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::Call { deopt, .. } | HirOp::CallProp { deopt, .. } | HirOp::Construct { deopt, .. } => {
                 self.guest_call(inst, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            HirOp::AllocObjBuf { tid, deopt } if self.direct_stores && self.cold_calls
+                && std::env::var_os("IBEX_JIT_NO_ARM_TEMPLATE").is_none() => {
+                self.allocate_template(dst, *tid, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            // @ref LLP 0032.002#2.4 — an unprofiled global read on the
+            // alternate path need not evict the common numeric path.
+            HirOp::GetGlobalById { deopt, .. } if self.result_branch => {
+                let miss = self.exit_stub(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
+                Arm64Asm::new(&mut self.buf).b(miss);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            HirOp::CallBuiltinOp { bid, args, deopt, .. } if args.len() == 1
+                && *bid == ibex_vm::builtin_ids::BuiltinId::MathLog as u16 => {
+                self.unary_log(dst, args[0], *deopt);
             }
             HirOp::ArrayPushRet { deopt, .. }
             | HirOp::CallBuiltinOp { deopt, .. }

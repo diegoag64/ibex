@@ -348,7 +348,8 @@ fn is_nested_proto_callee_supported(
                     return false;
                 }
             }
-            DecodedOp::PutById { obj, ic, .. } => {
+            // @ref LLP 0032.003#2.1 — an ARM64 store exit would replay both charged calls.
+            DecodedOp::PutById { obj, ic, .. } if !cfg!(all(feature = "jit", unix, target_arch = "aarch64")) => {
                 match snap.callee_ic_hints.get(&(cfid, ic)) {
                     Some(&IcHint::MonoOwnInline { shape_id, .. }) => {
                         if let Some((prev_r, prev_sh)) = put_target {
@@ -894,7 +895,8 @@ pub(crate) fn is_eligible_cfg_callee(
                 seen_store = true;
                 has_effect_or_branch = true;
             }
-            DecodedOp::PutById { ic, .. } => {
+            // @ref LLP 0032.003#2.1 — keep the store in its own frame on ARM64.
+            DecodedOp::PutById { ic, .. } if !cfg!(all(feature = "jit", unix, target_arch = "aarch64")) => {
                 if !matches!(
                     snap.callee_ic_hints.get(&(cfid, ic)),
                     Some(IcHint::MonoOwnInline { .. } | IcHint::MonoOwnOverflow { .. })
@@ -904,9 +906,7 @@ pub(crate) fn is_eligible_cfg_callee(
                 seen_store = true;
                 has_effect_or_branch = true;
             }
-            DecodedOp::GetById { ic, .. } => {
-                let _ = (ic, snap);
-            }
+            DecodedOp::GetById { .. } => {}
             DecodedOp::GetByVal { .. } | DecodedOp::GetByIdx { .. } => {
                 has_effect_or_branch = true;
             }
@@ -1414,7 +1414,7 @@ fn nested_collection_methods_replay_accessors_and_charge_both_calls() {
     check_collection_case(src, 2, false);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn filtered_method_receivers_preserve_coercion_getters_and_fuel() {
     let source = r#"

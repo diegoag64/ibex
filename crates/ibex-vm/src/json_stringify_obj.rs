@@ -85,7 +85,16 @@ fn write_plain_container(
                     let (raw, wide, _, _) = unsafe { string_parts(&vm.heap, string) };
                     if wide || !prop.write_short_text(&ctx.key_bytes, out, first, raw) {
                         prop.write_prefix(&ctx.key_bytes, out, first);
-                        write_string_fast(vm, string, out, &mut ctx.all_ascii);
+                        // @ref LLP 0007.011#2.1 — only the shared walk reuses quoted bytes.
+                        let index = (start as usize + i) % ctx.quoted_fields.len();
+                        let slot = &mut ctx.quoted_fields[index];
+                        if slot.string == string {
+                            out.extend_from_within(slot.start..slot.end);
+                        } else {
+                            let offset = out.len();
+                            write_string_fast(vm, string, out, &mut ctx.all_ascii);
+                            *slot = QuotedField { string, start: offset, end: out.len() };
+                        }
                     }
                     first = false;
                     continue;

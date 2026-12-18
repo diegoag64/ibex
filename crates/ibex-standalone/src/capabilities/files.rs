@@ -21,8 +21,15 @@ pub(super) struct Grant {
 }
 
 pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
-    let mut result = PathBuf::new();
-    for component in std::env::current_dir()?.join(path).components() {
+    let joined;
+    let path = if path.is_absolute() {
+        path
+    } else {
+        joined = std::env::current_dir()?.join(path);
+        &joined
+    };
+    let mut result = PathBuf::with_capacity(path.as_os_str().len());
+    for component in path.components() {
         match component {
             Component::ParentDir => {
                 result.pop();
@@ -434,9 +441,14 @@ mod unix {
         ) -> io::Result<(File, PathBuf)> {
             let dev = id(&self.dir)?.0;
             let mut resolved = name.to_owned();
-            let mut pinned = self.identity.lock().map_err(|_| DENIED)?;
+            // @ref LLP 0019.004#5-where-to-enforce — only exact grants bind
+            // a leaf across opens. Keep that lock through exclusive creation.
+            let mut pinned = (!self.tree)
+                .then(|| self.identity.lock().map_err(|_| DENIED))
+                .transpose()?;
             'resolve: for _ in 0..32 {
-                let mut dir = self.dir.try_clone()?;
+                let mut child;
+                let mut dir = &self.dir;
                 let mut here = if self.tree {
                     self.name.clone()
                 } else {
@@ -453,14 +465,14 @@ mod unix {
                         return Err(DENIED.into());
                     }
                     return Ok((
-                        at(&dir, &c(OsStr::new("."))?, libc::O_DIRECTORY, 0)?,
+                        at(dir, &c(OsStr::new("."))?, libc::O_DIRECTORY, 0)?,
                         resolved,
                     ));
                 }
                 while let Some(Component::Normal(part)) = todo.next() {
                     let leaf = c(part)?;
                     let last = todo.peek().is_none();
-                    let expected = match stat(&dir, &leaf) {
+                    let expected = match stat(dir, &leaf) {
                         Ok(st) => {
                             let kind = st.st_mode & libc::S_IFMT;
                             if kind == libc::S_IFLNK && self.right == Right::Import {
@@ -520,15 +532,16 @@ mod unix {
                         Err(e) => return Err(e),
                     };
                     if !last {
-                        dir = at(&dir, &leaf, libc::O_DIRECTORY, 0)?;
-                        if Some(id(&dir)?) != expected {
+                        child = at(dir, &leaf, libc::O_DIRECTORY, 0)?;
+                        dir = &child;
+                        if Some(id(dir)?) != expected {
                             return Err(DENIED.into());
                         }
                         here.push(part);
                         continue;
                     }
-                    if !self.tree
-                        && (match pinned.as_ref() {
+                    if let Some(bound) = pinned.as_deref()
+                        && (match bound.as_ref() {
                             Some(file) => Some(id(file)?) != expected,
                             None => expected.is_some(),
                         })
@@ -542,7 +555,7 @@ mod unix {
                     } else {
                         flags
                     };
-                    let file = at(&dir, &leaf, actual & !libc::O_TRUNC, mode)?;
+                    let file = at(dir, &leaf, actual & !libc::O_TRUNC, mode)?;
                     let meta = file.metadata()?;
                     let identity = (meta.dev(), meta.ino());
                     if meta.dev() != dev
@@ -551,8 +564,10 @@ mod unix {
                     {
                         return Err(DENIED.into());
                     }
-                    if !self.tree && pinned.is_none() {
-                        *pinned = Some(file.try_clone()?)
+                    if let Some(bound) = pinned.as_deref_mut()
+                        && bound.is_none()
+                    {
+                        *bound = Some(file.try_clone()?);
                     }
                     if flags & libc::O_TRUNC != 0 {
                         file.set_len(0)?;

@@ -16,6 +16,16 @@ pub(super) fn adds_call_result(hir: &HirFunction) -> bool {
     }) && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
 }
 
+// @ref LLP 0032.002#2.1 — a helper supplies the object for a later
+// indexed read. Keep the existing closure, arity and pause checks.
+pub(super) fn reads_call_result(hir: &HirFunction) -> bool {
+    cfg!(target_os = "macos") && enabled() && !hir.has_exc_handlers
+        && hir.insts.iter().any(|i| {
+            let HirOp::GetByVal { obj, .. } = i.op else { return false };
+            !i.dead && matches!(&hir.inst(obj).op, HirOp::Call { args, .. } if args.len() <= 5)
+        }) && std::env::var_os("IBEX_JIT_NO_ARM_ARRAY_CALL").is_none()
+}
+
 impl Arm64Emitter<'_> {
     // @ref LLP 0032.003#2.2 — ToPropertyKey preserves a numeric input
     // in the VM. Leave object coercion at the original bytecode PC.
@@ -101,6 +111,27 @@ impl Arm64Emitter<'_> {
 
     pub(super) fn indexed_load(&mut self, dst: ValId, obj: ValId, key: ValId, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
+        // @ref LLP 0032.001#2.3 — captured keys can be symbols. Pass the
+        // live key and receiver to the noncollecting read on every use.
+        #[cfg(target_os = "macos")]
+        if matches!(self.hir.inst(key).op, HirOp::GetUpval(_))
+            && std::env::var_os("IBEX_JIT_NO_ARM_CAPTURED_READ").is_none()
+        {
+            self.load_gp(2, obj);
+            self.load_gp(3, key);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            a.mov_x(0, X_VM);
+            a.mov_x(1, X_CAGE);
+            a.add_x_imm(4, X_SP, 0);
+            self.emit_call_helper(JitHelperId::CompactGetByVal);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            a.cbz_w(0, miss);
+            a.ldr_x(X_SCR0, X_SP, 0);
+            self.store_gp(dst, X_SCR0);
+            #[cfg(test)]
+            CAPTURED_READ.set(true);
+            return;
+        }
         self.indexed_storage(obj, key, miss, None);
         let values = self.buf.new_label();
         let done = self.buf.new_label();
@@ -214,5 +245,7 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(target_os = "macos")]
+    pub(super) static CAPTURED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }

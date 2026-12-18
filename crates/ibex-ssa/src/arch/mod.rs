@@ -15,6 +15,8 @@ fn prefer_boxed_fields(hir: &crate::hir::HirFunction) -> bool {
 
 pub mod aarch64;
 pub mod aarch64_enc;
+#[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
+pub(crate) mod record;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) mod regexp_scan;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]

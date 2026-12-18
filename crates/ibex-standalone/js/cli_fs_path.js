@@ -537,6 +537,7 @@ export function init(host, handle) {
   Object.setPrototypeOf(Stats.prototype, StatsBase.prototype);
   class BigIntStats extends StatsBase {}
   function makeStats(raw, big) {
+    if (!big && Object.getPrototypeOf(raw) === Stats.prototype) return raw;
     const result = Object.create(big ? BigIntStats.prototype : Stats.prototype);
     for (const key of statKeys) result[key] = big ? BigInt(raw[key] ?? 0) : raw[key] ?? 0;
     for (const key of timeKeys)
@@ -662,7 +663,8 @@ export function init(host, handle) {
       : cb;
     try {
       const big = !!opts?.bigint;
-      return run("fsStat", [toPathStr(path),link,big], complete, raw => makeStats(raw,big));
+      const proto = complete || big ? undefined : Stats.prototype;
+      return run("fsStat", [toPathStr(path),link,big,proto], complete, raw => makeStats(raw,big));
     } catch (e) {
       if (cb || !optional || !missing(e)) throw e;
     }
@@ -711,7 +713,9 @@ export function init(host, handle) {
     const view = byteView(buf, offset, length);
     const args = [fdValue(fd), Math.min(view.byteLength, maxTransfer), readPosition(pos, view.byteLength)];
     if (!view.byteLength) return cb ? proc.nextTick(cb, null, 0, buf) : 0;
+    if (!cb) args.push(view);
     return run("fsReadFd", args, cb && ((err,n) => cb(err, n ?? 0, buf)), raw => {
+      if (typeof raw === "number") return raw;
       if (raw.byteLength) view.set(raw);
       return raw.byteLength;
     });
@@ -983,7 +987,8 @@ export function init(host, handle) {
   method("close", (cb, fd) => run("fsCloseFd",[fdValue(fd)],cb), false);
   method("fstat", (cb, fd, opts) => {
     const big = !!opts?.bigint;
-    return run("fsFstat",[fdValue(fd),big],cb, raw => makeStats(raw,big));
+    const proto = cb || big ? undefined : Stats.prototype;
+    return run("fsFstat",[fdValue(fd),big,undefined,proto],cb, raw => makeStats(raw,big));
   }, false);
   method("fsync", (cb, fd) => run("fsFsync",[fdValue(fd)],cb), false);
   method("fdatasync", (cb, fd) => run("fsFdatasync",[fdValue(fd)],cb), false);

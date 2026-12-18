@@ -69,6 +69,10 @@ impl Arm64Emitter<'_> {
         a.mov_x(0, X_VM);
         a.mov_x(1, X_CAGE);
         a.mov_imm64(4, u64::from(atom));
+        #[cfg(all(test, target_os = "macos"))]
+        if self.result_branch {
+            RESULT_WRITE.set(true);
+        }
         self.emit_call_helper(JitHelperId::CompactPutById);
         Arm64Asm::new(&mut self.buf).cbz_w(0, miss);
         #[cfg(test)]
@@ -127,6 +131,25 @@ impl Arm64Emitter<'_> {
         self.store_gp(dst, X_SCR0);
     }
 
+    // @ref LLP 0032.001#2.3 — the template helper cannot collect.
+    // A nursery or materialization miss says nothing about the loop guards.
+    #[cfg(target_os = "macos")]
+    pub(super) fn allocate_template(&mut self, dst: ValId, tid: u16, deopt: u32) {
+        let miss = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_x(0, X_VM);
+        a.mov_x(1, X_CAGE);
+        a.mov_imm64(2, u64::from(tid));
+        a.add_x_imm(3, X_SP, 0);
+        self.emit_call_helper(JitHelperId::TryObjectTemplate);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cbz_w(0, miss);
+        a.ldr_x(X_SCR0, X_SP, 0);
+        self.store_gp(dst, X_SCR0);
+        #[cfg(test)]
+        TEMPLATE.set(true);
+    }
+
     pub(super) fn store_field(
         &mut self,
         obj: ValId,
@@ -136,29 +159,31 @@ impl Arm64Emitter<'_> {
         integer: bool,
     ) {
         let miss = self.alloc_deopt_stub(deopt);
-        let HirOp::GuardObjShape {
-            shape_id,
-            min_inline_cap,
-            ..
-        } = self.hir.inst(obj).op
-        else {
-            Arm64Asm::new(&mut self.buf).b(miss);
-            return;
+        let shape = match self.hir.inst(obj).op {
+            HirOp::GuardObjShape { shape_id, min_inline_cap, .. } if slot < min_inline_cap => {
+                Some(shape_id)
+            }
+            // @ref LLP 0032.001#2.3 — PutOwnBySlot names the physical slot.
+            // Recheck the live flags and capacity even for a literal.
+            #[cfg(target_os = "macos")]
+            HirOp::AllocObjBuf { .. } if self.direct_stores && !integer => None,
+            _ => {
+                Arm64Asm::new(&mut self.buf).b(miss);
+                return;
+            }
         };
-        if slot >= min_inline_cap {
-            Arm64Asm::new(&mut self.buf).b(miss);
-            return;
-        }
-        self.writable_header(obj, false, miss);
+        self.writable_header(obj, shape.is_none(), miss);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.mov_w(2, 2);
         a.mov_imm64(X_SCR3, u64::from(slot));
         a.cmp_w(X_SCR1, X_SCR3);
         a.b_cond(ArmCond::Ls, miss);
-        a.ldr_w(X_SCR1, X_SCR2, 4);
-        a.mov_imm64(X_SCR3, u64::from(shape_id));
-        a.cmp_w(X_SCR1, X_SCR3);
-        a.b_cond(ArmCond::Ne, miss);
+        if let Some(shape_id) = shape {
+            a.ldr_w(X_SCR1, X_SCR2, 4);
+            a.mov_imm64(X_SCR3, u64::from(shape_id));
+            a.cmp_w(X_SCR1, X_SCR3);
+            a.b_cond(ArmCond::Ne, miss);
+        }
         let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot);
         if integer {
             // @ref LLP 0032.001#2.1 — bitwise operations on two small integers
@@ -201,7 +226,54 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(target_os = "macos")]
+    pub(super) static TEMPLATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static RECORD_STORES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static INLINE_CALLER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static RESULT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn numeric_result_keeps_effects_across_a_cold_global_and_replaced_constructor() {
+    use super::packed::tests::run;
+    let src = r#"
+      var builds=0,hits=0,sets=0;
+      function Row(){ builds++; }
+      function value(x){ hits++; return x*2; }
+      function make(x,f) {
+        var r=new Row();
+        r.input=x;
+        var a=f(x);
+        var b=(a*a + x*x) - x*2;
+        if(b>1000) r.out=Math.sqrt(b);
+        else r.out=b;
+        return r;
+      }
+      for(var i=0;i<55;i++){
+        var row=make(i%9,value);
+        print(row.input,row.out,builds,hits);
+      }
+      print(make(90,value).out,builds,hits);
+      Row=function(){
+        ++builds;
+        return {set input(v){if(++sets===3)throw v;}};
+      };
+      for(var n=1;n<6;n++){
+        try{print(make(n,value).out,builds,hits,sets);}
+        catch(e){print(e,builds,hits,sets);}
+      }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        RESULT_WRITE.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none() {
+        assert!(RESULT_WRITE.get());
+    }
 }

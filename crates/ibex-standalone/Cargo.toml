@@ -72,6 +72,8 @@ path = "src/bin/ibex.rs"
 required-features = ["builder"]
 
 [dependencies]
+data-encoding = "2"
+memchr = "2"
 brotlic-sys = { version = "0.2.5", optional = true }
 zstd-safe = { version = "8.4.0", default-features = false, features = ["std", "zstdmt"], optional = true }
 zlib-rs = { version = "0.6.9", default-features = false, features = ["std"], optional = true }

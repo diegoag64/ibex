@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Relative to original Ibex, the 13-app JIT-less suite measured 1.581× on Pixel 10a, 1.755× on Pixel 5, 1.741× on macOS on M6 and 1.685× on iOS Simulator on M6. Two of the 13 apps reached 1.67× on all four targets. [Current results by app](#decimal-calls-and-native-function-selection)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.639× on Pixel 10a, 1.940× on Pixel 5, 1.886× on macOS M6, 1.848× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-native-builtin-calls)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -538,6 +538,567 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 ```
 
 The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
+
+## Native builtin calls in the React TSX dashboard
+
+The compiler used the callee load or property name to predict three native operations. It checked the live unbound builtin after ordinary lookup. It could return an existing string from `String`, check an ordinary value for `Array.isArray`, and compare two nonnegative numbers for `Math.max`. Coercion, proxies and other argument types followed the existing call paths. Seven call sites qualified in the dashboard’s 30 selected functions.
+
+Each target completed 54 new confirmation rounds on the unmodified dashboard. The control already included the record-comparison optimization. The two held-out dashboards ran for 28 paired rounds each. A position feed and the Delaunay/RBush application each ran for 40 rounds using identical function selections, runtime archives and training inputs between each pair of builds. Parentheses give paired 95% bootstrap intervals.
+
+| Native-call throughput | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Dashboard / record-comparison control | 1.012× (1.000–1.023) | 1.036× (1.021–1.052) | 1.047× (1.040–1.058) | 1.025× (0.971–1.082) |
+| Dashboard / original Ibex | 1.584× (1.572–1.598) | 2.007× (1.984–2.032) | 1.948× (1.941–1.954) | 1.795× (1.724–1.868) |
+| Small dashboard and page / control | 1.038× (0.978–1.101) | 1.025× (1.006–1.044) | 1.043× (1.030–1.056) | 1.034× (0.952–1.119) |
+| Large dashboard, reversed actions / control | 1.013× (0.981–1.047) | 1.009× (0.989–1.031) | 1.032× (1.022–1.043) | 1.019× (0.941–1.104) |
+| Position feed / matched control | 0.987× (0.960–1.014) | 1.014× (0.927–1.103) | 0.997× (0.988–1.009) | 0.987× (0.931–1.045) |
+| Delaunay / matched control | 1.002× (1.000–1.004) | 1.005× (0.993–1.017) | 1.000× (0.996–1.003) | 1.004× (0.987–1.020) |
+
+Adoption required at least 2% higher throughput in fresh confirmation, a lower interval bound above parity and an upper bound of at least 0.97 on both held-out dashboards. The general compiler change needed two qualifying targets and the same regression check on the two other applications.
+
+The dashboard package uses the new calls on Pixel 5, macOS M6. The other targets retain the record-comparison package.
+
+The primary native macOS measurements used M6 mini E. A separate 54-round confirmation on mini F measured 1.049× (1.039–1.064) against the record-comparison control.
+
+### All 13 applications after native builtin calls
+
+All 13 applications ran for 18 balanced rounds per target against original Ibex at `e4126815`. Twelve kept the preceding suite’s exact images and bytecode. Only the dashboard package selection varied.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.274× | 1.673× | 1.700× | 1.755× |
+| `server-access-log` | 1.809× | 3.399× | 2.450× | 2.392× |
+| `server-position-feed` | 1.432× | 2.173× | 2.169× | 2.031× |
+| `react-tsx-native` | 1.598× | 2.022× | 1.922× | 1.760× |
+| `edge-api-hono` | 1.829× | 2.084× | 1.933× | 2.068× |
+| `graphql-engine` | 1.548× | 1.534× | 1.598× | 1.592× |
+| `react-dom-ssr` | 1.431× | 1.505× | 1.545× | 1.525× |
+| `search-etl-minisearch` | 2.020× | 2.025× | 2.044× | 1.991× |
+| `css-linter-postcss` | 1.410× | 1.425× | 1.641× | 1.621× |
+| `prettier-format-js` | 1.562× | 1.570× | 1.471× | 1.461× |
+| `async-sse-pipeline` | 2.595× | 3.925× | 3.122× | 2.856× |
+| `protocols-msgpack-xml-csv` | 1.461× | 1.455× | 1.627× | 1.617× |
+| `spatial-delaunay-rbush` | 1.706× | 1.775× | 1.845× | 1.788× |
+| **Suite** | **1.639×** | **1.940×** | **1.886×** | **1.848×** |
+| Applications ≥1.67× | 5/13 | 8/13 | 8/13 | 8/13 |
+
+5 applications reached 1.67× on all four targets. All four lower bounds cleared 1.67× for 5 applications.
+
+Compiler `30493b5f` reproduced both generated dashboard inputs and the scored executables for Android, macOS and iOS Simulator by SHA-256. The archive contains the selected functions, matched guest profiles, inputs, compiler flags, diagnostics and build hashes. All packages used the same `110180f3` runtime archives. [Inputs and guest profiles](profiles-jitless-arm64-named-native-calls.tar.gz)
+
+This follow-up verified 4,978 timed launches. Every launch checked its full output sequence, and optimized packages matched their expected bytecode fuel. The physical phones recorded thermal status zero before and after each accepted round. A regression fixture exercised method replacement, a bound maximum function, proxies, getters, coercions, signed zeros and NaN under GC stress and stepped fuel. A separate deterministic check of the record optimization compared 1,024 varied pairs three times each. Native and interpreted execution agreed on the result, getter count, fuel and pauses under six grant and GC configurations. [Raw observations and build metadata](results-jitless-arm-67-percent.json)
+
+## React TSX dashboard record comparisons on ARM64
+
+The dashboard renders a component tree after each action and compares it with the previous tree. The tree diff accounted for 11.9% of sampled cycles on the Pixel 10a. Rendering accounted for 9.4%, and element construction accounted for 5.2%. The diff repeatedly enumerates both property objects, compares their values and counts missing fields. For ordinary objects with the same shape, Ibex can read the cached enumerable keys once and omit both temporary key arrays. It checks the live builtin and property slots first. Getters, proxies, a changed enumeration method, incompatible shapes, GC stress and fuel boundaries take the ordinary bytecode path. A separate 32-launch sample of the selected Pixel 10a image put the tree diff at 8.6% of cycles and rendering at 11.7%.
+
+All four targets kept their existing 30 selected functions. The matched control and the new compiler used identical application bytecode, runtime archives, optimization flags, training input and function selections. Each generated program had its own guest profile. The confirmation ran 64 balanced rounds per target. Ratios measure throughput. Parentheses give paired 95% bootstrap intervals. The compiler emitted the comparison in one selected function across the 13 applications.
+
+| React TSX dashboard throughput | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Previous package / original Ibex | 1.439× (1.427–1.452) | 1.590× (1.533–1.629) | 1.640× (1.618–1.667) | 1.508× (1.466–1.550) |
+| Record comparisons / matched control | 1.072× (1.060–1.083) | 1.120× (1.106–1.134) | 1.129× (1.119–1.138) | 1.106× (1.051–1.160) |
+| Record comparisons / previous package | 1.080× (1.069–1.091) | 1.206× (1.177–1.254) | 1.135× (1.127–1.142) | 1.161× (1.104–1.214) |
+| Record comparisons / original Ibex | 1.554× (1.541–1.568) | 1.918× (1.897–1.938) | 1.861× (1.832–1.894) | 1.751× (1.674–1.819) |
+
+One held-out dashboard used 83 incidents and a seven-row page. The other used 211 incidents and applied the actions in reverse order. Each ran for 28 balanced rounds per target with the existing guest profiles. Both packages matched Node’s full output sequence and one another’s bytecode fuel.
+
+| Held-out throughput against the matched control | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Small dashboard and page | 1.062× (1.015–1.110) | 1.097× (1.028–1.143) | 1.160× (1.141–1.190) | 1.123× (1.055–1.198) |
+| Large dashboard, reversed actions | 1.060× (1.033–1.090) | 1.083× (1.059–1.106) | 1.098× (1.083–1.118) | 1.089× (1.009–1.171) |
+
+We also measured changes to array layout, property copying and builtin calls. The property-copy and bulk-append probe used the feasibility build as its control. The array-layout and native-call probes used the compiler-emitted record comparison as their control. The table reports the incremental effects.
+
+| Additional probes against their controls | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Property copying and bulk append | 0.993× (0.979–1.008) | 1.014× (0.998–1.031) | 1.002× (0.985–1.013) | 0.988× (0.916–1.067) |
+| Packed backing for singleton arrays | 1.015× (0.999–1.031) | 1.012× (0.996–1.027) | 1.010× (0.998–1.028) | 0.997× (0.924–1.075) |
+| Guarded native string, array and maximum calls | 1.007× (0.991–1.024) | 1.030× (1.012–1.048) | 1.037× (1.031–1.042) | 1.051× (0.963–1.149) |
+| Compiler-inferred native calls throughout the selected functions | 1.004× (0.990–1.019) | 1.027× (1.008–1.047) | 1.035× (1.025–1.044) | 1.037× (0.959–1.123) |
+
+A separate Pixel 10a probe returned rendered leaves directly for strings, nulls, booleans and short dense arrays of these values. It measured 1.002× (0.985–1.020) against the record-comparison package in 32 balanced rounds.
+
+An independent four-iteration training workload also chose alternate native function sets. Its selections contained 16, 19, 24, 28 functions in table order. The confirmation isolates the compiler change by retaining the common 30-function selection.
+
+### All 13 applications after dashboard record comparisons
+
+Each application ran for 18 balanced rounds per target against original Ibex at `e4126815`. The other 12 applications used the previous suite’s exact images and bytecode, verified by SHA-256. All applications carry equal weight in the suite.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.279× | 1.747× | 1.705× | 1.801× |
+| `server-access-log` | 1.791× | 3.333× | 2.415× | 2.413× |
+| `server-position-feed` | 1.416× | 2.165× | 2.123× | 2.010× |
+| `react-tsx-native` | 1.585× | 1.913× | 1.866× | 1.748× |
+| `edge-api-hono` | 1.804× | 2.159× | 1.910× | 2.001× |
+| `graphql-engine` | 1.543× | 1.521× | 1.596× | 1.597× |
+| `react-dom-ssr` | 1.436× | 1.532× | 1.520× | 1.521× |
+| `search-etl-minisearch` | 2.039× | 2.041× | 2.050× | 1.983× |
+| `css-linter-postcss` | 1.413× | 1.431× | 1.621× | 1.613× |
+| `prettier-format-js` | 1.562× | 1.559× | 1.473× | 1.444× |
+| `async-sse-pipeline` | 2.584× | 3.870× | 3.170× | 2.831× |
+| `protocols-msgpack-xml-csv` | 1.464× | 1.466× | 1.601× | 1.613× |
+| `spatial-delaunay-rbush` | 1.701× | 1.769× | 1.822× | 1.784× |
+| **Suite** | **1.635×** | **1.941×** | **1.870×** | **1.841×** |
+| Applications ≥1.67× | 5/13 | 8/13 | 8/13 | 8/13 |
+
+5 applications reached 1.67× on all four targets. All four lower interval bounds cleared 1.67× for 5 applications. The Apple mobile target was an iOS Simulator on M6 mini E. Native macOS used M6 mini F.
+
+### Reproducing the dashboard measurements
+
+The study checked 7,032 timed launches across screening, confirmation, held-out inputs and the suite. Both phones recorded thermal status zero before and after every accepted round. A separate fixture ran 292 launches across 73 fuel grants with GC stress on and off. The native and bytecode builds agreed on output, fuel and pause counts. A further 146 native UBSan runs matched the same results. [Raw observations and build metadata](results-jitless-arm-67-percent.json)
+
+Use compiler `c4460f97` for the new package and `26b54210` for the matched control. Both link the `110180f3` runtime archives. The profile archive contains the scored input, separate training input, two held-out inputs, selection, guest profiles and build hashes. Use the filename and flags in its manifest, pass `--aot-select selection.json --emit-c guest.c -o app.ibc`, and compile the guest with the corresponding LLVM profile. For alternate inputs, use stdin and pass the scored pathname through `--filename`. The landed compiler reproduced the scored bytecode, generated C, three object files and three executables by SHA-256. [Dashboard inputs and guest profiles](profiles-jitless-arm64-record-comparisons.tar.gz) · [Runtime profiles](profiles-jitless-arm-symbol-captures.tar.gz)
+
+## Delaunay nearest-neighbor search on ARM64
+
+In the retained Delaunay/RBush package, nearest-neighbor walking (Delaunay’s `_step`) accounted for 18.4% of sampled Pixel 10a cycles. Edge legalization accounted for 15.9%. The walk follows triangle indices through typed arrays and compares squared distances. A compiler experiment counted 1,048,767 completed walk iterations. An early continue in edge legalization completed only nine fast iterations in 353,736 entries. Restricting the optimization to loop headers with one backedge removed that check from edge legalization. A separate 32-launch sample of the selected Pixel 10a package put the walk at 10.8% of cycles and edge legalization at 18.4%.
+
+Ibex compiles the guarded, read-only walk from ordinary bytecode. The straight-line calculation before the loop shares its checked array views and numeric registers with the loop. If the walk leaves the supported path, ordinary code resumes with the values and fuel from the last completed iteration. Across the 13 applications’ selected functions, the compiler emitted one such region, in Delaunay. In a 32-round Pixel 10a screen, guarding the two layouts measured 1.692× (1.686–1.698) against original Ibex. Using a general numeric-kind load measured 1.665× (1.661–1.669). Arrays that supply subscripts use a guarded signed or unsigned 32-bit load. Other loop arrays use a guarded Float64 load. Alternative layouts take the ordinary path.
+
+All four targets used the same 50 selected functions and the same compiler variant. The matched control used those functions, the same runtime archives and flags, and a guest profile trained on the same separate input. Each target completed 72 balanced confirmation rounds. Intervals are paired 95% bootstrap intervals. The linked Android executable was 1,240 bytes smaller than the matched control. The two Apple executable sizes were identical to their controls.
+
+| Delaunay throughput | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Previous package / original Ibex | 1.486× (1.484–1.488) | 1.468× (1.453–1.483) | 1.557× (1.552–1.562) | 1.522× (1.512–1.532) |
+| Indexed walk / matched control | 1.142× (1.139–1.144) | 1.144× (1.131–1.159) | 1.186× (1.183–1.188) | 1.171× (1.161–1.182) |
+| Indexed walk / previous package | 1.143× (1.141–1.146) | 1.207× (1.192–1.221) | 1.184× (1.182–1.185) | 1.172× (1.163–1.182) |
+| Indexed walk / original Ibex | 1.699× (1.695–1.703) | 1.771× (1.753–1.791) | 1.843× (1.837–1.849) | 1.784× (1.771–1.797) |
+
+The two held-out inputs used 3,989 points from a different random seed. One grouped the points into 21 clusters and issued 827 nearest-neighbor queries. The other skipped those queries and retained triangulation, Voronoi and RBush work. Each input ran for 36 balanced rounds per target.
+
+| Held-out throughput vs. matched control | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Clustered points and queries | 1.227× (1.221–1.234) | 1.285× (1.264–1.307) | 1.281× (1.277–1.285) | 1.265× (1.251–1.280) |
+| Construction only | 1.004× (0.992–1.013) | 0.999× (0.981–1.016) | 1.003× (0.997–1.011) | 1.000× (0.978–1.023) |
+
+Early macOS screening ran on M6 mini F. A concurrent JIT study occupied F during the later rounds. The final layout comparisons, held-out inputs, confirmation and full macOS suite ran on M6 mini E, serialized with its iOS Simulator runs.
+
+Mini F subsequently completed a separate 72-round confirmation, measuring 1.840× (1.838–1.843) against original Ibex and 1.190× (1.186–1.194) against the matched control.
+
+### All 13 applications after indexed buffer walks
+
+All 13 applications ran for 18 balanced rounds per target against original Ibex at `e4126815`. The other 12 applications used the preceding suite’s exact binaries and bytecode, checked by SHA-256. The suite gives each application equal weight.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.411× | 1.690× | 1.675× | 1.767× |
+| `server-access-log` | 1.770× | 3.280× | 2.527× | 2.369× |
+| `server-position-feed` | 1.390× | 2.191× | 2.170× | 1.988× |
+| `react-tsx-native` | 1.468× | 1.590× | 1.647× | 1.519× |
+| `edge-api-hono` | 1.803× | 2.110× | 1.934× | 2.017× |
+| `graphql-engine` | 1.550× | 1.525× | 1.618× | 1.599× |
+| `react-dom-ssr` | 1.438× | 1.522× | 1.555× | 1.521× |
+| `search-etl-minisearch` | 2.048× | 2.052× | 2.048× | 2.001× |
+| `css-linter-postcss` | 1.413× | 1.392× | 1.646× | 1.620× |
+| `prettier-format-js` | 1.569× | 1.569× | 1.459× | 1.443× |
+| `async-sse-pipeline` | 2.625× | 3.849× | 3.161× | 2.806× |
+| `protocols-msgpack-xml-csv` | 1.468× | 1.446× | 1.627× | 1.611× |
+| `spatial-delaunay-rbush` | 1.698× | 1.752× | 1.843× | 1.796× |
+| **Suite** | **1.637×** | **1.897×** | **1.871×** | **1.817×** |
+| Apps at ≥1.67× | 5/13 | 7/13 | 7/13 | 7/13 |
+
+5 of 13 applications reached 1.67× across all four targets. All four lower confidence bounds exceeded 1.67× for `server-access-log`, `edge-api-hono`, `search-etl-minisearch`, `async-sse-pipeline`, `spatial-delaunay-rbush`. The Apple mobile target is an iOS Simulator running on an M6.
+
+A second 18-round macOS suite on mini F measured 1.865× (1.855–1.872) over original Ibex across all 13 applications. Delaunay measured 1.834× (1.827–1.841) in that suite.
+
+### Reproducing the Delaunay measurements
+
+The study verified 10,510 timed launches across screening, held-out inputs, confirmation and the full suite. Each launch checked the Node result, full sequence and iteration count. Every optimized package matched the expected bytecode fuel. Both phones recorded thermal status zero before and after each accepted round. A separate 292-launch fixture checked interpreted and native output, fuel and pause counts across fuel grants and GC stress settings. A further 146 native launches with Clang’s undefined-behavior sanitizer matched the same bytecode results. [Raw observations and build metadata](results-jitless-arm-67-percent.json)
+
+Use `26b54210` for the indexed walks and `46f23029` for the matched control. The selected profile is `entry.profdata`. Use the `110180f3` runtime archives and the general runtime profiles. Compile the scored file at the pathname in the manifest. For the alternate inputs, pass stdin with `--filename` set to the same pathname. Use `--aot-select selection.json --emit-c guest.c -o app.ibc`, then compile with the manifest flags and `-fprofile-instr-use=<profile>`. Use the platform SDKs and link commands below, with output names `android`, `mac` and `sim`. Rebuilding from the landed compiler reproduced the scored bytecode, generated C, three object files and three executables by SHA-256. When applying the macOS-trained guest profile on Android, Clang ignored mismatched counters for five of 112 functions in the selected package. The manifest includes the diagnostics. [Inputs, selection and guest profiles](profiles-jitless-arm64-indexed-walks.tar.gz) · [Runtime profiles](profiles-jitless-arm-symbol-captures.tar.gz)
+
+## MiniSearch fuzzy search on ARM64
+
+On Pixel 10a, the recursive fuzzy search accounted for 24.9% of sampled cycles in the retained MiniSearch package. Each character compares three neighboring byte costs, stores the least cost, and updates a running minimum. The AOT compiler recognizes this calculation from verified bytecode. The shipped compiler uses the original JavaScript and function selections. A feasibility build counted 2,377,889 matrix columns across 500,940 successful row checks.
+
+Each host completed 72 balanced rounds of four packages on the scored input. The matched control used the same selected functions, training input, runtime archive and compiler flags as the new package. The retention comparison uses the previously selected executable on each device. The intervals below are 95% paired bootstrap intervals.
+
+| MiniSearch throughput | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Previous selection / original Ibex | 1.563× (1.560–1.567) | 1.567× (1.554–1.580) | 1.521× (1.515–1.528) | 1.493× (1.484–1.503) |
+| Edit rows / matched control | 1.299× (1.295–1.302) | 1.326× (1.312–1.340) | 1.337× (1.314–1.353) | 1.337× (1.328–1.345) |
+| Edit rows / previous selection | 1.298× (1.294–1.302) | 1.322× (1.308–1.337) | 1.332× (1.309–1.348) | 1.335× (1.326–1.343) |
+| Edit rows / original Ibex | 2.029× (2.024–2.035) | 2.072× (2.053–2.092) | 2.025× (1.992–2.050) | 1.994× (1.978–2.012) |
+
+Two held-out workloads used the same 823-document corpus with different queries from the scored and training inputs. The typo-heavy workload uses a 0.35 fuzzy threshold. The exact-match workload disables fuzzy and prefix search. Each ran 32 rounds against a matched control on each platform. The macOS confirmation and full suite ran on mini F. The complete macOS holdout ran on mini E after another benchmark interrupted mini F.
+
+| Held-out throughput vs. matched control | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Broader fuzzy search | 1.280× (1.276–1.284) | 1.336× (1.312–1.361) | 1.372× (1.369–1.375) | 1.366× (1.349–1.382) |
+| Exact matches only | 1.006× (1.000–1.012) | 1.000× (0.978–1.021) | 1.003× (0.999–1.007) | 0.988× (0.945–1.034) |
+
+Mini F subsequently finished an independent 32-round holdout. Its broader fuzzy and exact-only ratios were 1.369× (1.362–1.374) and 0.999× (0.993–1.005), respectively.
+
+### All 13 applications after edit distance rows
+
+All 13 programs ran for 18 interleaved rounds per device. MiniSearch used the new compiler. The other 12 used the previous suite’s exact binaries and bytecode, verified by SHA-256. Ratios use the original interpreter at `e4126815`. The suite weights each application equally.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.419× | 1.695× | 1.658× | 1.698× |
+| `server-access-log` | 1.832× | 3.308× | 2.490× | 2.474× |
+| `server-position-feed` | 1.437× | 2.162× | 2.170× | 1.960× |
+| `react-tsx-native` | 1.455× | 1.605× | 1.636× | 1.478× |
+| `edge-api-hono` | 1.738× | 2.099× | 1.927× | 1.985× |
+| `graphql-engine` | 1.537× | 1.500× | 1.590× | 1.601× |
+| `react-dom-ssr` | 1.431× | 1.537× | 1.529× | 1.526× |
+| `search-etl-minisearch` | 2.043× | 2.061× | 2.035× | 1.994× |
+| `css-linter-postcss` | 1.407× | 1.402× | 1.631× | 1.607× |
+| `prettier-format-js` | 1.561× | 1.574× | 1.476× | 1.462× |
+| `async-sse-pipeline` | 2.563× | 3.896× | 3.160× | 2.787× |
+| `protocols-msgpack-xml-csv` | 1.470× | 1.458× | 1.614× | 1.613× |
+| `spatial-delaunay-rbush` | 1.485× | 1.477× | 1.548× | 1.511× |
+| **Suite** | **1.618×** | **1.877×** | **1.834×** | **1.786×** |
+| Apps at ≥1.67× | 4/13 | 6/13 | 5/13 | 6/13 |
+
+All four lower bounds clear 1.67× for `server-access-log`, `edge-api-hono`, `search-etl-minisearch`, `async-sse-pipeline`. The Apple mobile measurements use an iOS Simulator on an M6.
+
+### Reproducing the edit-distance measurements
+
+The retained measurements contain 5,112 launches including screening, held-out inputs and the full suite. Each launch checked the Node output, full sequence and iteration count. Each candidate matched the expected bytecode fuel. Clang reported mismatched profile counters for some functions when using the macOS-trained guest profiles on Android. The manifest records those diagnostics for each build. Both Android phones reported thermal status zero before and after each retained round. A separate fixture compared interpreted and native output, fuel and pause count over 320 launches, including GC stress and changes to `Math.min`. [Raw measurements](results-jitless-arm-67-percent.json)
+
+Use compiler `46f23029` for the edit-row packages and `4e27d0d7` for the matched control. Use the runtime archives built at `110180f3` with the general ARM64 runtime profiles. Compile the scored input as a file at the manifest pathname. For training or held-out inputs, compile stdin with `--filename` set to that same pathname. Pass `--aot-select <mask>/selection.json --emit-c guest.c -o app.ibc`. Compile the guest with Clang 23, the target and SDK from the ARM64 build instructions below, the manifest flags, and `-fprofile-instr-use=<mask>/release.profdata` or the matched `base.profdata`. Re-emitting the scored guest, recompiling it, and linking with image basenames `android`, `mac` or `sim` reproduced all nine edit-row object and executable hashes. [Selection masks, profiles and inputs](profiles-jitless-arm64-edit-rows.tar.gz) · [General runtime profiles](profiles-jitless-arm-symbol-captures.tar.gz)
+
+## Position-feed serialization and runtime profiles
+
+The position feed serializes 12 GeoJSON responses per iteration. In 32 verified processes on Pixel 10a CPU 7, 6,819 cycle samples placed 28.8% of cycles in the plain JSON container walk, 26.4% in the compiled application function and 6.1% in the short string-field writer. The original Ibex reference is `e4126815`. The preceding package selection is `93c86e99`.
+
+Ibex now reuses the quoted bytes of a repeated string field when it reaches the general string writer during a read-only JSON traversal. Eight slots store string identity and offsets into the current output. This keeps the existing path for short ASCII values. An earlier prototype cached the complete prefixed field on every string. That prototype slowed distinct ASCII labels on macOS by 4.6% in 32 paired rounds. [Runtime change](https://github.com/expo/ibex/commit/110180f35d5261bf96a5c749c5009e8eb58ec7d4)
+
+Each cell gives release throughput divided by matched reference throughput in 40 paired rounds, with a 95% interval in parentheses. Both use the same native guest object. The three input variations retain the vehicle data, query and response structure. The repeated-label case uses fixed strings containing escaping and non-ASCII text. The distinct-label cases use the vehicle identifier in place of each type label. The escaped distinct case also changes the identifier prefix.
+
+| Input | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+| --- | ---: | ---: | ---: | ---: |
+| Canonical feed | 0.973× (0.941–1.006) | 0.995× (0.979–1.011) | 1.015× (1.007–1.024) | 1.001× (0.946–1.059) |
+| Repeated escaped labels | 1.113× (1.092–1.134) | 1.197× (1.178–1.216) | 1.136× (1.130–1.144) | 1.150× (1.102–1.198) |
+| Distinct escaped labels | 1.015× (1.004–1.025) | 1.014× (0.997–1.032) | 1.006× (1.000–1.012) | 0.988× (0.955–1.021) |
+| Distinct ASCII labels | 1.001× (0.972–1.031) | 1.001× (0.986–1.016) | 1.007× (1.000–1.015) | 0.981× (0.928–1.035) |
+
+On Pixel 10a, a further 72 matched pairs gave 0.999× (0.993–1.005) on CPU 7 and 1.008× (0.984–1.032) under ordinary scheduling on the canonical feed.
+
+### Runtime training and other experiments
+
+For the application-trained Rust runtime, the alternate input used 1,139 vehicles and 384 repetitions. The canonical input used 1,024 vehicles and 48 repetitions. The guest, native-function selection and C runtime profile were fixed. Android trained on the physical Pixel 10a, macOS on an M1 Max, and iOS on the M6 simulator. Android and macOS reused the Rust profile collected before the quoted-field change. iOS collected its profile with the change present. Each comparison below uses the released code in both arms. The canonical input used 72 paired rounds and each holdout used 36.
+
+| Target | Canonical, app/general profile | Repeated escaped labels | Distinct escaped labels | Selected position-feed package |
+| --- | ---: | ---: | ---: | --- |
+| Pixel 10a | 1.018× (0.997–1.039) | 0.830× (0.813–0.846) | 0.852× (0.844–0.861) | retained |
+| Pixel 5 | 0.994× (0.983–1.005) | 0.909× (0.896–0.923) | 0.941× (0.928–0.955) | retained |
+| macOS M6 | 0.991× (0.982–0.998) | 0.863× (0.851–0.871) | 0.853× (0.848–0.857) | retained |
+| iOS Simulator | 1.023× (0.957–1.093) | 0.884× (0.843–0.928) | 0.913× (0.882–0.945) | retained |
+
+In a separate 50-round screen, the M6 application-trained binary built from the preceding runtime delivered 1.054× (1.048–1.059) the throughput of the retained package. A 64-round repeat with that same binary gave 1.058× (1.049–1.066) over the retained package. Against a matched general profile on the preceding runtime, the repeated and distinct escaped-label cases gave 0.896× (0.887–0.912) and 0.862× (0.856–0.870).
+
+The generated-code scan prototype compared the cached data slots for the two numeric fields and processed several dense records per loop. Its throughput relative to the current guest was 1.059× (1.048–1.069) on Pixel 10a CPU 7 and 1.071× (1.062–1.079) on Pixel 5 CPU 7. With each phone scheduling normally, the same comparison gave 1.015× (0.992–1.038) and 1.044× (0.979–1.085), respectively. The prototype stayed in the experiment. Importing compact C helpers into the guest through LLVM IR also left both phones without a clear gain.
+
+### All 13 applications after the position-feed study
+
+Each target completed 18 balanced rounds. Every unchanged application used the exact preceding binary and bytecode, verified by SHA-256. The ratios below use original Ibex as the denominator. The suite is the equal-weight geometric mean across all 13 applications.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.357× | 1.697× | 1.716× | 1.669× |
+| `server-access-log` | 1.847× | 3.216× | 2.520× | 2.421× |
+| `server-position-feed` | 1.439× | 2.207× | 2.177× | 2.035× |
+| `react-tsx-native` | 1.459× | 1.632× | 1.630× | 1.485× |
+| `edge-api-hono` | 1.778× | 2.143× | 1.930× | 1.947× |
+| `graphql-engine` | 1.540× | 1.536× | 1.590× | 1.588× |
+| `react-dom-ssr` | 1.425× | 1.512× | 1.530× | 1.517× |
+| `search-etl-minisearch` | 1.567× | 1.562× | 1.523× | 1.483× |
+| `css-linter-postcss` | 1.410× | 1.406× | 1.630× | 1.602× |
+| `prettier-format-js` | 1.558× | 1.567× | 1.464× | 1.443× |
+| `async-sse-pipeline` | 2.522× | 3.863× | 3.152× | 2.723× |
+| `protocols-msgpack-xml-csv` | 1.464× | 1.454× | 1.611× | 1.612× |
+| `spatial-delaunay-rbush` | 1.489× | 1.489× | 1.552× | 1.513× |
+| **Suite** | **1.582×** | **1.842×** | **1.799×** | **1.736×** |
+| Apps at ≥1.67× | 3/13 | 5/13 | 5/13 | 4/13 |
+
+All four point estimates reach 1.67× for `server-access-log`, `edge-api-hono`, `async-sse-pipeline`. All four lower confidence bounds reach it for `server-access-log`, `edge-api-hono`, `async-sse-pipeline`. The iOS measurements use the simulator on an M6.
+
+### Reproduction and checks
+
+All 198 VM library tests passed, including quoted-field reuse across output growth and cache replacement. The raw results contain 9,682 timed, output-checked process launches from this study, including screening and confirmation. Every process returned the expected Node checksum, full sequence and iteration count. Each candidate matched its expected fuel. Android recorded thermal status zero before and after every retained round. Each interval resamples complete paired rounds 4,000 times. The JSON object `experiments.positionFeedSerialization` contains the decisions and bootstrap intervals, and `studies.positionFeedSerialization` contains durations, rotation orders, thermal or host-load readings, and binary hashes. [Raw measurements](results-jitless-arm-67-percent.json)
+
+Build the embedded runtime with Rust 1.99.1 and existing JIT-less ARM64 runtime settings. Use the Android general C and Rust profiles on Android and the simulator general C and Rust profiles on both Apple targets. To reproduce application training, keep the general C profile, instrument Rust with `-Cprofile-generate`, link the selected native training guest and the target profiler runtime from Rust 1.99.1, run the alternate input and merge the raw counters with that toolchain’s `llvm-profdata`. Substitute the resulting Rust profile for the general Rust profile. The archive includes each target’s application profile, the five native function IDs, the guest profile, the exact inputs and the build and executable hashes. [Application profiles and inputs](profiles-jitless-arm64-position-feed.tar.gz) · [General runtime profiles](profiles-jitless-arm-symbol-captures.tar.gz)
+
+The measured compiler is `4e27d0d7`. Compile the scored input as a file using the pathname in the archive manifest. Compile alternate inputs through stdin with `--filename` set to the scored pathname. Use `--aot-select guest/selection.json --emit-c guest.c -o app.ibc`. Compile the emitted C with Clang 23, the target and SDK from the ARM64 instructions, the guest flags in the manifest, and the archived guest profile. Keep the output image basename `android`, `mac` or `sim` when checking hashes. Re-emitting the guest, recompiling its object and relinking the measured runtime archives reproduced all nine reference, release and application-profile image hashes.
+
+## Filtering Map values and selecting native functions
+
+Hono repeatedly iterates over a Map and compares a record’s category with a requested string. On Pixel 10a, the preceding package spent 8.3% of sampled CPU cycles inside the compiled filter function, 3.9% in string equality and 3.6% advancing iterators. The new compiler can skip a run of records with a cached own string field that differs from the requested string. The ordinary iterator resumes at the first potential match, getter, deleted entry or fuel boundary. The regression tests checked output, pause counts and fuel with stepped execution, garbage collection stress and both lockdown settings on all four targets.
+
+We isolated this compiler change with the same Hono function (237) selected in both packages. Each received its own LLVM profile on alternate data. The following intervals use 60 fresh three-way rounds with the preceding package included.
+
+| Target | Map filter vs. same function on previous compiler | Map filter vs. preceding package |
+|---|---:|---:|
+| Pixel 10a | 1.090× (1.073–1.108) | 1.105× (1.088–1.123) |
+| Pixel 5 | 1.263× (1.119–1.429) | 1.112× (1.007–1.234) |
+| macOS M6 | 1.106× (1.101–1.112) | 1.122× (1.117–1.127) |
+| iOS Simulator | 1.104× (1.056–1.154) | 1.117× (1.066–1.167) |
+
+We rebuilt the three JIT-less runtime archives at the landed compiler revision and relinked the same two guest objects. In 24 additional four-way rounds, each target ran both compilers’ packages with both runtime revisions.
+
+| Target | Map filter vs. control on landed runtime | Same filter, landed vs. preceding runtime |
+|---|---:|---:|
+| Pixel 10a | 1.115× (1.093–1.139) | 1.000× (0.970–1.028) |
+| Pixel 5 | 1.176× (0.937–1.491) | 1.095× (0.920–1.302) |
+| macOS M6 | 1.113× (1.107–1.119) | 1.013× (0.999–1.035) |
+| iOS Simulator | 1.094× (1.024–1.168) | 0.985× (0.925–1.051) |
+
+We also changed the catalog and incoming requests so either every record or zero records matched the requested category. The two packages kept their previously trained LLVM profiles and the same selected function. Each distribution ran 40 application iterations per launch and 24 paired rounds. The JSON contains the input edits, output sequences, fuel and hashes.
+
+| Distribution | Pixel 10a, new vs. previous compiler | macOS M6, new vs. previous compiler |
+|---|---:|---:|
+| Every record matches | 0.970× (0.965–0.976) | 0.914× (0.902–0.925) |
+| Zero records match | 1.164× (1.142–1.185) | 1.157× (1.151–1.164) |
+
+#### Starting the scan after the first rejection
+
+A second compiler layout moves the scan to the taken inequality branch. It advances the same iterator and charges the same fuel. We compared both layouts and the previous compiler in 36 balanced rounds with function 237 selected. Pixel 10a and macOS M6 also ran both held-out match distributions. Each layout trained its LLVM profile on the original alternate data.
+
+| Target | Input | Rejection branch vs. loop head | Rejection branch vs. previous compiler |
+|---|---|---:|---:|
+| Pixel 10a | Canonical Hono | 1.000× (0.976–1.024) | 1.102× (1.077–1.128) |
+| Pixel 10a | Every record matches | 1.046× (1.040–1.052) | 1.010× (1.005–1.016) |
+| Pixel 10a | Zero records match | 0.996× (0.982–1.011) | 1.162× (1.148–1.178) |
+| Pixel 5 | Canonical Hono | 1.013× (0.872–1.178) | 1.051× (0.916–1.206) |
+| macOS M6 | Canonical Hono | 0.995× (0.985–1.001) | 1.105× (1.092–1.114) |
+| macOS M6 | Every record matches | 1.077× (1.072–1.081) | 1.003× (0.996–1.013) |
+| macOS M6 | Zero records match | 1.004× (1.002–1.007) | 1.160× (1.157–1.163) |
+| iOS Simulator | Canonical Hono | 0.991× (0.931–1.055) | 1.095× (1.032–1.162) |
+
+We also compared the two layouts with the final native function list on each target in 48 four-way rounds. The compiler at `4e27d0d7` starts the scan after a rejection. For the suite we used this layout wherever it gained at least 2% over the preceding published package with a lower 95% bound above parity and its canonical point estimate was at least 98% of the initial layout. The latter threshold applies to the point estimate. The table gives the uncertainty on that comparison.
+
+| Target | Rejection branch vs. loop head | Rejection branch vs. preceding package | Rejection branch vs. original Ibex | Suite layout |
+|---|---:|---:|---:|---|
+| Pixel 10a | 0.997× (0.978–1.016) | 1.100× (1.081–1.118) | 1.760× (1.738–1.784) | Rejection branch |
+| Pixel 5 | 1.014× (1.001–1.028) | 1.109× (1.095–1.122) | 2.168× (2.143–2.191) | Rejection branch |
+| macOS M6 | 0.993× (0.990–0.996) | 1.172× (1.168–1.177) | 1.927× (1.915–1.939) | Rejection branch |
+| iOS Simulator | 0.992× (0.948–1.037) | 1.206× (1.151–1.262) | 2.003× (1.930–2.074) | Rejection branch |
+
+A host differential compared the bytecode and both layouts across 67 fuel grants with both collection and lockdown settings, for 804 checked launches. The archive includes the compiler patch against `39c1f9f0`, the tested function lists and the LLVM profiles.
+
+### Selecting and checking the two applications
+
+For Hono and GraphQL we used shorter runs with alternate inputs to compare sets of native functions. Each device ran two independently randomized blocks of 64 pairs, enabling complementary sets in the same binary. We ranked functions by within-pair log time, timed several ranked lists and changed individual functions around the fastest list. Phones used CPU 7 in this training stage. We then built ordinary static packages, trained each LLVM profile with the full alternate input, and scored the canonical application under normal scheduling. The scored stages checked output, the full result sequence, iteration count and fuel.
+
+Local screening used eight balanced rotations. A nominee gaining at least 2% went into a fresh confirmation with 30 rotations. A package needed at least 2% improvement over the preceding package, with a lower 95% bound above parity. A winner from another device could replace the local selection only after a separate confirmation against both the local and preceding packages using the same threshold. The table uses 72 more paired rounds per application and device. Hono used the initial Map filter at the loop head, and GraphQL used the selected native function list.
+
+| Target | App | Package tested | Native functions | Tested vs. preceding | Tested vs. original |
+|---|---|---|---:|---:|---:|
+| Pixel 10a | Hono | Map filter | 1 | 1.096× (1.078–1.113) | 1.756× (1.737–1.776) |
+| Pixel 5 | Hono | Map filter | 1 | 1.143× (1.042–1.250) | 1.971× (1.837–2.106) |
+| macOS M6 | Hono | Map filter | 42 | 1.168× (1.162–1.172) | 1.928× (1.923–1.932) |
+| iOS Simulator | Hono | Map filter | 28 | 1.188× (1.141–1.238) | 1.964× (1.900–2.028) |
+| Pixel 10a | GraphQL | Previous compiler | 29 | 1.033× (1.030–1.035) | 1.544× (1.540–1.548) |
+| Pixel 5 | GraphQL | Previous compiler | 19 | 1.067× (1.038–1.099) | 1.509× (1.482–1.537) |
+| macOS M6 | GraphQL | Previous compiler | 50 | 1.131× (1.127–1.135) | 1.594× (1.589–1.599) |
+| iOS Simulator | GraphQL | Previous compiler | 46 | 1.118× (1.109–1.127) | 1.586× (1.576–1.596) |
+
+The GraphQL interpreter accounted for 64.3% of sampled cycles on Pixel 10a and 72.5% on Pixel 5. We excluded two functions flagged by earlier parity checks and one additional function (1166, `enter`) that failed the alternate-input calibration. Running function 1166 alone reproduced identical output and a four-unit fuel difference on the short selection input, the full alternate workload and the scored input. In a diagnostic copy of the short workload, passing the visitor’s five arguments explicitly restored fuel parity. The Pixel 5 Hono executable lacked symbols for most of the samples.
+
+On a second physical M6 mini, we repeated the same two comparisons for 48 paired rounds. Relative to the preceding package, Hono measured 1.179× (1.175–1.183) and GraphQL measured 1.136× (1.129–1.145).
+
+### All 13 applications relative to original Ibex
+
+We repeated the full suite on each target whose selected layout changed. The table uses 18 balanced rounds per target, with the original interpreter at `e4126815`, the exact preceding packages and the final selections. M6 mini F ran the primary macOS suite and initial match-distribution experiment. M6 mini E ran the independent macOS repeat, the landed-runtime and rejection-branch comparisons, and the iOS Simulator. A shared lock serialized timing on E. Application throughput excludes process startup. The JSON also records process wall times. Suite throughput is the equal-weight geometric mean. Intervals resample 4,000 complete rounds.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+|---|---:|---:|---:|---:|
+| `exact3-shop-page` | 1.477× | 1.680× | 1.708× | 1.653× |
+| `server-access-log` | 1.794× | 3.260× | 2.536× | 2.404× |
+| `server-position-feed` | 1.482× | 2.211× | 2.107× | 2.000× |
+| `react-tsx-native` | 1.467× | 1.638× | 1.655× | 1.512× |
+| `edge-api-hono` | 1.787× | 2.153× | 1.898× | 2.033× |
+| `graphql-engine` | 1.546× | 1.504× | 1.599× | 1.587× |
+| `react-dom-ssr` | 1.436× | 1.527× | 1.547× | 1.547× |
+| `search-etl-minisearch` | 1.569× | 1.549× | 1.525× | 1.490× |
+| `css-linter-postcss` | 1.419× | 1.440× | 1.642× | 1.618× |
+| `prettier-format-js` | 1.569× | 1.563× | 1.463× | 1.446× |
+| `async-sse-pipeline` | 2.522× | 3.958× | 3.180× | 2.923× |
+| `protocols-msgpack-xml-csv` | 1.472× | 1.453× | 1.621× | 1.611× |
+| `spatial-delaunay-rbush` | 1.484× | 1.467× | 1.553× | 1.522× |
+| **13-app suite** | 1.597× (1.586–1.608) | 1.846× (1.833–1.860) | 1.800× (1.778–1.813) | 1.755× (1.732–1.779) |
+| **13-app suite vs. preceding packages** | 1.014× (1.004–1.024) | 1.018× (1.011–1.024) | 1.017× (1.008–1.024) | 1.028× (1.015–1.043) |
+| At least 1.67× | 3/13 | 5/13 | 5/13 | 4/13 |
+
+3 apps met 1.67× on every target by point estimate (`server-access-log`, `edge-api-hono`, `async-sse-pipeline`). For 3 apps each platform’s individual 95% lower bound also met 1.67× (`server-access-log`, `edge-api-hono`, `async-sse-pipeline`). The iOS target is a simulator on an M6.
+
+Eleven application packages kept their exact preceding images. The paired suite comparison against the preceding packages measures the incremental change in this study. Pixel 5 was particularly sensitive to run conditions. With the initial Hono layout, its six balanced rounds before the USB restart measured 1.693× against original Ibex. The completed 18-round restart with the same packages measured 1.843×.
+
+The USB control host slowed during two Android runs. We restarted the Pixel 5 suite and the Pixel 10a winning-layout comparison from round one with the same ordered arms, executable hashes and bytecode. A persistent ADB shell launched a fresh guest process for each observation. The application timer and fuel checks were identical. Process wall times include the transport in use. The JSON preserves the partial rounds separately.
+
+### Reproducing the Map filter and selection runs
+
+The package archive contains the scored input, full alternate input, selected functions and LLVM profiles. Use compiler `39c1f9f0` for packages named `release-*`, and `1f1ab6a3` for `base-*` and the mask-selection fixtures. Packages named `after-*` use compiler `4e27d0d7`. It reproduced the measured guest objects and executables on all three platform triples. The new packages in the final 13-app suite linked the JIT-less runtime archives from `1f1ab6a3`. To regenerate the scored module, restore the scored input to the source pathname in the JSON and compile it by path with `--aot-select native.json`. For training, read the alternate input from stdin using the scored pathname with `--filename`. The JSON records generated C hashes before and after integration with concurrent main-branch changes. The landed compiler reproduced byte-identical scored modules, guest objects and linked executables for the Map filter packages on Android, macOS and iOS Simulator. The recorded previous compiler reproduced the function-selection controls. [LLVM 23 package build commands](#reproducing-the-protocol-packages)
+
+For the selection experiment, compile `training/alternate.js` via stdin with the same scored pathname and `training/ids.json`. Apply `training/registration.patch` to the generated C, then compile with `training/guest.profdata`. Each bit of `IBEX_TRIAL_MASK` enables the corresponding function in the ordered `ids` array of `training/fixture.json`. The archive includes the device-side selection runner. The JSON records all candidate masks, paired training runs, confirmation rounds, package choices and expected results.
+
+[Inputs, masks and LLVM profiles](profiles-jitless-arm64-map-filters.tar.gz) · [Raw timing results and package hashes](results-jitless-arm-67-percent.json)
+
+## Initializing shop card fields and joining short strings
+
+The shop workload parses a JSON product catalog and creates JavaScript objects for the product cards. We sampled 64 checked launches on CPU 7 of each phone. On Pixel 5 the card builder accounted for about 22% of process cycles and JSON object parsing accounted for about 15%. The new AOT compiler can write consecutive fields during a single nursery allocation. It also recognizes two string additions ending in a literal and can copy three short, flat strings into one allocation. A prototype used the wrong offset for the object prototype. We discarded those timings and added a test for inherited methods and prototype identity.
+
+We compared the production compiler with both the preceding package and a build using the same functions with the two optimizations disabled. Each package received its own LLVM profile from alternate application data. The acceptance threshold was a 2% throughput gain over both comparisons with both lower 95% bounds above parity. The phones used normal scheduling in confirmation.
+
+| Target | Paired rounds | New vs. preceding shop package, 95% interval | New vs. matched control, 95% interval | Final shop package |
+|---|---:|---:|---:|---|
+| Pixel 10a | 120 | 1.014× (0.976–1.053) | 1.020× (0.986–1.056) | Preceding |
+| Pixel 5 | 240 | 1.021× (0.918–1.142) | 1.063× (0.946–1.191) | Preceding |
+| macOS on M6 | 120 | 1.069× (1.061–1.077) | 1.071× (1.051–1.085) | New |
+| iOS Simulator on M6 | 90 | 1.065× (1.025–1.106) | 1.076× (1.033–1.121) | New |
+
+### Separating the field and string changes
+
+On a different catalog with eight times as many iterations, we built four combinations of the two compiler changes with the same function selection. The table gives the effect of enabling each change averaged in log time over both settings of the other change. We ran 40 balanced rounds on each primary target and 48 on a second physical Mac. The phones used CPU 7. The combined column compares both changes enabled with both disabled.
+
+| Target | Field initialization | String addition | Both changes |
+|---|---:|---:|---:|
+| Pixel 10a | 1.031× (1.028–1.034) | 1.010× (1.008–1.013) | 1.041× (1.038–1.046) |
+| Pixel 5 | 1.035× (1.033–1.037) | 1.009× (1.007–1.010) | 1.044× (1.043–1.045) |
+| macOS on M6 | 1.057× (1.054–1.059) | 1.027× (1.024–1.030) | 1.085× (1.082–1.088) |
+| iOS Simulator on M6 | 1.057× (1.032–1.082) | 1.029× (1.005–1.056) | 1.088× (1.050–1.125) |
+| Second M6 Mac | 1.055× (1.051–1.058) | 1.027× (1.022–1.031) | 1.083× (1.076–1.089) |
+
+A separate runtime experiment bulk-allocated small JSON objects with string fields. The baseline and experiment used the same compiled guest object. Relative throughput was 0.964× on Pixel 10a, 0.948× on Pixel 5, 0.960× on macOS on M6, 0.951× on iOS Simulator on M6. The measured packages use the existing parser.
+
+We also rebuilt the three runtime archives from the landed compiler revision, relinked the same guest objects, and repeated 24 four-way rounds per target on the longer catalog. The new compiler relative to the matched control on this freshly built runtime measured 1.020× (1.000–1.038) on Pixel 10a, 1.045× (1.042–1.048) on Pixel 5, 1.087× (1.071–1.098) on macOS on M6, 1.092× (1.049–1.134) on iOS Simulator on M6. Both phones used CPU 7. Both Apple comparisons ran on M6 mini E.
+
+In repeat samples of the integrated shop binary, the general string-add helper accounted for 3.5% of process cycles on Pixel 10a (previously 6.4%), 3.9% of process cycles on Pixel 5 (previously 7.1%). These are shares of sampled cycles on CPU 7.
+
+### Checking other applications
+
+Using bytecode counts from alternate inputs, we ranked functions that contain either instruction sequence. For each application below target with a matching hot function, we tried up to four candidate functions alone and alongside its preceding native functions. A screen used eight balanced rotations. A candidate gaining at least 2% went into 48 fresh rounds against the preceding package and the previous compiler with the same functions. We kept a new selection when it gained at least 2% over the preceding package with a lower 95% bound above parity. The previous compiler with the same selection served as a control for the compiler changes. These comparisons measure the complete package, including native function selection and profile-driven code layout.
+
+After its simulator measurements finished, M6 mini E ran 3 complete macOS screens. Every comparison ran all its arms on a single physical machine. The data identify the Mac used for each screen.
+
+| Target | Application | Selected functions | Compiler | Confirmation vs. preceding package |
+|---|---|---:|---|---:|
+| macOS on M6 | `react-tsx-native` | 30 | New | 1.027× (1.023–1.031) |
+
+On M6 mini E, 48 additional paired rounds compared the selected React TSX package against its preceding package and the previous compiler with the same function list. The speedups were 1.025× (1.022–1.028) and 1.030× (1.023–1.040), respectively.
+
+### Throughput relative to original Ibex
+
+Each target ran 18 fresh, balanced rounds of all 13 apps using the original, preceding and selected packages. Throughput uses the application timer and gives each application equal weight in the suite. Every timed launch checked application output, iteration count and the result sequence. Packaged candidates also checked exact fuel. The data include process wall times and device conditions.
+
+| Workload | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+|---|---:|---:|---:|---:|
+| `exact3-shop-page` | 1.433× | 0.997× | 1.757× | 1.721× |
+| `server-access-log` | 1.855× | 3.171× | 2.507× | 2.418× |
+| `server-position-feed` | 1.434× | 1.413× | 2.171× | 1.988× |
+| `react-tsx-native` | 1.444× | 1.455× | 1.615× | 1.501× |
+| `edge-api-hono` | 1.661× | 1.859× | 1.682× | 1.704× |
+| `graphql-engine` | 1.501× | 1.410× | 1.419× | 1.424× |
+| `react-dom-ssr` | 1.433× | 1.479× | 1.552× | 1.530× |
+| `search-etl-minisearch` | 1.564× | 1.563× | 1.519× | 1.489× |
+| `css-linter-postcss` | 1.412× | 1.359× | 1.638× | 1.613× |
+| `prettier-format-js` | 1.569× | 1.595× | 1.468× | 1.432× |
+| `async-sse-pipeline` | 2.612× | 3.450× | 3.146× | 2.832× |
+| `protocols-msgpack-xml-csv` | 1.468× | 1.437× | 1.625× | 1.623× |
+| `spatial-delaunay-rbush` | 1.489× | 1.450× | 1.552× | 1.524× |
+| **13-app suite** | 1.582× (1.570–1.595) | 1.639× (1.552–1.726) | 1.769× (1.760–1.775) | 1.715× (1.698–1.732) |
+| Apps reaching 1.67× | 2/13 | 3/13 | 5/13 | 5/13 |
+
+Pixel 5 had the widest shop-page interval in the suite, 0.997× (0.716–1.405). Its selected and preceding shop packages used the same binary. An independent, normally scheduled 192-round comparison of that package with original Ibex measured 1.605× (1.439–1.796). A further 64 paired rounds pinned to CPU 7 measured 1.735× (1.728–1.741). The table uses the same 18-round design for all 13 applications.
+
+Server access logs and the async SSE pipeline reached 1.67× on all four targets. Each of their four individual 95% lower bounds also exceeded 1.67×.
+
+M6 mini E independently ran the 13-app suite with the new shop package and the preceding packages for the other applications. It measured 1.764× (1.752–1.772) relative to original Ibex and 1.085× (1.050–1.137) for the shop page relative to its preceding package.
+
+### Rebuilding the selected packages
+
+The archive contains both JavaScript inputs for each selected application, its native function lists, and the LLVM guest profiles. The results record each compiler choice, the source pathname, the exact module and generated C hashes, and the platform object and executable hashes. Use the compiler at `1f1ab6a3` for new packages, the compiler at `285a52aa` for previous-compiler selections, and the measured JIT-less runtime archives from `285a52aa`. The [protocol package build commands](#reproducing-the-protocol-packages) use the same LLVM 23 flags. Restore the scored input at its recorded pathname and compile it by path. To reproduce the training module, pass the alternate input on standard input and set `--filename` to the scored pathname. The archive paths have the form `<application>/<selection>/native.json` and `guest.profdata` in that same directory.
+
+Rebuilding the archived selections reproduced all three platform objects and executables byte for byte. The regression fixture passed in native and interpreter modes on all four targets under ordinary and stressed collection, with uninterrupted and stepped fuel. iOS timings used Simulator on an M6 Mac. [Package inputs and LLVM profiles](profiles-jitless-arm64-literal-initialization.tar.gz) · [Paired measurements, profile samples, accepted selections and hashes](results-jitless-arm-67-percent.json)
+
+A separate host matrix checked 1,588 values across object widths, boxed numbers, reference identity and string boundaries against Node.js. Direct calls agreed on output and fuel in both compiler modes with stressed collection and stepped fuel. A discrepancy involving array spread also occurred with the preceding compiler. [Spread-call fuel issue](../issues/20261217-align-spread-call-fuel-across-interpreted.md)
+
+## Which protocol functions benefit from AOT compilation?
+
+The protocol benchmark encodes and decodes MessagePack, then processes XML and CSV. Its preceding JIT-less packages compiled 4 functions on Pixel 5 and 48 on the other targets. We profiled the scored application on both physical phones, then varied which functions Ibex compiled using a separate dataset. Every timed launch checked the checksum, the entire result sequence, the iteration count and the expected fuel.
+
+| Target | Previous functions | Selected functions | Confirmation vs. previous package, 95% interval | Protocol vs. original Ibex, 95% interval |
+|---|---:|---:|---:|---:|
+| Pixel 10a | 48 | 39 | 1.081× (1.078–1.083) | 1.471× (1.465–1.477) |
+| Pixel 5 | 4 | 26 | 1.081× (1.050–1.115) | 1.480× (1.455–1.508) |
+| macOS on M6 | 48 | 52 | 1.083× (1.080–1.086) | 1.628× (1.623–1.634) |
+| iOS Simulator on M6 | 48 | 52 | 1.085× (1.074–1.096) | 1.610× (1.594–1.624) |
+
+On each phone, we pinned 16 separate sampling launches to CPU 7, both before and after selection. The interpreter accounted for 36.0% of process cycles before and 48.8% after selection on Pixel 10a, 67.9% of process cycles before and 53.4% after selection on Pixel 5. Scoring and confirmation used normal scheduling.
+
+### Choosing the functions
+
+We kept the two existing ASCII encoding functions enabled. In a separate training binary, the 63 other functions with the most exclusive bytecode dispatches could each use an AOT entry or the interpreter. We timed two independently randomized blocks of 64 complementary pairs on each target. Each block varied the choices together and balanced every pair of columns. We used the paired time differences to propose function sets, then checked the fastest sets and nearby alternatives on the training data. The dispatch table and executable layout were shared within each training run.
+
+Training used different application data from the scored workload. For scored packages we regenerated the C with the ordinary compiler and independently trained LLVM on 32 repetitions of the alternate workload. The screen included the preceding shipped package and a fresh build with its original function list. A proposed package had to gain at least 2% in screening and again in 60 fresh paired rounds, with the lower 95% bound above parity. We also tested the other targets’ training selections. A transferred choice had to clear the same thresholds against both the preceding and locally selected packages.
+
+The MessagePack decoder’s main loop, `doDecodeSync`, had the highest exclusive dispatch count on the alternate input. Switching it to native code ranked among the four least favorable timing effects on each target, and all four training selections left it in the interpreter.
+
+We also tested a compiler change on the separate training data. A MessagePack writer checks its remaining capacity before writing. Calls with sufficient capacity can return immediately after checking the current method, receiver properties, numeric inputs and available stack and fuel. A first prototype used the shared call dispatcher and received zero calls. Placing the same check at resolved direct calls handled 3,013,957 of 3,014,755 calls without building a new frame. On a separate M6, 48 paired rounds of the full alternate workload, with checks for other active benchmarks before and after each pair, measured 0.992× (0.989–0.995) relative to its matched ordinary build. The suite below uses the ordinary compiler for all packages.
+
+On a second physical M6 Mac, the same original, preceding and selected images ran for 48 balanced rounds (144 additional launches). The selected package measured 1.085× (1.081–1.088) relative to its predecessor and 1.629× relative to original Ibex.
+
+The executable sizes include the runtime and embedded bytecode. Whole-process time spans process launch to exit, including the platform launcher. These intervals use the 18 full-suite rounds.
+
+| Target | Preceding executable | Selected executable | Whole-process gain, 95% interval |
+|---|---:|---:|---:|
+| Pixel 10a | 6.81 MiB | 6.41 MiB | 1.059× (1.035–1.084) |
+| Pixel 5 | 5.91 MiB | 6.18 MiB | 1.079× (0.956–1.225) |
+| macOS on M6 | 4.48 MiB | 4.45 MiB | 1.091× (1.081–1.108) |
+| iOS Simulator on M6 | 4.71 MiB | 4.68 MiB | 1.101× (1.057–1.144) |
+
+### Results on the 13 applications
+
+The table gives geometric mean throughput relative to original Ibex at `e4126815`, using 18 balanced rounds with the original, preceding and selected packages. The suite gives each application equal weight. Each launch starts a fresh process. Throughput uses the application timer. The raw measurements also include process wall time. Only the protocol application was eligible for a package change.
+
+| Workload | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+|---|---:|---:|---:|---:|
+| `exact3-shop-page` | 1.376× | 1.319× | 1.567× | 1.593× |
+| `server-access-log` | 1.784× | 2.862× | 2.539× | 2.495× |
+| `server-position-feed` | 1.437× | 1.878× | 2.177× | 1.988× |
+| `react-tsx-native` | 1.465× | 1.561× | 1.603× | 1.501× |
+| `edge-api-hono` | 1.597× | 1.680× | 1.637× | 1.687× |
+| `graphql-engine` | 1.501× | 1.522× | 1.430× | 1.413× |
+| `react-dom-ssr` | 1.433× | 1.448× | 1.537× | 1.526× |
+| `search-etl-minisearch` | 1.567× | 1.521× | 1.524× | 1.487× |
+| `css-linter-postcss` | 1.409× | 1.537× | 1.611× | 1.595× |
+| `prettier-format-js` | 1.563× | 1.547× | 1.470× | 1.435× |
+| `async-sse-pipeline` | 2.596× | 2.757× | 3.156× | 2.796× |
+| `protocols-msgpack-xml-csv` | 1.471× | 1.480× | 1.628× | 1.610× |
+| `spatial-delaunay-rbush` | 1.492× | 1.468× | 1.555× | 1.526× |
+| **13-app suite** | **1.569×** | **1.686×** | **1.750×** | **1.702×** |
+| Suite vs. preceding packages (95% interval) | 1.005× (0.993–1.018) | 0.983× (0.930–1.042) | 1.005× (1.001–1.011) | 1.003× (0.989–1.018) |
+| Apps reaching 1.67× | 2/13 | 4/13 | 3/13 | 4/13 |
+
+Point estimates set the counts in the table. Using the lower end of each 95% interval instead gives 2/13, 2/13, 3/13, 3/13 in column order. 2 applications cleared that stricter threshold on every target.
+
+### Reproducing the protocol packages
+
+Use the compiler and JIT-less runtime from `285a52aa` and the LLVM 23 target flags from the [decimal study](#reproducing-the-comparison). The archive contains the scored and alternate JavaScript, every package’s selected function list and LLVM profile, and the training driver. The rebuilt objects and executables matched their recorded hashes on Android, macOS and iOS Simulator. LLVM reported between 2 and 4 mismatched function profiles in the builds with warnings. It skipped those records when compiling the scored module. The complete compiler diagnostics are in the results file. The iOS results come from Simulator on an M6 Mac.
+
+| Target | Package directory in the archive |
+|---|---|
+| Pixel 10a | `native-b2960e803837` |
+| Pixel 5 | `native-47f544d4bc47` |
+| macOS on M6 | `native-1136ea1249d5` |
+| iOS Simulator on M6 | `native-1136ea1249d5` |
+
+Use upstream LLVM 23 for `llvm_clang`, Apple Clang as the linker driver on Apple platforms, and the Android NDK API 26 driver on Android. The toolchain record in the JSON gives the target triples, SDKs and flags. Use `android`, `mac` or `sim` as the output basename to reproduce the image hash. From the unpacked archive, set `pkg` to the directory for the selection recorded in the results. The compiler records its source filename in the module. Compile the scored source by pathname and use the full alternate source on standard input with that same filename to reproduce its training module.
+
+```sh
+src=/tmp/ibex-off-m6-dec16/expanded/apps/protocols-msgpack-xml-csv.js
+mkdir -p "$(dirname "$src")"
+cp scored.js "$src"
+ibex3c "$src" --aot-select "$pkg/native.json" --emit-c guest.c -o scored.ibc
+"$llvm_clang" $target_flags $cflags -I"$checkout/crates/ibex-vm/src" -O3 -fprofile-instr-use="$pkg/guest.profdata" -c guest.c -o guest.o
+"$driver" $target_flags $cflags -O2 guest.o "$runtime_archive" $link_flags -o "$platform"
+```
+
+Training used 1,894 checked launches on the short alternate input. The four primary targets completed 4,814 checked launches on the scored workload. [Package inputs and training driver](profiles-jitless-arm64-protocol-masks.tar.gz) · [Timings, selections, cycle samples and package hashes](results-jitless-arm-67-percent.json)
 
 ## Decimal calls and native function selection
 

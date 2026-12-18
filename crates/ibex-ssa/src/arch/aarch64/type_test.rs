@@ -1,0 +1,172 @@
+//! @ref LLP 0032.002#2.4 — match inline_typeof_matches, including callable proxies.
+use super::*;
+use ibex_bc::spec::*;
+
+impl Arm64Emitter<'_> {
+    pub(super) fn type_test(&mut self, dst: ValId, val: ValId, tag: u8) {
+        self.load_gp(X_SCR0, val);
+        test(&mut Arm64Asm::new(&mut self.buf), tag);
+        self.store_gp(dst, X_SCR0);
+    }
+}
+
+// Input in X_SCR0. Return a zero or one in the same register.
+fn test(a: &mut Arm64Asm<'_>, tag: u8) {
+    let negate = tag & TYPEOF_TAG_NEGATE != 0;
+    let kind = tag & !TYPEOF_TAG_NEGATE;
+    match kind {
+        TYPEOF_TAG_NUMBER => {
+            a.mov_imm64(X_SCR1, VAL_FIRST_TAG_BITS);
+            a.cmp_x(X_SCR0, X_SCR1);
+            a.cset_w(X_SCR0, if negate { ArmCond::Cs } else { ArmCond::Cc });
+            return;
+        }
+        TYPEOF_TAG_UNDEFINED => {
+            // Empty and undefined share the high halfword.
+            const { assert!(VAL_ETAG_UNDEFINED & VAL_PTAG_MASK == VAL_ETAG_EMPTY) }
+            a.cmp_pointer_tag(X_SCR0, X_SCR1, VAL_ETAG_EMPTY);
+        }
+        TYPEOF_TAG_STRING => a.cmp_pointer_tag(X_SCR0, X_SCR1, VAL_PTAG_STRING),
+        TYPEOF_TAG_BIGINT => a.cmp_pointer_tag(X_SCR0, X_SCR1, VAL_PTAG_BIGINT),
+        TYPEOF_TAG_BOOLEAN | TYPEOF_TAG_SYMBOL => {
+            let value = if kind == TYPEOF_TAG_BOOLEAN {
+                VAL_ETAG_FALSE
+            } else {
+                VAL_ETAG_SYMBOL
+            };
+            a.mov_imm64(X_SCR1, VAL_ETAG_MASK);
+            a.and_x(X_SCR0, X_SCR0, X_SCR1);
+            a.mov_imm64(X_SCR1, value);
+            a.cmp_x(X_SCR0, X_SCR1);
+        }
+        TYPEOF_TAG_OBJECT | TYPEOF_TAG_FUNCTION | TYPEOF_TAG_IS_OBJECT => {
+            object(a, kind, negate);
+            return;
+        }
+        _ => unreachable!("verified JTypeOf tag"),
+    }
+    a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
+}
+
+fn object(a: &mut Arm64Asm<'_>, kind: u8, negate: bool) {
+    let yes = a.buf.new_label();
+    let no = a.buf.new_label();
+    let done = a.buf.new_label();
+    let callable = if kind == TYPEOF_TAG_FUNCTION { yes } else { no };
+    let ordinary = if kind == TYPEOF_TAG_FUNCTION { no } else { yes };
+    a.cmp_pointer_tag(X_SCR0, X_SCR1, VAL_PTAG_OBJECT);
+    if kind == TYPEOF_TAG_IS_OBJECT {
+        a.b_cond(ArmCond::Eq, yes);
+    } else {
+        let other = a.buf.new_label();
+        a.b_cond(ArmCond::Ne, other);
+        a.ldr_w(X_SCR1, X_VM, VM_OFF_FUNCTION_PROTO as u32);
+        a.cmp_w(X_SCR0, X_SCR1);
+        a.b_cond(ArmCond::Eq, callable);
+        a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
+        a.ldrb_w(X_SCR1, X_SCR2, 0);
+        a.cmp_w_imm(X_SCR1, u32::from(CELL_CLOSURE));
+        a.b_cond(ArmCond::Eq, callable);
+        a.cmp_w_imm(X_SCR1, u32::from(CELL_NATIVE_FN));
+        a.b_cond(ArmCond::Eq, callable);
+        a.cmp_w_imm(X_SCR1, ibex_heap::CellKind::Proxy as u32);
+        a.b_cond(ArmCond::Ne, ordinary);
+        a.ldrh_w(X_SCR1, X_SCR2, 2);
+        a.cbnz_w(X_SCR1, callable);
+        a.b(ordinary);
+        a.buf.bind(other);
+    }
+    if kind == TYPEOF_TAG_OBJECT {
+        a.mov_imm64(X_SCR1, VAL_ETAG_NULL);
+        a.cmp_x(X_SCR0, X_SCR1);
+        a.b_cond(ArmCond::Eq, yes);
+    }
+    if kind != TYPEOF_TAG_FUNCTION {
+        // Host capabilities and internal cells use the VM's object fallback.
+        a.cmp_pointer_tag(X_SCR0, X_SCR1, VAL_PTAG_CELL);
+        a.b_cond(ArmCond::Eq, yes);
+        a.mov_imm64(X_SCR1, VAL_ETAG_MASK);
+        a.and_x(X_SCR0, X_SCR0, X_SCR1);
+        a.mov_imm64(X_SCR1, ibex_value::value_core::ETAG_HOST_CAP);
+        a.cmp_x(X_SCR0, X_SCR1);
+        a.b_cond(ArmCond::Eq, yes);
+    }
+    a.buf.bind(no);
+    a.mov_imm64(X_SCR0, u64::from(negate));
+    a.b(done);
+    a.buf.bind(yes);
+    a.mov_imm64(X_SCR0, u64::from(!negate));
+    a.buf.bind(done);
+}
+
+#[cfg(all(test, unix, feature = "jit", target_arch = "aarch64"))]
+#[test]
+fn branch_tags_distinguish_objects_callables_and_immediates() {
+    // Use real code for every tag and both polarities. Empty values,
+    // handles and cell references cannot all be produced by JS source.
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let mut state = [0u32; VM_OFF_FUNCTION_PROTO / 4 + 1];
+    state[VM_OFF_FUNCTION_PROTO / 4] = 16;
+    let mut cage = [0u32; 5];
+    let proxy = ibex_heap::CellKind::Proxy as u32;
+    let object = VAL_PTAG_OBJECT | 8;
+    for tag in 0..=TYPEOF_TAG_IS_OBJECT {
+        for negate in [0, TYPEOF_TAG_NEGATE] {
+            let mut buf = CodeBuf::new();
+            let mut a = Arm64Asm::new(&mut buf);
+            let saved = exit::SavedPairs::new(&[], 0);
+            saved.enter(&mut a, 0);
+            a.mov_x(X_VM, 0);
+            a.mov_x(X_CAGE, 1);
+            a.mov_x(X_SCR0, 2);
+            test(&mut a, tag | negate);
+            a.mov_x(0, X_SCR0);
+            saved.leave(&mut a, 0);
+            a.ret();
+            let entry = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+            // SAFETY: the stub follows AAPCS64 and preserves the pinned registers.
+            // The engine keeps it executable throughout this loop.
+            let check: unsafe extern "C" fn(*const u32, *const u32, u64) -> u64 =
+                unsafe { core::mem::transmute(entry) };
+            for (value, header, expected) in [
+                (VAL_ETAG_EMPTY, 0, TYPEOF_TAG_UNDEFINED),
+                (VAL_ETAG_UNDEFINED, 0, TYPEOF_TAG_UNDEFINED),
+                (VAL_ETAG_NULL, 0, TYPEOF_TAG_OBJECT),
+                (VAL_ETAG_FALSE, 0, TYPEOF_TAG_BOOLEAN),
+                (VAL_ETAG_TRUE, 0, TYPEOF_TAG_BOOLEAN),
+                (VAL_CANONICAL_NAN, 0, TYPEOF_TAG_NUMBER),
+                ((-0.0f64).to_bits(), 0, TYPEOF_TAG_NUMBER),
+                (VAL_ETAG_SYMBOL | 9, 0, TYPEOF_TAG_SYMBOL),
+                (VAL_PTAG_STRING | 8, 0, TYPEOF_TAG_STRING),
+                (VAL_PTAG_BIGINT | 8, 0, TYPEOF_TAG_BIGINT),
+                (VAL_PTAG_CELL | 8, 0, TYPEOF_TAG_OBJECT),
+                (
+                    ibex_value::value_core::ETAG_HOST_CAP | 9,
+                    0,
+                    TYPEOF_TAG_OBJECT,
+                ),
+                (object, u32::from(CELL_OBJECT), TYPEOF_TAG_OBJECT),
+                (object, u32::from(CELL_CLOSURE), TYPEOF_TAG_FUNCTION),
+                (object, u32::from(CELL_NATIVE_FN), TYPEOF_TAG_FUNCTION),
+                (object, proxy | 0x200, TYPEOF_TAG_OBJECT),
+                (object, proxy | 0x10000, TYPEOF_TAG_FUNCTION),
+                (VAL_PTAG_OBJECT | 16, 0, TYPEOF_TAG_FUNCTION),
+            ] {
+                cage[2] = header;
+                let yes = if tag == TYPEOF_TAG_IS_OBJECT {
+                    matches!(expected, TYPEOF_TAG_OBJECT | TYPEOF_TAG_FUNCTION)
+                        && value != VAL_ETAG_NULL
+                } else {
+                    expected == tag
+                };
+                // SAFETY: the arrays cover the prototype slot and the synthetic headers.
+                let got = unsafe { check(state.as_ptr(), cage.as_ptr(), value) };
+                assert_eq!(
+                    got,
+                    u64::from(yes ^ (negate != 0)),
+                    "{value:x} {header:x} {tag} {negate}"
+                );
+            }
+        }
+    }
+}

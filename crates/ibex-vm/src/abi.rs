@@ -792,6 +792,35 @@ impl MixedRecipe {
     }
 }
 
+/// @ref LLP 0032.003#2.3 — only the backing store is a weak heap offset.
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+#[repr(C)]
+pub(crate) struct LiteralCache {
+    module: u32,
+    backing: u32,
+    template: u16,
+    arrays: u8,
+    pairs: u8,
+    concat: u8,
+}
+
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+impl LiteralCache {
+    pub(crate) fn new(limit: usize) -> Self {
+        let enabled = limit >= ibex_heap::DEFAULT_MAX_HEAP_BYTES
+            && std::env::var_os("IBEX_JIT_NO_ARM_LITERALS").is_none();
+        let allow = |key| u8::from(enabled && std::env::var_os(key).is_none());
+        Self {
+            module: u32::MAX,
+            backing: 0,
+            template: 0,
+            arrays: allow("IBEX_JIT_NO_SHARED_LITERALS"),
+            pairs: allow("IBEX_JIT_NO_TEMPLATE_TWO"),
+            concat: allow("IBEX_JIT_NO_REPEAT_CONCAT"),
+        }
+    }
+}
+
 #[repr(C)]
 pub struct VmState {
     /// Opaque pointer back to Rust `Vm`.
@@ -1032,6 +1061,8 @@ pub struct VmState {
     pub wide_captures: u32,
     #[cfg(feature = "jit")]
     pub no_regexp_route: u32,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) literals: LiteralCache,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub numeric_powers: NumericPowers,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -1113,6 +1144,10 @@ impl VmState {
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         self.invalidate_forward_proofs();
         self.concat_keys = [0; 2];
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.literals.backing = 0;
+        }
         #[cfg(feature = "jit")]
         {
             self.forward_cache.valid = 0;

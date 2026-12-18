@@ -45,6 +45,8 @@ pub const NUM_ALLOC_FP: u8 = NUM_ALLOC_FP_X64;
 /// Complete register-allocated LIR metadata accompanying an `HirFunction`.
 #[derive(Clone, Debug)]
 pub struct LirFunction {
+    #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
+    pub(crate) instance_row: Option<u8>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) direct_step: Option<Box<crate::arch::x86_64_baseline::access::pairs::direct::Plan>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -574,6 +576,11 @@ pub fn allocate_registers_for_target(
                 && inst_pos[vi] > 0
         })
         .collect();
+    // @ref LLP 0032.003#2.2 — reserve registers for arithmetic chains
+    // before long-lived inputs. Live intervals and overlap rules still apply.
+    let arithmetic_first = max_fp_regs == NUM_ALLOC_FP_X64
+        || (max_fp_regs == NUM_ALLOC_FP_ARM64
+            && std::env::var_os("IBEX_JIT_NO_ARM_FP_ORDER").is_none());
     // The value ID breaks ties, so caching the key preserves the allocation order.
     order.sort_by_cached_key(|&vi| {
         let op = &hir.inst(ValId(vi as u32)).op;
@@ -583,9 +590,7 @@ pub fn allocate_registers_for_target(
         let span = interval_end[vi].saturating_sub(interval_start[vi]);
         // Give long-lived values with at most one use lower priority.
         let long_cold = span > 60 && total_use_count[vi] <= 3;
-        // @ref LLP 0032.003#2.2 — keep intermediate results of arithmetic
-        // chains in XMM registers before assigning their longer-lived inputs.
-        let arithmetic = max_fp_regs == NUM_ALLOC_FP_X64 && matches!(op, HirOp::F64Bin { .. });
+        let arithmetic = arithmetic_first && matches!(op, HirOp::F64Bin { .. });
         (
             !arithmetic,
             !(loop_edge[vi] || loop_use_count[vi] != 0),
@@ -743,6 +748,8 @@ pub fn allocate_registers_for_target(
         selected_stores: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         choice: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
+        instance_row: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         direct_step: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]

@@ -349,6 +349,22 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             let insts = ibex_bc::decode::decode_all(code).ok()?;
             let failed = m.jit_despec_pcs.get(fn_id as usize)?;
             let recompiling = !failed.is_empty();
+            // @ref LLP 0032.003#2.3 — only close over verified sibling calls on a warm global.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if !recompiling && matches!(insts.first()?.op, ibex_bc::decode::DecodedOp::LoadZero(_)) {
+                let started = env_stats.then(std::time::Instant::now);
+                if let Some(bytes) = crate::arch::record::arm::emit(vm, mod_id, fn_id, &insts) {
+                    let eng = vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?;
+                    let entry = eng.publish_with_heap(&mut vm.heap, &bytes)?;
+                    if let Some(t) = started {
+                        eprintln!("[ibex-jit-stats] compiled mod={mod_id} fn#{fn_id} us={} hot={}B far=0B roots=0 despec=[]", t.elapsed().as_micros(), bytes.len());
+                    }
+                    if env_trace {
+                        eprintln!("[ibex-jit] record tree mod={mod_id} fn#{fn_id} bytes={}", bytes.len());
+                    }
+                    return Some(entry);
+                }
+            }
             #[cfg(all(unix, target_arch = "aarch64"))]
             if filter_retries && recompiling && crate::build_cfg::skip_arm_retry(&insts, failed) {
                 return None;
@@ -552,6 +568,11 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                     try_loop_region(vm, mod_id, fn_id, &insts, None, env_stats);
                 }
                 return None;
+            }
+            // @ref LLP 0032.003#2.1 — only sample callers already selected for SSA.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if !recompiling && meta.exc_count == 0 && static_leaves.is_none() {
+                static_leaves = Some(crate::build_inline::type_predicates(vm, mod_id, &insts));
             }
             if recompiling {
                 recompile_body = insts;

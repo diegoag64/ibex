@@ -94,28 +94,73 @@ pub(crate) struct EmitCtx<'a> {
 }
 
 /// Use the preceding load as a code-size hint. The generated C checks the actual callee.
-fn decimal_call(ctx: &EmitCtx<'_>, index: usize) -> Option<(&'static str, String)> {
-    let named = |atom: u16, name: &[u8]| {
-        ctx.view.string_entry(atom.into()).is_some_and(|s| !s.is_two_byte && s.raw == name)
+fn named_native_call(ctx: &EmitCtx<'_>, index: usize) -> Option<(&'static str, String)> {
+    use DecodedOp::*;
+    let name = |atom: u16| {
+        ctx.view
+            .string_entry(atom.into())
+            .filter(|s| !s.is_two_byte)
+            .map(|s| s.raw)
+    };
+    let origin = |reg| {
+        for inst in ctx.fa.insts[index.saturating_sub(12)..index].iter().rev() {
+            let defs = crate::analyze::op_use_def(inst.op, ctx.fa.meta.num_regs).1;
+            if defs.contains(reg) {
+                return Some(inst.op);
+            }
+            if ctx.fa.label_pcs.contains(&inst.pc) {
+                break;
+            }
+        }
+        None
+    };
+    let maximum = |atom, a0, a1| {
+        if name(atom)? != b"max" {
+            return None;
+        }
+        // For nonnegative IEEE doubles through positive infinity, unsigned bit
+        // order is numeric order. Other values use the ordinary native call.
+        Some((
+            "BID_MATH_MAX",
+            format!(
+                "r{a0} <= UINT64_C(0x7ff0000000000000) && r{a1} <= UINT64_C(0x7ff0000000000000) && ((_nret = r{a0} > r{a1} ? r{a0} : r{a1}), 1)"
+            ),
+        ))
     };
     match ctx.fa.insts[index].op {
-        DecodedOp::CallProp1 { atom, a0, .. } if named(atom, b"toFixed") => {
-            Some(("BID_NUMBER_TO_FIXED", format!("try_to_fixed_two(vm, cage, _tv, r{a0}, &_nret)")))
-        }
-        DecodedOp::Call1 { callee, a0, .. } => {
-            for inst in ctx.fa.insts[index.saturating_sub(12)..index].iter().rev() {
-                if let DecodedOp::GetGlobalById { dst, atom, .. } = inst.op
-                    && dst == callee && named(atom, b"Number")
-                {
-                    return Some(("BID_NUMBER_CTOR", format!("try_short_decimal(vm, r{a0}, &_nret)")));
-                }
-                if crate::analyze::op_use_def(inst.op, ctx.fa.meta.num_regs).1.contains(callee)
-                    || ctx.fa.label_pcs.contains(&inst.pc)
-                {
-                    break;
-                }
+        CallProp1 { atom, a0, .. } => match name(atom)? {
+            b"toFixed" => Some((
+                "BID_NUMBER_TO_FIXED",
+                format!("try_to_fixed_two(vm, cage, _tv, r{a0}, &_nret)"),
+            )),
+            b"isArray" => Some((
+                "BID_ARRAY_IS_ARRAY",
+                format!("inline_try_array_is_array(vm, cage, r{a0}, &_nret)"),
+            )),
+            _ => None,
+        },
+        Call1 { callee, a0, .. } => {
+            let GetGlobalById { atom, .. } = origin(callee)? else {
+                return None;
+            };
+            match name(atom)? {
+                b"Number" => Some((
+                    "BID_NUMBER_CTOR",
+                    format!("try_short_decimal(vm, r{a0}, &_nret)"),
+                )),
+                b"String" => Some((
+                    "BID_STRING_CTOR",
+                    format!("(r{a0} & PTAG_MASK) == PTAG_STRING && ((_nret = r{a0}), 1)"),
+                )),
+                _ => None,
             }
-            None
+        }
+        CallProp2 { atom, a0, a1, .. } => maximum(atom, a0, a1),
+        CallThis2 { callee, a0, a1, .. } => {
+            let GetById { atom, .. } = origin(callee)? else {
+                return None;
+            };
+            maximum(atom, a0, a1)
         }
         _ => None,
     }
@@ -297,6 +342,7 @@ pub(crate) fn has_special_loop(module: &crate::PreparedModule<'_>, fa: &FuncAnal
     (!fa.counted_loops.is_empty() && crate::typed_emit::tagged_fill(fa).is_none())
         || !grid.is_empty()
         || !crate::loop_opt::affine::plan_affine_loops(fa).is_empty()
+        || !crate::indexed_walk::plan(fa).is_empty()
         || !plan_dataview_opt(&module.view, fa, false).loops.is_empty()
         || !loop_fast::plan(module, fa, prefix).is_empty()
 }
@@ -471,6 +517,7 @@ pub(super) fn emit_function_inner(
     emit_glicm_decls(out, &glicm_plan);
     let ta_plan = plan_ta_opt(fa);
     emit_ta_decls(out, &ta_plan);
+    let indexed_walks = crate::indexed_walk::plan(fa);
     let affine_plan = crate::loop_opt::affine::plan_affine_loops(fa);
     let affine_exits = crate::loop_opt::affine::exit_resets(&affine_plan);
     crate::loop_opt::affine::emit_decls(out, &affine_plan);
@@ -552,8 +599,13 @@ pub(super) fn emit_function_inner(
     let mut next_chunk = chunks.iter().peekable();
     let _ = crate::recursive_entry::shared_instance(out, &ctx);
     let mut run_end = 0;
+    let mut literal_end = None;
     for (inst_idx, inst) in fa.insts.iter().enumerate() {
         let pc = inst.pc;
+        if literal_end == Some(inst_idx) {
+            let _ = writeln!(out, "literal_end_{pc}: ;");
+            literal_end = None;
+        }
         emit_dv_preheader(out, &ctx.dv_plan, inst_idx);
         emit_glicm_preheader(out, &ctx.glicm_plan, inst_idx);
         emit_ta_preheader(out, &ctx.ta_plan, inst_idx);
@@ -582,8 +634,15 @@ pub(super) fn emit_function_inner(
         emit_glicm_entry_reset(out, &ctx.glicm_plan, inst_idx);
         emit_ta_entry_reset(out, &ctx.ta_plan, inst_idx);
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
+        if fa.has_loops && counted.is_none() {
+            crate::record_diff::emit(out, &mut helpers.code, &ctx, inst_idx);
+        }
         if fa.has_loops && counted.is_none() && fa.cfg_label_pcs.contains(&pc) {
             crate::loop_opt_grid::emit(out, fa, inst_idx);
+            if let Some(walk) = indexed_walks.get(&inst_idx) {
+                walk.emit(out, &ctx);
+            }
+            crate::edit_distance::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
@@ -626,6 +685,9 @@ pub(super) fn emit_function_inner(
         if starts.contains(&pc) {
             // Every cache above is still empty here, which its users check.
             let _ = writeln!(out, "start_{pc}: ;");
+        }
+        if literal_end.is_none() {
+            literal_end = crate::literal::emit_group(out, fa, inst_idx);
         }
         if crate::literal::emit_branch(out, view, fa, inst_idx, false) {
             continue;

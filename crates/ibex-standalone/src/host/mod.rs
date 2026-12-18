@@ -6,6 +6,7 @@
 //! - `#[cfg(feature = "crypto")]`: `crypto_ops` (`node:crypto` + `ibex-web-core/subtle-crypto`)
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
+mod bytes;
 mod child_io;
 mod ports;
 #[cfg(any(feature = "builder", feature = "wasm"))]
@@ -1009,6 +1010,10 @@ fn install_cli_host_inner(
         ("osInfo", proc_ops::OP_OS_INFO),
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
+        ("bufferDecode", bytes::DECODE),
+        ("bufferCompare", bytes::COMPARE),
+        ("bufferFind", bytes::FIND),
+        ("bufferUtf8Length", bytes::UTF8_LENGTH),
         ("collectionKind", proc_ops::OP_COLLECTION),
         ("valueKind", proc_ops::OP_VALUE_KIND),
         ("isExternal", proc_ops::OP_IS_EXTERNAL),
