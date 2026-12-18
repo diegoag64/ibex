@@ -136,7 +136,7 @@ IBEX_ALWAYS_INLINE int ty_get_length(const uint8_t *cage, uint32_t v, uint32_t *
     return 0;
 }
 IBEX_ALWAYS_INLINE int ty_new_cell(VmState *vm, uint8_t *cage, uint32_t val, uint32_t *out) {
-    if (__builtin_expect(vm->nursery_ptr > vm->nursery_end || 16u > vm->nursery_end - vm->nursery_ptr, 0)) return 0;
+    if (__builtin_expect(vm->gc_stress || vm->nursery_ptr > vm->nursery_end || 16u > vm->nursery_end - vm->nursery_ptr, 0)) return 0;
     uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 16u;
     uint64_t w0 = (uint64_t)CELL_UPVAL_CELL, w1 = (uint64_t)val;
     memcpy(cage + off, &w0, 8); memcpy(cage + off + 8u, &w1, 8);
@@ -159,7 +159,7 @@ static TY_COLD void ty_flush_lazy(VmState *vm) {
 }
 IBEX_ALWAYS_INLINE int ty_new_closure(VmState *vm, uint8_t *cage, uint32_t fn_id, uint32_t nuv, uint32_t *out) {
     uint32_t sz = (24u + nuv * 4u + 7u) & ~7u;
-    if (__builtin_expect(vm->nursery_ptr > vm->nursery_end || sz > vm->nursery_end - vm->nursery_ptr, 0)) return 0;
+    if (__builtin_expect(vm->gc_stress || vm->nursery_ptr > vm->nursery_end || sz > vm->nursery_end - vm->nursery_ptr, 0)) return 0;
     uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
     uint8_t *p = cage + off;
     uint64_t w0 = (uint64_t)(CELL_CLOSURE | (nuv << 16)) | ((uint64_t)fn_id << 32);
@@ -170,7 +170,7 @@ IBEX_ALWAYS_INLINE int ty_new_closure(VmState *vm, uint8_t *cage, uint32_t fn_id
     return 1;
 }
 IBEX_ALWAYS_INLINE int ty_new_closure1(VmState *vm, uint8_t *cage, uint32_t fn_id, uint32_t uv, uint32_t *out) {
-    if (__builtin_expect(vm->nursery_ptr > vm->nursery_end || 32u > vm->nursery_end - vm->nursery_ptr, 0)) return 0;
+    if (__builtin_expect(vm->gc_stress || vm->nursery_ptr > vm->nursery_end || 32u > vm->nursery_end - vm->nursery_ptr, 0)) return 0;
     uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + 32u;
     uint8_t *p = cage + off;
     uint64_t w0 = (uint64_t)(CELL_CLOSURE | (1u << 16)) | ((uint64_t)fn_id << 32);
@@ -183,7 +183,7 @@ IBEX_ALWAYS_INLINE int ty_new_closure1(VmState *vm, uint8_t *cage, uint32_t fn_i
 IBEX_ALWAYS_INLINE int ty_new_array(VmState *vm, uint8_t *cage, uint32_t ctor, uint32_t a0, uint32_t argc, uint32_t *out) {
     if (__builtin_expect((ctor & STAG_MASK) != STAG_OBJECT || !ctor || cage[ctor] != CELL_NATIVE_FN || rd_u32(cage + ctor + 4u) != BID_ARRAY_CTOR, 0)) return 0;
     if (argc == 0u) {
-        if (__builtin_expect(vm->nursery_ptr > vm->nursery_end || 72u > vm->nursery_end - vm->nursery_ptr, 0)) return 2;
+        if (__builtin_expect(vm->gc_stress || vm->nursery_ptr > vm->nursery_end || 72u > vm->nursery_end - vm->nursery_ptr, 0)) return 2;
         uint32_t da_off = vm->nursery_ptr, arr_off = da_off + 48u;
         vm->nursery_ptr = arr_off + 24u;
         uint8_t *da = cage + da_off, *ar = cage + arr_off;
@@ -201,7 +201,7 @@ IBEX_ALWAYS_INLINE int ty_new_array(VmState *vm, uint8_t *cage, uint32_t ctor, u
     if (ni < 0 || ni > 1024) return 0;
     uint32_t n = (uint32_t)ni, cap = n < 4u ? 4u : n;
     uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u, total_sz = sva_sz + 24u;
-    if (__builtin_expect(vm->nursery_ptr > vm->nursery_end || total_sz > vm->nursery_end - vm->nursery_ptr, 0)) return 2;
+    if (__builtin_expect(vm->gc_stress || vm->nursery_ptr > vm->nursery_end || total_sz > vm->nursery_end - vm->nursery_ptr, 0)) return 2;
     uint32_t sva_off = vm->nursery_ptr, arr_off = sva_off + sva_sz;
     vm->nursery_ptr = arr_off + 24u;
     uint8_t *sva = cage + sva_off;
@@ -306,7 +306,7 @@ static TY_COLD void ty_newshape(VmState *vm, unsigned c, uint32_t pv) {
    caller stores every constructor field. Fails when the nursery is full. */
 IBEX_ALWAYS_INLINE int ty_new(VmState *vm, uint8_t *cage, unsigned c, unsigned ninit, uint32_t *out) {
     uint32_t cap = ty_cc[c], size = 16u + cap * 4u;
-    if (__builtin_expect(!ty_cs[c] || vm->nursery_ptr > vm->nursery_end || size > vm->nursery_end - vm->nursery_ptr, 0)) return 0;
+    if (__builtin_expect(!ty_cs[c] || vm->gc_stress || vm->nursery_ptr > vm->nursery_end || size > vm->nursery_end - vm->nursery_ptr, 0)) return 0;
     uint32_t off = vm->nursery_ptr; vm->nursery_ptr += size;
     uint64_t w0 = (uint64_t)(CELL_OBJECT | (cap << 16)) | ((uint64_t)ty_cs[c] << 32), w1 = (uint64_t)ty_cp[c] << 32;
     memcpy(cage + off, &w0, 8); memcpy(cage + off + 8u, &w1, 8);
@@ -413,7 +413,7 @@ static uint32_t ty_where(const uint8_t *cage, uint32_t obj, uint32_t slot) {
 /* Check that the program still is what the typed code was compiled against: constants hold
    their values and every class still has the module's functions on its prototype. Nothing
    typed code does can change any of that, so one check per entry covers the whole call tree. */
-static TY_COLD int ty_enter(VmState *vm, CallFrame *fp) {
+static TY_COLD int ty_enter(VmState *vm) {
     uint8_t *cage = vm->cage_base;
     ty_ok = 0;
     memset(ty_wa, 0, sizeof ty_wa);
@@ -516,6 +516,10 @@ static TY_COLD int ty_enter(VmState *vm, CallFrame *fp) {
         if ((TY_NEW >> c & 1u) && (pv != ty_cp[c] || !ty_cs[c])) ty_newshape(vm, c, pv);
         ty_pv[c] = pv;
     }
+    /* Typed code tells classes apart by prototype and shape, which two classes with one prototype share. */
+    for (unsigned c = 0; c < TY_NC; c++)
+        for (unsigned d = c + 1u; d < TY_NC; d++)
+            if (ty_wa[c] && ty_wa[d] && ty_pv[c] == ty_pv[d]) ty_wa[c] = ty_wa[d] = 0u;
 #ifdef TY_HAS_DYN
     memset(ty_dyn_lim, 0, sizeof ty_dyn_lim);
     ty_ndyn_dep = 0u;
@@ -538,7 +542,13 @@ static TY_COLD int ty_enter(VmState *vm, CallFrame *fp) {
 #endif
     uint32_t gov = rd_u32(g + OFF_OBJ_OVERFLOW);
     if (vm->global_obj - vm->nursery_start < vm->nursery_size || (gov && gov - vm->nursery_start < vm->nursery_size)) return 1;
-    for (unsigned i = 0; i < TY_NW; i++) if (ty_wa[i] && ty_wa[i] - vm->nursery_start < vm->nursery_size) return 1;
+    /* A minor collection can put another object at an address in the nursery. Witnesses are only
+       trusted once neither their place nor what they hold lives there. */
+    for (unsigned i = 0; i < TY_NW; i++) {
+        uint32_t a = ty_wa[i], v = ty_wv[i], t = v & STAG_MASK;
+        if (a && (a - vm->nursery_start < vm->nursery_size ||
+                  ((t <= STAG_BOXED_DOUBLE || t == STAG_CELL) && (v & ~STAG_MASK) - vm->nursery_start < vm->nursery_size))) return 1;
+    }
     ty_gobj = vm->global_obj; ty_gov = gov;
     ty_ok = 1;
     return 1;
@@ -547,7 +557,7 @@ static uint32_t ty_serial, ty_module;
 /* Entry check of one root: room for the typed frames, then either nothing moved or changed
    shape since the last full check and this root's witnesses still hold, or a full check. */
 IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, unsigned n, int need_dyn) {
-    if (vm->gc_stress || !vm->fuel_budget_left || vm->frames_end - fp < 66 ||
+    if (!vm->fuel_budget_left || vm->frames_end - fp < 66 ||
         vm->reg_stack_end - (fp->regs + fp->num_regs) < 64 * 40 || vm->aot_depth + 64u > IBEX_AOT_MAX_DEPTH) return 0;
     uint32_t serial = ibex_aot_ty_allowed(vm, TY_ARGS);
     if (!serial) return 0;
@@ -570,14 +580,14 @@ IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, 
     uint64_t h; memcpy(&h, g, 8);
     int fresh = 0;
     if (!ty_ok || vm->obj_hash_epoch != ty_gc_epoch || vm->proto_epoch != ty_epoch || vm->global_obj != ty_gobj || h >> 16 != ty_gkey || rd_u32(g + OFF_OBJ_OVERFLOW) != ty_gov) {
-        if (!ty_enter(vm, fp)) return 0;
+        if (!ty_enter(vm)) return 0;
         fresh = 1;
     }
     for (unsigned i = 0; i < n; i++) {
         uint32_t a = ty_wa[dep[i]];
         if (__builtin_expect(!a, 0)) return 0;
         if (__builtin_expect(rd_u32(cage + a) != ty_wv[dep[i]], 0)) {
-            if (fresh || !ty_enter(vm, fp)) return 0;
+            if (fresh || !ty_enter(vm)) return 0;
             fresh = 1;
             i = (unsigned)-1;
         }
@@ -587,7 +597,7 @@ IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, 
         for (unsigned i = 0; i < ty_ndyn_dep; i++) {
             uint32_t w = ty_active_dyn_deps[i], a = ty_wa[w];
             if (__builtin_expect(!a || rd_u32(cage + a) != ty_wv[w], 0)) {
-                if (fresh || !ty_enter(vm, fp)) return 0;
+                if (fresh || !ty_enter(vm)) return 0;
                 fresh = 1;
                 /* Re-check root's own deps too after refresh. */
                 for (unsigned j = 0; j < n; j++) {

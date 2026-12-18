@@ -386,6 +386,104 @@ fn method_graph_exits_into_setters_and_length_getters() {
 }
 
 #[test]
+fn method_graph_tells_apart_classes_only_by_their_own_prototypes() {
+    check_graph("graph_shared_prototype", &(unused() + r#"
+        // Two constructors share one prototype object. B's method adds the field "y", which
+        // hides A's method "y" on the same object.
+        function A() { this.x = 1; }
+        A.prototype.y = function() { return 1; };
+        function B() { this.x = 2; }
+        B.prototype = A.prototype;
+        B.prototype.setY = function(v) { this.y = v; return 0; };
+        function R(n) { this.i = 0; this.s = 0; this.n = n; }
+        R.prototype.run = function(a, b, f) {
+          while (this.i < this.n) {
+            this.i = this.i + 1;
+            this.s = this.s + a.y();   // 1 the first time
+            b.setY(f);                 // b === a: a.y is now f
+            this.s = this.s + a.y();   // 100
+          }
+          return this.s;
+        };
+        function g() { return 100; }
+        var w = new A(); w.setY(g);                 // ordinary code makes the shape transition first
+        // Long loops, so run() enters its graph from now on. A slice of fuel must end at the loop's own
+        // backedge for that, hence the four phases.
+        for (var p = 0; p < 4; p++) { new R(30000).run(new A(), new B(), g); g(); }
+        for (var k = 0; k < 3; k++) { var a = new A(); var r = new R(5); console.log(r.run(a, a, g), r.i); }
+    "#), 0, 0);
+}
+
+/// Found by review: a later closure took the nursery address of the one a witness had seen.
+#[test]
+fn method_graph_trusts_no_witness_that_a_minor_collection_can_reuse() {
+    check_graph("graph_reused_address", &(unused() + r#"
+        // The graph trusts a global function while the word in its global slot is unchanged.
+        // A minor collection empties the nursery, so a later closure can get the same address.
+        // From fill(400000) to the second loop of a round, every allocation is one 24-byte closure;
+        // a 4 MiB nursery holds 174762 of them. Round 4 allocates exactly that many in between.
+        function fill(c) { var t; while (c > 0) { t = function() {}; c = c - 1; } }
+        var f0; function a0() { f0 = function(x) { return x + 1; }; } function b0() { f0 = function(x) { return x + 2; }; }
+        function loop0(n) { var s = 0; while (n > 0) { n = n - 1; s = f0(s); } return s; }
+        b0(); loop0(30000); f0(0); loop0(30000);   // long loops, so loop0() enters its graph from now on
+        var f1; function a1() { f1 = function(x) { return x + 1; }; } function b1() { f1 = function(x) { return x + 2; }; }
+        function loop1(n) { var s = 0; while (n > 0) { n = n - 1; s = f1(s); } return s; }
+        b1(); loop1(30000); f1(0); loop1(30000);   // long loops, so loop1() enters its graph from now on
+        var f2; function a2() { f2 = function(x) { return x + 1; }; } function b2() { f2 = function(x) { return x + 2; }; }
+        function loop2(n) { var s = 0; while (n > 0) { n = n - 1; s = f2(s); } return s; }
+        b2(); loop2(30000); f2(0); loop2(30000);   // long loops, so loop2() enters its graph from now on
+        var f3; function a3() { f3 = function(x) { return x + 1; }; } function b3() { f3 = function(x) { return x + 2; }; }
+        function loop3(n) { var s = 0; while (n > 0) { n = n - 1; s = f3(s); } return s; }
+        b3(); loop3(30000); f3(0); loop3(30000);   // long loops, so loop3() enters its graph from now on
+        var f4; function a4() { f4 = function(x) { return x + 1; }; } function b4() { f4 = function(x) { return x + 2; }; }
+        function loop4(n) { var s = 0; while (n > 0) { n = n - 1; s = f4(s); } return s; }
+        b4(); loop4(30000); f4(0); loop4(30000);   // long loops, so loop4() enters its graph from now on
+        var f5; function a5() { f5 = function(x) { return x + 1; }; } function b5() { f5 = function(x) { return x + 2; }; }
+        function loop5(n) { var s = 0; while (n > 0) { n = n - 1; s = f5(s); } return s; }
+        b5(); loop5(30000); f5(0); loop5(30000);   // long loops, so loop5() enters its graph from now on
+        var f6; function a6() { f6 = function(x) { return x + 1; }; } function b6() { f6 = function(x) { return x + 2; }; }
+        function loop6(n) { var s = 0; while (n > 0) { n = n - 1; s = f6(s); } return s; }
+        b6(); loop6(30000); f6(0); loop6(30000);   // long loops, so loop6() enters its graph from now on
+        var f7; function a7() { f7 = function(x) { return x + 1; }; } function b7() { f7 = function(x) { return x + 2; }; }
+        function loop7(n) { var s = 0; while (n > 0) { n = n - 1; s = f7(s); } return s; }
+        b7(); loop7(30000); f7(0); loop7(30000);   // long loops, so loop7() enters its graph from now on
+        var res = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        fill(400000); b0(); res[0] = loop0(200); fill(174757); a0(); res[1] = loop0(200);
+        fill(400000); b1(); res[2] = loop1(200); fill(174758); a1(); res[3] = loop1(200);
+        fill(400000); b2(); res[4] = loop2(200); fill(174759); a2(); res[5] = loop2(200);
+        fill(400000); b3(); res[6] = loop3(200); fill(174760); a3(); res[7] = loop3(200);
+        fill(400000); b4(); res[8] = loop4(200); fill(174761); a4(); res[9] = loop4(200);
+        fill(400000); b5(); res[10] = loop5(200); fill(174762); a5(); res[11] = loop5(200);
+        fill(400000); b6(); res[12] = loop6(200); fill(174763); a6(); res[13] = loop6(200);
+        fill(400000); b7(); res[14] = loop7(200); fill(174764); a7(); res[15] = loop7(200);
+        console.log(res.join(' '));
+    "#), 24, 16);
+}
+
+#[test]
+fn method_graph_without_checks_leaves_typed_arrays_that_were_shared_shortened_or_frozen() {
+    check_graph("graph_root_arrays", certified(&(unused() + r#"
+        function A(v) { this.v = v; }
+        A.prototype.get = function() { return this.v; };
+        function R(arr, q) { this.n = 0; this.s = 0; this.arr = arr; this.q = q; }
+        R.prototype.run = function() {
+            while (this.n < 40) {
+                this.n = this.n + 1;
+                var a = this.arr[this.n & 1];
+                if (a !== null) this.s = this.s + a.get();
+                if (this.n == 20) this.q[1] = 7;
+            }
+            return this.s;
+        };
+        function mk() { var m = [, ,]; m[0] = new A(1); m[1] = new A(2); return m; }
+        for (var k = 0; k < 3; k++) console.log(new R(mk(), [, ,]).run());
+        var shared = mk(); try { console.log(new R(shared, shared).run()); } catch (e) { console.log(e.name); }
+        var short = mk(); short.length = 1; try { console.log(new R(short, [, ,]).run()); } catch (e) { console.log(e.name); }
+        var frozen = Object.freeze(mk()); try { console.log(new R(frozen, frozen).run()); } catch (e) { console.log(e.name); }
+    "#)), 3, 3);
+}
+
+#[test]
 fn method_graph_never_stores_to_a_prototype() {
     check_graph("graph_prototype", r#"
         function B() { this.step = null; }

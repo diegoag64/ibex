@@ -100,7 +100,6 @@ pub(crate) struct CertPlan {
     pub(crate) specs: Vec<Vec<FieldSpec>>,
     pub(crate) param_specs: BTreeMap<u32, Vec<FieldSpec>>,
     pub(crate) ret_spec: BTreeMap<u32, FieldSpec>,
-    pub(crate) has_put_by_val: bool,
     /// Number of fields on `root_cls` scalarized into `TyCtx::rf` (0 when disabled).
     pub(crate) root_nf: usize,
 }
@@ -193,7 +192,6 @@ pub(crate) fn infer_cert(
         }
     }
     let mut used_classes = 1u32 << root_cls;
-    let mut has_put_by_val = false;
     for &f in &tree {
         let fa = all[f as usize].as_ref()?;
         if plan.is_var_abi(f, fa) {
@@ -221,7 +219,6 @@ pub(crate) fn infer_cert(
                         return None;
                     }
                 }
-                PutByVal { .. } | PutByIdx { .. } => has_put_by_val = true,
                 _ => {}
             }
         }
@@ -930,7 +927,7 @@ pub(crate) fn infer_cert(
         let nf = plan.classes[root_cls].fields.len();
         if nf <= 16 { nf } else { 0 }
     };
-    Some(CertPlan { root_id, root_cls, tree, specs, param_specs, ret_spec, has_put_by_val, root_nf })
+    Some(CertPlan { root_id, root_cls, tree, specs, param_specs, ret_spec, root_nf })
 }
 
 fn record_obj_hint(map: &mut BTreeMap<(usize, usize), FieldSpec>, ck: (usize, usize), mask: u32) {
@@ -1035,7 +1032,6 @@ pub(crate) fn emit_certifier(out: &mut String, cert: &CertPlan) {
     };
     let root_id = cert.root_id;
     let root_cls = cert.root_cls;
-    let has_pbv = u8::from(cert.has_put_by_val);
     let unique_root = u8::from(cert.root_nf > 0);
     let _ = writeln!(
         out,
@@ -1043,9 +1039,9 @@ pub(crate) fn emit_certifier(out: &mut String, cert: &CertPlan) {
 static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv) {{
     const uint8_t *cage = vm->cage_base;
     uint32_t young = vm->nursery_start, span = vm->nursery_size;
-    uint32_t q_obj[64], arr_f[32], arr_s[32], arr_a[32];
+    uint32_t q_obj[64], arr_f[32], arr_s[32];
     uint8_t q_cls[64], arr_c[32];
-    uint32_t n_vis = 0u, head = 0u, n_af = 0u, n_as = 0u, n_aa = 0u, seen_cls = 0u, root_cnt = 0u;
+    uint32_t n_vis = 0u, head = 0u, n_af = 0u, n_as = 0u, seen_cls = 0u, root_cnt = 0u;
     int all_young = 1, all_old = 1;
     #define TYC_IS_YOUNG(v_) ((((v_)&7u)<=STAG_BOXED_DOUBLE||((v_)&7u)==STAG_CELL)&&((v_)&~7u)!=0u&&(((v_)&~7u)-young)<span)
     #define TYC_PUSH_FIXED(v_, c_) do {{ \\
@@ -1150,10 +1146,6 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv) {{
                     /* Nothing says which class an object here has, and typed code would trust its fields. */
                     if (cage[v] != CELL_ARRAY) return 0;
                     else {{
-                        if ({has_pbv}u) {{
-                            if (n_aa >= 32u) return 0;
-                            arr_a[n_aa++] = v;
-                        }}
                         const uint8_t *p = cage + v;
                         uint32_t m = rd_u32(p), st = rd_u32(p + 12u), ek = m >> 16;
                         if (ek != 0u) {{
@@ -1175,10 +1167,6 @@ static int ty_certify_{root_id}(VmState *vm, uint32_t root_tv) {{
     }}
     for (unsigned i_ = 0u; i_ < n_af; i_++) {{
         for (unsigned j_ = 0u; j_ < n_as; j_++) if (arr_f[i_] == arr_s[j_]) return 0;
-        for (unsigned j_ = 0u; j_ < n_aa; j_++) if (arr_f[i_] == arr_a[j_]) return 0;
-    }}
-    for (unsigned i_ = 0u; i_ < n_as; i_++) {{
-        for (unsigned j_ = 0u; j_ < n_aa; j_++) if (arr_s[i_] == arr_a[j_]) return 0;
     }}
     #undef TYC_IS_YOUNG
     #undef TYC_PUSH_FIXED
