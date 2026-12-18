@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, the macOS ARM64 JIT used **10.50% less CPU on PostCSS** and **1.20% less across 13 applications**. Ibex beat both Bun and Node on 2 of 8 V8-v7 workloads, 4 of 13 in-app timers and 6 of 13 whole-process timings. [Results and checks](#indexed-reads-and-object-literals-on-macos-arm64)
+
 On December 18, 2026, the macOS ARM64 JIT used **9.18% less CPU on fixed EarleyBoyer** and scored **2.87% higher on timed EarleyBoyer**. The overall V8-v7 score change was within measurement noise. Ibex beat both Bun and Node on 2 of 8 V8-v7 workloads and 4 of 13 in-app timers. [Measurements and checks](#two-field-constructors-and-ordinary-instance-checks-on-macos-arm64)
 
 On December 18, 2026, the ARM64 JIT used **22.52% less CPU on spatial** and **12.23% less on NavierStokes**. CPU time changed by −2.12% for the 13 applications and −0.10% across all eight fixed inputs. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 applications by execution time.
@@ -3991,3 +3993,86 @@ The three additional applications ran again with Bun and Node first and 72 sampl
 The native probe test covers stale cache entries, primitive left operands, changed property storage, slot bounds, prototype replacement and nonordinary receivers. Constructor tests check argument evaluation, signed zero, throwing setters, replacement and fuel refills. Three JavaScript programs agreed on 5,300 output lines across Node, Bun, the interpreter, the old JIT and the new JIT with both changes enabled and disabled. All four Ibex configurations agreed on status, output and fuel for 25 budgets, a 60-second timeout, GC stress and three JIT compilation thresholds per program.
 
 On ARM64, 181 SSA tests passed normally, under GC stress and with both paths disabled. ARM64 and Linux x86-64 each passed 250 JIT-enabled VM tests and Clippy. ARM64 also passed the VM tests under GC stress. Linux x86-64 passed 878 SSA tests. The [data](results-js-engines-m6-jit.json) under `arm64PairAndInstance` include all paired timings, the four-way comparison, engine measurements, hashes, diagnostic counts and boundary checks.
+
+## Indexed reads and object literals on macOS ARM64
+
+**December 18, 2026.** [The change](https://github.com/expo/ibex/commit/152e2e60f42b485bd2b8c37fcbe6b247446f8c54) keeps more code compiled when a function reads elements of a returned array, builds an object literal or reads a property with a captured key. Across 120 paired PostCSS runs, the median in-app time fell from 14 to 13 ms. In the separate engine comparison Bun and Node each took 7 ms.
+
+### Paired CPU measurements
+
+M6 minis D and F each ran 60 rounds of all 13 applications and 12 rounds of all eight fixed inputs. Each round rotated [the control](https://github.com/expo/ibex/commit/4de3383993dcef3359ef5af44c4c4671c9244c19), the candidate and the candidate with the three paths disabled. We built the JIT changes on the control before integrating standalone file I/O work. The control matched the previous published executable byte for byte. All 5,256 timed runs used matching bytecode for each workload and agreed on exit status, output checks and fuel. Peak one-minute load was 2.18 on the timing hosts. Mini E ran diagnostics and correctness checks.
+
+For each paired round we summed process CPU times before computing the percentage change. The tables give median changes with 95% bootstrap intervals over 4,000 resamples of complete rounds. Across all applications the first run measured −1.175% and the repeat measured −1.221%. The combined change in elapsed time was −1.163%.
+
+| Workload | Paired rounds | Against control | Against the same build with three paths disabled |
+| --- | ---: | ---: | ---: |
+| PostCSS | 120 | −10.497% (−10.715% to −10.377%) | −9.913% (−10.123% to −9.733%) |
+| MiniSearch | 120 | +0.273% (+0.080% to +0.479%) | +0.047% (−0.126% to +0.182%) |
+| All 13 applications | 120 | −1.197% (−1.238% to −1.146%) | −0.787% (−0.827% to −0.737%) |
+| Richards | 24 | +0.688% (+0.434% to +0.897%) | +0.293% (−0.099% to +0.693%) |
+| RayTrace | 24 | +0.228% (−0.177% to +0.736%) | +0.273% (−0.148% to +0.569%) |
+| RegExp | 24 | −0.620% (−0.947% to −0.345%) | −0.262% (−0.531% to −0.080%) |
+| All eight fixed inputs | 24 | +0.143% (−0.005% to +0.453%) | +0.105% (−0.173% to +0.180%) |
+
+### What changed on PostCSS
+
+In 100 more paired rounds, we rotated five settings of one executable. The last column compares all three paths enabled with each setting. The call and allocation paths work together, so their effects overlap.
+
+| Disabled for comparison | Switch set to 1 | CPU change with all paths enabled |
+| --- | --- | ---: |
+| All three | All three below | −10.341% (−10.530% to −10.120%) |
+| Calls returning an indexed receiver | `IBEX_JIT_NO_ARM_ARRAY_CALL` | −9.983% (−10.178% to −9.749%) |
+| Object template allocation | `IBEX_JIT_NO_ARM_TEMPLATE` | −10.201% (−10.412% to −10.050%) |
+| Reads with captured keys | `IBEX_JIT_NO_ARM_CAPTURED_READ` | −0.785% (−1.093% to −0.694%) |
+
+With all three paths disabled, the PostCSS trace recorded nine exits at the call in function 209 and 18 at the property read in function 204. Enabling all three left one exit at the allocation and one at the read. Disabling only template allocation produced 19 exits at the allocation.
+
+The disabled configuration still emits slot stores after an allocation that exits. This changes code length on PostCSS and the protocols application compared with the control. On the other 19 workloads the ordered compilation records and code lengths matched across configurations. Equal lengths alone cannot establish equal machine code. The [regression notes](../issues/20261218-richards-and-earleyboyer-use-more-cpu.md) track Richards and MiniSearch.
+
+### Engine comparisons
+
+Ibex led Bun 1.4.5 and Node v26.15.1 on **2 of 8 V8-v7 workloads** (RegExp and NavierStokes). Scores are medians of six runs of the original timed suite, with three engine orders per mini. Higher scores win. The CPU column compares the candidate with the control on separate fixed workloads.
+
+| V8-v7 | Ibex JIT | Bun | Node | Fixed CPU change |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 9,900.5 | 102,997 | 90,352 | +0.688% |
+| DeltaBlue | 14,063.5 | 154,719.5 | 227,403 | −0.158% |
+| Crypto | 44,043 | 168,935.5 | 121,303 | −0.045% |
+| RayTrace | 34,910 | 351,643 | 251,337 | +0.228% |
+| EarleyBoyer | 26,163.5 | 176,104 | 209,490.5 | +0.006% |
+| RegExp | **50,807.5** | 45,777 | 28,866.5 | −0.620% |
+| Splay | 49,310 | 71,732.5 | 48,772.5 | −0.079% |
+| NavierStokes | **122,875** | 76,053 | 89,485 | −0.568% |
+| Score | 33,838.5 | 119,499.5 | 106,863.5 | — |
+
+Ibex led on **4 of 13 in-app timings** and **6 of 13 whole-process timings**. Times are medians of host medians in milliseconds. Each host took 48 samples per standalone application and 36 per additional application. The standalone in-app timers use whole milliseconds per sample.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.1062** | 9.6819 | 27.712 | −0.605% |
+| react-dom-ssr | 16 | 9 | 12 | 20.071 | 17.7418 | 34.8677 | −0.580% |
+| edge-api-hono | **2** | 3 | 3 | **4.1878** | 8.1607 | 21.6189 | −0.981% |
+| graphql-engine | 21 | 14 | 14 | 25.1582 | 24.5809 | 38.5667 | −0.657% |
+| search-etl-minisearch | 22 | 15 | 19 | 24.0247 | 20.3197 | 39.2458 | +0.273% |
+| css-linter-postcss | 13 | 7 | 7 | 15.3826 | 13.1758 | 28.0205 | −10.497% |
+| prettier-format-js | 52 | 29.5 | 28 | 57.8748 | 41.7233 | 54.4671 | −0.285% |
+| async-sse-pipeline | 2 | 2 | 3 | **4.5706** | 7.0245 | 21.4285 | −0.948% |
+| protocols-msgpack-xml-csv | 28 | 13 | 14 | 31.0209 | 19.6123 | 35.7896 | −0.721% |
+| spatial-delaunay-rbush | 14 | 9 | 10 | 16.1909 | 14.5609 | 29.8296 | −0.233% |
+| exact3-shop-page | **0.153** | 0.158 | 0.231 | **4.0825** | 7.8215 | 22.2825 | −0.391% |
+| server-access-log | **0.329** | 0.338 | 0.5445 | **6.352** | 10.0275 | 26.5005 | −0.705% |
+| server-position-feed | **0.5355** | 0.5415 | 0.6365 | **8.166** | 11.7995 | 27.3835 | −0.294% |
+
+The three additional applications ran again with Bun and Node first and 72 samples per host. Ibex led both peers on all three in-app timers in the repeat.
+
+| In-app ms | Ibex JIT | Bun | Node |
+| --- | ---: | ---: | ---: |
+| exact3-shop-page | **0.152** | 0.1565 | 0.2305 |
+| server-access-log | **0.3275** | 0.337 | 0.5325 |
+| server-position-feed | **0.532** | 0.537 | 0.599 |
+
+### Correctness
+
+Tests exercise thrown calls, getters with side effects, mutable arrays, symbol keys, coercion, retained objects and fuel refills. Three programs agreed on 8,035 lines of output across Node, Bun, the interpreter, the control JIT and the new JIT with the paths enabled and disabled. The four Ibex configurations agreed on status, output and fuel for 25 budgets, a 60-second timeout, GC stress and three compilation thresholds per program.
+
+On ARM64, 183 SSA tests passed normally, under GC stress and with the three paths disabled. The 250 JIT-enabled VM tests passed on ARM64 and Linux x86-64, and again under GC stress on ARM64. ARM64 also passed 10 end-to-end tests and four Lean differential checks. Linux passed 878 SSA tests. The [data](results-js-engines-m6-jit.json) under `arm64IndexedCalls` include raw timings, versions, input hashes, diagnostic traces and boundary checks.
