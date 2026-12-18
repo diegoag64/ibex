@@ -18,6 +18,27 @@ pub(super) unsafe extern "C" fn run(
     u32::from(fold(&mut vm, frame, layout, factor, names, outputs).is_some())
 }
 
+fn own_data(vm: &Vm, frame: &CallFrame, obj: Value, id: u16) -> Option<Value> {
+    let atoms = &vm.modules.get(frame.module_id() as usize)?.mod_str_atoms;
+    let atom = *atoms.get(usize::from(id))?;
+    if atom == u32::MAX {
+        return None;
+    }
+    match fast_own_prop_desc(vm, obj, atom) {
+        FastOwnProp::Data { val, .. } => Some(val),
+        _ => None,
+    }
+}
+
+fn native_char_code_at(vm: &Vm, frame: &CallFrame, id: u16) -> Option<()> {
+    let proto = vm.roots.intrinsics.string_proto;
+    if proto.is_null() {
+        return None;
+    }
+    let method = own_data(vm, frame, Value::from_object(proto), id)?;
+    is_intrinsic_native(vm, method, BuiltinId::StringCharCodeAt).then_some(())
+}
+
 fn fold(
     vm: &mut Vm,
     frame: CallFrame,
@@ -38,30 +59,16 @@ fn fold(
     if !string.is_string() || f64::from(start as u32) != start || f64::from(seed as i32) != seed {
         return None;
     }
-    let atoms = &vm.modules.get(frame.module_id() as usize)?.mod_str_atoms;
-    let data = |obj: Value, id: u16| {
-        let atom = *atoms.get(usize::from(id))?;
-        if atom == u32::MAX {
-            return None;
-        }
-        match fast_own_prop_desc(vm, obj, atom) {
-            FastOwnProp::Data { val, .. } => Some(val),
-            _ => None,
-        }
-    };
+    let data = |obj, id| own_data(vm, &frame, obj, id);
     let math = data(
         Value::from_object(vm.roots.intrinsics.global_obj),
         names as u16,
     )?;
     let mul = data(math, (names >> 16) as u16)?;
-    let proto = vm.roots.intrinsics.string_proto;
-    if proto.is_null() || !is_intrinsic_native(vm, mul, BuiltinId::MathImul) {
+    if !is_intrinsic_native(vm, mul, BuiltinId::MathImul) {
         return None;
     }
-    let char_code = data(Value::from_object(proto), u16::from_le_bytes([lo, hi]))?;
-    if !is_intrinsic_native(vm, char_code, BuiltinId::StringCharCodeAt) {
-        return None;
-    }
+    native_char_code_at(vm, &frame, u16::from_le_bytes([lo, hi]))?;
     // SAFETY: checked string tag above. string_parts resolves external storage
     // through the EPT. The length check also rejects a failed resolution.
     let (bytes, wide, n, _) = unsafe { crate::string::string_parts(&vm.heap, string.as_ptr()?) };
@@ -99,4 +106,102 @@ fn fold(
     write(len, Value::from_f64(f64::from(n)));
     vm.state.fuel_budget_left -= ticks;
     Some(())
+}
+
+// @ref LLP 0032.003#2.3 — the whole run must fit before the next fuel poll.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) unsafe extern "C" fn ascii_scan(
+    state: *mut VmState,
+    fp: *mut CallFrame,
+    out: *mut u64,
+    layout: u64,
+) -> i32 {
+    // @ref LLP 0032.000#2.3 — repeated misses can retire the entry and
+    // recompile the general loop. Running out of fuel never counts as a miss.
+    let mut reason = crate::jit_exit::JIT_EXIT_REASON_SPEC_GUARD;
+    let result = {
+        // SAFETY: ordinary JIT entry on the active verified frame. Release
+        // the VM guard and all borrowed storage before any interpreter retry.
+        let mut vm = unsafe { crate::slow::vm_from_state(state) };
+        scan(&mut vm, unsafe { &*fp }, layout, &mut reason)
+    };
+    if let Some(value) = result {
+        unsafe { out.write(value.raw()) };
+        super::DISPATCH_OK
+    } else {
+        unsafe { super::ibex_jit_deopt_to_interp_with_reason(state, fp, 0, reason, out) }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn scan(vm: &mut Vm, frame: &CallFrame, layout: u64, reason: &mut u8) -> Option<Value> {
+    use ibex_heap::{CellHeader, CellKind};
+
+    let [text, array, start, copy, lo, hi, ..] = layout.to_le_bytes();
+    // SAFETY: the emitter accepts only argument registers for these inputs.
+    let read = |r: u8| Value(unsafe { *frame.regs.add(usize::from(r)) });
+    let string = read(text);
+    let p = string.as_ptr().filter(|_| string.is_string())?;
+    let header = unsafe { &*vm.heap.ptr_to_raw(p).cast::<CellHeader>() };
+    if header.kind() != Some(CellKind::StringInline) {
+        return None;
+    }
+    native_char_code_at(vm, frame, u16::from_le_bytes([lo, hi]))?;
+    // SAFETY: the string is inline. No allocation, guest call or safepoint
+    // occurs between reading its payload and committing the complete scan.
+    let (bytes, wide, n, _) = unsafe { crate::string::string_parts(&vm.heap, p) };
+    if n >= vm.state.fuel_budget_left {
+        *reason = crate::jit_exit::JIT_EXIT_REASON_FUEL;
+        return None;
+    }
+    if wide || bytes.len() != n as usize || !bytes.is_ascii() {
+        return None;
+    }
+    let value = if copy == 0 {
+        Value::from_f64(f64::from(n))
+    } else {
+        let offset = read(start).as_f64()?;
+        if offset < 0.0 || f64::from(offset as i32) != offset {
+            return None;
+        }
+        let dst = copy_target(vm, read(array), offset as usize, bytes.len())?;
+        // SAFETY: the private EPT allocation is disjoint from the inline
+        // string in the cage. Every byte has passed both range checks.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        Value::UNDEFINED
+    };
+    vm.state.fuel_budget_left -= n;
+    Some(value)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn copy_target(vm: &Vm, array: Value, start: usize, n: usize) -> Option<*mut u8> {
+    use ibex_heap::{
+        ArrayBufferCell, CellHeader, CellKind, FLAG_AB_RESIZABLE, FLAG_AB_SHARED, FLAG_TA_AUTO_LEN,
+        TypedArrayCell, TypedArrayKind,
+    };
+
+    let p = array.as_ptr().filter(|_| array.is_object())?;
+    let raw = vm.heap.ptr_to_raw(p);
+    let header = unsafe { &*raw.cast::<CellHeader>() };
+    if header.kind() != Some(CellKind::TypedArray)
+        || header.aux() != TypedArrayKind::Uint8 as u16
+        || header.is_frozen_cell()
+        || header.flags() & FLAG_TA_AUTO_LEN != 0
+    {
+        return None;
+    }
+    // SAFETY: a live, fixed typed view references an ArrayBuffer cell.
+    let view = unsafe { &*raw.cast::<TypedArrayCell>() };
+    if view.buffer.is_null() || crate::typed_array::is_typed_array_detached(vm, view) {
+        return None;
+    }
+    let buffer = unsafe { &*vm.heap.ptr_to_raw(view.buffer).cast::<ArrayBufferCell>() };
+    if buffer.header.flags() & (FLAG_AB_RESIZABLE | FLAG_AB_SHARED) != 0
+        || start + n > view.header.extra.min(view.byte_len) as usize
+    {
+        return None;
+    }
+    let ptr = crate::typed_array::ta_resolve_bytes_rw(vm, view, 0, view.byte_len as usize)?;
+    Some(ptr.wrapping_add(start))
 }
