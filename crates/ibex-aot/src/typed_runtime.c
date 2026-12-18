@@ -148,7 +148,9 @@ static uint64_t *ty_lazy_slot[4096];
 static uint32_t ty_nlazy;
 static TY_COLD void ty_push_lazy(uint64_t *slot, uint64_t val) {
     *slot = val;
-    if (ty_nlazy < 4096u) ty_lazy_slot[ty_nlazy++] = slot;
+    /* At most 16 lazy cells in each of at most 256 typed frames. */
+    if (__builtin_expect(ty_nlazy >= 4096u, 0)) __builtin_trap();
+    ty_lazy_slot[ty_nlazy++] = slot;
 }
 static TY_COLD void ty_flush_lazy(VmState *vm) {
     while (ty_nlazy) {
@@ -770,10 +772,14 @@ typedef struct {
     uint8_t pad[6];
     uint64_t vals[16];
 } TyVaFix;
+/* `ibex_aot_ty_fix_varargs` reads these records with the Rust layout. */
+_Static_assert(sizeof(TyVaFix) == 152 && offsetof(TyVaFix, vals) == 24, "TyVaFix layout");
 static TyVaFix ty_vaf[256];
 static uint32_t ty_van;
 static TY_COLD void ty_va_record(VmState *vm, CallFrame *fp, uint64_t mask, uint8_t is_args, const uint32_t *argv, uint32_t argc) {
-    if (!mask || ty_van >= 256u) return;
+    if (!mask) return;
+    /* One record for each of at most 256 typed frames. */
+    if (__builtin_expect(ty_van >= 256u, 0)) __builtin_trap();
     TyVaFix *f = &ty_vaf[ty_van++];
     f->fp = fp; f->reg_mask = mask; f->is_args = is_args; f->argc = (uint8_t)argc;
     for (uint32_t i = 0; i < argc; i++) f->vals[i] = ty_box(vm, vm->cage_base, argv[i]);

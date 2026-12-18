@@ -645,7 +645,7 @@ fn method_graph_exits_keep_the_recursion_limit() {
     "#, 0, 36);
 }
 
-// @ref LLP 0024#11-typed-tier-2026-12-12 — every shard carries the graph, one carries each exit
+// @ref LLP 0024#11-typed-tier-2026-12-12 — the graph and its exits sit in shard_typed.c only
 #[test]
 fn method_graph_links_in_a_sharded_build() {
     let mut source = String::from(r#"

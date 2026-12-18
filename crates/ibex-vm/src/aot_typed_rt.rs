@@ -76,7 +76,7 @@ pub unsafe extern "C" fn ibex_aot_refill_fuel(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_aot_own_slot(state: *mut VmState, obj: u32, sid: u32) -> u32 {
     let vm = unsafe { crate::slow::vm_from_state(state) };
-    let atom = vm.modules[vm.active_module as usize].mod_str_atoms.get(sid as usize).copied().unwrap_or(u32::MAX);
+    let atom = resolved_atom(&vm, sid).unwrap_or(u32::MAX);
     let shape = unsafe { (vm.state.cage_base.add(obj as usize + 4) as *const u32).read_unaligned() };
     if atom == u32::MAX || shape == 0 || !vm.shapes.is_valid_id(shape) || vm.shapes.is_dict(shape) {
         return u32::MAX;
@@ -89,6 +89,8 @@ pub unsafe extern "C" fn ibex_aot_own_slot(state: *mut VmState, obj: u32, sid: u
 
 /// Atom of module string `sid` if this module already resolved it. Never allocates.
 fn resolved_atom(vm: &crate::vm::Vm, sid: u32) -> Option<u32> {
+    // Typed code runs only in the module that is active, so the two agree.
+    debug_assert_eq!(vm.active_module, vm.state.cur_module_id);
     vm.modules[vm.active_module as usize].mod_str_atoms.get(sid as usize).copied().filter(|&a| a != u32::MAX)
 }
 
@@ -172,6 +174,7 @@ pub struct TyVaFix {
     pub _pad: [u8; 6],
     pub vals: [u64; 16],
 }
+const _: () = assert!(core::mem::size_of::<TyVaFix>() == 152 && core::mem::offset_of!(TyVaFix, vals) == 24);
 
 /// Materialize virtual varargs (rest array / arguments object) recorded during typed-tier unwind.
 /// Called at `ty_root_*` exit after all live typed registers are in VM frames, so GC is safe.

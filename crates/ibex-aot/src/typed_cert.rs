@@ -214,10 +214,8 @@ pub(crate) fn infer_cert(
                 | LoadCell { .. }
                 | StoreCell { .. }
                 | SetClosureUpval { .. } => return None,
-                GetGlobalById { atom, .. } => {
-                    if !name(view, u32::from(atom)).is_some_and(|g| plan.consts.contains_key(g)) {
-                        return None;
-                    }
+                GetGlobalById { atom, .. } if !name(view, u32::from(atom)).is_some_and(|g| plan.consts.contains_key(g)) => {
+                    return None;
                 }
                 _ => {}
             }
