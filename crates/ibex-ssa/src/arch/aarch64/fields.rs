@@ -649,7 +649,8 @@ fn recursive_pairs_keep_every_leaf_independent() {
     use super::packed::tests::run;
     let src = r#"
         function make(n,x) {
-            if (n===0) return {FIELDS};
+            // Keep the equality and branch separate so the tree selector sees both.
+            if (n==0) return {FIELDS};
             return {left:make(n-1,x), right:make(n-1,x)};
         }
         function mark(t,n,i) {
