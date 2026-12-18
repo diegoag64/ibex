@@ -457,7 +457,7 @@ pub(super) mod tests {
           var f=make(), a={x:0}, b={x:42}, k=0;
           for(var j=0;j<68;++j) { k=transfer(a,b,k); f(b,k); }
           print(k,a.x);
-          var values=[{},-0,1.25,268435456,null,"ok",true,123n,Symbol("id")];
+          var values=[{},-0,1.25,268435456,null,"ok",true,123n,Symbol("id"),undefined,false];
           for(j=0;j<values.length;++j) {
             b.x=values[j];
             transfer(a,b,j);

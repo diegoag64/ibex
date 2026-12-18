@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, Ibex at `896561e9` beat Bun 1.5.0 and Node 26.15.1 on **2/8 V8-v7 tests on M6** and **4/8 on Ryzen**. On the repeat it won **2/13 in-app timings** and **9/13 whole-process timings** on M6. Ryzen gave **2/13** and **13/13** respectively. [Full results and bundler controls](#bun-150-and-node-26151-on-arm64-and-x86-64)
+
 On December 18, 2026, an ARM64 JIT change used **2.425% less CPU time on Splay** and **1.094% more on Richards** in dedicated repeats. We kept the existing write barrier because total CPU time increased across the eight fixed workloads and the 13 applications showed no clear overall gain. Compared with Bun 1.4.5 and Node 26.15.1, the candidate led **2/8 V8-v7 tests** across both orders. It led on **3/13 in-app timings** and **1/13 on repeat**. It led **8/13 whole-process timings** in both batches. [Measurements](#one-branch-for-two-layout-reference-stores-on-arm64)
 
 On December 18, 2026, React server rendering used **2.275% less CPU with the JIT enabled** and **2.094% less in interpreter-only builds** across three M6 minis. With the JIT enabled, total CPU for 13 applications fell 0.251%. Ibex beat Bun and Node on **2 of 8 V8-v7 tests**. In both batches it won **3 of 13 in-app timings** and **10 of 13 whole-process timings**. Linux JIT MiniSearch used 0.472% more CPU in a repeat. [Measurements with and without the JIT](#object-conversion-before-property-enumeration-on-arm64)
@@ -7349,3 +7351,104 @@ The candidate’s ARM VM and SSA suites passed 474 tests. Linux passed 1,196 tes
 We kept the native test. It also passed against the original implementation, along with the rest of the ARM VM and SSA tests. With only the test added, the release engine and bytecode compiler were both byte-for-byte identical to the control.
 
 [Inputs, release hashes, timings, counter values, controls and test programs](results-js-engines-m6-jit.json) are under `arm64ReferenceBarrier`. The `commit` field identifies the local trial. To reproduce it, extract `arm64ReferenceBarrier.candidatePatch` as a string and use `git apply` on [da1e6b41](https://github.com/expo/ibex/commit/da1e6b41a8c7cd269e93f1355a667405ada396e1). We verified that the patch recreated each tested source file.
+
+## Bun 1.5.0 and Node 26.15.1 on ARM64 and x86-64
+
+The comparison uses [Ibex 896561e9](https://github.com/expo/ibex/commit/896561e92be79e60c94eadbffe5afadd4c20e4f7), [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0) and [Node 26.15.1](https://nodejs.org/dist/v26.15.1/). Bun 1.5.0 shipped on December 18 at 22:02 UTC. We verified the release archives and rebuilt the applications from a single package lock. The ten JavaScript bundles matched across three ARM64 M6 Mac minis and one x86-64 Ryzen 5 3600 Linux host. Ibex ran with the JIT enabled on both platforms. This study covers desktop runners. The [Android comparison](jitless-arm-mobile.md#android-interpreter-and-experimental-jit-on-december-18) measures a different runtime configuration.
+
+### V8-v7 with both run orders
+
+Higher scores win. Each host rotated engine order three times and repeated those rotations in reverse. Each value is the median of 18 scores on M6 or six scores on Ryzen. We used the same classic script for each engine, with `node:vm` for Bun and Node, and 512 MiB of heap for Ibex. The aggregate score has its own median and is excluded from the count of wins.
+
+| Workload | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 7011 | **80880.5** | 71488.5 | 46164 | **47177.5** | 37217 |
+| DeltaBlue | 10849.5 | 127280.5 | **173050.5** | **97600** | 64610.5 | 90357 |
+| Crypto | 31553 | **111011.5** | 79094 | **59647.5** | 53511 | 48184 |
+| RayTrace | 25959 | **256628** | 187698 | 72963 | **107668** | 104486 |
+| EarleyBoyer | 23228.5 | 138929 | **141971** | 55429.5 | **72760** | 72559 |
+| RegExp | **38769** | 37259.5 | 22592.5 | 17067 | **18456** | 10370 |
+| Splay | 37188.5 | **61016.5** | 44073.5 | **44930** | 25796 | 30726 |
+| NavierStokes | **90065** | 62268 | 65381 | **69045.5** | 42993 | 48256 |
+| Score | 26225.5 | **95965** | 78832.5 | **52465.5** | 47838.5 | 44847.5 |
+
+NavierStokes won on all three Macs. RegExp won on two. On the fixed DeltaBlue workload, the JIT reported 36 compiled functions on Ryzen and nine on M6. Richards had 17 on each. Counts alone cannot explain the timing gaps. The machines were shared, so the narrow margins deserve a repeat on an idle host. A cross-machine score difference mixes processor, OS and compiler effects.
+
+### Application timings with Bun 1.5.0
+
+Cells give **Ibex / Bun / Node** in milliseconds in the second batch. Lower is faster. Execution time covers work inside the application. Process time also includes startup and shutdown. Ibex loads precompiled bytecode, while the other engines load JavaScript. All application checksums matched.
+
+| Workload | M6 execution | M6 process | Ryzen execution | Ryzen process |
+|---|---:|---:|---:|---:|
+| `react-tsx-native` | 6 / 4 / 9 | 8.399 / 12.044 / 28.8 | 13 / 13 / 30 | 19.843 / 36.179 / 62.146 |
+| `react-dom-ssr` | 15 / 10 / 13 | 19.77 / 22.155 / 37.499 | 44 / 31 / 41 | 55.378 / 64.34 / 82.044 |
+| `edge-api-hono` | 4 / 4 / 4 | 7.443 / 14.728 / 29.633 | 11 / 10 / 13 | 18.351 / 31.791 / 45.511 |
+| `graphql-engine` | 24 / 18 / 17 | 30.129 / 34.239 / 47.036 | 47 / 48 / 50.5 | 61.607 / 86.328 / 102.624 |
+| `search-etl-minisearch` | 17 / 14 / 19 | 19.619 / 22.176 / 40.087 | 44 / 42 / 56 | 51.717 / 67.696 / 94.318 |
+| `css-linter-postcss` | 13 / 7 / 7 | 15.277 / 15.191 / 28.408 | 31 / 22 / 30.5 | 38.512 / 47.715 / 67.661 |
+| `prettier-format-js` | 63.5 / 36 / 40 | 71.624 / 54.685 / 72.602 | 121 / 103 / 99 | 138.706 / 149.258 / 158.053 |
+| `async-sse-pipeline` | 3 / 2 / 3 | 4.784 / 9.319 / 22.584 | 8 / 6 / 9 | 15.745 / 28.554 / 45.302 |
+| `protocols-msgpack-xml-csv` | 28 / 13 / 15 | 32.032 / 22.723 / 37.942 | 54 / 40.5 / 57 | 63.88 / 69.274 / 95.854 |
+| `spatial-delaunay-rbush` | 15 / 9 / 11 | 16.98 / 16.839 / 31.711 | 27 / 22 / 34 | 33.333 / 44.192 / 68.007 |
+| `exact3-shop-page` | 0.185 / 0.206 / 0.333 | 6.372 / 16.188 / 32.91 | 0.459 / 0.442 / 0.737 | 10.029 / 25.559 / 39.786 |
+| `server-access-log` | 0.35 / 0.444 / 0.737 | 7.859 / 16.305 / 33.065 | 1.052 / 1.187 / 1.976 | 18.571 / 35.292 / 59.327 |
+| `server-position-feed` | 0.593 / 0.48 / 0.773 | 9.991 / 16.999 / 34.609 | 1.476 / 0.995 / 1.697 | 23.301 / 32.652 / 54.496 |
+
+For each batch and host we used 48 fresh runs per engine on each of ten standalone applications. Ibex compiled the native TSX application directly. The other three applications used 36 samples with two warmups and eight timed iterations. We took the median of host medians for M6. The shortest workloads can tie at the precision of the timer. Ties count separately.
+
+| Batch | Execution wins | Execution ties for first | Process wins |
+|---|---:|---:|---:|
+| M6 first | 0 | 1 | 9 |
+| M6 repeat | 2 | 1 | 9 |
+| Ryzen first | 1 | 2 | 13 |
+| Ryzen repeat | 2 | 1 | 13 |
+
+The M6 repeat added execution wins on Exact shop and the server access log. Hono tied for first both times. On M6, the same four workloads trailed on process time in both batches. These were PostCSS, Prettier, the protocol parsers and Delaunay/RBush.
+
+### Bundling and runtime costs
+
+Eight of ten standalone bundles changed with Bun 1.5.0. We reproduced the previous bundles byte for byte with Bun 1.4.5. On each Mac we ran Bun 1.4.5, Bun 1.5.0 and the same Ibex build on both sets of files. Each of the 18 rounds shuffled applications. Engine and bundle combinations rotated through all six positions for a total of 3,240 fresh launches.
+
+Changes below compare sums for the ten apps within each host and round. Negative values mean less time. Parentheses give 95% percentile bootstrap intervals for the median paired change over 54 rounds. We used 4,000 resamples with seed 6062. Each row is exploratory.
+
+| Change | Execution time | Process time | Process CPU |
+|---|---:|---:|---:|
+| New Bun runtime, older bundles | −4.000% (−5.600 to −3.540) | +2.435% (+0.622 to +3.992) | +1.654% (+0.787 to +2.272) |
+| New Bun runtime, newer bundles | −4.762% (−6.034 to −3.718) | +1.337% (−0.279 to +3.632) | +0.947% (−0.039 to +1.721) |
+| New bundles, Bun 1.5.0 | −0.954% (−1.961 to +0.914) | +0.293% (−2.352 to +2.339) | +0.450% (−0.820 to +1.348) |
+| New bundles, Ibex | −0.585% (−1.355 to +0.494) | +0.052% (−0.607 to +0.629) | −0.039% (−0.916 to +0.464) |
+| New Bun runtime and new bundles | −4.675% (−5.874 to −3.996) | +2.055% (+1.121 to +3.830) | +1.813% (+1.163 to +2.156) |
+
+Bun 1.5.0 reduced in-app time on both sets of bundles. Whole-process time rose when we changed both the runtime and the bundles. Changing only the bundles had no clear effect on total Ibex time.
+
+### ARM64 experiments on the same inputs
+
+The three initial trials used different Macs. One read the current global data slot directly during field comparisons. Another tested integers before strings when expanding compressed values and cleared known pointer tags with XOR. The third skipped a redundant test at entry to a chain of global reads. None showed a clear overall CPU win across the applications.
+
+We then tested three smaller changes against the same control on all three Macs. The first clears the tag on boxed numbers, cells and BigInts with XOR. The second also derives immediate values from the payload without four conditional branches. The third delays the checked array read guards until after the string and number cases.
+
+Each Mac ran 28 application rounds and eight fixed rounds with all four binaries, then 60 and ten rounds with just the control and the arithmetic change. Every run used the same bytecode and checked results and fuel. We rotated the order for each workload. The table gives paired changes in total child CPU with the same bootstrap method. Fixed work holds the iteration count constant for each V8-v7 workload.
+
+| Change | 13 applications | Eight fixed workloads |
+|---|---:|---:|
+| Clear tags with XOR | −0.026% (−0.160 to +0.092) | −0.041% (−0.850 to +0.372) |
+| Also decode immediate values with arithmetic | −0.279% (−0.426 to −0.119) | +0.476% (−0.230 to +1.051) |
+| Defer checked read guards | −0.115% (−0.246 to +0.027) | −0.281% (−0.783 to +0.467) |
+| Repeat arithmetic decoding with XOR | −0.226% (−0.428 to −0.021) | +0.119% (−0.507 to +0.831) |
+
+The first comparison flagged EarleyBoyer and NavierStokes. The repeat also flagged MiniSearch and Delaunay/RBush. To check these effects we ran 30 additional pairs per Mac for each selected V8 workload and 128 per Mac for each selected application. The last column includes the initial comparison, the repeat and the focused runs.
+
+| Workload | Four binaries | Two binaries | Focused runs | All pairs |
+|---|---:|---:|---:|---:|
+| EarleyBoyer | +0.979% (+0.113 to +2.124) | +0.115% (−0.706 to +1.649) | −0.146% (−0.510 to +0.053) | −0.051% (−0.239 to +0.134) |
+| NavierStokes | +0.613% (+0.289 to +0.980) | +0.681% (+0.034 to +1.078) | +0.703% (+0.489 to +0.894) | +0.681% (+0.473 to +0.858) |
+| MiniSearch | +0.108% (−0.338 to +0.301) | −0.686% (−1.271 to −0.302) | +0.174% (−0.155 to +0.452) | −0.087% (−0.299 to +0.164) |
+| Delaunay/RBush | −0.460% (−0.896 to +0.141) | +0.420% (+0.084 to +0.915) | −0.108% (−0.277 to +0.025) | −0.057% (−0.175 to +0.109) |
+
+On mini E the control and the arithmetic version each reported 184 compiled functions across the 21 workloads. The traces included section lengths for 141 compilation events per build. Their hot sections had the same lengths. Their out-of-line sections fell from 421,132 to 365,880 bytes, a saving of 76 bytes at each of 727 expansion sites. Total reported code allocation fell from 3,801,088 to 3,604,480 bytes. These sums span separate processes.
+
+We kept the existing ARM64 decoder. The arithmetic version reduced total application CPU time by 0.226% on repeat, but NavierStokes used 0.681% more CPU over 144 pairs, with a slowdown on each Mac. The EarleyBoyer increase disappeared on repeat. Neither application showed a clear change over all 648 pairs.
+
+We extended the existing ARM64 slot-copy test to include undefined and false. All 209 ARM64 tests and 880 x86-64 tests in the SSA library passed. Three extra loops exercised compiled object field, array and captured variable reads. Results and fuel agreed between builds under fuel limits, collection stress and different compilation thresholds. On Linux the runtime executable was identical. The compiler includes the ARM64 emitter and changed, but both compiler builds produced identical bytecode for the suite and 13 application sources.
+
+[Machine-readable results](results-js-engines-m6-jit.json) under `bun150ArmAndX64` include hashes, engine orders, application results, paired samples and diagnostic runs.
