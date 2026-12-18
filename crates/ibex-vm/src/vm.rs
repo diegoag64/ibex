@@ -471,6 +471,8 @@ impl Vm {
             wide_captures: u32::from(std::env::var_os("IBEX_JIT_NO_WIDE_CAPTURES").is_none()),
             #[cfg(feature = "jit")]
             no_regexp_route: u32::from(std::env::var_os("IBEX_JIT_NO_REGEXP_ROUTE").is_some()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            literals: crate::abi::LiteralCache::new(heap.max_heap_bytes),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             numeric_powers: Default::default(),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]

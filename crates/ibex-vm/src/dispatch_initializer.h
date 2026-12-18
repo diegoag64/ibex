@@ -1,3 +1,23 @@
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0032.003#2.3 — the caller checked the ordinary double
+ * reservation, which also covers packed words and alignment padding.
+ * Reject the entire literal before advancing the cursor on any miss. */
+static __attribute__((noinline)) uint32_t init_integer_literal(
+    VmState *vm, uint8_t *cage, const ArrTmplEntry *t, uint32_t bytes
+) {
+    uint32_t words[20] = {CELL_SV_ARRAY, t->elem_count, t->elem_count, 0};
+    for (uint32_t i = 0; i < t->elem_count; ++i) {
+        uint64_t bits = f64_to_u64(t->doubles[i]);
+        if (bits >= FIRST_TAG_BITS || !pack_sv_noalloc(bits, &words[4 + i])) return 0;
+    }
+    uint32_t off = vm->nursery_ptr;
+    memcpy(cage + off, words, bytes);
+    vm->nursery_ptr += bytes;
+    vm->literals.backing = off;
+    return off;
+}
+#endif
+
 /* @ref LLP 0007.019#2.2 — both initializer lookups require an actual object.
  * Read a live inline object directly from the epoch-checked prototype slot.
  * A full method cache can use the same test on the shared two-way table. */

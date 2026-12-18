@@ -226,6 +226,103 @@ mod tests {
         (result.lock().unwrap().clone(), pauses)
     }
 
+    // @ref LLP 0032.003#2.3 — exercise dispatch while the JIT is warming.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn literal_owners_survive_collection_mutation_and_snapshot() {
+        use ibex_heap::{ArrayCell, ElementsKind, ObjectCell};
+        use ibex_value::Value;
+        use ibex_vm::{restore_snapshot, save_snapshot};
+
+        let src = r#"
+          var a,b,c,p,q;
+          function array() { return [-268435456,0,1,2,268435455] }
+          function pair(x,y) { return {x:x,y:y} }
+          function build(f,g) {
+            f(); f();
+            let first=f(), second=f(), third=f();
+            a=first; b=second; c=third;
+            p=g(0.5,a); q=g(a,b);
+          }
+          build(array,pair);
+          function edit() { a.pop(); b[3]={key:7}; p.z=3; q.z=8; p.u=2; q.u=4 }
+          function check() {
+            a.length=5;
+            return a!==b && a!==c && c!==b && !(4 in a) && b[3].key===7 &&
+              c[3]===2 && c[4]===268435455 && c[0]===-268435456 && p.x===0.5 &&
+              q.x===a && p.y===a && q.y===b && p.z===3 && q.z===8 && p.u+q.u===6;
+          }
+        "#;
+        let code = ibex_compile::compile_source(
+            src,
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let config = || VmConfig {
+            lockdown: false,
+            ..Default::default()
+        };
+        let storage = |vm: &mut Vm, name| {
+            let ptr = vm.get_global(name).as_ptr().unwrap();
+            // SAFETY: build assigned array literals. Copy the offsets before any allocation.
+            let arr = unsafe { &*vm.heap.ptr_to_raw(ptr).cast::<ArrayCell>() };
+            (arr.header.aux(), arr.storage)
+        };
+        // The module has an entry table even when no JIT has been installed.
+        let mut plain = Vm::new(config()).unwrap();
+        plain.run_module(code.clone()).unwrap();
+        assert_ne!(storage(&mut plain, "a").1, storage(&mut plain, "b").1);
+        drop(plain);
+
+        let mut vm = Vm::new(config()).unwrap();
+        install_runtime_jit(&mut vm, CompileConfig::default(), 5000);
+        vm.run_module(code).unwrap();
+        vm.collect_major().unwrap();
+        if !vm.heap.gc_stress && std::env::var_os("IBEX_JIT_NO_ARM_LITERALS").is_none() {
+            if std::env::var_os("IBEX_JIT_NO_SHARED_LITERALS").is_none() {
+                let [a, b, c] = ["a", "b", "c"].map(|name| storage(&mut vm, name));
+                assert_eq!(a.0, ElementsKind::SharedSmis as u16);
+                assert_eq!([a, b], [c, c]);
+            }
+            if std::env::var_os("IBEX_JIT_NO_TEMPLATE_TWO").is_none() {
+                let ptr = vm.get_global("q").as_ptr().unwrap();
+                // SAFETY: q holds the fresh object returned by pair.
+                let obj = unsafe { &*vm.heap.ptr_to_raw(ptr).cast::<ObjectCell>() };
+                assert_eq!(obj.header.aux(), 2);
+            }
+        }
+        vm.heap.gc_stress = true;
+        vm.state.gc_stress = 1;
+        vm.call_global("edit", &[]).unwrap();
+        vm.collect_minor().unwrap();
+        let bytes = save_snapshot(&mut vm).unwrap();
+        let mut copy = restore_snapshot(&bytes, config()).unwrap();
+        for engine in [&mut vm, &mut copy] {
+            let [a, b, c] = ["a", "b", "c"].map(|name| storage(engine, name).1);
+            assert!(a != b && b != c && a != c);
+            assert_eq!(engine.call_global("check", &[]).unwrap(), Value::TRUE);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn repeated_literals_preserve_coercion_and_pause_points() {
+        let src = r#"
+          var hits=0, hook={valueOf(){++hits; return "x"}};
+          function make(x) { return {v:[1,-0,3,4],text:"["+x+"]"} }
+          for(let i=0;i<80;i++) {
+            let a=make(i%8===7 ? hook : "x");
+            print(a.text,1/a.v[1],hits);
+          }
+        "#;
+        for step in [7, 19, 4096] {
+            assert_eq!(run(src, step, true), run(src, step, false));
+        }
+    }
+
     #[test]
     fn strict_equality_across_refills() {
         let src = r#"

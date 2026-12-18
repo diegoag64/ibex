@@ -158,9 +158,7 @@ typedef struct {
 
 typedef struct {
     const double *doubles;
-    uint32_t elem_count;
-    uint32_t cap;
-    uint32_t da_bytes;
+    uint32_t elem_count, cap, da_bytes;
     uint32_t ready;
 } ArrTmplEntry;
 
@@ -332,6 +330,8 @@ struct VmState {
     void (*train_parent)(VmState *, uint32_t, uint32_t, uint64_t, uint32_t);
     uint32_t closure_keys[64];
     uint32_t factory_owners[4][4];
+#elif defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    LiteralCache literals;
 #endif
 #endif
 #ifdef IBEX_HOST_ASYNC_CONTEXT
