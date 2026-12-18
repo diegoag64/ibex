@@ -544,7 +544,7 @@ if (!globalThis.__ibex_snapshotting) main();
     )
     .unwrap();
     let guard = PTY_SETUP.lock().unwrap();
-    let build = crate::compat::trusted(Command::new(binary))
+    let build = crate::compat::snapshot()
         .args([
             "build",
             "--snapshot",

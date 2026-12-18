@@ -155,7 +155,93 @@ IBEX_ALWAYS_INLINE int try_leaf_getter(uint8_t *cage, uint64_t callee, uint64_t 
 }
 #endif
 
+#if defined(IBEX_JIT) && (defined(__x86_64__) || \
+    (defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)))
+extern int ibex_try_array_push_fast(VmState *, uint8_t *, uint64_t, const uint64_t *, uint32_t, uint64_t *);
+
+/* @ref LLP 0032.002#2.4 — an object already fits in a compressed slot.
+ * Use the same four-slot transition as the native helper for the first
+ * object in an empty double array. Keep other growth in that helper. */
+IBEX_ALWAYS_INLINE int append_object(
+    VmState *vm, uint8_t *cage, uint32_t array, uint64_t arg
+) {
+    uint8_t *arr = cage + array;
+    uint64_t h;
+    memcpy(&h, arr, 8);
+    if ((uint8_t)h != CELL_ARRAY) return 0;
+    uint32_t proto, storage, props;
+    memcpy(&proto, arr + 8, 4);
+    memcpy(&storage, arr + 12, 4);
+    memcpy(&props, arr + 16, 4);
+    if (props || proto != vm->array_proto || (h & (FLAG_ARRAY_HAS_INDEX_PROPS | FLAG_FROZEN))) return 0;
+    if ((h >> 16) == 0 && storage && vm->nursery_end - vm->nursery_ptr >= 32u) {
+        uint32_t cap;
+        memcpy(&cap, cage + storage + 4, 4);
+        if (cap == 4u) {
+            uint32_t off = vm->nursery_ptr;
+            const uint32_t values[] = { CELL_SV_ARRAY, 4, 1, 0, (uint32_t)arg, SV_EMPTY, SV_EMPTY, SV_EMPTY };
+            memcpy(cage + off, values, sizeof values);
+            vm->nursery_ptr = off + 32u;
+            h |= (UINT64_C(1) << 32) | (1u << 16);
+            memcpy(arr, &h, 8);
+            memcpy(arr + 12, &off, 4);
+            check_write_barrier(vm, cage, array, off);
+            return 1;
+        }
+    }
+    if ((uint16_t)(h >> 16) == 1 && storage) {
+        uint32_t len = (uint32_t)(h >> 32), cap;
+        memcpy(&cap, cage + storage + 4, 4);
+        if (len < cap) {
+            uint32_t obj = (uint32_t)arg;
+            memcpy(cage + storage + OFF_SVA_SLOTS + (size_t)len * 4u, &obj, 4);
+            check_write_barrier(vm, cage, storage, obj);
+            ++len;
+            memcpy(cage + storage + OFF_SVA_LEN, &len, 4);
+            memcpy(arr + 4, &len, 4);
+            return 1;
+        }
+    }
+    uint64_t ignored;
+    return ibex_try_array_push_fast(vm, cage, PTAG_OBJECT | array, &arg, 1, &ignored);
+}
+#endif
+
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0032.003#2.3 — the cache identifies a slot. Reload its current
+ * function before bypassing the ordinary property call. */
+IBEX_ALWAYS_INLINE uint32_t cached_map_method(
+    const VmState *vm, const uint8_t *cage, const PicEntry *first, uint64_t receiver
+) {
+    if (__builtin_expect((receiver & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    const uint8_t *map = cage + (uint32_t)receiver;
+    if (__builtin_expect(*map != CELL_MAP, 1)) return 0;
+    if (first->shape_id != SYNTH_SHAPE_MAP ||
+        first->kind_epoch != ((vm->proto_epoch << 8) | PIC_PROTO_INLINE)) return 0;
+    uint32_t proto, props, slot;
+    memcpy(&proto, map + OFF_COLL_PROTO, 4);
+    memcpy(&props, map + OFF_COLL_PROPS, 4);
+    if (props || !proto || proto != vm->map_proto || proto != first->aux_u32) return 0;
+    memcpy(&slot, cage + proto + OFF_OBJ_SLOTS + first->slot * 4u, 4);
+    if (!slot || (slot & STAG_MASK) != STAG_OBJECT) return 0;
+    uint64_t header;
+    memcpy(&header, cage + slot, 8);
+    return (uint8_t)header == CELL_NATIVE_FN ? (uint32_t)(header >> 32) : 0;
+}
+
+const uint8_t *ibex_open_map_keys(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint64_t map
+);
+
+IBEX_ALWAYS_INLINE int try_cached_map_lookup(
+    VmState *vm, uint8_t *cage, const PicEntry *first, uint64_t receiver,
+    uint64_t key, uint64_t *result
+) {
+    uint32_t bid = cached_map_method(vm, cage, first, receiver);
+    if (bid != BID_MAP_GET && bid != BID_MAP_HAS) return 0;
+    return ibex_jit_coll_lookup(vm, cage, receiver, &key, (bid << 16) | 1u, result);
+}
+
 /* @ref LLP 0001#3.4 — fill a fresh array from cached numeric fields.
  * No getter, allocation or collection can observe the unpublished lengths. */
 IBEX_ALWAYS_INLINE const uint8_t *push_number_fields(
@@ -341,8 +427,6 @@ IBEX_ALWAYS_INLINE int try_field_comparison(
     return 1;
 }
 
-extern int ibex_try_array_push_fast(VmState *, uint8_t *, uint64_t, const uint64_t *, uint32_t, uint64_t *);
-
 /* @ref LLP 0007.019#2.2 — the array lookup can return any JS value.
  * Check the live native after resolving the method and before mutation. */
 IBEX_ALWAYS_INLINE int field_stack(
@@ -350,7 +434,13 @@ IBEX_ALWAYS_INLINE int field_stack(
 ) {
     uint64_t callee, native;
     uint64_t array = PTAG_OBJECT | off;
-    if (!inline_pic_get_obj(vm, cage, array, f->ics + 1, &callee) ||
+    uint32_t proto, props;
+    /* @ref LLP 0031.007#charge — preserve the deferred lookup before a
+     * possible fill. Both callers have checked the array cell kind. */
+    memcpy(&proto, cage + off + OFF_ARR_PROTO, 4);
+    memcpy(&props, cage + off + OFF_ARR_PROPS, 4);
+    if (props || proto != vm->array_proto || ibex_may_defer_fill_lookup(vm, array) ||
+        !inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_ARRAY, f->ics + 1, &callee) ||
         (callee & PTAG_MASK) != PTAG_OBJECT) return 0;
     memcpy(&native, cage + (uint32_t)callee, 8);
     if ((uint8_t)native != CELL_NATIVE_FN) return 0;
@@ -358,15 +448,54 @@ IBEX_ALWAYS_INLINE int field_stack(
         return (native >> 32) == BID_ARRAY_POP && pop_array_element(cage, off, out);
     }
     // With an object argument a failed push cannot have reserved a number box.
-    uint64_t ignored;
     if ((native >> 32) != BID_ARRAY_PUSH || vm->gc_stress ||
+        vm->array_push_clean_epoch != vm->proto_epoch ||
         (arg & PTAG_MASK) != PTAG_OBJECT ||
-        !ibex_try_array_push_fast(vm, cage, array, &arg, 1, &ignored)) return 0;
+        !append_object(vm, cage, off, arg)) return 0;
     *out = ETAG_UNDEFINED;
     return 1;
 }
 
-static __attribute__((noinline)) uint32_t try_field_read(
+/* @ref LLP 0007.019#2.2 — a signed comparison preserves the order of packed integers. */
+IBEX_ALWAYS_INLINE int compare_arguments(
+    uint8_t *cage, const FuncExecMeta *f, uint64_t a, uint64_t b, uint32_t *take
+) {
+    if ((a & PTAG_MASK) != PTAG_OBJECT || (b & PTAG_MASK) != PTAG_OBJECT) return 0;
+    uint8_t *left = own_inline_slot(cage + (uint32_t)a, f->ics);
+    uint8_t *right = own_inline_slot(cage + (uint32_t)b, f->ics + 1);
+    if (!left || !right) return 0;
+    int32_t x, y;
+    memcpy(&x, left, 4);
+    memcpy(&y, right, 4);
+    if ((x & STAG_MASK) != STAG_SMI || (y & STAG_MASK) != STAG_SMI) return 0;
+    *take = f->init_kind == FIELD_LT ? x < y : x > y;
+    return 1;
+}
+
+/* @ref LLP 0007.019#2.2 — check the method on the saved receiver before
+ * comparing the original arguments. Publish only the selected object. */
+static __attribute__((noinline)) int select_argument(
+    VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t id, uint64_t receiver,
+    const CallFrame *pending, const uint64_t *base, uint64_t *out
+) {
+    uint64_t callee;
+    if ((receiver & PTAG_MASK) != PTAG_OBJECT || f->aot_fn || !vm->jit_fns ||
+        vm->jit_depth >= IBEX_AOT_MAX_DEPTH || pending + 1 >= vm->frames_end ||
+        vm->jit_fns[id] || vm->jit_hotness[id] != 0xffffu ||
+        !inline_pic_get_obj(vm, cage, receiver, f->ics, &callee)) return 0;
+    uint32_t child = forwarded_closure_id(vm, callee);
+    if (child == UINT32_MAX) return 0;
+    const FuncExecMeta *g = vm->funcs + child;
+    uint32_t take;
+    if ((g->init_kind != FIELD_LT && g->init_kind != FIELD_GT) ||
+        !g->code || g->aot_fn || !vm->jit_fns[child] ||
+        vm->reg_stack_end - base < f->num_regs + g->num_regs ||
+        !compare_arguments(cage, g, base[0], base[1], &take)) return 0;
+    *out = take ? base[0] : base[1];
+    return 1;
+}
+
+__attribute__((noinline)) uint32_t ibex_try_field_read(
     VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t id,
     uint64_t receiver, uint32_t argc, uint64_t arg, uint32_t budget,
     const CallFrame *pending, const uint64_t *base, uint64_t *out
@@ -383,10 +512,9 @@ static __attribute__((noinline)) uint32_t try_field_read(
             (f->init_kind == FORWARD_ARRAY_READ && f->init_data))) {
         return field_stack(vm, cage, f, off, arg, out);
     }
-    if (f->init_kind == FIELD_PUSH) return 0;
     uint32_t ticks = 1;
-    if (f->init_kind == FORWARD_ARRAY_READ) {
-        /* Re-resolve the method before bypassing either frame. The second
+    if (f->init_kind == FORWARD_ARRAY_READ || f->init_kind == FIELD_PUSH) {
+        /* @ref LLP 0007.019#2.2 — re-resolve before bypassing either frame. The second
          * closure must also have completed warmup and have stack space. */
         uint64_t callee;
         if (budget <= 2u || pending + 1 >= vm->frames_end || cage[off] != CELL_OBJECT ||
@@ -394,11 +522,16 @@ static __attribute__((noinline)) uint32_t try_field_read(
         uint32_t child = forwarded_closure_id(vm, callee);
         if (child == UINT32_MAX) return 0;
         const FuncExecMeta *g = vm->funcs + child;
-        if (g->init_kind != FIELD_ARRAY_READ || g->num_params != argc ||
-            !g->code || g->aot_fn || vm->jit_fns[child] || vm->jit_hotness[child] != 0xffffu ||
+        int push = f->init_kind == FIELD_PUSH;
+        if ((push && !f->init_data) || g->init_kind != (push ? FIELD_PUSH : FIELD_ARRAY_READ) ||
+            g->num_params != argc || !g->code || g->aot_fn || vm->jit_fns[child] || vm->jit_hotness[child] != 0xffffu ||
             vm->reg_stack_end - base < f->num_regs + g->num_regs) return 0;
         off = field_object(cage, off, g->ics);
         if (!off) return 0;
+        if (push) {
+            if (cage[off] != CELL_ARRAY || !field_stack(vm, cage, g, off, arg, out)) return 0;
+            return 2;
+        }
         ticks = 2;
     }
     uint8_t *arr = cage + off;

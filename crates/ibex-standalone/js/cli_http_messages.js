@@ -83,10 +83,6 @@ export function init(host, handle) {
     "retry-after", "server", "user-agent"]);
 
   class IncomingImpl extends Readable {
-    constructor(socket) {
-      super();
-      initIncoming.call(this,socket);
-    }
     get connection() { return this.socket; }
     set connection(socket) { this.socket = socket; }
     get readableEncoding() { return this._encoding; }
@@ -128,8 +124,13 @@ export function init(host, handle) {
         raw.push(name, value);
         if (count > 0 && i >= 2 * count) continue;
         (distinct[key] ||= []).push(value);
+        // @ref LLP 0019.003#5-http-server — this field survives in raw
+        // and distinct views only. Never call a prototype setter.
+        if (key === "__proto__") continue;
         if (key === "set-cookie") (headers[key] ||= []).push(value);
+        else if (!(key in headers)) headers[key] = value;
         else if (!Object.hasOwn(headers, key)) {
+          // Inherited names such as constructor must become own data.
           Object.defineProperty(headers, key, {value, writable:true, enumerable:true, configurable:true});
         }
         else if (this.joinDuplicateHeaders || !singleHeaders.has(key))
@@ -189,16 +190,14 @@ export function init(host, handle) {
     this.trailersDistinct = Object.create(null);
     this.rawHeaders = [];
     this.rawTrailers = [];
-    this._consuming = this._dumped = this.complete = this.aborted = this.destroyed = this.closed = false;
+    this._consuming = this._dumped = this.complete = this.aborted = false;
     this.readableHighWaterMark = socket?.readableHighWaterMark ?? this.readableHighWaterMark;
   }
   function IncomingMessage(socket) {
-    if (new.target === IncomingMessage || !new.target && this instanceof IncomingMessage) {
-      Readable.call(this);
-      initIncoming.call(this,socket);
-      return this;
-    }
-    return Reflect.construct(IncomingImpl, [socket], new.target || IncomingMessage);
+    if (!new.target && !(this instanceof IncomingMessage)) return new IncomingMessage(socket);
+    ctx.setupReadable(this);
+    initIncoming.call(this,socket);
+    return this;
   }
   Object.setPrototypeOf(IncomingMessage, Readable);
   IncomingMessage.prototype = IncomingImpl.prototype;
@@ -366,11 +365,13 @@ export function init(host, handle) {
 
   const bodyLength = Symbol("bodyLength");
   const sentComplete = Symbol("sentComplete");
-  function initOutgoing(msg) {
-    Object.defineProperty(msg,"writable",{value:true, writable:true, configurable:true, enumerable:true});
-    msg.headersSent = msg.writableEnded = msg.writableFinished = false;
+  const writable = {value:true, writable:true, configurable:true, enumerable:true};
+  function initOutgoing(msg, options) {
+    ctx.setupWritable(msg,options);
+    Object.defineProperty(msg,"writable",writable);
+    // Writable already initialized the completion and backpressure flags.
+    msg.headersSent = false;
     msg._header = null;
-    msg.writableNeedDrain = msg.destroyed = msg.closed = false;
     msg._headers = Object.create(null);
     msg._names = Object.create(null);
     msg._queue = [];
@@ -383,10 +384,6 @@ export function init(host, handle) {
     msg._endCallbacks = [];
   }
   class OutgoingImpl extends Writable {
-    constructor(options) {
-      super(options);
-      initOutgoing(this);
-    }
     get finished() { return this.writableEnded; }
     // @ref LLP 0019.003#5-http-server — compare encoded bytes. Reject
     // a failed write before charging it so the caller can finish correctly.
@@ -817,17 +814,15 @@ export function init(host, handle) {
   }
 
   function OutgoingMessage(options) {
-    if (!new.target && this instanceof OutgoingMessage) {
-      Writable.call(this, options);
-      initOutgoing(this);
-      return this;
-    }
-    return Reflect.construct(OutgoingImpl, [options], new.target || OutgoingMessage);
+    if (!new.target && !(this instanceof OutgoingMessage)) return new OutgoingMessage(options);
+    initOutgoing(this,options);
+    return this;
   }
   Object.setPrototypeOf(OutgoingMessage, Writable);
   OutgoingMessage.prototype = OutgoingImpl.prototype;
   Object.defineProperty(OutgoingMessage.prototype, "constructor", {value:OutgoingMessage});
 
+  const defaultHasHeader = OutgoingImpl.prototype.hasHeader;
   function initResponse(res, req, options) {
     res.req = req;
     res.socket = null;
@@ -840,10 +835,6 @@ export function init(host, handle) {
     [EventEmitter.captureRejectionSymbol](err) {
       this.socket?.destroy(err);
       this.destroy();
-    }
-    constructor(req, options) {
-      super({highWaterMark: options?.highWaterMark});
-      initResponse(this, req, options);
     }
     assignSocket(socket) {
       if (this.socket || socket._httpMessage) throw error("ERR_HTTP_SOCKET_ASSIGNED", "Socket already assigned");
@@ -943,14 +934,22 @@ export function init(host, handle) {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
       }
       const pairs = this._headerPairs(this._server?._uniqueHeaders);
-      if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", httpDate()]);
+      // @ref LLP 0019.003#5-http-server — decide framing from the
+      // committed fields. An empty array value emits no pairs but still
+      // counts as a field. Preserve subclass lookups.
+      const empty = !pairs.length && this.hasHeader === defaultHasHeader &&
+        !Object.getOwnPropertyNames(this._headers).length;
+      if ((empty || !this.hasHeader("date")) && this.sendDate !== false) pairs.push(["Date", httpDate()]);
       this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
-      const implicit = this._hasBody && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding");
-      const knownLength = implicit && !this._removedLength && this._endBytes !== undefined && !this.hasHeader("trailer");
+      const length = !empty && this.hasHeader("content-length");
+      const transfer = !empty && this.hasHeader("transfer-encoding");
+      const trailer = !empty && this.hasHeader("trailer");
+      const implicit = this._hasBody && !length && !transfer;
+      const knownLength = implicit && !this._removedLength && this._endBytes !== undefined && !trailer;
       this._closeDelimited = implicit && !knownLength && this._removedTransfer && this.req.httpVersionMinor === 1;
       // @ref LLP 0019.003#5-http-server — advertise the per-socket
       // request limit and omit keep-alive hints on the final reply.
-      if (this._server && !this._removedConnection && !this.hasHeader("connection")) {
+      if (this._server && !this._removedConnection && (empty || !this.hasHeader("connection"))) {
         const {keepAliveTimeout:idle, maxRequestsPerSocket:max} = this._server;
         const requested = this.req.headers.connection;
         const close = this._closeDelimited || this._expectContinue && !this._sent100 ||
@@ -959,25 +958,25 @@ export function init(host, handle) {
           (status === 204 || status === 304) && /\bchunked\b/i.test(this.getHeader("transfer-encoding"));
         this._lastAllowed = !close && max > 0 && this._requestNumber >= max;
         pairs.push(["Connection", close || this._lastAllowed ? "close" : "keep-alive"]);
-        if (!close && !this._lastAllowed && idle > 0 && !this.hasHeader("keep-alive")) {
+        if (!close && !this._lastAllowed && idle > 0 && (empty || !this.hasHeader("keep-alive"))) {
           const limit = max > 0 ? ", max=" + max : "";
           pairs.push(["Keep-Alive", "timeout=" + Math.floor(idle / 1000) + limit]);
         }
       }
-      if (this.hasHeader("trailer") && (this._closeDelimited || !this._hasBody || this.hasHeader("content-length") ||
-          this.hasHeader("transfer-encoding") && !/\bchunked\b/i.test(this.getHeader("transfer-encoding")))) {
+      if (trailer && (this._closeDelimited || !this._hasBody || length ||
+          transfer && !/\bchunked\b/i.test(this.getHeader("transfer-encoding")))) {
         throw error("ERR_HTTP_TRAILER_INVALID", "Trailers are invalid with this transfer encoding");
       }
       if (knownLength) pairs.push(["Content-Length", String(this._endBytes)]);
-      if (this.hasHeader("content-length")) this._contentLength = Number(this.getHeader("content-length"));
+      if (length) this._contentLength = Number(this.getHeader("content-length"));
       else if (knownLength) this._contentLength = this._endBytes;
       this.chunkedEncoding = this._hasBody && this.req.httpVersionMinor !== 0 &&
-        !this._closeDelimited && !knownLength && !this.hasHeader("content-length") &&
-        (!this.hasHeader("transfer-encoding") || /\bchunked\b/i.test(this.getHeader("transfer-encoding")));
+        !this._closeDelimited && !knownLength && !length &&
+        (!transfer || /\bchunked\b/i.test(this.getHeader("transfer-encoding")));
       if (this._id === undefined) {
         // A user-created response can write to an assigned Writable. It
         // has no transport ID and must never enter the Hyper operations.
-        if (!this._server && !this.hasHeader("connection")) pairs.push(["Connection", "close"]);
+        if (!this._server && (empty || !this.hasHeader("connection"))) pairs.push(["Connection", "close"]);
         // The last allowed reply advertises close. Keep the writable
         // side for 503 replies to requests already in the pipeline.
         this._closeAfterReply = this._closeDelimited || !this._lastAllowed &&
@@ -987,7 +986,7 @@ export function init(host, handle) {
       }
       // @ref LLP 0019.003#5-http-server — middleware tests _header before
       // invoking _implicitHeader. Keep the snapshot after Hyper takes the head.
-      const framing = this.chunkedEncoding && !this.hasHeader("transfer-encoding")
+      const framing = this.chunkedEncoding && !transfer
         ? "Transfer-Encoding: chunked\r\n" : "";
       const lines = new Array(pairs.length);
       const block = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n";
@@ -1072,12 +1071,10 @@ export function init(host, handle) {
 
   // @ref LLP 0019.003#5-http-server — support util.inherits subclasses that initialize in place.
   function ServerResponse(req, options) {
-    if (new.target === ServerResponse || !new.target && this instanceof ServerResponse) {
-      OutgoingMessage.call(this, {highWaterMark: options?.highWaterMark});
-      initResponse(this, req, options);
-      return this;
-    }
-    return Reflect.construct(ServerResponseImpl, [req, options], new.target || ServerResponse);
+    if (!new.target && !(this instanceof ServerResponse)) return new ServerResponse(req,options);
+    initOutgoing(this,{highWaterMark:options?.highWaterMark});
+    initResponse(this,req,options);
+    return this;
   }
   Object.setPrototypeOf(ServerResponse, OutgoingMessage);
   ServerResponse.prototype = ServerResponseImpl.prototype;

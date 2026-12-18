@@ -101,6 +101,53 @@ fn check_target(a: &mut Arm64Asm<'_>, id: u32, miss: Label) {
     a.b_cond(ArmCond::Ne, miss);
 }
 
+// @ref LLP 0032.002#2.2 — fill [base + argc * 8, end) before publishing
+// the frame. For four to eight slots, the first and last groups cover
+// the window even when they overlap. Clobbers X0, X2 and end.
+fn fill_unused(a: &mut Arm64Asm<'_>, base: u32, count: u32, end: u32, argc: u32, paired: bool) {
+    let filled = a.buf.new_label();
+    a.mov_imm64(0, VAL_ETAG_UNDEFINED);
+    if paired {
+        let small = a.buf.new_label();
+        a.cmp_w_imm(count, argc + 4);
+        a.b_cond(ArmCond::Cc, small);
+        // Both groups fit. Only a gap in the middle needs the loop.
+        a.stp_x(0, 0, base, argc * 8);
+        a.stp_x(0, 0, base, argc * 8 + 16);
+        a.stp_x_pre(0, 0, end, -32);
+        a.stp_x(0, 0, end, 16);
+        a.cmp_w_imm(count, argc + 8);
+        a.b_cond(ArmCond::Ls, filled);
+        a.add_x_imm(2, base, argc * 8 + 32);
+        let wide = a.buf.new_label();
+        a.buf.bind(wide);
+        a.stp_x_pre(0, 0, end, -32);
+        a.stp_x(0, 0, end, 16);
+        a.cmp_x(2, end);
+        a.b_cond(ArmCond::Cc, wide);
+        a.b(filled);
+
+        // For two slots the last pair repeats the first store. STR preserves flags.
+        a.buf.bind(small);
+        a.cmp_w_imm(count, argc + 1);
+        a.b_cond(ArmCond::Cc, filled);
+        a.str_x(0, base, argc * 8);
+        a.b_cond(ArmCond::Eq, filled);
+        a.stp_x_pre(0, 0, end, -16);
+    } else {
+        let scalar = a.buf.new_label();
+        a.add_x_imm(2, base, argc * 8);
+        a.cmp_x(2, end);
+        a.b_cond(ArmCond::Eq, filled);
+        a.buf.bind(scalar);
+        a.str_x(0, 2, 0);
+        a.add_x_imm(2, 2, 8);
+        a.cmp_x(2, end);
+        a.b_cond(ArmCond::Cc, scalar);
+    }
+    a.buf.bind(filled);
+}
+
 impl Arm64Emitter<'_> {
     pub(super) fn guard_closure(&mut self, val: ValId, id: u32, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
@@ -266,24 +313,20 @@ impl Arm64Emitter<'_> {
         a.cmp_w(FID, REGS);
         a.b_cond(ArmCond::Cs, slow);
         a.ldr_x(ENTRY, X_VM, VM_OFF_JIT_FNS as u32);
-        a.cmp_x(ENTRY, X_ZR);
-        a.b_cond(ArmCond::Eq, slow);
-        a.add_x_lsl(ENTRY, ENTRY, FID, 3);
-        a.ldr_x(ENTRY, ENTRY, 0);
-        a.cmp_x(ENTRY, X_ZR);
-        a.b_cond(ArmCond::Eq, slow);
+        a.cbz_x(ENTRY, slow);
+        a.ldr_x_scaled(ENTRY, ENTRY, FID);
+        a.cbz_x(ENTRY, slow);
         a.ldr_x(FUNCS, X_VM, VM_OFF_FUNCS as u32);
         a.mov_imm64(REGS, SIZE_FUNC_EXEC_META as u64);
         a.madd_x(META, FID, REGS, FUNCS);
         a.ldr_x(REGS, META, FM_OFF_CODE as u32);
-        a.cmp_x(REGS, X_ZR);
-        a.b_cond(ArmCond::Eq, slow);
+        a.cbz_x(REGS, slow);
         a.ldr_x(REGS, META, FM_OFF_AOT_FN as u32);
-        a.cmp_x(REGS, X_ZR);
-        a.b_cond(ArmCond::Ne, slow);
+        a.cbnz_x(REGS, slow);
         a.ldrh_w(REGS, META, FM_OFF_FLAGS as u32);
-        a.mov_imm64(2, u64::from(C_FUNC_FLAG_CLASS_CTOR));
-        a.and_w(REGS, REGS, 2);
+        // Shift out every flag except the low constructor bit.
+        const { assert!(C_FUNC_FLAG_CLASS_CTOR == 1) }
+        a.lsl_w_imm(REGS, REGS, 31);
         a.cbnz_w(REGS, slow);
         a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
         a.cmp_w_imm(2, C_AOT_MAX_DEPTH);
@@ -311,62 +354,45 @@ impl Arm64Emitter<'_> {
 
         // Excess actual arguments use the compact helper. Initialize every
         // remaining slot, including missing parameters scanned by the GC.
-        for i in 0..argc {
-            a.str_x(i, BASE, i * 8);
+        match argc {
+            0 => {}
+            1 => a.str_x(0, BASE, 0),
+            2 => a.stp_x(0, 1, BASE, 0),
+            _ => unreachable!("direct entry stages at most two arguments"),
         }
-        let scalar = a.buf.new_label();
-        let filled = a.buf.new_label();
-        a.add_x_imm(2, BASE, argc * 8);
-        a.cmp_x(2, END);
-        a.b_cond(ArmCond::Eq, filled);
-        a.mov_imm64(0, VAL_ETAG_UNDEFINED);
-        if std::env::var_os("IBEX_JIT_NO_ARM_FILL").is_none() {
-            // @ref LLP 0032.002#2.2 — cover the first four unused registers,
-            // then work backwards in fours. Only the first group can overlap.
-            a.cmp_w_imm(COUNT, argc + 4);
-            a.b_cond(ArmCond::Cc, scalar);
-            a.stp_x_pre(0, 0, 2, 0);
-            a.stp_x_pre(0, 0, 2, 16);
-            a.add_x_imm(2, 2, 16);
-            a.cmp_x(2, END);
-            a.b_cond(ArmCond::Eq, filled);
-            let wide = a.buf.new_label();
-            a.buf.bind(wide);
-            a.stp_x_pre(0, 0, END, -16);
-            a.stp_x_pre(0, 0, END, -16);
-            a.cmp_x(2, END);
-            a.b_cond(ArmCond::Cc, wide);
-            a.b(filled);
-        }
-        a.buf.bind(scalar);
-        a.str_x(0, 2, 0);
-        a.add_x_imm(2, 2, 8);
-        a.cmp_x(2, END);
-        a.b_cond(ArmCond::Cc, scalar);
-        a.buf.bind(filled);
+        let paired = std::env::var_os("IBEX_JIT_NO_ARM_FILL").is_none();
+        fill_unused(&mut a, BASE, COUNT, END, argc, paired);
 
         // Match compact_call_frame, including a zero call_len and the
         // post-call continuation. cur_ip still identifies the call itself.
-        a.mov_imm64(2, u64::from(self.hir.fn_id) * SIZE_FUNC_EXEC_META as u64);
-        a.add_x(FUNCS, FUNCS, 2);
-        a.ldr_x(0, FUNCS, FM_OFF_CODE as u32);
-        a.ldr_x(1, FUNCS, FM_OFF_ICS as u32);
-        a.mov_imm64(2, u64::from(next));
-        a.add_x(2, 0, 2);
-        a.str_x(2, CHILD, FP_OFF_SAVED_IP as u32);
-        a.str_x(REGS, CHILD, FP_OFF_SAVED_REGS as u32);
-        a.str_x(1, CHILD, FP_OFF_SAVED_ICS as u32);
-        a.str_x(BASE, CHILD, FP_OFF_REGS as u32);
-        a.str_x(5, CHILD, FP_OFF_CLOSURE as u32);
-        a.str_x(6, CHILD, FP_OFF_THIS_VAL as u32);
+        let offset = u64::from(self.hir.fn_id) * SIZE_FUNC_EXEC_META as u64;
+        if offset < 4096 {
+            a.add_x_imm(FUNCS, FUNCS, offset as u32);
+        } else {
+            a.mov_imm64(2, offset);
+            a.add_x(FUNCS, FUNCS, 2);
+        }
+        const { assert!(FM_OFF_CODE == 0 && FM_OFF_ICS == 8) }
+        a.ldp_x(0, 1, FUNCS);
+        a.add_x_offset(2, 0, 2, next);
+        // @ref LLP 0032.002#2.2 — adjacent fields share a store before publication.
+        const {
+            assert!(FP_OFF_SAVED_REGS == FP_OFF_SAVED_IP + 8);
+            assert!(FP_OFF_REGS == FP_OFF_SAVED_ICS + 8);
+            assert!(FP_OFF_THIS_VAL == FP_OFF_CLOSURE + 8);
+            assert!(FP_OFF_MOD_ID == FP_OFF_ARGC + 4);
+        }
+        a.stp_x(2, REGS, CHILD, FP_OFF_SAVED_IP as u32);
+        a.stp_x(1, BASE, CHILD, FP_OFF_SAVED_ICS as u32);
+        a.stp_x(5, 6, CHILD, FP_OFF_CLOSURE as u32);
         a.add_x_lsl(FID, FID, COUNT, 32);
         a.movk_x(FID, u16::from(dst), 48);
         a.str_x(FID, CHILD, FP_OFF_FN_ID as u32);
-        a.mov_imm64(2, u64::from(argc));
-        a.str_w(2, CHILD, FP_OFF_ARGC as u32);
-        a.str_w(X_SCR0, CHILD, FP_OFF_MOD_ID as u32);
-        a.mov_imm64(2, u64::from(pc));
-        a.add_x(0, 0, 2);
+        if argc != 0 {
+            a.mov_imm64(2, u64::from(argc));
+        }
+        a.stp_w(if argc == 0 { X_ZR } else { 2 }, X_SCR0, CHILD, FP_OFF_ARGC as u32);
+        a.add_x_offset(0, 0, 2, pc);
         a.str_x(0, X_VM, VM_OFF_CUR_IP as u32);
         a.str_x(CHILD, X_VM, VM_OFF_FP as u32);
         a.sub_w_imm(FUEL, FUEL, 1);
@@ -667,6 +693,36 @@ fn derived_record_keeps_saved_callees_and_resumes_after_effects() {
 }
 
 #[test]
+fn direct_fill_preserves_arguments_and_frame_bounds() {
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    for paired in [false, true] {
+        for argc in 0..=2 {
+            let mut buf = CodeBuf::new();
+            let mut a = Arm64Asm::new(&mut buf);
+            a.mov_x(7, 0);
+            a.mov_x(8, 1);
+            a.add_x_lsl(13, 7, 8, 3);
+            fill_unused(&mut a, 7, 8, 13, argc, paired);
+            a.mov_x(0, 8);
+            a.ret();
+            let entry = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+            // SAFETY: this AAPCS64 stub uses only volatile registers. Its
+            // writable window is backed by slots and the engine owns the code.
+            let fill: unsafe extern "C" fn(*mut u64, usize) -> usize =
+                unsafe { core::mem::transmute(entry) };
+            for count in (argc as usize..=65).chain([254, 255, u16::MAX as usize]) {
+                let mut slots: Vec<_> = (0..count as u64 + 8).collect();
+                let mut expected = slots.clone();
+                expected[4 + argc as usize..4 + count].fill(VAL_ETAG_UNDEFINED);
+                let actual = unsafe { fill(slots[4..].as_mut_ptr(), count) };
+                assert_eq!(actual, count);
+                assert_eq!(slots, expected, "paired={paired} argc={argc} count={count}");
+            }
+        }
+    }
+}
+
+#[test]
 fn compact_site_keeps_high_pc_bits_and_rejects_truncation() {
     assert_eq!(
         compact_site(0xfedc_ba00, 0xfedc_baff, 0x9a, 8),
@@ -802,4 +858,49 @@ fn instance_probe_rechecks_the_live_entry_and_slot() {
     entry.proto_epoch ^= 1;
     assert_eq!(check(entry, &cage, VAL_ETAG_NULL, rhs), 2);
     assert_eq!(check(entry, &cage, lhs, rhs), 2);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn compiled_field_calls_preserve_mutation_and_resume_boundaries() {
+    use super::packed::tests::run;
+    let src = r#"
+      var mode={left:1}, calls=0;
+      function List(items){this.items=items;}
+      List.prototype.size=function(){return this.items.length;};
+      List.prototype.at=function(i){return this.items[i];};
+      List.prototype.add=function(v){this.items.push(v);};
+      function Row(k){this.k=k;}
+      Row.prototype.active=function(){return this.k!=mode.left;};
+      function copy(pair,out){
+        var skip=pair.skip, src=pair.list;
+        for(var i=0;i<src.size();++i){
+          var row=src.at(i);
+          if(row!=skip && row.active()) out.add(row);
+        }
+      }
+      var rows=[new Row(0),new Row(1),new Row(2)];
+      var p={list:new List(rows),skip:rows[2]}, out=new List([]);
+      for(var i=0;i<80;i++) copy(p,out);
+      print(out.size(),out.at(0).k);
+      mode.left=0;
+      copy(p,out);
+      print(out.size(),out.items[out.size()-1].k);
+      Object.defineProperty(rows[0],"k",{get:function(){++calls;return 7;}});
+      copy(p,out);
+      print(out.size(),calls);
+      Object.defineProperty(rows,1,{get:function(){++calls;throw 76;}});
+      try{copy(p,out);}catch(e){print(e,calls,out.size());}
+      out.items.push=function(row){++calls;this[0]=row;};
+      try{copy(p,out);}catch(e){print(e,calls,out.size());}
+    "#;
+    for step in [1, 2, 7, 19, 53, u64::MAX] {
+        METHOD_ARITIES.set(0);
+        let expected = run(src, step, false);
+        assert!(expected.0.contains("76 6 84"));
+        assert_eq!(run(src, step, true), expected, "step {step}");
+    }
+    if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none() {
+        assert_eq!(METHOD_ARITIES.get() & 3, 3);
+    }
 }

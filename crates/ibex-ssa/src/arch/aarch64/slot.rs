@@ -39,14 +39,10 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         if probe_cache {
             // Inline and overflow slots already have a dominating shape guard.
-            a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-            a.and_x(X_SCR2, 2, X_SCR1);
-            a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-            a.cmp_x(X_SCR2, X_SCR1);
+            a.cmp_pointer_tag(2, X_SCR2, VAL_PTAG_OBJECT);
             a.b_cond(ArmCond::Ne, miss);
         }
-        a.mov_w(X_SCR2, 2);
-        a.add_x(X_SCR2, X_CAGE, X_SCR2);
+        a.add_x_uxtw(X_SCR2, X_CAGE, 2);
         a.ldr_w(X_SCR1, X_SCR2, 0);
         let mut mask = C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | 0xff;
         if probe_cache {
@@ -59,6 +55,68 @@ impl Arm64Emitter<'_> {
         a.lsr_w_imm(X_SCR1, X_SCR1, 16);
     }
 
+    // W2 holds the receiver. Preserve the value and clobber only X5..X7.
+    fn check_reference(
+        a: &mut Arm64Asm<'_>,
+        value: u32,
+        other: Label,
+        unaligned: Label,
+        slow: Label,
+    ) {
+        const { assert!(SV_TAG_OBJECT == 0) }
+        let write = a.buf.new_label();
+        a.cmp_pointer_tag(value, 5, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, other);
+        a.and_w_low_three(5, value);
+        a.cbnz_w(5, unaligned);
+        // Use the same unsigned range test as check_write_barrier.
+        // An old-to-young edge needs the helper before any write.
+        a.ldr_w(5, X_VM, VM_OFF_NURSERY_START as u32);
+        a.ldr_w(6, X_VM, VM_OFF_NURSERY_SIZE as u32);
+        a.sub_w(7, 2, 5);
+        a.cmp_w(7, 6);
+        a.b_cond(ArmCond::Cc, write);
+        a.sub_w(7, value, 5);
+        a.cmp_w(7, 6);
+        a.b_cond(ArmCond::Cc, slow);
+        a.buf.bind(write);
+    }
+
+    // @ref LLP 0032.002#2.3 — the selected own data slot must still fit.
+    // Leave X2 and X3 intact for CompactPutById on every miss.
+    fn store_pair(&mut self, pair: crate::hir::InlinePair, done: Label) {
+        #[cfg(test)]
+        PAIR_WRITE.set(true);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        let slow = a.buf.new_label();
+        let other = a.buf.new_label();
+        let hit = a.buf.new_label();
+        a.ldr_w(X_SCR3, X_SCR2, 4);
+        let [(first, left), (second, right)] = pair;
+        a.mov_imm64(4, u64::from(left));
+        a.cmp_w_const(X_SCR3, X_TMP, first);
+        a.b_cond(ArmCond::Eq, hit);
+        a.mov_imm64(4, u64::from(right));
+        a.cmp_w_const(X_SCR3, X_TMP, second);
+        a.b_cond(ArmCond::Ne, slow);
+        a.buf.bind(hit);
+        a.cmp_w(4, X_SCR1);
+        a.b_cond(ArmCond::Cs, slow);
+        a.add_x_imm(X_SCR2, X_SCR2, OBJ_OFF_SLOTS as u32);
+        Self::check_reference(&mut a, 3, other, slow, slow);
+        a.str_w_scaled(3, X_SCR2, 4);
+
+        a.buf.set_section(Section::Far);
+        a.buf.bind(other);
+        a.mov_imm64(5, VAL_ETAG_NULL);
+        a.cmp_x(3, 5);
+        a.b_cond(ArmCond::Ne, slow);
+        a.mov_imm64(5, u64::from(ibex_value::SmallValue::NULL.0));
+        a.str_w_scaled(5, X_SCR2, 4);
+        a.b(done);
+        a.buf.bind(slow);
+    }
+
     // @ref LLP 0032.002#2.3 — the live cache owns layout and transition checks.
     pub(super) fn cached_store(&mut self, obj: ValId, atom: u16, ic: u8, val: ValId, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
@@ -68,6 +126,11 @@ impl Arm64Emitter<'_> {
         }
         self.writable_header(obj, true, miss);
         self.load_gp(3, val);
+        let done = self.inline_pair(ic).map(|pair| {
+            let done = self.buf.new_label();
+            self.store_pair(pair, done);
+            done
+        });
         self.load_pic(5, ic);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.mov_x(0, X_VM);
@@ -78,7 +141,13 @@ impl Arm64Emitter<'_> {
             RESULT_WRITE.set(true);
         }
         self.emit_call_helper(JitHelperId::CompactPutById);
-        Arm64Asm::new(&mut self.buf).cbz_w(0, miss);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cbz_w(0, miss);
+        if let Some(done) = done {
+            a.b(done);
+            a.buf.set_section(Section::Hot);
+            a.buf.bind(done);
+        }
         #[cfg(test)]
         RECORD_STORES.set(RECORD_STORES.get() | 1);
     }
@@ -178,30 +247,13 @@ impl Arm64Emitter<'_> {
         }
         // W2 still holds the container offset. Keep X4 intact for
         // the general packer if the tag or generation check fails.
-        const { assert!(SV_TAG_OBJECT == 0) }
         #[cfg(all(test, target_os = "macos"))]
         REFERENCE_WRITE.set(true);
         self.load_gp(4, val);
         let mut a = Arm64Asm::new(&mut self.buf);
         let slow = a.buf.new_label();
-        let write = a.buf.new_label();
         let done = a.buf.new_label();
-        a.cmp_pointer_tag(4, 5, VAL_PTAG_OBJECT);
-        a.b_cond(ArmCond::Ne, slow);
-        a.mov_imm64(5, 7);
-        a.and_w(5, 4, 5);
-        a.cbnz_w(5, miss);
-        // Use the same unsigned range test as check_write_barrier.
-        // An old-to-young edge needs the helper before any write.
-        a.ldr_w(5, X_VM, VM_OFF_NURSERY_START as u32);
-        a.ldr_w(6, X_VM, VM_OFF_NURSERY_SIZE as u32);
-        a.sub_w(7, 2, 5);
-        a.cmp_w(7, 6);
-        a.b_cond(ArmCond::Cc, write);
-        a.sub_w(7, 4, 5);
-        a.cmp_w(7, 6);
-        a.b_cond(ArmCond::Cc, slow);
-        a.buf.bind(write);
+        Self::check_reference(&mut a, 4, slow, miss, slow);
         a.str_w(4, X_SCR2, offset);
         a.buf.bind(done);
         a.buf.set_section(Section::Far);
@@ -222,9 +274,11 @@ impl Arm64Emitter<'_> {
     ) {
         let miss = self.alloc_deopt_stub(deopt);
         let shape = match self.hir.inst(obj).op {
-            HirOp::GuardObjShape { shape_id, min_inline_cap, .. } if slot < min_inline_cap => {
-                Some(shape_id)
-            }
+            HirOp::GuardObjShape {
+                shape_id,
+                min_inline_cap,
+                ..
+            } if slot < min_inline_cap => Some(shape_id),
             // @ref LLP 0032.001#2.3 — PutOwnBySlot names the physical slot.
             // Recheck the live flags and capacity even for a literal.
             #[cfg(target_os = "macos")]
@@ -290,6 +344,7 @@ impl Arm64Emitter<'_> {
 thread_local! {
     #[cfg(target_os = "macos")]
     pub(super) static TEMPLATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAIR_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static RECORD_STORES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static INLINE_CALLER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -382,5 +437,47 @@ fn guarded_field_stores_preserve_references_and_recheck_the_receiver() {
     }
     if enabled() && std::env::var_os("IBEX_JIT_NO_SLOT_REF").is_none() {
         assert!(REFERENCE_WRITE.get());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mixed_inline_pairs_preserve_links_and_replay_only_missed_operations() {
+    use super::packed::tests::run;
+    let src = r#"
+      function exchange(row, link) {
+        var old = row.link;
+        var k = row.id;
+        for (var n = 0; n < 3; n++) k = (k * 3 + 1) | 0;
+        if (k === 0) return old;
+        row.link = link;
+        return old;
+      }
+      var a = {link:null, id:1}, b = {id:2, link:null}, calls = 0;
+      for (var i = 0; i < 48; i++) {
+        var row = i % 3 === 0 ? {id:3} : i % 3 === 1 ? a : b;
+        var before = row.link, value = i % 5 === 0 ? null : {key:i};
+        print(exchange(row, value) === before, row.link === value, row.id);
+      }
+      var values = [null, a, false, void 0, 0.125, -0, "x", 123n, Symbol()];
+      for (var j = 0; j < values.length; j++) {
+        var saved = a.link;
+        print(Object.is(exchange(a, values[j]), saved), Object.is(a.link, values[j]));
+      }
+      Object.defineProperty(b, "link", {
+        get:function(){ return ++calls; },
+        set:function(v){ if (++calls === 4) throw v; }
+      });
+      print(exchange(b, a), calls);
+      try { exchange(b, null); } catch (e) { print(e, calls); }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        PAIR_WRITE.set(false);
+        fields::EMITTED.set(0);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && fields::enabled() && std::env::var_os("IBEX_JIT_NO_INLINE_PAIR").is_none() {
+        assert!(PAIR_WRITE.get());
+        assert_ne!(fields::EMITTED.get() & 32, 0);
     }
 }

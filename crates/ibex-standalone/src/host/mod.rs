@@ -564,7 +564,7 @@ fn attach_restored_cli_host_inner(
     if embedded.is_none() {
         vm.enable_rejection_events();
     }
-    let install_signals = !crate::capabilities::restricted()
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
         && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
         && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
@@ -852,7 +852,7 @@ fn install_cli_host_inner(
     } else {
         embedded
     };
-    let install_signals = !crate::capabilities::restricted()
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
         && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
         && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
@@ -1016,11 +1016,7 @@ fn install_cli_host_inner(
         ("osInfo", proc_ops::OP_OS_INFO),
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
-        ("bufferEncode", bytes::ENCODE),
-        ("bufferDecode", bytes::DECODE),
-        ("bufferCompare", bytes::COMPARE),
-        ("bufferFind", bytes::FIND),
-        ("bufferUtf8Length", bytes::UTF8_LENGTH),
+        ("pathComponents", strings::PATH_COMPONENTS),
         ("collectionKind", proc_ops::OP_COLLECTION),
         ("valueKind", proc_ops::OP_VALUE_KIND),
         ("isExternal", proc_ops::OP_IS_EXTERNAL),
@@ -1045,6 +1041,7 @@ fn install_cli_host_inner(
         ("childKill", child_ops::KILL),
         ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
+    ops.extend_from_slice(bytes::OPS);
     ops.extend_from_slice(fs_ops::OPS);
     if standalone {
         ops.push(("inspectHook", proc_ops::OP_INSPECT_HOOK));
@@ -1080,6 +1077,7 @@ fn install_cli_host_inner(
         ("zlibClose", zlib_ops::CLOSE),
         ("zlibParams", zlib_ops::PARAMS),
         ("zlibCrc32", zlib_ops::CRC32),
+        ("zlibSync", zlib_ops::SYNC),
     ]);
 
     #[cfg(feature = "crypto")]

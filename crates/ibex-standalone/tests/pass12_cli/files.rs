@@ -31,11 +31,6 @@ const view = new Uint8Array([33]);
 const combined = structuredClone(new Blob(["^",middle,view]));
 view.fill(0);
 assert.equal(await combined.text(),"^abcd!");
-const url = URL.createObjectURL(blob);
-const response = await fetch(url,{headers:{Range:"bytes=65535-65538"}});
-URL.revokeObjectURL(url);
-assert.equal(response.headers.get("content-range"),"bytes 65535-65538/"+data.length);
-assert.equal(await response.text(),"abcd");
 const reader = blob.stream().getReader();
 const chunk = await reader.read();
 assert(chunk.value.length > 0 && chunk.value.length < data.length);
@@ -354,38 +349,7 @@ console.log("ok");
 #[cfg(all(feature = "net", feature = "crypto"))]
 #[test]
 fn blob_urls_in_source_and_packaged_hosts() {
-    run_in_file_hosts("url_blob", r#"
-import assert from "node:assert/strict";
-import { Blob, resolveObjectURL } from "node:buffer";
-import { URL } from "node:url";
-const blob = new Blob([new Uint8Array([0,1,2,3,255])],{type:"application/octet-stream"});
-const id = URL.createObjectURL(blob);
-assert.match(id,/^blob:nodedata:/);
-const copy = resolveObjectURL(new URL(id));
-assert.notEqual(copy,blob);
-assert.equal(copy.size,5);
-const full = await fetch(id);
-assert.equal(full.url,id);
-assert.equal(full.headers.get("content-length"),"5");
-assert.equal(full.headers.get("content-type"),blob.type);
-assert.throws(()=>full.headers.set("x","1"),TypeError);
-assert.deepEqual(await full.arrayBuffer(),await copy.arrayBuffer());
-assert.equal((await (await fetch(id,{headers:{Range:"bytes=-2"}})).arrayBuffer()).byteLength,2);
-await assert.rejects(fetch(id,{headers:{Range:"bytes=20-"}}),TypeError);
-await assert.rejects(fetch(id,{method:"POST"}),TypeError);
-const controller = new AbortController();
-controller.abort();
-await assert.rejects(fetch(id,{signal:controller.signal}),{name:"AbortError"});
-const partial = await fetch(new Request(id,{headers:{Range:"bytes=1-3"}}));
-URL.revokeObjectURL(id);
-assert.equal(partial.status,206);
-assert.equal(partial.headers.get("content-range"),"bytes 1-3/5");
-assert.deepEqual(new Uint8Array(await partial.arrayBuffer()),new Uint8Array([1,2,3]));
-URL.revokeObjectURL(id);
-assert.equal(resolveObjectURL(id),undefined);
-await assert.rejects(fetch(id),TypeError);
-console.log("ok");
-"#);
+    run_in_file_hosts("url_blob", include_str!("../fixtures/blob-urls.mjs"));
 }
 
 // @ref LLP 0019.003#3-built-in-identity-and-discovery — runtime loads
@@ -641,7 +605,7 @@ if (import.meta.main) main();"#,
         ("module", "main.mjs", false),
         ("snapshot", "main.mjs", true),
     ] {
-        let mut cmd = crate::compat::trusted(Command::new(ibex_bin()));
+        let mut cmd = crate::compat::snapshot();
         cmd.args(["build", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")]);
         if snapshot {
             cmd.arg("--snapshot");

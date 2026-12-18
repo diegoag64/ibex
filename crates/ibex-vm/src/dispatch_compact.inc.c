@@ -231,11 +231,25 @@ int32_t ibex_jit_compact_call_noleaf(
     CallFrame *nxt = fp + 1;
     uint64_t *nr = fp->regs + fp->num_regs;
     uint16_t nregs = cfm->num_regs;
-    if (__builtin_expect(!jf || !cfm->code || cfm->aot_fn || (cfm->flags & FUNC_FLAG_CLASS_CTOR)
+    if (__builtin_expect(!cfm->code || cfm->aot_fn || (cfm->flags & FUNC_FLAG_CLASS_CTOR)
         || vm->fuel_budget_left <= 1u || vm->jit_depth >= IBEX_AOT_MAX_DEPTH
         || vm->aot_depth >= IBEX_AOT_MAX_DEPTH || nxt >= vm->frames_end
         || argc > nregs || (size_t)(vm->reg_stack_end - nr) < nregs, 0)) goto general;
 
+    if (!jf) {
+        /* @ref LLP 0032.002#2.2 — only the checked same-module closure can
+         * bypass frame setup. Charge the calls committed by the probe. */
+        if ((uint32_t)(cfm->init_kind - FIELD_ARRAY_READ) <= FIELD_PUSH - FIELD_ARRAY_READ
+            && argc <= 1u && vm->compiled_fields && vm->jit_hotness) {
+            uint32_t ticks = ibex_try_field_read(vm, vm->cage_base, cfm, cfid, tv, argc,
+                argc ? args[0] : ETAG_UNDEFINED, vm->fuel_budget_left, nxt, nr, out_ret);
+            if (ticks) {
+                vm->fuel_budget_left -= ticks;
+                return DISPATCH_OK;
+            }
+        }
+        goto general;
+    }
     compact_copy_args(nr, args, argc);
     fill_undef_regs(nr, argc, nregs);
     compact_call_frame(vm, fp, fm, post_pc, cv, tv, nr, cfid, nregs, dst, argc);
@@ -560,7 +574,7 @@ int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, ui
 }
 
 /* The last resort of an inline call site, which already tried closures and native leaves. A Proxy trap
- * or a forwarded .call needs the site to push a resumable frame. */
+ * or forwarded guest call needs the site to push a resumable frame. */
 int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
     const uint64_t *args, uint64_t site, uint64_t *out_ret) {
     if ((cv & PTAG_MASK) == PTAG_OBJECT) {
@@ -569,7 +583,8 @@ int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t
         uint32_t bid = (uint32_t)(header >> 32);
         if ((uint8_t)header == CELL_PROXY || ((uint8_t)header == CELL_NATIVE_FN
             && ((bid == BID_FUNCTION_CALL && forwarded_closure_id(vm, tv) != UINT32_MAX)
-                || bid == BID_FUNCTION_APPLY || bid == BID_REFLECT_APPLY)))
+                || bid == BID_FUNCTION_APPLY || bid == BID_REFLECT_APPLY
+                || (bid == BID_BOUND_CALLBACK && vm->fuel_remaining_u64 != UINT64_MAX))))
             return ibex_aot_compact_call_noleaf(vm, fp, cv, tv, args, site, out_ret);
     }
     *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, args, AOT_SITE_X(site));

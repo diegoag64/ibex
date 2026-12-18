@@ -9,6 +9,7 @@ pub(super) enum Right {
     Import,
     Read,
     Write,
+    LockDir,
 }
 pub(super) struct Grant {
     name: PathBuf,
@@ -407,6 +408,42 @@ mod unix {
         Metadata(libc::stat),
     }
 
+    // @ref LLP 0019.004#4-what-a-grant-buys — a lock names one slot in
+    // a pinned parent. Never re-resolve that parent or follow the leaf.
+    impl Policy {
+        fn lock_slot(&self, path: &str) -> io::Result<(&File, CString)> {
+            let name = absolute(Path::new(path))?;
+            let grant = self
+                .find(&name, Right::LockDir)
+                .ok_or_else(|| self.deny("fs.lockDir", path))?;
+            Ok((&grant.dir, c(grant.name.file_name().ok_or(DENIED)?)?))
+        }
+        pub(crate) fn create_lock_dir(&self, path: &str, mode: u32) -> io::Result<()> {
+            let (dir, leaf) = self.lock_slot(path)?;
+            // SAFETY: the parent and single NUL-terminated component stay live.
+            if unsafe { libc::mkdirat(dir.as_raw_fd(), leaf.as_ptr(), (mode & 0o700) as _) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        pub(crate) fn remove_lock_dir(&self, path: &str) -> io::Result<()> {
+            let (dir, leaf) = self.lock_slot(path)?;
+            // SAFETY: AT_REMOVEDIR can only remove the named empty directory.
+            if unsafe { libc::unlinkat(dir.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        pub(crate) fn open_lock_dir(&self, path: &str) -> io::Result<File> {
+            let (dir, leaf) = self.lock_slot(path)?;
+            let file = at(dir, &leaf, libc::O_DIRECTORY, 0)?;
+            if id(&file)?.0 != id(dir)?.0 {
+                return Err(DENIED.into());
+            }
+            Ok(file)
+        }
+    }
+
     impl Grant {
         #[cfg(feature = "builder")]
         pub(super) fn share_binding(&mut self, old: &Self) -> io::Result<()> {
@@ -482,6 +519,7 @@ mod unix {
             } else {
                 let leaf = c(name.file_name().ok_or(DENIED)?)?;
                 match stat(&dir, &leaf) {
+                    Ok(_) if right == Right::LockDir => return Err(DENIED.into()),
                     Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFREG => {
                         let file = at(
                             &dir,

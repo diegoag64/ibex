@@ -180,20 +180,24 @@ fn build(
     let mut next = storage.raw() + backing_bytes as u32;
     let mut pending = [SmallValue::EMPTY; LEVELS + 1];
     let proto = vm.state.object_proto;
-    let pair = |next: &mut u32, shape, slots| {
-        let ptr = HeapPtr32::new(*next);
-        unsafe {
-            fresh(ptr, size_of::<Pair>()).cast::<Pair>().write(Pair {
-                object: ObjectCell {
-                    header: CellHeader::new(CellKind::Object, 0, 2, shape),
-                    overflow: HeapPtr32::NULL,
-                    proto,
-                },
-                slots,
-            });
+    // @ref LLP 0032.003#2.3 — keep the cursor in a register across sibling writes.
+    let pair = {
+        #[cfg_attr(all(target_arch = "aarch64", target_os = "macos"), inline(always))]
+        |next: &mut u32, shape, slots| {
+            let ptr = HeapPtr32::new(*next);
+            unsafe {
+                fresh(ptr, size_of::<Pair>()).cast::<Pair>().write(Pair {
+                    object: ObjectCell {
+                        header: CellHeader::new(CellKind::Object, 0, 2, shape),
+                        overflow: HeapPtr32::NULL,
+                        proto,
+                    },
+                    slots,
+                });
+            }
+            *next += object_size(2) as u32;
+            SmallValue::from_object(ptr)
         }
-        *next += object_size(2) as u32;
-        SmallValue::from_object(ptr)
     };
     for n in 1..=leaves {
         let array = HeapPtr32::new(next);

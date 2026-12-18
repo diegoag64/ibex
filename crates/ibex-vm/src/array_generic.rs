@@ -672,6 +672,59 @@ fn join_counted(vm: &mut Vm, this_val: Value, arg0: Value, locale: bool) -> Resu
     joined
 }
 
+// @ref LLP 0019.003#47-node-and-web-streams — preserve split surrogate pairs
+// without expanding every one-byte element into a temporary UTF-16 buffer.
+#[derive(Default)]
+struct JoinText {
+    bytes: Vec<u8>,
+    wide: bool,
+}
+
+impl JoinText {
+    fn push(&mut self, unit: u16) {
+        if !self.wide {
+            if let Ok(byte) = u8::try_from(unit) {
+                self.bytes.push(byte);
+                return;
+            }
+            // Widen backwards in place, before appending the first wide unit.
+            let len = self.bytes.len();
+            self.bytes.resize(len * 2, 0);
+            for i in (0..len).rev() {
+                self.bytes[i * 2] = self.bytes[i];
+                self.bytes[i * 2 + 1] = 0;
+            }
+            self.wide = true;
+        }
+        self.bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+
+    fn append(&mut self, raw: &[u8], wide: bool) {
+        if self.wide == wide {
+            self.bytes.extend_from_slice(raw);
+        } else if wide {
+            for &pair in raw.as_chunks::<2>().0 {
+                self.push(u16::from_le_bytes(pair));
+            }
+        } else {
+            for &byte in raw {
+                self.push(u16::from(byte));
+            }
+        }
+    }
+
+    fn finish(self, vm: &mut Vm) -> Result<Value, Value> {
+        let result = if self.bytes.is_empty() {
+            vm.get_empty_str()
+        } else if self.wide {
+            vm.alloc_utf16_raw(self.bytes)
+        } else {
+            vm.alloc_ascii_owned(self.bytes)
+        };
+        result.map(Value::from_string).map_err(|_| vm.make_range_error("oom"))
+    }
+}
+
 fn join_elements(
     vm: &mut Vm,
     r_this: usize,
@@ -680,9 +733,8 @@ fn join_elements(
     locale: bool,
     units: &mut usize,
 ) -> Result<Value, Value> {
-    // @ref LLP 0019.003#47-node-and-web-streams — chunks can split a surrogate pair.
     let sep_units = sep.len();
-    let mut out = Vec::new();
+    let mut out = JoinText::default();
     for i in 0..len {
         charge_loop_fuel(vm, i)?;
         let v = elem_get(vm, vm.root_at(r_this), i)?;
@@ -711,14 +763,36 @@ fn join_elements(
         let sep_here = if i > 0 { sep_units } else { 0 };
         join_reserve(vm, units, sep_here + piece_units)?;
         if i > 0 {
-            out.extend_from_slice(sep);
+            for &unit in sep {
+                out.push(unit);
+            }
         }
-        match heap {
-            Some(p) => unsafe { crate::string::push_heap_string_units(&mut out, &vm.heap, p) },
-            None => out.extend(text.encode_utf16()),
+        if let Some(p) = heap {
+            let (raw, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, p) };
+            out.append(raw, wide);
+        } else {
+            for unit in text.encode_utf16() {
+                out.push(unit);
+            }
         }
     }
-    crate::string_es2024::alloc_utf16_units(vm, &out).map(Value::from_string)
+    out.finish(vm)
+}
+
+#[test]
+fn joined_text_widens_once_and_preserves_surrogates() {
+    let mut out = JoinText::default();
+    out.append(&[b'a', 0xff, 0], false);
+    out.push(44);
+    assert_eq!(out.bytes, [b'a', 0xff, 0, 44]);
+    out.append(&[0x3d, 0xd8], true);
+    out.push(0xde00);
+    out.append(&[0xe9], false);
+    out.append(&[0, 0xdc], true);
+    assert_eq!(
+        out.bytes,
+        [b'a', 0, 0xff, 0, 0, 0, 44, 0, 0x3d, 0xd8, 0, 0xde, 0xe9, 0, 0, 0xdc]
+    );
 }
 
 fn invoke_to_locale_string(vm: &mut Vm, v: Value) -> Result<Value, Value> {

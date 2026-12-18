@@ -213,6 +213,10 @@ L_run_region:
                     /* Repeated entry guard misses retire this region. */
                     if (resume == loop->header) {
                         if (++loop->misses >= 8u) loop->entry = NULL;
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+                        /* A partial scan replays the store without re-entering the region. */
+                        if (*ip == OP_LOAD_TRUE) goto L_load_true_plain;
+#endif
                     } else {
                         loop->misses = 0u;
                     }
@@ -1052,7 +1056,7 @@ L_new_closure1_body: {
 /* @ref LLP 0007.019#2.2 — after the ordinary closure and stack checks. */
 #define TRY_FIELD_READ(argc_, arg_) do { \
     if ((uint32_t)(_fm->init_kind - FIELD_ARRAY_READ) <= FIELD_PUSH - FIELD_ARRAY_READ) { \
-        uint32_t ticks = try_field_read(vm, cage, _fm, _fn_id, ov, argc_, arg_, budget, \
+        uint32_t ticks = ibex_try_field_read(vm, cage, _fm, _fn_id, ov, argc_, arg_, budget, \
                                          _nxt, new_regs, regs + dst); \
         if (ticks) { budget -= ticks; NEXT_AT(ret_ip); } \
     } \
@@ -1064,6 +1068,13 @@ L_new_closure1_body: {
 L_call_prop0_body: {
     uint8_t dst = ip[1];
     uint64_t ov = regs[ip[2]], callee_v = ETAG_UNDEFINED;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    /* @ref LLP 0032.004#2.2 — allocate the ordinary iterator on a live method hit. */
+    if (cached_map_method(vm, cage, ics[sh_u8].entries, ov) == BID_MAP_KEYS) {
+        const uint8_t *next = ibex_open_map_keys(vm, cage, ics, regs, ip, ov);
+        if (next) NEXT_AT(next);
+    }
+#endif
     if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {
         int is8 = (*ip == OP_CALL_PROP0_8);
         uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
@@ -1086,6 +1097,11 @@ L_call_prop0_body: {
         uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
         if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_ARRAY_POP, 0)) {
             if (pop_array_element(cage, (uint32_t)ov, regs + dst)) NEXT_AT(ret_ip);
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        } else if ((uint8_t)nch == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_MAP_KEYS) {
+            /* @ref LLP 0032.004#2.2 — keep the concrete native iterator. */
+            if (ibex_try_coll_iter_create_fast(vm, cage, BID_MAP_KEYS, ov, regs + dst)) NEXT_AT(ret_ip);
+#endif
         }
     }
     slow_callee = callee_v; slow_this = ov;
@@ -1099,6 +1115,13 @@ L_call_prop0_body: {
 L_call_prop1_body: {
     uint8_t dst = ip[1], a0_r = ip[3];
     uint64_t ov = regs[ip[2]], a0 = regs[a0_r], callee_v = ETAG_UNDEFINED;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    uint64_t map_result;
+    if (try_cached_map_lookup(vm, cage, ics[sh_u8].entries, ov, a0, &map_result)) {
+        regs[dst] = map_result;
+        NEXT_AT(ip + OP_LENGTHS[*ip]);
+    }
+#endif
     if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {
         int is8 = (*ip == OP_CALL_PROP1_8);
         uint16_t atom = is8 ? (uint16_t)ip[4] : rd_u16(ip + 4);
@@ -1193,7 +1216,13 @@ L_call_prop1_body: {
                 /* @ref LLP 0032.004#2.2 — the live property already resolved to this native function */
                 uint64_t res;
                 slow_abuf[0] = a0;
-                if (ibex_try_coll_lookup_fast(vm, cage, ov, slow_abuf, (nbid << 16) | 1u, &res)) {
+                /* @ref LLP 0032.003#2.3 — recheck the last iterated slot against this map. */
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+                int hit = ibex_jit_coll_lookup(vm, cage, ov, slow_abuf, (nbid << 16) | 1u, &res);
+#else
+                int hit = ibex_try_coll_lookup_fast(vm, cage, ov, slow_abuf, (nbid << 16) | 1u, &res);
+#endif
+                if (hit) {
                     regs[dst] = res;
                     NEXT_AT(ret_ip);
                 }

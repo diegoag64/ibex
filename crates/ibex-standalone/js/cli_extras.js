@@ -1,6 +1,8 @@
 // Feature-gated node:crypto operations.
 export function init(host, handle) {
   const { Buffer, modules } = handle._ctx;
+  const {setPrototypeOf} = Object;
+  const bufferPrototype = Buffer.prototype;
 
   // @ref LLP 0019.003#32-binary-data — byte consumers use the view's
   // exact byte range even when Buffer.from would convert each element.
@@ -75,7 +77,7 @@ export function init(host, handle) {
     function randomBytes(size, cb) {
       const n = Math.trunc(byteCount("size", size, 1, maxBytes));
       if (n && n <= chunk) {
-        if (cb === undefined) return asBuffer(host.cryptoRandomBytes(n));
+        if (cb === undefined) return setPrototypeOf(host.cryptoRandomBytes(n),bufferPrototype);
         return submit(host.cryptoRandomBytes, [n], cb, "RANDOMBYTESREQUEST", asBuffer);
       }
       if (cb !== undefined && typeof cb !== "function") throw invalid("callback","function",cb);
@@ -114,6 +116,12 @@ export function init(host, handle) {
         raw => min + asBuffer(raw).readUIntBE(0, 6));
     }
 
+    function byteView(data) {
+      if (data instanceof Uint8Array) return data;
+      return ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer,data.byteOffset,data.byteLength)
+        : new Uint8Array(data);
+    }
     function timingSafeEqual(a, b) {
       if (!bufferSource(a) || !bufferSource(b)) {
         const name = !bufferSource(a) ? "buf1" : "buf2";
@@ -124,7 +132,7 @@ export function init(host, handle) {
       if (a.byteLength !== b.byteLength)
         throw cryptoError("ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH",
           "Input buffers must have the same byte length", RangeError);
-      return host.cryptoTimingSafeEqual(toBuf(a), toBuf(b));
+      return host.cryptoTimingSafeEqual(byteView(a),byteView(b));
     }
     const { Transform, Writable } = modules["node:stream"];
     const invalid = (name, type, value) => handle._ctx.argumentTypeError(name, type, value);
@@ -534,6 +542,7 @@ export function init(host, handle) {
     }
     function algorithm(name, kind) {
       if (typeof name !== "string") throw invalid(kind === "hmac" ? "hmac" : "algorithm", "string", name);
+      if (Object.hasOwn(sizes,name) && kind !== "hmac") return name;
       const alg = canonical(name);
       if (kind === "hmac" && (!Object.hasOwn(sizes,alg) || alg.startsWith("shake")))
         throw Object.assign(new Error("Invalid digest: " + name), {code:"ERR_CRYPTO_INVALID_DIGEST"});
@@ -558,16 +567,18 @@ export function init(host, handle) {
       return len;
     }
     function inputBytes(data, enc) {
-      if (ArrayBuffer.isView(data)) {
-        if (data instanceof Uint8Array) return data;
-        return new Uint8Array(data.buffer,data.byteOffset,data.byteLength);
-      }
+      if (ArrayBuffer.isView(data)) return byteView(data);
       if (typeof data !== "string") throw invalid("data", "string or an instance of Buffer, TypedArray, or DataView", data);
       if (typeof enc === "string" && enc.toLowerCase() === "hex" && data.length % 2)
         throw valueError("The argument 'encoding' is invalid for data of length " + data.length + ". Received 'hex'");
-      return Buffer.from(data,Buffer.isEncoding(enc) ? enc : "utf8");
+      return handle._ctx.encodeString(data,enc && Buffer.isEncoding(enc) ? enc : undefined);
     }
     function asBuffer(raw) { return Buffer.from(raw.buffer,raw.byteOffset,raw.byteLength); }
+    // @ref LLP 0019.003#32-binary-data — each digest result owns a fresh
+    // exact view. Keep asBuffer for state that may still be referenced.
+    function digestResult(raw) {
+      return typeof raw === "string" ? raw : setPrototypeOf(raw,bufferPrototype);
+    }
     function hash(name, data, options = "hex") {
       const alg = algorithm(name, "once");
       if (typeof options !== "string" && (!options || typeof options !== "object" || Array.isArray(options)))
@@ -575,12 +586,10 @@ export function init(host, handle) {
       let enc = typeof options === "string" ? options : options.outputEncoding;
       if (enc === undefined) enc = "hex";
       if (typeof enc !== "string") throw invalid("outputEncoding", "string", enc);
-      if (enc && enc !== "buffer" && !Buffer.isEncoding(enc))
+      if (enc && enc !== "hex" && enc !== "buffer" && !Buffer.isEncoding(enc))
         throw valueError("The argument 'outputEncoding' is invalid. Received '" + enc + "'");
-      const bytes = host.cryptoHash(alg, inputBytes(data), digestLength(alg,options,true), enc === "hex");
-      if (typeof bytes === "string") return bytes;
-      const result = asBuffer(bytes);
-      return enc === "buffer" ? result : result.toString(enc || "utf8");
+      const result = digestResult(host.cryptoHash(alg, inputBytes(data), digestLength(alg,options,true), enc === "hex"));
+      return typeof result === "string" || enc === "buffer" ? result : result.toString(enc || "utf8");
     }
 
     // @ref LLP 0019.003#32-binary-data — the stream and update() advance
@@ -597,8 +606,7 @@ export function init(host, handle) {
       cleanup?.unregister(stream);
       if (len === undefined) host.cryptoHashFinish(id);
       else {
-        const bytes = host.cryptoHashFinish(id,len,hex);
-        return typeof bytes === "string" ? bytes : asBuffer(bytes);
+        return digestResult(host.cryptoHashFinish(id,len,hex));
       }
     }
     class DigestStream extends Transform {
@@ -647,7 +655,7 @@ export function init(host, handle) {
       const hmac = key !== undefined;
       const length = hmac ? sizes[alg] : digestLength(alg, options, false);
       const stream = Object.create(proto);
-      Transform.call(stream,options && typeof options === "object" ? options : {});
+      handle._ctx.initTransform(stream,options && typeof options === "object" ? options : undefined);
       const id = original ? host.cryptoHashCopy(original.id) :
         hmac ? host.cryptoHashOpen(alg,key) : host.cryptoHashOpen(alg);
       states.set(stream, {alg, id, hmac, length, done:false});
@@ -997,7 +1005,7 @@ export function init(host, handle) {
       const length = cipherLength("authTagLength",options?.authTagLength ?? 16);
       if (gcm && ![4,8,12,13,14,15,16].includes(length)) throw invalidTag(length);
       const stream = Object.create(proto);
-      Transform.call(stream,options && typeof options === "object" ? options : {});
+      handle._ctx.initTransform(stream,options && typeof options === "object" ? options : undefined);
       const id = host.cryptoCipherOpen(info.mode,raw,vector,decrypt,length);
       cipherStates.set(stream,{id,gcm,decrypt,length,padding:true,started:false});
       releaseCipher?.register(stream,id,stream);

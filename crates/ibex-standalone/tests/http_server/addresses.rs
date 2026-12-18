@@ -805,3 +805,106 @@ server.listen(0,'127.0.0.1',async()=>{
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — framing and fields belong to one reply.
+#[test]
+fn pooled_response_fields_do_not_leak_across_custom_replies() {
+    check_http_client(
+        "field-order.cjs",
+        r#"'use strict';
+const http = require('node:http');
+const assert = require('node:assert/strict');
+const agent = new http.Agent({keepAlive:true,maxSockets:1});
+let socket;
+const log = [];
+class Reply extends http.ServerResponse {
+  constructor(req,options) {
+    super(req,options);
+    assert(!this.writableFinished && !this.writableEnded && !this.writableNeedDrain);
+  }
+}
+const server = http.createServer({ServerResponse:Reply},(req,res)=>{
+  socket ??= req.socket;
+  assert.equal(req.socket,socket);
+  assert(res instanceof Reply);
+  assert(!req.destroyed && !req.closed && !res.destroyed && !res.closed);
+  if(req.url==='/one'){
+    res.setHeader('X-Letter',['a','b']);
+    res.setHeader('Content-Length','2');
+    res.setHeader('x-Skip',[]);
+    res.sendDate=false;
+  } else if(req.url==='/two'){
+    res.setHeader('X-Letter','c');
+    res.removeHeader('X-Letter');
+    res.removeHeader('Content-Length');
+  }
+  res.end('ok');
+});
+server.listen(0,'127.0.0.1',async()=>{
+  for(const path of ['/one','/two','/three'])await new Promise((resolve,reject)=>{
+    http.get({agent,host:'127.0.0.1',port:server.address().port,path},res=>{
+      let text='';
+      res.on('data',b=>{text+=b});
+      res.on('end',()=>{
+        const h=res.headers;
+        log.push([text,h['x-letter']||'',h['content-length']||'',h['transfer-encoding']||'',!!h.date,'x-skip' in h]);
+        resolve();
+      });
+    }).on('error',reject);
+  });
+  agent.destroy();
+  server.close(()=>console.log(JSON.stringify(log)));
+});
+"#,
+        concat!(
+            r#"[["ok","a, b","2","",false,false],["ok","","","chunked",true,false],"#,
+            r#"["ok","","2","",true,false]]"#,
+            "\n"
+        ),
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — compare both message types with Node 26.7.
+#[test]
+fn inherited_field_names_keep_distinct_and_raw_views() {
+    let view = r#"[[["a",true,true,true],null,["c, d",true,true,true]],"b",["b"],["c","d"]]"#;
+    check_http_client(
+        "names.cjs",
+        r#"'use strict';
+const http = require('node:http');
+const assert = require('node:assert/strict');
+function view(msg) {
+  const h = msg.headers;
+  assert.equal(Object.getPrototypeOf(h), Object.prototype);
+  const properties = ['constructor','__proto__','x-tag'].map(name=>{
+    const d = Object.getOwnPropertyDescriptor(h,name);
+    return d && [d.value,d.enumerable,d.writable,d.configurable];
+  });
+  const i = msg.rawHeaders.indexOf('__proto__');
+  assert(i>=0);
+  return [properties,msg.rawHeaders[i+1],msg.headersDistinct['__proto__'],msg.headersDistinct['x-tag']];
+}
+function fields(msg) {
+  msg.setHeader('Constructor','a');
+  msg.setHeader('__proto__','b');
+  msg.setHeader('x-tag',['c','d']);
+}
+let request;
+const server = http.createServer((req,res)=>{
+  request = view(req);
+  fields(res);
+  res.end('ok');
+});
+server.listen(0,'127.0.0.1',()=>{
+  const req=http.request({host:'127.0.0.1',port:server.address().port},res=>{
+    console.log(JSON.stringify([request,view(res)]));
+    res.resume();
+    res.on('end',()=>server.close());
+  });
+  fields(req);
+  req.end();
+});
+"#,
+        &format!("[{view},{view}]\n"),
+    );
+}

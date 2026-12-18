@@ -132,6 +132,7 @@ pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
             && std::env::var_os("IBEX_JIT_NO_FIELD_PUSH").is_none()
         {
             f.pad0 = FIELD_PUSH;
+            f.pad1 = u32::from(std::env::var_os("IBEX_JIT_NO_SAVED_PUSH").is_none());
             return;
         }
         if let Some(kind) = short_read(&ins, f.num_params, f.num_ics)
@@ -160,6 +161,16 @@ pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
         if std::env::var_os(disable).is_none() {
             f.pad0 = kind;
         }
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    if f.num_params == 2 && f.num_upvalues == 0 && f.flags == 0 && code.len() <= 45
+        && matches!(op, Opcode::GetById8 | Opcode::GetById | Opcode::LoadThis)
+        && let Some(ins) = object_method::decode(code)
+        && let Some(kind) = object_method::select(&ins, f.num_ics)
+        && std::env::var_os("IBEX_JIT_NO_ARG_SELECT").is_none()
+    {
+        f.pad0 = kind;
         return;
     }
     let plan = match op {

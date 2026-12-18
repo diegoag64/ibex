@@ -325,6 +325,15 @@ pub(crate) fn optimize_and_lower_lir(
         {
             // Select integer fields before general numeric fusion consumes their guards.
             slots::integer_fields(hir);
+            // @ref LLP 0032.003#2.2 — join only before the original charge.
+            #[cfg(target_os = "macos")]
+            {
+                prove_loops::fold_predicate_joins(hir);
+                prove_loops::forward_join_stores(hir);
+            }
+            if arch::aarch64::fields::numeric_layouts() {
+                slots::fuse_poly_slots(hir);
+            }
             rules::fuse_numeric_slot_loads(hir);
             if cfg.verify_always {
                 check_hir(hir).map_err(CompileError::Verify)?;

@@ -743,6 +743,18 @@
         goto L_call_native_slow;
     }
 
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0007.019#2.2 — keep the evaluated receiver, argument and callee on a miss. */
+#define TRY_SAVED_PUSH() do { \
+    if (_fm->init_kind == FIELD_PUSH && _fm->init_data) { \
+        uint32_t ticks = ibex_try_field_read(vm, cage, _fm, _fn_id, this_v, 1, a0, budget, \
+                                            _nxt, new_regs, regs + dst); \
+        if (ticks) { budget -= ticks; NEXT_AT(ip + OP_LEN_CALL_THIS1); } \
+    } \
+} while (0)
+#else
+#define TRY_SAVED_PUSH() ((void)0)
+#endif
     OP_LABEL(OP_CALL_THIS1, call_this1) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
@@ -781,6 +793,7 @@
 #endif
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS1, dst, OP_LEN_CALL_THIS1, 1u, 1, {
             new_regs[0] = a0;
+            TRY_SAVED_PUSH();
         });
         if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
             uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
@@ -798,6 +811,31 @@
         goto L_call_native_slow;
     }
 
+#undef TRY_SAVED_PUSH
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#define TRY_ARG_SELECT() do { \
+    if (_fm->init_kind == ARG_SELECT && budget > 2u && \
+        select_argument(vm, cage, _fm, _fn_id, this_v, _nxt, new_regs, regs + dst)) { \
+        budget -= 2u; \
+        NEXT_AT(ip + OP_LEN_CALL_THIS2); \
+    } \
+} while (0)
+#define TRY_ARG_COMPARE() do { \
+    if ((_fm->init_kind == FIELD_LT || _fm->init_kind == FIELD_GT) && budget > 1u && \
+        !_fm->aot_fn && vm->jit_fns && vm->jit_fns[_fn_id] && vm->jit_depth < IBEX_AOT_MAX_DEPTH) { \
+        uint32_t take; \
+        if (compare_arguments(cage, _fm, new_regs[0], new_regs[1], &take)) { \
+            regs[dst] = ETAG_BOOL | take; \
+            --budget; \
+            NEXT_AT(ip + OP_LEN_CALL_THIS2); \
+        } \
+    } \
+} while (0)
+#else
+#define TRY_ARG_SELECT() ((void)0)
+#define TRY_ARG_COMPARE() ((void)0)
+#endif
     OP_LABEL(OP_CALL_THIS2, call_this2) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
@@ -809,6 +847,18 @@
 #if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
             // @ref LLP 0007.001#3.2 — probe the live native after evaluating the arguments.
             uint32_t bid = (uint32_t)(header >> 32);
+            /* @ref LLP 0007.022#2.4 — FMIN and FMAX preserve the sign of zero.
+             * Canonicalize NaNs before returning to the tagged register file. */
+            if ((uint8_t)header == CELL_NATIVE_FN && (bid == BID_MATH_MIN || bid == BID_MATH_MAX)) {
+                uint64_t a = regs[ip[4]], b = regs[ip[5]];
+                if (a < FIRST_TAG_BITS && b < FIRST_TAG_BITS) {
+                    float64x2_t left = vdupq_n_f64(u64_to_f64(a));
+                    float64x2_t right = vdupq_n_f64(u64_to_f64(b));
+                    float64x2_t value = bid == BID_MATH_MIN ? vminq_f64(left, right) : vmaxq_f64(left, right);
+                    regs[dst] = f64_to_u64(vgetq_lane_f64(value, 0));
+                    NEXT_AT(ip + OP_LEN_CALL_THIS2);
+                }
+            }
             if ((uint8_t)header == CELL_NATIVE_FN && bid >= BID_DATAVIEW_SET_INT8 &&
                 bid <= BID_DATAVIEW_SET_FLOAT64 && vm->direct_view) {
                 uint64_t args[2] = { regs[ip[4]], regs[ip[5]] };
@@ -837,6 +887,8 @@
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS2, dst, OP_LEN_CALL_THIS2, 2u, 1, {
             new_regs[0] = regs[ip[4]];
             new_regs[1] = regs[ip[5]];
+            TRY_ARG_SELECT();
+            TRY_ARG_COMPARE();
             TRY_RECORD_FACTORY(ip + OP_LEN_CALL_THIS2);
         });
         slow_callee = callee_v; slow_this = this_v;
@@ -845,6 +897,8 @@
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS2;
         goto L_call_native_slow;
     }
+#undef TRY_ARG_SELECT
+#undef TRY_ARG_COMPARE
 
     OP_LABEL(OP_CALL_PROP0, call_prop0) { sh_u8 = ip[5]; goto L_call_prop0_body; }
     OP_LABEL(OP_CALL_PROP0_8, call_prop0_8) { sh_u8 = ip[4]; goto L_call_prop0_body; }

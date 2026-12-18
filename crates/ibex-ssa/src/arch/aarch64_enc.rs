@@ -117,6 +117,16 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x9100_0000 | (imm12 << 10) | (rn << 5) | rd);
     }
 
+    pub fn add_x_offset(&mut self, dst: u32, base: u32, tmp: u32, offset: u32) {
+        if offset < 4096 {
+            self.add_x_imm(dst, base, offset);
+        } else {
+            debug_assert_ne!(base, tmp);
+            self.mov_imm64(tmp, u64::from(offset));
+            self.add_x(dst, base, tmp);
+        }
+    }
+
     pub fn sub_x_imm(&mut self, rd: u32, rn: u32, imm12: u32) {
         debug_assert!(imm12 < 4096);
         self.ins(0xD100_0000 | (imm12 << 10) | (rn << 5) | rd);
@@ -350,6 +360,27 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x6D40_0000 | (dt2 << 10) | (rn << 5) | dt);
     }
 
+    // Register offsets in elements. W accesses scale by four, X and D by eight.
+    pub fn ldr_x_scaled(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.ins(0xF860_7800 | (rm << 16) | (rn << 5) | rt);
+    }
+
+    pub fn ldp_x(&mut self, rt: u32, rt2: u32, rn: u32) {
+        self.ins(0xA940_0000 | (rt2 << 10) | (rn << 5) | rt);
+    }
+
+    pub fn ldr_w_scaled(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.ins(0xB860_7800 | (rm << 16) | (rn << 5) | rt);
+    }
+
+    pub fn str_w_scaled(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.ins(0xB820_7800 | (rm << 16) | (rn << 5) | rt);
+    }
+
+    pub fn ldr_d_scaled(&mut self, dt: u32, rn: u32, rm: u32) {
+        self.ins(0xFC60_7800 | (rm << 16) | (rn << 5) | dt);
+    }
+
     pub fn ldr_d_reg(&mut self, dt: u32, rn: u32, rm: u32) {
         self.ins(0xFC60_6800 | (rm << 16) | (rn << 5) | dt);
     }
@@ -387,6 +418,29 @@ impl<'a> Arm64Asm<'a> {
         let off = self.buf.cur_buf().len();
         self.ins(0x5400_0000 | (cond as u32));
         self.buf.record_fixup(off, target, FixupKind::Arm64Cond19);
+    }
+
+    pub fn cbz_x(&mut self, rt: u32, target: Label) {
+        let off = self.buf.cur_buf().len();
+        self.ins(0xB400_0000 | rt);
+        self.buf.record_fixup(off, target, FixupKind::Arm64Cond19);
+    }
+
+    pub fn cbnz_x(&mut self, rt: u32, target: Label) {
+        let off = self.buf.cur_buf().len();
+        self.ins(0xB500_0000 | rt);
+        self.buf.record_fixup(off, target, FixupKind::Arm64Cond19);
+    }
+
+    // STP without writeback, positive byte offset scaled by register width.
+    pub fn stp_x(&mut self, r: u32, t: u32, n: u32, off: u32) {
+        assert!(off < 512 && off & 7 == 0);
+        self.ins(0xA900_0000 | ((off / 8) << 15) | (t << 10) | (n << 5) | r);
+    }
+
+    pub fn stp_w(&mut self, r: u32, t: u32, n: u32, off: u32) {
+        assert!(off < 256 && off & 3 == 0);
+        self.ins(0x2900_0000 | ((off / 4) << 15) | (t << 10) | (n << 5) | r);
     }
 
     pub fn cbz_w(&mut self, rt: u32, target: Label) {
@@ -489,6 +543,31 @@ impl<'a> Arm64Asm<'a> {
     pub fn fcvtzs_x_d(&mut self, xd: u32, dn: u32) {
         self.ins(0x9E78_0000 | (dn << 5) | xd);
     }
+}
+
+#[test]
+fn direct_call_offsets_and_pairs() {
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    a.ldr_x_scaled(11, 11, 3);
+    a.ldp_x(0, 1, 12);
+    a.stp_x(0, 1, 7, 0);
+    a.add_x_offset(2, 0, 2, 4095);
+    a.add_x_offset(0, 0, 2, 4096);
+    let words = buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+    assert!(words.eq([0xf863_796b, 0xa940_0580, 0xa900_04e0, 0x913f_fc02, 0xd282_0002, 0x8b02_0000]));
+}
+
+#[test]
+fn scaled_register_offsets_use_the_element_width() {
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    a.ldr_w_scaled(9, 0, 7);
+    a.ldr_w_scaled(10, 1, 7);
+    a.str_w_scaled(10, 1, 7);
+    a.ldr_d_scaled(0, 0, 7);
+    let words = buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+    assert!(words.eq([0xb867_7809, 0xb867_782a, 0xb827_782a, 0xfc67_7800]));
 }
 
 #[test]

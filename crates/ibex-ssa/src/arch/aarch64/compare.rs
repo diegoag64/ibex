@@ -82,6 +82,22 @@ impl Arm64Emitter<'_> {
             a.b_cond(ArmCond::Eq, done);
             string_or_bigint(&mut a);
             a.b_cond(ArmCond::Ne, done);
+            // @ref LLP 0001#3.3 — all strings have a UTF-16 length in the
+            // header. Equal lengths and BigInts still need a content check.
+            if self.iterators {
+                let slow = a.buf.new_label();
+                a.cmp_pointer_tag(1, X_SCR0, VAL_PTAG_STRING);
+                a.b_cond(ArmCond::Ne, slow);
+                a.cmp_pointer_tag(2, X_SCR1, VAL_PTAG_STRING);
+                a.b_cond(ArmCond::Ne, done);
+                a.add_x_uxtw(X_SCR0, X_CAGE, 1);
+                a.add_x_uxtw(X_SCR1, X_CAGE, 2);
+                a.ldr_w(X_SCR0, X_SCR0, 4);
+                a.ldr_w(X_SCR1, X_SCR1, 4);
+                a.cmp_w(X_SCR0, X_SCR1);
+                a.b_cond(ArmCond::Ne, done);
+                a.buf.bind(slow);
+            }
             a.mov_x(0, X_VM);
             self.emit_call_helper(JitHelperId::SlowStrictEq);
             let mut a = Arm64Asm::new(&mut self.buf);

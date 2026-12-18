@@ -357,7 +357,15 @@ export function init(host, handle) {
     onHttpConnection: handle._ctx.turn(onHttpConnection),
     onHttpSocketData: handle._ctx.turn((id, bytes) => handle._ctx.httpSocketData(id, bytes)),
     onHttpPeerEnd: handle._ctx.turn(id => handle._ctx.httpPeerEnd(id)),
-    onHttpRequest: handle._ctx.turn(onHttpRequest),
+    // @ref LLP 0019.003#5-http-server — Rust supplies exactly eight
+    // arguments. Keep the turn boundary without packing them into an array.
+    onHttpRequest(serverId, id, method, url, headers, body, connection, minor) {
+      try { onHttpRequest(serverId, id, method, url, headers, body, connection, minor); }
+      catch (err) {
+        if (!handle._ctx.standalone) throw err;
+        handle._ctx.uncaught(err);
+      }
+    },
     onHttpUpload: handle._ctx.turn(onHttpUpload),
     onHttpClientClosed,
     onHttpParseError: handle._ctx.turn((id,tcp,packet,parsed,reason,reqId) =>

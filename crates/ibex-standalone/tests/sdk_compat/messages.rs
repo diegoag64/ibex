@@ -2,7 +2,7 @@
 //! worker startup, synchronous receive and queued delivery under GC stress.
 #[cfg(feature = "workers")]
 use super::check_source;
-use super::{Command, TempDir, check_node_entry, ibex_bin};
+use super::{Command, TempDir, check_node_entry};
 
 fn check_both(name: &str, script: &str, expected: &str) {
     let dir = TempDir::new("ports");
@@ -621,7 +621,7 @@ fn snapshot_restores_port_operations_but_rejects_live_inboxes() {
     let exe = dir.path().join("snap");
     let build = |script| {
         std::fs::write(&file, script).unwrap();
-        crate::compat::trusted(Command::new(ibex_bin()))
+        crate::compat::snapshot()
             .args(["build", "--snapshot", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
             .arg(&file).arg("-o").arg(&exe).output().unwrap()
     };
@@ -868,5 +868,77 @@ check(a);
 assert.equal(view[0],42);
 console.log("module");"#,
         "module\n",
+    );
+}
+
+// @ref LLP 0019.003#45-worker-threads — concurrent waiters see one exit before cleanup.
+#[cfg(feature = "workers")]
+#[test]
+fn worker_exit_releases_listeners_after_delivery() {
+    check_source(
+        "quit.mjs",
+        r#"import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads';
+if (!isMainThread) {
+  if (workerData === 'stop') {
+    parentPort.postMessage('ready');
+    setInterval(()=>{},1000);
+  } else if (workerData === 'error') throw new Error('deliberate');
+} else {
+  for (const mode of ['stop','error','done']) {
+    const w = new Worker(new URL(import.meta.url), {workerData:mode});
+    const status = [], errors = [];
+    w.on('exit',code => status.push(code));
+    w.on('message',()=>{});
+    w.on('error',err => errors.push(err.message));
+    const exit = new Promise(resolve => w.once('exit',resolve));
+    if (mode === 'stop') {
+      await once(w,'message');
+      assert.deepEqual(await Promise.all([w.terminate(),w.terminate()]),[1,1]);
+    }
+    const code = await exit;
+    assert.deepEqual(status,[mode === 'done' ? 0 : 1]);
+    assert.equal(code,status[0]);
+    assert.deepEqual(errors,mode === 'error' ? ['deliberate'] : []);
+    assert.equal(await w.terminate(),undefined);
+    assert.deepEqual(w.eventNames(),[]);
+  }
+  console.log('ok');
+}"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#47-node-and-web-streams — a silent close must still release the bridge.
+#[cfg(feature = "web-fetch")]
+#[test]
+fn cancelled_adapters_release_observers_after_async_destroy() {
+    check_both(
+        "cancel.mjs",
+        r#"import assert from 'node:assert/strict';
+import {getEventListeners} from 'node:events';
+import {Readable,Writable} from 'node:stream';
+for (const reason of [undefined,new Error('stop')]) {
+  const {signal} = new AbortController();
+  const destroyed = [];
+  const opts = {signal,emitClose:false,destroy(err,done) {
+    setImmediate(() => { destroyed.push(err); done(err); });
+  }};
+  const r = new Readable({...opts,read(){}});
+  const w = new Writable({...opts,write(b,e,cb){cb()}});
+  for (const s of [r,w]) s.on('close',()=>assert.fail('public close'));
+  await Promise.all([Readable.toWeb(r).cancel(reason),Writable.toWeb(w).abort(reason)]);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(destroyed,[reason ?? null,reason ?? null]);
+  assert.equal(getEventListeners(signal,'abort').length,0);
+  for (const s of [r,w]) {
+    assert.ok(s.closed);
+    assert.deepEqual(s.eventNames(),['close']);
+    assert.equal(s.listenerCount('close'),1);
+  }
+}
+console.log('ok');"#,
+        "ok\n",
     );
 }

@@ -797,6 +797,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     function cleanup() {
       called = true;
       stream.removeListener("error",fail);
+      unwatch?.();
       stream.removeListener("end",end);
       stream.removeListener("finish",finish);
       stream.removeListener("close",close);
@@ -828,6 +829,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     };
     const fail = err => done(err);
     const abort = () => done(abortError(opts.signal));
+    const unwatch = handle._ctx.observeSilentClose(stream,close);
     stream.on("end", end).on("finish", finish).on("close", close);
     if (opts?.error !== false) stream.on("error", fail);
     if (opts?.signal?.aborted) proc.nextTick(abort);
@@ -1015,9 +1017,13 @@ export function init(host, handle, listenerAccess, comparisons) {
     if (!ArrayBuffer.isView(buf)) throw Object.assign(new TypeError(
       'The "buf" argument must be an instance of Buffer, TypedArray, or DataView. Received ' + utilInspect(buf)),
       {code:"ERR_INVALID_ARG_TYPE"});
+    const enc = this.encoding;
+    if (enc === "utf8" && !state.need && viewType.call(buf) === "Uint8Array") {
+      const end = completeBytes(state,buf,enc);
+      return host.bufferEncode?.(buf,0,0,end) ?? Buffer.prototype.toString.call(buf,enc,0,end);
+    }
     let bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf.buffer, buf.byteOffset, buf.byteLength);
     let prefix = "";
-    const enc = this.encoding;
     if (state.need) {
       let used = 0;
       while (state.need && used < bytes.length) {
@@ -1030,7 +1036,7 @@ export function init(host, handle, listenerAccess, comparisons) {
       state.total = state.need = 0;
       bytes = bytes.subarray(used);
     }
-    return prefix + bytes.toString(enc, 0, completeBytes(state, bytes, enc));
+    return prefix + bytes.toString(enc,0,completeBytes(state,bytes,enc));
   };
   StringDecoder.prototype.end = function end(buf) {
     const text = buf === undefined ? "" : this.write(buf);

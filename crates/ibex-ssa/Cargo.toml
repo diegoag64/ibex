@@ -12,7 +12,7 @@ jit = ["ibex-vm/jit"]
 ibex-value = { path = "../ibex-value" }
 ibex-bc = { path = "../ibex-bc" }
 ibex-heap = { path = "../ibex-heap" }
-ibex-vm = { path = "../ibex-vm" }
+ibex-vm = { path = "../ibex-vm", features = ["ssa-abi"] }
 ibex-aot = { path = "../ibex-aot" }
 
 [dev-dependencies]

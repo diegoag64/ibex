@@ -1,4 +1,4 @@
-//! Late x86-64 lowering for repeated numeric fields.
+//! Late lowering for repeated numeric fields.
 
 use crate::hir::{HirFunction, HirOp, Repr, ValId, ValueType};
 

@@ -201,7 +201,8 @@ export function init(host, handle, files) {
   // scalar to an empty value. Loaders distinguish that from a missing key.
   function queryStrings() {
     function qsEscape(value) {
-      const text = `${value}`;
+      const text = typeof value === "string" ? value : `${value}`;
+      if (!/[^a-zA-Z0-9_.!~*'()-]/.test(text)) return text;
       try { return encodeURIComponent(text); }
       catch (err) {
         if (err.name !== "URIError") throw err;
@@ -232,7 +233,8 @@ export function init(host, handle, files) {
       const encode = typeof custom === "function" ? custom : api.escape;
       function encodeValue(value) {
         const t = typeof value;
-        return encode(t === "string" || t === "boolean" || t === "bigint" || Number.isFinite(value)
+        if (t === "string") return encode(value);
+        return encode(t === "boolean" || t === "bigint" || Number.isFinite(value)
           ? String(value) : "");
       }
       const parts = [];
@@ -255,10 +257,12 @@ export function init(host, handle, files) {
       let left = typeof limit === "number" ? limit : 1000;
       const custom = options?.decodeURIComponent;
       const decode = typeof custom === "function" ? custom : api.unescape;
+      // Never scan a long suffix that maxKeys may exclude.
+      const plain = decode === qsUnescape && text.length <= 1024 && !text.includes("+") && !text.includes("%");
       function component(raw) {
         if (!raw) return "";
         if (raw.includes("+")) raw = raw.replaceAll("+",decode === qsUnescape ? " " : "%20");
-        if (decode === qsUnescape && !/%[0-9a-fA-F]{2}/.test(raw)) return raw;
+        if (decode === qsUnescape && (!raw.includes("%") || !/%[0-9a-fA-F]{2}/.test(raw))) return raw;
         try { return decode(raw); }
         catch { return api.unescape(raw,true); }
       }
@@ -269,8 +273,12 @@ export function init(host, handle, files) {
         const part = text.slice(start,next < 0 ? text.length : next);
         if (part) {
           const split = part.indexOf(eq);
-          const key = component(split < 0 ? part : part.slice(0,split));
-          const value = split < 0 ? "" : component(part.slice(split + eq.length));
+          let key = split < 0 ? part : part.slice(0,split);
+          let value = split < 0 ? "" : part.slice(split + eq.length);
+          if (!plain) {
+            key = component(key);
+            value = component(value);
+          }
           if (!Object.hasOwn(result,key)) result[key] = value;
           else if (Array.isArray(result[key])) result[key].push(value);
           else result[key] = [result[key],value];

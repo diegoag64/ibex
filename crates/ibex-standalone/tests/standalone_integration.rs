@@ -232,7 +232,7 @@ export function main() {
         ("linux-x64", "a/b|a/b|/|:|/|\\"),
         ("windows-x64", "a\\b|a\\b|\\|;|/|\\"),
     ] {
-        let build = crate::compat::trusted(Command::new(env!("CARGO_BIN_EXE_ibex")))
+        let build = crate::compat::snapshot()
             .current_dir(&dir)
             .arg("build")
             .arg(&entry)
@@ -348,6 +348,13 @@ function checkPaths(platform, cwd) {
   eq(path.win32, win);
   eq(path.posix, posix);
   eq(posix.join("a", "b"), "a/b");
+  eq(posix.join("", "a", "", "b/", ""), "a/b/");
+  eq(posix.join("a", "/b", "..", ".d"), "a/.d");
+  eq(posix.normalize("a/b.js/"), "a/b.js/");
+  eq(posix.normalize("//a/./b/../"), "/a/");
+  eq(posix.resolve("x", "/abc/", "sub/"), "/abc/sub");
+  eq(posix.resolve("x", "/abc", "../"), "/");
+  eq(posix.resolve("/abc", ".hidden", "b"), "/abc/.hidden/b");
   eq(posix.basename("a\\b"), "a\\b");
   eq(win.sep, "\\");
   eq(win.delimiter, ";");
@@ -847,6 +854,35 @@ setTimeout(() => {
     let decoded = read_embedded_payload(&app).expect("read").expect("some");
     assert_eq!(decoded.ibc_bytes, b"payload-v2");
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restricted_embedded_host_can_redraw_without_process_control() {
+    use ibex_standalone::cli_host::{EmbeddedHostConfig, install_cli_host_embedded};
+    use std::sync::{Arc, Mutex};
+
+    let redraws = Arc::new(Mutex::new(Vec::new()));
+    let sink = redraws.clone();
+    let cfg = EmbeddedHostConfig {
+        on_invalidate: Some(Arc::new(move |src| {
+            sink.lock().unwrap().push(src.map(str::to_owned));
+        })),
+        ..EmbeddedHostConfig::default()
+    };
+    let js = r#"
+        tui.invalidate("view");
+        tui.invalidate();
+        let denied = false;
+        try { process.chdir("."); }
+        catch (e) { denied = String(e).includes("ERR_ACCESS_DENIED: process.control"); }
+        if (!denied) throw Error("expected process.control denial");
+    "#;
+    let ibc = compile_source(js, &CompileOptions::default()).unwrap();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let _handle = install_cli_host_embedded(&mut vm, vec![], false, false, false, cfg).unwrap();
+    assert!(ibex_standalone::capabilities::restricted());
+    vm.run_module(ibc).unwrap();
+    assert_eq!(*redraws.lock().unwrap(), [Some("view".to_owned()), None]);
 }
 
 #[test]

@@ -31,6 +31,8 @@ use std::net::SocketAddr;
 pub struct Policy {
     paths: Vec<files::Grant>,
     pub(crate) stdin: bool,
+    pub(crate) signal_watch: bool,
+    pub(crate) os_queries: BTreeSet<String>,
     #[cfg(any(feature = "builder", feature = "workers"))]
     pub(crate) worker: bool,
     env: BTreeSet<String>,

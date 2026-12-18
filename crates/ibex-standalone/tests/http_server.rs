@@ -432,7 +432,7 @@ export function main() {}
 "#,
     )
     .unwrap();
-    let snap_out = crate::compat::trusted(Command::new(ibex_bin()))
+    let snap_out = crate::compat::snapshot()
         .args([
             "build",
             "--snapshot",
@@ -825,7 +825,7 @@ export function main() {}
     .unwrap();
     let out = crate::compat::trusted(Command::new(ibex_bin())).arg(&file).output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
-    let build = crate::compat::trusted(Command::new(ibex_bin()))
+    let build = crate::compat::snapshot()
         .args(["build", "--snapshot", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
         .arg(file)
         .arg("-o")

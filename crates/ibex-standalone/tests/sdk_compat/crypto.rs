@@ -1,4 +1,4 @@
-use super::{TempDir, check_node_entry, ibex_bin};
+use super::{TempDir, check_node_entry};
 
 // @ref LLP 0019.003#32-binary-data — check external signatures as well as round trips.
 #[test]
@@ -13,17 +13,21 @@ import {KeyObject, Sign, Verify, createSign, createVerify, sign, verify, generat
 import {isKeyObject} from "node:util/types";
 import {Writable} from "node:stream";
 const data = Buffer.from("!sample@1.0.0:fixture?").subarray(1,-1);
-// Public SPKI and signatures generated independently by Node v26.7.0.
+// Public SPKI and signatures generated independently by Node v26.7.0 and v26.14.0.
 for (const [der,b64] of [
  ["MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEEkhfrBd3SVygAO0L4Xba/LW/Q/IUg0RJONbFhUbkWpn+S0Z/vqi4yktZoLgpAQjLFG1VSBQN9xYvaS2L+yOcaA==",
   "MEUCIEdGUGQUePPH1bL4pDJTG4ZWr92UKmG7+hbfjh73h6G0AiEAr5vTjKIfEe1FWV3+GtoH3vuhnYeoOpd2I5Fijmuy7Iw="],
+ ["MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAESYXi00wBCaw2o7rbVEOAw/rlvlJvlaJ+lAYVjF6UrAYopnB/Ho4PdAilfuPKI7Sf/c9vGyWu+/jnMybL9Iy6NHKK69I1nonDALyiqbTcdfqiqzJRXOEa5xRCFS/GVYTg",
+  "MGYCMQDuTnX4o3blEV+NxZyYXrFJAkqzFa0WW2x1r0F61lzg0Yr1IaQVoYUpLrWyXhBkF8QCMQDUvMorBLxTvjYzk/b0Y0FljoS0SlkCYcnZIcqM2/GQa0ws2BFYBEtXaYg4mxMWoOk="],
  ["MCowBQYDK2VwAyEAXWz2w6BxqP8TetcBnnPxvx3QN4i02YXzHQBHeeT0rTs=",
   "geEFZrAX92VoJ9FbKYGuKIw7zy16hTJV+ef+uJYY/hMLe+P1fYnYi7p3k/0J2VeXBm6dfOE+c6Kq+fU5q6XgCg=="]
 ]) {
   const raw = Buffer.from(der,"base64"), sig = Buffer.from(b64,"base64");
   const pk = createPublicKey({key:raw,format:"der",type:"spki"});
   raw.fill(0);
-  pk.export({type:"spki",format:"der"}).fill(0);
+  const exported = pk.export({type:"spki",format:"der"});
+  assert.equal(exported.toString("base64"),der);
+  exported.fill(0);
   assert.ok(verify(undefined,data,{key:pk},sig));
   assert.equal(verify(null,data.subarray(1),pk,sig),false);
   assert.equal(verify(null,data,pk,sig.subarray(1)),false);
@@ -53,7 +57,13 @@ for (const [type,namedCurve] of [["ec","prime256v1"],["ec","secp384r1"],["ed2551
   assert.ok(createPublicKey({format:"jwk",key:jwk}).equals(pk));
   assert.ok(createPrivateKey({format:"jwk",key:sk.export({format:"jwk"})}).equals(sk));
   const opts = {format:"der",type:"pkcs8"};
-  assert.ok(createPrivateKey({...opts,key:sk.export(opts)}).equals(sk));
+  const privateDer = sk.export(opts);
+  // Node encodes Ed25519 as PKCS#8 v1 without a public key field.
+  if (type === "ed25519") {
+    assert.equal(privateDer.length,48);
+    assert.equal(privateDer.subarray(0,16).toString("hex"),"302e020100300506032b657004220420");
+  }
+  assert.ok(createPrivateKey({...opts,key:privateDer}).equals(sk));
   assert.throws(()=>sk.export({...opts,cipher:"unsupported",passphrase:"fixture"}));
   assert.ok(verify(null,data,pk,sign(null,data,sk)));
   if (namedCurve) {
@@ -513,7 +523,7 @@ fn snapshot_checks_native_crypto_state_and_pending_jobs() {
             format!("import c from 'node:crypto'; {start}\nexport function main() {{}}"),
         )
         .unwrap();
-        let out = crate::compat::trusted(std::process::Command::new(ibex_bin()))
+        let out = crate::compat::snapshot()
             .args([
                 "build",
                 "--snapshot",
@@ -582,6 +592,12 @@ assert.ok(buf.subarray(-8).equals(Buffer.alloc(8, 77)));
 assert.ok(!buf.subarray(-72,-8).equals(Buffer.alloc(64, 77)));
 assert.throws(() => timingSafeEqual(buf, view), {code:"ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH"});
 assert.throws(() => timingSafeEqual("", buf), {code:"ERR_INVALID_ARG_TYPE"});
+// Compare complete words and the short tail at different nonzero offsets.
+for (let n=0;n<18;n++) {
+  const a=Buffer.alloc(n+4,9).subarray(1,n+1), b=Buffer.alloc(n+6,9).subarray(3,n+3);
+  assert(timingSafeEqual(a,b));
+  for (let i=0;i<n;i++) { b[i]^=1; assert(!timingSafeEqual(a,b)); b[i]^=1; }
+}
 const mac = generateKeySync("hmac", {length:123});
 assert.equal(mac.symmetricKeySize, 15);
 const h = key => createHmac("sha256", key).update("sample").digest("hex");

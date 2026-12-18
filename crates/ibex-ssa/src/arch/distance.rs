@@ -504,6 +504,11 @@ mod tests {
             "row(a, 'test', 'e', 8, 1, 0, 7)",
             "row(a, 'testing', 'e', 8, 1, 0.5, 6)",
             "row(a, 'testing', 'e', 11, 2, 0, 5)",
+            "row(a, 'testing', 'e', -0, 1, 0, 5)",
+            "row(a, 'testing', 'e', 4.5, 2, 0, 5)",
+            "row(a, 'testing', 'e', 8, 1, 0, NaN)",
+            "row(a, 'testing', 'e', 8, 1, 4294967296, 6)",
+            "row(a, 'testing', 'e', 8, 1, Number.MIN_VALUE, 6)",
             "let calls = 0; Math.min = () => ++calls; row(a, 'xx', 'e', 8, 1, 0, 2); if (calls !== 2) throw 3",
         ] {
             for step in [3, 8, 13, u64::MAX] {

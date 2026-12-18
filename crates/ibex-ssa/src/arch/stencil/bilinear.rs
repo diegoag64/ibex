@@ -586,9 +586,9 @@ thread_local! { pub(in crate::arch) static EMITTED: std::cell::Cell<bool> = cons
 
 #[test]
 fn bilinear_rows_match_scalar_samples_and_fuel_pauses() {
+    // Keep the dimensions dynamic. Literal bounds fold into a different integer loop.
     let source = r#"
-        function warp() {
-            var pitch=9, columns=7, rows=4;
+        function warp(pitch, columns, rows) {
             function blit(dst, image, dx, dy, strength) {
                 var ax=strength*columns, ay=strength*rows;
                 var right=columns+0.25, bottom=rows+0.25;
@@ -626,7 +626,7 @@ fn bilinear_rows_match_scalar_samples_and_fuel_pauses() {
             for(var n=0;n<expected.length;n++) if(!Object.is(expected[n],dst[n]))return 0;
             return expected.length===dst.length?1:0;
         }
-        var result=warp();
+        var result=warp(9,7,4);
     "#;
     for change in [
         "",

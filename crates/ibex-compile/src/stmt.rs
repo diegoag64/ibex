@@ -502,8 +502,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let mark = self.mark();
         for variable in &declaration.declarations {
-            if declaration.kind == VariableDeclarationKind::Const
-                && let BindingPattern::BindingIdentifier(id) = &variable.id
+            if let BindingPattern::BindingIdentifier(id) = &variable.id
                 && let Some(symbol) = id.symbol_id.get()
                 && self.analysis.is_elided_const(symbol)
             {

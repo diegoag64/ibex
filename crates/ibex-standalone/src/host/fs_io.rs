@@ -469,6 +469,21 @@ impl Operation<'_> {
             },
             #[cfg(not(target_os = "macos"))]
             Stat { big, .. } => Ok(Output::Stat(read()?.metadata()?, big)),
+            // @ref LLP 0019.004#4-what-a-grant-buys — recursive mkdir on an
+            // existing readable directory is a no-op. Never create a component.
+            #[cfg(unix)]
+            Mkdir(true, _) => match p.open(path, libc::O_DIRECTORY, 0) {
+                Ok(_) => Ok(Output::Done),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(p.deny("fs.operation", path)),
+                Err(e) => Err(e),
+            },
+            #[cfg(unix)]
+            Mkdir(false, mode) => p.create_lock_dir(path, mode).map(|_| Output::Done),
+            #[cfg(unix)]
+            Rmdir => p.remove_lock_dir(path).map(|_| Output::Done),
+            #[cfg(unix)]
+            Times(times, true) => self::Descriptor::Disk(p.open_lock_dir(path)?)
+                .run(FileOp::Times(times)),
             Access(0 | 4) => read().map(|_| Output::Done),
             // @ref LLP 0019.004#4-what-a-grant-buys — check W_OK and R_OK | W_OK
             // through the same pinned descriptors as a write. No create or truncate.

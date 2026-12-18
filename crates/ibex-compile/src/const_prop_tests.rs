@@ -1040,3 +1040,65 @@ fn flat_function_chain_reaches_the_function_limit_without_recursion() {
     let err = compile_source(&src, &opts).unwrap_err();
     assert_eq!(err.diagnostics[0].code, "E_TOO_MANY_FUNCTIONS");
 }
+
+#[test]
+fn captured_numeric_vars_propagate_after_unconditional_initialization() {
+    let source = r#"
+function make() {
+  var alphabet = 26, digits = 10;
+  return function readNumbers() { return function count() { return alphabet + digits; }; };
+}
+function benchMain() { return make()()(); }
+"#;
+    let bytes = compile_and_verify(source);
+    for name in ["readNumbers", "count"] {
+        let ops = fn_opcodes(&bytes, name);
+        assert!(!ops.iter().any(|op| matches!(op, Opcode::GetUpval | Opcode::GetUpvals)));
+    }
+    assert_eq!(run_script(source).unwrap(), "36");
+}
+
+#[test]
+fn numeric_var_captures_observe_hoisting_writes_and_shared_bindings() {
+    let source = r#"
+function early() {
+  function read() { return n; }
+  const before = read();
+  var n = 7;
+  return [String(before), read()];
+}
+function written() {
+  var n = 8;
+  function read() { return n; }
+  function change() { ++n; }
+  change();
+  return read();
+}
+function branch(flag) {
+  if (flag) { var n = 3; }
+  return () => String(n);
+}
+function duplicate() {
+  var n = 1;
+  const read = () => n;
+  var n = 2;
+  return read();
+}
+function loopWrite() {
+  var n = 5;
+  const read = () => n;
+  for (n of [10]) {}
+  return read();
+}
+function param(n) {
+  var n = 11;
+  const read = () => n;
+  n = 12;
+  return read();
+}
+function benchMain() {
+  return [early().join("/"), written(), branch(false)(), branch(true)(), duplicate(), loopWrite(), param(0)].join("|");
+}
+"#;
+    assert_eq!(run_script(source).unwrap(), "undefined/7|9|undefined|3|2|10|12");
+}

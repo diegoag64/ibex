@@ -23,11 +23,14 @@ mod leaf_link;
 mod literal;
 mod map_filter;
 mod edit_distance;
+mod ascii_decode;
+mod nullish_walk;
 mod indexed_walk;
 mod record_diff;
 mod method_targets;
 pub mod loop_opt;
 pub mod loop_opt_call;
+mod interval_search;
 mod loop_opt_grid;
 pub mod loop_opt_int;
 mod loop_opt_str;
@@ -346,6 +349,7 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     }
     out.push_str(include_str!("../../ibex-vm/src/dispatch_decimal.h"));
     out.push_str(include_str!("fixed_two.c"));
+    out.push_str(include_str!("char_apply.c"));
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers

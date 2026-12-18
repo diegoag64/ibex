@@ -16,11 +16,12 @@ use p256::{
         Signer,
         hazmat::{PrehashSigner, PrehashVerifier},
     },
-    elliptic_curve::sec1::ToEncodedPoint,
+    elliptic_curve::sec1::ToSec1Point,
     pkcs8::{
         DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, ObjectIdentifier,
     },
 };
+use sec1::der::{Decode as _, Encode as _};
 use x509_cert::{
     Certificate,
     der::{Decode, Encode, pem},
@@ -50,10 +51,10 @@ impl Key {
         })
     }
     fn p256(pk: p256::PublicKey) -> Option<Self> {
-        Self::public("P-256", pk.to_encoded_point(false).as_bytes().to_vec(), pk)
+        Self::public("P-256", pk.to_sec1_point(false).as_bytes().to_vec(), pk)
     }
     fn p384(pk: p384::PublicKey) -> Option<Self> {
-        Self::public("P-384", pk.to_encoded_point(false).as_bytes().to_vec(), pk)
+        Self::public("P-384", pk.to_sec1_point(false).as_bytes().to_vec(), pk)
     }
     fn ed(pk: ed::VerifyingKey) -> Option<Self> {
         Self::public("Ed25519", pk.to_bytes().to_vec(), pk)

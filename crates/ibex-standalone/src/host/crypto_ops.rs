@@ -457,12 +457,34 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             alloc_str_val(vm, &uuid)
         }
         OP_CRYPTO_TIMING_SAFE_EQ => {
-            let a = extract_bytes(vm, args.first().copied().unwrap_or(Value::UNDEFINED))?;
-            let b = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
-            if a.len() != b.len() {
-                return Err(throw_io(vm, "timingSafeEqual: length mismatch"));
-            }
-            Ok(Value::from_bool(bool::from(a.ct_eq(&b))))
+            // @ref LLP 0019.003#32-binary-data — borrow both exact views
+            // through the constant-time comparison. Shared bytes need a snapshot.
+            let &[a, b] = args else {
+                return Err(throw_io(vm, "Missing comparison inputs"));
+            };
+            let compare = |a: &[u8], b: &[u8]| {
+                if a.len() != b.len() {
+                    return None;
+                }
+                // Keep subtle's constant-time comparison and accumulator.
+                // Compare complete words, including at unaligned offsets,
+                // and consume the tail regardless of earlier mismatches.
+                let (a, tail_a) = a.as_chunks::<8>();
+                let (b, tail_b) = b.as_chunks::<8>();
+                let mut equal = tail_a.ct_eq(tail_b);
+                for (&x, &y) in a.iter().zip(b) {
+                    equal &= u64::from_ne_bytes(x).ct_eq(&u64::from_ne_bytes(y));
+                }
+                Some(Value::from_bool(bool::from(equal)))
+            };
+            let result = match (super::bytes::bytes(vm, a), super::bytes::bytes(vm, b)) {
+                (Some(a), Some(b)) => compare(a, b),
+                _ => compare(
+                    &super::bytes::copy_input(vm, a)?,
+                    &super::bytes::copy_input(vm, b)?,
+                ),
+            };
+            result.ok_or_else(|| throw_io(vm, "timingSafeEqual: length mismatch"))
         }
         HASH | OPEN => {
             let [algorithm, rest @ ..] = args else {
@@ -485,7 +507,7 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             if let Some(bytes) = super::bytes::bytes(vm, *data) {
                 engine.update(bytes);
             } else {
-                engine.update(&super::bytes::copy_digest_input(vm, *data)?);
+                engine.update(&super::bytes::copy_input(vm, *data)?);
             }
             engine.finish(
                 vm,
@@ -522,7 +544,7 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             let bytes = if let Some(b) = super::bytes::bytes(vm, value) {
                 b
             } else {
-                copy = super::bytes::copy_digest_input(vm, value)?;
+                copy = super::bytes::copy_input(vm, value)?;
                 &copy
             };
             HASHES

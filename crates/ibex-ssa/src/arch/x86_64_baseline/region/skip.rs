@@ -1,95 +1,7 @@
 //! Skip a run of nullish array elements in a read-only scan.
 //! @ref LLP 0032.003#2.3 — the scalar scan resumes at the first mismatch.
 use super::*;
-
-struct Trace {
-    reads: Vec<(Gpr, u32)>,
-    different: Vec<(u8, u64)>,
-    outputs: [Option<u64>; 256],
-}
-
-// Follow one forward path from the in-bounds branch up to the increment.
-// A literal null next to a read suggests null, otherwise try undefined.
-// Every guess becomes a packed-value guard. Only constant writes and
-// comparisons with unchanged inputs can be collapsed across iterations.
-fn trace(scan: &Scan<'_>) -> Option<Trace> {
-    let code = scan.body;
-    let at = |pc| code.binary_search_by_key(&pc, |d| d.pc).ok();
-    let mut i = at(code[1].op.jump_target()?)?;
-    let mut outputs = [None; 256];
-    let mut different = Vec::new();
-    let mut reads = Vec::new();
-    let end = code.len() - 2;
-    while i < end {
-        if !scan.live[i] {
-            return None;
-        }
-        let op = code[i].op;
-        i += 1;
-        let (r, val) = match op {
-            Op::GetByVal { obj, dst, .. } => {
-                let base = BASES[scan.bases.iter().position(|&x| x == obj)?];
-                let (small, val) = if matches!(code[i].op, Op::LoadNull(_)) {
-                    (ibex_value::SmallValue::NULL.0, VAL_ETAG_NULL)
-                } else {
-                    (SV_UNDEFINED_BITS, VAL_ETAG_UNDEFINED)
-                };
-                reads.push((base, small));
-                (dst, val)
-            }
-            Op::LoadUndef(r) => (r, VAL_ETAG_UNDEFINED),
-            Op::LoadFalse(r) => (r, VAL_ETAG_FALSE),
-            Op::LoadTrue(r) => (r, VAL_ETAG_TRUE),
-            Op::LoadNull(r) => (r, VAL_ETAG_NULL),
-            Op::Mov { dst, src } => (dst, outputs[src as usize]?),
-            Op::JNullish { cond, target } | Op::JNotNullish { cond, target } => {
-                let nullish = matches!(outputs[cond as usize]?, VAL_ETAG_UNDEFINED | VAL_ETAG_NULL);
-                if matches!(op, Op::JNullish { .. }) == nullish {
-                    i = at(target)?;
-                }
-                continue;
-            }
-            Op::JStrictEq { a, b, target } | Op::JStrictNeq { a, b, target } => {
-                let eq = match (outputs[a as usize], outputs[b as usize]) {
-                    (Some(x), Some(y)) => x == y,
-                    (None, Some(y)) => {
-                        different.push((a, y));
-                        false
-                    }
-                    (Some(x), None) => {
-                        different.push((b, x));
-                        false
-                    }
-                    _ => return None,
-                };
-                if matches!(op, Op::JStrictEq { .. }) == eq {
-                    i = at(target)?;
-                }
-                continue;
-            }
-            Op::Jmp { target } | Op::Jmp32 { target } => {
-                i = at(target)?;
-                continue;
-            }
-            _ => return None,
-        };
-        outputs[r as usize] = Some(val);
-    }
-    if i != end
-        || reads.is_empty()
-        || reads.len() > 2
-        || different
-            .iter()
-            .any(|&(r, _)| r == scan.index || r == scan.length || outputs[r as usize].is_some())
-    {
-        return None;
-    }
-    Some(Trace {
-        reads,
-        different,
-        outputs,
-    })
-}
+use crate::arch::array_scan::trace;
 
 pub(super) fn emit(a: &mut X64Asm<'_>, scan: &Scan<'_>) {
     let Some(t) = trace(scan) else {
@@ -119,7 +31,7 @@ pub(super) fn emit(a: &mut X64Asm<'_>, scan: &Scan<'_>) {
     let finish = a.buf.new_label();
     a.buf.bind(fast);
     for (base, small) in t.reads {
-        a.mov_rm32_sib(SCR0, base, INDEX, 4, 0);
+        a.mov_rm32_sib(SCR0, BASES[base], INDEX, 4, 0);
         a.cmp32_ri(SCR0, small as i32);
         a.jcc(Cc::Ne, finish);
     }

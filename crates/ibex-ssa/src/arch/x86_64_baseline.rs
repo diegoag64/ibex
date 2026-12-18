@@ -11,6 +11,7 @@ use super::x86_64_enc::{Cc, Gpr, X64Asm};
 use super::x86_64_stubs::call_vm_stub;
 use super::{CodeBuf, CompiledCode, Label, Section, TargetArch};
 use crate::abi::*;
+use crate::arch::leaf::{INLINE_REGS, eligible, ordinary_flags, ordinary_frame, verified_leaf};
 use crate::snapshot::{FeedbackSnapshot, IcHint, classify_live_pic};
 use ibex_bc::decode::{DecodedInst, DecodedOp as Op, decode_all};
 use ibex_bc::format::{FunctionMeta, ModuleView};
@@ -38,46 +39,11 @@ mod row_slice;
 
 const REGS: Gpr = Gpr::Rbx;
 const OUT: Gpr = Gpr::R15;
-const INLINE_REGS: u16 = 16;
 const INDEXED_FRAME: i32 = 272;
 const SAVED: [Gpr; 5] = [REGS, R_VM, R_FP, R_CAGE, OUT];
 
 fn offset(r: u8) -> i32 {
     i32::from(r) * 8
-}
-
-fn eligible(meta: &FunctionMeta) -> bool {
-    meta.code_len <= 96 && ordinary_frame(meta)
-}
-
-fn ordinary_frame(meta: &FunctionMeta) -> bool {
-    meta.exc_count == 0 && ordinary_flags(meta)
-}
-
-fn ordinary_flags(meta: &FunctionMeta) -> bool {
-    use ibex_bc::{
-        FUNC_FLAG_ASYNC, FUNC_FLAG_CLASS_CTOR, FUNC_FLAG_GENERATOR, FUNC_FLAG_NEEDS_ARGC,
-    };
-    const SPECIAL: u16 =
-        FUNC_FLAG_CLASS_CTOR | FUNC_FLAG_GENERATOR | FUNC_FLAG_ASYNC | FUNC_FLAG_NEEDS_ARGC;
-    meta.flags & SPECIAL == 0
-}
-
-fn verified_leaf(vm: &Vm, module: u32, child: u32) -> Option<(u16, Vec<DecodedInst>)> {
-    let m = vm.modules.get(module as usize)?;
-    let view = m.view();
-    let meta = view.function_meta(child)?;
-    if !eligible(&meta)
-        || meta.num_regs > INLINE_REGS
-        || m.funcs.get(child as usize)?.code.is_null()
-    {
-        return None;
-    }
-    let body = decode_all(view.function_code(&meta)?).ok()?;
-    if body.len() > 24 {
-        return None;
-    }
-    Some((meta.num_regs, body))
 }
 
 fn guard_call_stack(a: &mut X64Asm<'_>, miss: Label, slots: i32) {
