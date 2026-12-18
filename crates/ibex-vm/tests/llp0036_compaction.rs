@@ -26,6 +26,41 @@ fn run_js_with_cap(src: &str, max_heap_mb: usize, gc_stress: bool) -> String {
 }
 
 #[test]
+fn cached_map_calls_follow_live_methods_and_reinserted_entries() {
+    // @ref LLP 0032.003#2.3 — keep the same call sites across all mutations.
+    let src = r#"
+        function read(m, k) { return m.has(k) ? m.get(k) : "absent"; }
+        const m = new Map([[0, "old"]]);
+        const out = [read(m, 0), read(m, 1)];
+        for (const k of m.keys()) {
+            m.delete(k);
+            m.set(k, "new");
+            out.push(read(m, k));
+            break;
+        }
+        const get = Map.prototype.get;
+        Map.prototype.get = Map.prototype.has;
+        out.push(read(m, 0));
+        Map.prototype.get = function(k) { return "changed"; };
+        out.push(read(m, 0));
+        Map.prototype.get = get;
+        out.push(read(m, 0));
+        let hits = 0;
+        Object.defineProperty(m, "get", {get() { ++hits; return () => "own"; }});
+        out.push(read(m, 0), hits);
+        m.has = () => false;
+        out.push(read(m, 0), hits);
+        return out.join(",");
+    "#;
+    for stress in [false, true] {
+        assert_eq!(
+            run_js_with_cap(src, 16, stress),
+            "old,absent,new,true,changed,new,own,1,absent,1"
+        );
+    }
+}
+
+#[test]
 fn llp0036_lru_churn_bounded_under_8mib_cap() {
     // Test 1: Canonical JS LRU eviction idiom `map.delete(map.keys().next().value)` & Set equivalent.
     // On baseline 748be3f, 60_000 cycles leaks O(N) entries and OOMs under 8 MiB!

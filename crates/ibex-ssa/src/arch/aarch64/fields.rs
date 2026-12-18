@@ -224,30 +224,51 @@ impl Arm64Emitter<'_> {
     fn read_slots(&mut self, obj: ValId, slots: &crate::hir::InlineSlots, miss: Label) {
         self.load_gp(X_SCR0, obj);
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
-        a.b_cond(ArmCond::Ne, miss);
-        a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
-        a.ldr_w(X_SCR1, X_SCR0, 0);
-        a.mov_imm64(X_SCR2, 0xff);
-        a.and_w(X_SCR2, X_SCR1, X_SCR2);
-        a.cmp_w_imm(X_SCR2, u32::from(CELL_OBJECT));
-        a.b_cond(ArmCond::Ne, miss);
-        a.lsr_w_imm(X_SCR1, X_SCR1, 16);
-        a.ldr_w(X_SCR2, X_SCR0, 4);
-        let found = a.buf.new_label();
-        for &(shape, slot) in slots.entries() {
-            a.mov_imm64(X_TMP, u64::from(shape));
-            a.cmp_w(X_SCR2, X_TMP);
+        load_inline_slot(&mut a, slots.entries(), miss);
+        self.unpack_present(miss);
+    }
+}
+
+// @ref LLP 0032.002#2.3 — replace the tagged receiver in X_SCR0 with the packed slot.
+// Even when all shapes use one offset, capacity belongs to the individual object.
+fn load_inline_slot(a: &mut Arm64Asm<'_>, entries: &[(u32, u16)], miss: Label) {
+    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
+    a.b_cond(ArmCond::Ne, miss);
+    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
+    a.ldrb_w(X_SCR3, X_SCR0, 0);
+    a.ldrh_w(X_SCR1, X_SCR0, 2);
+    a.ldr_w(X_SCR2, X_SCR0, 4);
+    a.cmp_w_imm(X_SCR3, u32::from(CELL_OBJECT));
+    a.b_cond(ArmCond::Ne, miss);
+    let Some(&(_, first)) = entries.first() else {
+        a.b(miss);
+        return;
+    };
+    let offset = OBJ_OFF_SLOTS as u32;
+    let shared = entries.iter().all(|&(_, slot)| slot == first);
+    let found = a.buf.new_label();
+    for (i, &(shape, slot)) in entries.iter().enumerate() {
+        if !shared {
             a.mov_imm64(X_SCR3, u64::from(slot));
+        }
+        a.cmp_w_const(X_SCR2, X_TMP, shape);
+        if i + 1 == entries.len() {
+            a.b_cond(ArmCond::Ne, miss);
+        } else {
             a.b_cond(ArmCond::Eq, found);
         }
-        a.b(miss);
-        a.buf.bind(found);
+    }
+    a.buf.bind(found);
+    if shared {
+        let slot = u32::from(first);
+        a.cmp_w_const(X_SCR1, X_TMP, slot);
+        a.b_cond(ArmCond::Ls, miss);
+        a.ldr_w(X_SCR0, X_SCR0, offset + 4 * slot);
+    } else {
         a.cmp_w(X_SCR3, X_SCR1);
         a.b_cond(ArmCond::Cs, miss);
         a.add_x_lsl(X_SCR0, X_SCR0, X_SCR3, 2);
-        a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_SLOTS as u32);
-        self.unpack_present(miss);
+        a.ldr_w(X_SCR0, X_SCR0, offset);
     }
 }
 
@@ -461,4 +482,58 @@ fn indexed_receiver_reads_follow_the_call_even_if_it_replaces_the_field() {
     for step in [1, 7, 19, 53, u64::MAX] {
         assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn shared_and_mixed_slots_check_the_live_capacity_and_full_shape() {
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let mut check = |entries: &[(u32, u16)]| {
+        let mut buf = CodeBuf::new();
+        let mut a = Arm64Asm::new(&mut buf);
+        let miss = a.buf.new_label();
+        let done = a.buf.new_label();
+        let saved = exit::SavedPairs::new(&[], 0);
+        saved.enter(&mut a, 0);
+        a.mov_x(X_CAGE, 0);
+        a.mov_x(X_SCR0, 1);
+        load_inline_slot(&mut a, entries, miss);
+        a.mov_x(0, X_SCR0);
+        a.b(done);
+        a.buf.bind(miss);
+        a.mov_x(0, X_ZR);
+        a.buf.bind(done);
+        saved.leave(&mut a, 0);
+        a.ret();
+        let code = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+        // SAFETY: the stub follows AAPCS64 and reads a synthetic object at byte 8.
+        // Allocate through the largest slot, including for the capacity miss.
+        let probe: unsafe extern "C" fn(*const u32, u64) -> u64 =
+            unsafe { core::mem::transmute(code) };
+        let start = 2 + OBJ_OFF_SLOTS / 4;
+        let mut cage = vec![0u32; start + 5001];
+        let read = |cage: &[u32]| unsafe { probe(cage.as_ptr(), VAL_PTAG_OBJECT | 8) };
+        for &(shape, slot) in entries {
+            let slot = usize::from(slot);
+            cage[2] = u32::from(CELL_OBJECT) | (((slot + 1) as u32) << 16);
+            cage[3] = shape;
+            cage[start + slot] = 77;
+            assert_eq!(read(&cage), 77);
+            cage[2] -= 1 << 16;
+            assert_eq!(read(&cage), 0);
+            cage[start + slot] = 0;
+        }
+        cage[2] = u32::from(CELL_OBJECT) | (5001 << 16);
+        cage[3] = 0x2001;
+        cage[start..].fill(99);
+        assert_eq!(read(&cage), 0);
+        cage[2] = u32::from(CELL_CLOSURE) | (5001 << 16);
+        cage[3] = 1;
+        assert_eq!(read(&cage), 0);
+        assert_eq!(unsafe { probe(cage.as_ptr(), VAL_ETAG_NULL) }, 0);
+    };
+    check(&[]);
+    check(&[(1, 0), (4095, 0), (4097, 0)]);
+    check(&[(1, 3), (2, 1), (4096, 0), (4097, 5000)]);
+    check(&[(4097, 5000)]);
 }

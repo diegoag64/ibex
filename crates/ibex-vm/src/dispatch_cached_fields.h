@@ -156,6 +156,30 @@ IBEX_ALWAYS_INLINE int try_leaf_getter(uint8_t *cage, uint64_t callee, uint64_t 
 #endif
 
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0032.003#2.3 — the cache identifies a slot. Reload its current
+ * function before bypassing the ordinary one-argument property call. */
+IBEX_ALWAYS_INLINE int try_cached_map_lookup(
+    VmState *vm, uint8_t *cage, const PicEntry *first, uint64_t receiver,
+    uint64_t key, uint64_t *result
+) {
+    if (__builtin_expect((receiver & PTAG_MASK) != PTAG_OBJECT, 0)) return 0;
+    const uint8_t *map = cage + (uint32_t)receiver;
+    if (__builtin_expect(*map != CELL_MAP, 1)) return 0;
+    if (first->shape_id != SYNTH_SHAPE_MAP ||
+        first->kind_epoch != ((vm->proto_epoch << 8) | PIC_PROTO_INLINE)) return 0;
+    uint32_t proto, props, slot;
+    memcpy(&proto, map + OFF_COLL_PROTO, 4);
+    memcpy(&props, map + OFF_COLL_PROPS, 4);
+    if (props || !proto || proto != vm->map_proto || proto != first->aux_u32) return 0;
+    memcpy(&slot, cage + proto + OFF_OBJ_SLOTS + first->slot * 4u, 4);
+    if (!slot || (slot & STAG_MASK) != STAG_OBJECT) return 0;
+    uint64_t header;
+    memcpy(&header, cage + slot, 8);
+    uint32_t bid = (uint32_t)(header >> 32);
+    if ((uint8_t)header != CELL_NATIVE_FN || (bid != BID_MAP_GET && bid != BID_MAP_HAS)) return 0;
+    return ibex_jit_coll_lookup(vm, cage, receiver, &key, (bid << 16) | 1u, result);
+}
+
 /* @ref LLP 0001#3.4 — fill a fresh array from cached numeric fields.
  * No getter, allocation or collection can observe the unpublished lengths. */
 IBEX_ALWAYS_INLINE const uint8_t *push_number_fields(

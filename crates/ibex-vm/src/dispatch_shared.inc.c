@@ -1108,6 +1108,13 @@ L_call_prop0_body: {
 L_call_prop1_body: {
     uint8_t dst = ip[1], a0_r = ip[3];
     uint64_t ov = regs[ip[2]], a0 = regs[a0_r], callee_v = ETAG_UNDEFINED;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    uint64_t map_result;
+    if (try_cached_map_lookup(vm, cage, ics[sh_u8].entries, ov, a0, &map_result)) {
+        regs[dst] = map_result;
+        NEXT_AT(ip + OP_LENGTHS[*ip]);
+    }
+#endif
     if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {
         int is8 = (*ip == OP_CALL_PROP1_8);
         uint16_t atom = is8 ? (uint16_t)ip[4] : rd_u16(ip + 4);
