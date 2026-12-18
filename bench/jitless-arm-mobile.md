@@ -2502,3 +2502,51 @@ For Pixel 5 Prettier we compared each candidate with both the bytecode incumbent
 All ten device and application combinations fell short of the two-control screen. The preceding packages retain their scores.
 
 The study recorded 1,250 timed launches, 240 output and fuel checks, 216 sampled launches and 10 separate training launches. Another 60 on-device checks exercised different layouts, getters, exceptions and value tags with and without GC stress. Across the two Pixels, native M6 and iOS Simulator, 8/13 clear 1.67× original Ibex on all four point estimates and 7/13 clear it at all four lower 95% bounds. [Profiles, site predictions, build recipe, correctness checks and paired timings](timings-jitless-android-read-feedback.tar.gz)
+
+### Predicting the next interpreter opcode on Android
+
+At `100dc196`, a diagnostic interpreter counted the next opcode separately at each of its 306 dispatch exits. We used a separate input to select the most frequent transitions and rebuilt the interpreter for each package. Strict and broad take a direct branch after checking the next opcode. Inline executes a predicted register move or literal load at the preceding exit. Each measured dispatcher, including the matched control, received a fresh LLVM profile on the alternate input. All three variants use the preceding JavaScript, bytecode and native guest functions.
+
+The coverage column shows the fraction of dispatches in a separate scored-input trace for which the broad variant predicted the correct successor. The three timing columns give throughput relative to the preceding package in 25 balanced rounds per app and phone.
+
+| Phone | Application | Broad coverage | Strict | Broad | Inline |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | MessagePack/XML/CSV | 13.6% | 1.012× | 1.022× | 1.015× |
+| Pixel 10a | GraphQL | 22.4% | 1.008× | 0.996× | 1.014× |
+| Pixel 10a | Prettier | 13.1% | 0.995× | 0.953× | 0.958× |
+| Pixel 10a | PostCSS | 22.8% | 0.977× | 0.986× | 1.000× |
+| Pixel 10a | Exact shop page | 37.8% | 1.034× | 1.012× | 1.006× |
+| Pixel 5 | MessagePack/XML/CSV | 13.4% | 0.979× | 0.994× | 0.987× |
+| Pixel 5 | GraphQL | 18.5% | 0.996× | 1.000× | 1.020× |
+| Pixel 5 | Prettier | 16.5% | 1.002× | 0.994× | 1.005× |
+| Pixel 5 | PostCSS | 14.0% | 0.991× | 0.990× | 0.991× |
+| Pixel 5 | Exact shop page | 37.8% | 1.005× | 0.964× | 1.000× |
+
+On Pixel 10a the broad protocol package reached 1.022× (1.012–1.036) versus the incumbent and 0.999× (0.995–1.004) versus the matched control. The matched control itself reached 1.022× (1.013–1.036) versus the incumbent. Its LLVM profile and dispatcher object reproduced the earlier application-specific training byte for byte. With the runtime from that earlier study, the independent repeat gained 1.7% over the stock dispatcher. [Previous dispatcher comparison](timings-jitless-arm64-dispatch-profiles.tar.gz)
+
+The scored shop package made 9,918 counted interpreter dispatches on each phone. The scored protocol package made 32,171,335 on Pixel 10a. Much of the shop work already executes in its AOT functions and native runtime, so the shop’s high percentage covers relatively few transitions.
+
+A follow-up on the protocol workload and Pixel 5 Prettier also inlined forward branches, closure or cell reads, and receiver loads at frequently observed exits. Every taken backedge still uses the ordinary metered handler. These comparisons used 24 balanced rounds. Each relative throughput estimate has a paired 95% bootstrap interval.
+
+| Phone | Application | Follow-up vs. incumbent | Follow-up vs. matched |
+| --- | --- | ---: | ---: |
+| Pixel 10a | MessagePack/XML/CSV | 1.008× (1.004–1.011) | 0.994× (0.990–0.998) |
+| Pixel 5 | MessagePack/XML/CSV | 1.018× (0.996–1.039) | 1.022× (1.002–1.044) |
+| Pixel 5 | Prettier | 1.013× (0.997–1.029) | 1.003× (0.989–1.016) |
+
+Every package missed the required 2% gain with a lower 95% bound above parity against both the incumbent and matched control. The previously selected packages keep their scores.
+
+In separate protocol launches pinned to CPU 7, the hardware counters below cover the entire process. Each cell is the median count divided by the matched median on the same phone.
+
+| Phone | Variant | User instructions | Branch misses | CPU cycles |
+| --- | --- | ---: | ---: | ---: |
+| Pixel 10a | strict | 1.002× | 1.052× | 1.006× |
+| Pixel 10a | broad | 1.006× | 1.001× | 1.005× |
+| Pixel 10a | inline | 1.000× | 1.109× | 0.999× |
+| Pixel 10a | flow | 1.000× | 1.028× | 1.003× |
+| Pixel 5 | strict | 1.004× | 1.134× | 1.016× |
+| Pixel 5 | broad | 1.012× | 1.055× | 1.012× |
+| Pixel 5 | inline | 1.000× | 1.119× | 1.005× |
+| Pixel 5 | flow | 0.998× | 1.021× | 0.998× |
+
+The study recorded 1,466 timed launches, 20 transition-counting launches, 43 LLVM training runs and 263 device checks of output and metering. The matched protocol control exceeded four minutes at a grant of 97 and 150 seconds at a grant of 32,749 on both phones. All five configurations agreed on output, fuel and pauses at 32,749 on Pixel 5 Prettier. Across the two physical Pixels, native M6 and iOS Simulator, 8/13 clear 1.67× original Ibex on all four point estimates and 7/13 clear it at all four lower 95% bounds. [Exit counts, profiles, correctness checks, package recipe and timings](timings-jitless-android-dispatch-successors.tar.gz)
