@@ -86,6 +86,26 @@ fn comparison_requires_both_live_operands_and_the_returned_boolean() {
 }
 
 #[test]
+fn field_negation_must_read_the_receiver_and_return_the_negated_value() {
+    use Opcode as Op;
+    let code = [
+        Op::LoadThis as u8, 2,
+        Op::GetById8 as u8, 1, 2, 0, 0,
+        Op::Not as u8, 0, 1,
+        Op::Ret as u8, 0,
+    ];
+    let ins = decode(&code).unwrap();
+    assert_eq!(short_read(&ins, 0, 1), Some(FIELD_NOT));
+    assert_eq!(short_read(&ins, 1, 1), None);
+    assert_eq!(short_read(&ins, 0, 2), None);
+    for (offset, register) in [(4, 1), (6, 1), (9, 2), (11, 1)] {
+        let mut bad = code;
+        bad[offset] = register;
+        assert_eq!(short_read(&decode(&bad).unwrap(), 0, 1), None, "byte {offset}");
+    }
+}
+
+#[test]
 fn only_the_identity_conversion_can_be_skipped() {
     use Opcode as Op;
     let code = [
@@ -98,7 +118,7 @@ fn only_the_identity_conversion_can_be_skipped() {
         Op::GetByVal as u8, 1, 2, 0,
         Op::Ret as u8, 1,
     ];
-    let plan = |code: &[u8]| array_read(&decode(code).unwrap(), 1, 1);
+    let plan = |code: &[u8]| short_read(&decode(code).unwrap(), 1, 1);
     assert_eq!(plan(&code), Some(FIELD_ARRAY_READ));
     for offset in [3, 4, 6, 8, 10, 11, 13, 14] {
         let mut changed = code;

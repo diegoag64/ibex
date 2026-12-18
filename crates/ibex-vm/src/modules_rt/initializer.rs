@@ -32,12 +32,14 @@ const FIELD_ARRAY_READ: u8 = 17;
 const FORWARD_ARRAY_READ: u8 = 18;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 const FIELD_CHOICE: u8 = 19;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const FIELD_NOT: u8 = 22;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod object_method;
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-fn array_read(ins: &[DecodedInst], params: u16, caches: u16) -> Option<u8> {
+fn short_read(ins: &[DecodedInst], params: u16, caches: u16) -> Option<u8> {
     let [load, field, read, ret] = ins else { return None };
     let LoadThis(this) = load.op else { return None };
     let GetById { dst: value, obj, ic: 0, .. } = field.op else { return None };
@@ -47,6 +49,7 @@ fn array_read(ins: &[DecodedInst], params: u16, caches: u16) -> Option<u8> {
         return None;
     }
     let (kind, base, result) = match (params, caches, &read.op) {
+        (0, 1, Not { dst, src }) => (FIELD_NOT, src, dst),
         (0, 1, GetLength { dst, obj }) | (1, 1, GetByVal { dst, obj, key: 0 }) => {
             (FIELD_ARRAY_READ, obj, dst)
         }
@@ -122,8 +125,9 @@ pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
     if op == Opcode::LoadThis && code.len() <= 29 && f.flags == 0 && f.num_upvalues == 0
         && f.num_params <= 1 && f.num_ics <= 2
         && let Some(ins) = object_method::decode(code)
-        && let Some(kind) = array_read(&ins, f.num_params, f.num_ics)
-        && std::env::var_os("IBEX_JIT_NO_FIELD_ARRAY").is_none()
+        && let Some(kind) = short_read(&ins, f.num_params, f.num_ics)
+        && (kind == FIELD_NOT || std::env::var_os("IBEX_JIT_NO_FIELD_ARRAY").is_none())
+        && (kind != FIELD_NOT || std::env::var_os("IBEX_JIT_NO_FIELD_NOT").is_none())
         && (kind != FORWARD_ARRAY_READ || std::env::var_os("IBEX_JIT_NO_FORWARD_ARRAY").is_none())
     {
         f.pad0 = kind;
@@ -1429,7 +1433,7 @@ fn field_reads_need_the_original_inputs_and_both_return_paths() {
         Op::GetByVal as u8, 1, 2, 0,
         Op::Ret as u8, 1,
     ];
-    let check = |code: &[u8]| array_read(&decode_all(code).unwrap(), 1, 1);
+    let check = |code: &[u8]| short_read(&decode_all(code).unwrap(), 1, 1);
     assert_eq!(check(&indexed), Some(FIELD_ARRAY_READ));
     for (offset, register) in [(1, 0), (3, 0), (4, 0), (9, 3), (10, 2), (12, 3)] {
         let mut bad = indexed;

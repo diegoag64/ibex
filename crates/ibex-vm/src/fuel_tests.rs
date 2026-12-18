@@ -1161,6 +1161,19 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
         if (w.at(1) !== 11) throw 8;
         Object.defineProperty(list, "data", {get() { ++hits; throw 42; }});
         try { w.size(); throw 9; } catch (e) { if (e !== 42) throw 10; }
+        function Flag(value) { this.value = value; }
+        Flag.prototype.empty = function() { return !this.value; };
+        var flag = new Flag(null), gets = 0;
+        var values = [null, {}, false, true, undefined, 0, 1, -1, 0.5, -0, "", "x", 0n, 1n, Symbol()];
+        for (var n = 0; n < 80; ++n) {
+            var value = values[n % values.length];
+            flag.value = value;
+            if (flag.empty() !== !value) throw 31;
+        }
+        Object.defineProperty(flag, "value", {get() { ++gets; throw 32; }});
+        try { flag.empty(); throw 33; } catch (e) { if (e !== 32 || gets !== 1) throw 34; }
+        Flag.prototype.empty = function() { return 35; };
+        if (flag.empty() !== 35 || gets !== 1) throw 36;
         globalThis.answer = hits;
     "#;
     let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
@@ -1206,6 +1219,7 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
                     assert_eq!(plans(20), 1);
                     assert_eq!(plans(21), 1);
                 }
+                assert_eq!(plans(22), usize::from(std::env::var_os("IBEX_JIT_NO_FIELD_NOT").is_none()));
             }
             (stops, vm.fuel_spent())
         };

@@ -222,6 +222,14 @@ IBEX_ALWAYS_INLINE int try_field_comparison(
     if (!left) return 0;
     uint32_t lhs, rhs, sv;
     memcpy(&lhs, left, 4);
+    // @ref LLP 0007.019#2.2 — no guest callbacks between the read and Not.
+    if (f->init_kind == FIELD_NOT) {
+        if ((lhs & STAG_MASK) == STAG_OBJECT || lhs == SV_TRUE) *out = ETAG_FALSE;
+        else if (lhs == SV_NULL || lhs == SV_UNDEFINED || lhs == SV_FALSE) *out = ETAG_TRUE;
+        else if ((lhs & STAG_MASK) == STAG_SMI) *out = ETAG_BOOL | (lhs == STAG_SMI);
+        else return 0;
+        return 1;
+    }
     if ((lhs & STAG_MASK) != STAG_SMI) return 0;
     uint64_t owner;
     if (!inline_pic_get_own_props(cage, vm->global_obj, ics + 1, &owner) ||
