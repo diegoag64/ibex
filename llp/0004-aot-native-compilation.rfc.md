@@ -125,6 +125,14 @@ For a unit-cost edit-distance row, the AOT compiler traces the three operands of
 
 The chunk requires a fixed writable Uint8Array, in-bounds integral row and column offsets, flat Latin-1 character data and own data-property caches that still resolve to the native `Math.min`. It preserves sequential reads for overlapping matrix rows, rejects overlapping string reads and matrix writes, and compares the untruncated cost before carrying the minimum. It charges one backedge per completed column, up to 256 at a time, leaving the last fuel unit to ordinary bytecode. A failed guard or GC stress leaves the column, minimum and matrix untouched.
 
+### Indexed buffer walks
+
+A read-only loop can carry an index loaded from one typed array into the next iteration and use other arrays for data. The AOT compiler considers headers with one backedge and up to 80 instructions. It follows forward paths of supported numeric operations that reach that backedge. A preceding straight-line block of up to 32 instructions can initialize the walk using the same guarded views. Each array and native callee must stay in its original input register throughout the selected code.
+
+Entry verifies numeric inputs and uses the typed-array hoist resolver to check the backing buffer, element kind and accessible length. Backward dataflow identifies loop arrays supplying subscripts. Guard those arrays as signed or unsigned 32-bit indices and other loop arrays as Float64 data. Arrays used only in the prefix can retain any numeric kind supported by the resolver. Every load checks that the subscript is integral and in bounds. The only call in the region is a live native `Math.pow` with numeric arguments and exponent two. It uses the runtime’s multiplication with FP contraction disabled. Cold branches, other callees, unsupported storage and GC stress run through the ordinary code.
+
+Prefix results become visible together at the original loop header. The compiler saves live numeric values after each taken backedge. A side exit or a failed guard within an iteration restores the last completed header and executes the unfinished iteration normally. A forward return can use its current numeric result directly. Each chunk pays once per completed backedge, runs up to 256 turns and reserves the last fuel unit for the ordinary pause/callback path.
+
 ### Indexed array loops
 
 [Forward branches in numeric array loops](../crates/ibex-aot/src/loop_opt_indexed.rs) may select data-dependent keys. Guard live numeric inputs, immutable captured numbers and rooted packed double or fixed Float64 storage. Check each key by unsigned round trip and effective length. Preserve access order across aliases. A leading unit increment may share its exact first sum and the minimum effective length across accesses until the corresponding copy is overwritten. Reject other writes to the carried cursor.

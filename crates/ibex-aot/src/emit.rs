@@ -410,6 +410,7 @@ pub(super) fn emit_function_inner(
     emit_glicm_decls(out, &glicm_plan);
     let ta_plan = plan_ta_opt(fa);
     emit_ta_decls(out, &ta_plan);
+    let indexed_walks = crate::indexed_walk::plan(fa);
     let affine_plan = crate::loop_opt::affine::plan_affine_loops(fa);
     let affine_exits = crate::loop_opt::affine::exit_resets(&affine_plan);
     crate::loop_opt::affine::emit_decls(out, &affine_plan);
@@ -508,6 +509,9 @@ pub(super) fn emit_function_inner(
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
         if fa.has_loops && counted.is_none() && fa.cfg_label_pcs.contains(&pc) {
             crate::loop_opt_grid::emit(out, fa, inst_idx);
+            if let Some(walk) = indexed_walks.get(&inst_idx) {
+                walk.emit(out, &ctx);
+            }
             crate::edit_distance::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }

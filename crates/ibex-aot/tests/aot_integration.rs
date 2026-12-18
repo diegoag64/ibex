@@ -256,6 +256,8 @@ fn assert_selected_fuel_parity(ibc: &[u8], names: &[&[u8]], cases: &[(&[&str], &
     }
 }
 
+#[path = "aot_integration/indexed_walk.rs"]
+mod indexed_walk;
 #[path = "aot_integration/text_loops.rs"]
 mod text_loops;
 #[path = "aot_integration/map_value_filter.rs"]
