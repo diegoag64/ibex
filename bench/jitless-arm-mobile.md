@@ -715,6 +715,20 @@ We repeated the shop and dashboard independently for 42 rounds per phone because
 
 Hermes used Exact’s Android ARM64 hermes-v260318099.0.4 release bundle at d412d3bd, built with MinSizeRel. The on-device host linked the lean VM and ran HBC 99 built by the pinned compiler with -O. Ibex used its release bytecode interpreter at 6aeec667 with the existing ARM64 optimization profiles and the default heap. Rust used ordinary optimization at functions whose profiles no longer matched. A compiler rebuilt at the same revision reproduced every timed bytecode input byte for byte. The separate 1.67× study uses original Ibex as its baseline. [Inputs, engine hashes, host, timing driver and paired samples](timings-exact-hermes-android.tar.gz)
 
+#### December 18 Android repeat with current Ibex bytecode
+
+Each phone repeated all five workloads for 42 balanced rounds with the JIT disabled. We rebuilt the Ibex compiler and bytecode interpreter at `4c74b509` and used the same JavaScript, release Hermes host and optimized Hermes bytecode as above. The shop and dashboard also ran with the retained ahead-of-time packages. Those two package images matched their earlier Hermes comparison byte for byte. Each launch checked the complete result sequence against the Node oracle.
+
+| Workload | Pixel 10a, bytecode vs. Hermes | Pixel 5, bytecode vs. Hermes | Pixel 10a, selected vs. Hermes | Pixel 5, selected vs. Hermes |
+| --- | ---: | ---: | ---: | ---: |
+| Shop page data preparation | 2.84× (2.76–2.93) | 3.27× (2.76–3.82) | 3.20× (3.09–3.34) | 4.04× (3.40–4.79) |
+| TSX dashboard update and render | 2.54× (2.50–2.58) | 2.26× (2.07–2.45) | 3.49× (3.43–3.56) | 2.92× (2.59–3.24) |
+| Virtual list height index | 1.55× (1.54–1.56) | 1.49× (1.41–1.56) | — | — |
+| Spring and drag velocity | 1.05× (1.04–1.05) | 1.13× (1.07–1.20) | — | — |
+| Filter and score typed feed rows | 1.07× (1.06–1.08) | 1.07× (0.98–1.17) | — | — |
+
+The table gives paired throughput ratios and 95% bootstrap intervals. For the dashboard, the median JavaScript update took 73.4 ms in Hermes and 29.7 ms in Ibex on Pixel 10a, 68.0 ms in Hermes and 28.6 ms in Ibex on Pixel 5. The Pixel 10a ran at Android thermal status 1 with battery readings of 37.0–37.9 °C. Its earlier run had status 0 at 23.5–24.4 °C. Compare engines within the same round. The change in absolute times across sessions includes this difference in device conditions. The Pixel 5 stayed at status 0. The timers cover warmed JavaScript execution. Native presentation, networking and application startup are outside the timed interval. [Per-round samples, bytecode and package hashes](timings-exact-hermes-android-dec18.tar.gz)
+
 ### Closure captures in PostCSS and React DOM
 
 The PostCSS tokenizer loaded 40 captured values on entry. Over 32 launches of the selected packages, the function accounted for 10.6% of sampled cycles on Pixel 10a and 10.2% on Pixel 5. We sampled separate binaries built with source-line information because that flag changed instruction scheduling. The entry loads accounted for 4.2% and 4.6% of total cycles in those diagnostic builds. Both sets of binaries used the default heap and reproduced the result sequence and fuel.
