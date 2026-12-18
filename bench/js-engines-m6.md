@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, the macOS ARM64 JIT used **1.72% less CPU for fixed-work Splay**. DeltaBlue’s change against the control was inconclusive. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 3 of 13 in-app timings and 7 of 13 whole-process timings. [Results and controls](#field-methods-called-from-compiled-code-on-macos-arm64)
+
 On December 18, 2026, the macOS ARM64 JIT used **1.70% less CPU for GraphQL**. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 7 of 13 whole-process timings. [Results and controls](#null-and-undefined-array-entries-on-macos-arm64)
 
 On December 18, 2026, the macOS ARM64 JIT used **4.80% less CPU for React server rendering** and **1.22% less for MiniSearch**. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 6 of 13 whole-process timings. [Results and controls](#string-appends-and-map-entry-on-macos-arm64)
@@ -4979,3 +4981,91 @@ All 3,618 paired measurements matched expected output and fuel. Seven additional
 All three minis built identical binaries. A Clippy fix changed the executable, so we repeated the entire comparison. Only the rebuilt binary contributes to the tables above. On ARM64, 194 compiler tests and 253 VM tests passed normally and under GC stress. The compiler tests also passed with the scan disabled. The 10 end-to-end checks, four Lean comparisons, 83 conformance tests, five library tests and 107 active Test262 core cases passed. Linux x86-64 passed 878 compiler tests, 252 VM tests and 11 end-to-end tests. Both platforms passed Clippy and 52 compiler tests with default features disabled.
 
 [Raw data](results-js-engines-m6-jit.json) under `arm64NullishScans` include engine hashes, inputs, paired samples, pilot results, operation counts and correctness checks.
+
+## Field methods called from compiled code on macOS ARM64
+
+**December 18, 2026.** [The VM change](https://github.com/expo/ibex/commit/30179a2500dd4378cec859bb186d8d21530d216b) lets compiled callers use the same verified field operations as the interpreter when a method has finished warming up without a JIT entry. The caller can skip creating a frame after checking the live closure, receiver and remaining stack and fuel. A failed check still enters the ordinary method.
+
+In a diagnostic build on mini E, DeltaBlue took this path 2,903,824 times. A field comparison accounted for 1,694,298 calls and an array push for 1,209,526. Splay used a boolean test 335,843 times. None of the other six fixed workloads or 13 applications took this path. This limits which changes in the table we can attribute to the helper.
+
+### CPU time against the control
+
+Minis D and F each ran 27 application rounds followed by 12 more. Both batches included six rounds of all eight fixed workloads. Each round shuffled workloads and rotated the three configurations over groups of three. [The control](https://github.com/expo/ibex/commit/b0c93c72c7123897d6fa1d3f1087fab36eebba21) used the same compiler and bytecode as the candidate. The second comparison sets `IBEX_JIT_NO_COMPILED_FIELDS=1` on the candidate. Lower is better. Each cell gives the median paired change with a 95% bootstrap interval from 4,000 resamples. Totals sum CPU times within each round before comparison.
+
+| Workload | Paired rounds | Change against control | Change against probe disabled |
+| --- | ---: | ---: | ---: |
+| GraphQL | 78 | −0.372% (−0.694% to −0.094%) | −0.086% (−0.272% to +0.296%) |
+| React server rendering | 78 | −0.245% (−0.444% to −0.016%) | +0.058% (−0.160% to +0.254%) |
+| MiniSearch | 78 | +0.471% (+0.082% to +0.683%) | −0.053% (−0.263% to +0.221%) |
+| Protocol parsing | 78 | −0.082% (−0.332% to +0.145%) | −0.106% (−0.318% to +0.101%) |
+| Position feed | 78 | −0.619% (−1.069% to −0.256%) | −0.096% (−0.470% to +0.473%) |
+| All 13 applications | 78 | −0.171% (−0.308% to −0.105%) | +0.009% (−0.046% to +0.060%) |
+| Richards | 24 | −0.565% (−1.286% to −0.145%) | +0.137% (−0.830% to +1.127%) |
+| Crypto | 24 | +0.415% (+0.089% to +0.521%) | +0.012% (−0.163% to +0.382%) |
+| DeltaBlue | 24 | −0.355% (−0.617% to +0.062%) | −1.741% (−2.126% to −1.276%) |
+| EarleyBoyer | 24 | +0.199% (+0.021% to +0.585%) | +0.228% (+0.087% to +1.755%) |
+| RayTrace | 24 | −0.108% (−0.469% to +0.372%) | −0.162% (−0.336% to +0.256%) |
+| NavierStokes | 24 | −0.557% (−0.870% to −0.177%) | −0.068% (−0.497% to +0.181%) |
+| All eight fixed workloads | 24 | −0.338% (−0.598% to −0.046%) | −0.480% (−0.653% to +0.024%) |
+
+Against the disabled probe, Splay changed by −2.258% (−2.853% to −1.422%) on D and −1.290% (−3.658% to +0.314%) on F. DeltaBlue changed by −1.893% (−2.196% to −1.644%) and −1.112% (−2.560% to +2.312%) respectively. The larger uncertainty on F matters for DeltaBlue. The combined interval against the control includes zero. A separate 18-round check on D measured −0.365% for DeltaBlue and −1.688% for Splay against the control.
+
+MiniSearch used 0.471% more CPU across both hosts. [A further 60 rounds on D](../issues/20261218-minisearch-uses-more-cpu-after-compiled.md) measured a 0.662% increase. Crypto used 0.415% more CPU, but a further 18 rounds on D gave +0.072% (−0.094% to +0.303%). EarleyBoyer used 0.199% more CPU against the control and 0.228% more against the disabled probe. We have no explanation yet for those changes.
+
+### Timed suite
+
+Six paired rounds compared the three Ibex configurations on the original timed V8-v7 suite. The overall score changed by +0.070% (−10.144% to +8.723%). Higher scores are better. One-minute load peaked at 2.43 on D and 9.97 on F. We kept all runs and repeated the three rotations on D separately. Combining both batches on D gives six paired changes with medians of +0.223% (−0.648% to +0.517%) for DeltaBlue and +0.941% (−1.014% to +1.751%) for Splay. Neither interval excludes zero.
+
+| V8-v7 score | Change against control | Change against probe disabled |
+| --- | ---: | ---: |
+| Richards | +0.970% (−0.696% to +11.065%) | +1.038% (+0.200% to +6.076%) |
+| DeltaBlue | +1.174% (−0.648% to +4.531%) | +1.862% (−4.671% to +5.955%) |
+| Crypto | −0.138% (−14.790% to +16.629%) | +0.216% (−15.457% to +6.983%) |
+| RayTrace | +0.882% (−15.850% to +29.031%) | +0.538% (−16.078% to +6.624%) |
+| EarleyBoyer | −0.606% (−13.444% to +4.214%) | −0.203% (−12.294% to +2.315%) |
+| RegExp | −1.162% (−13.625% to +0.518%) | −0.091% (−9.701% to +4.310%) |
+| Splay | +1.483% (−4.546% to +6.475%) | −1.617% (−10.021% to +1.990%) |
+| NavierStokes | +0.478% (−20.340% to +8.567%) | −0.642% (−23.965% to +0.358%) |
+| Score | +0.070% (−10.144% to +8.723%) | +0.582% (−10.643% to +2.255%) |
+
+### Engine comparisons
+
+Ibex led Bun 1.4.5 and Node v26.15.1 on **2 of 8 V8-v7 workloads** (RegExp and NavierStokes). Scores are medians of six runs of the original timed suite, with three engine orders per mini. Higher scores win. The CPU column compares the candidate with the control on separate fixed workloads.
+
+| V8-v7 | Ibex JIT | Bun | Node | Fixed CPU change |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 10,474 | 103,059 | 86,975.5 | −0.565% |
+| DeltaBlue | 14,797 | 152,273 | 199,984 | −0.355% |
+| Crypto | 43,472.5 | 168,318 | 99,667 | +0.415% |
+| RayTrace | 37,128.5 | 339,692 | 231,505.5 | −0.108% |
+| EarleyBoyer | 30,646.5 | 172,822.5 | 170,005.5 | +0.199% |
+| RegExp | **49,487.5** | 43,089.5 | 27,907 | +0.057% |
+| Splay | 49,371.5 | 69,582 | 47,513 | −1.722% |
+| NavierStokes | **118,885.5** | 74,905.5 | 86,030.5 | −0.557% |
+| Score | 34,525 | 115,647.5 | 94,069 | — |
+
+Ibex led on **3 of 13 in-app timings** and **7 of 13 whole-process timings**. Times are medians of host medians in milliseconds. Each host took 48 samples per standalone application and 36 per additional application. The standalone in-app timers use whole milliseconds. Bold marks a strict lead over both other engines. Ties are excluded.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4.5 | 9 | **8.3681** | 10.1347 | 28.4637 | −0.589% |
+| react-dom-ssr | 15.5 | 9.5 | 12.25 | 19.5285 | 18.359 | 35.6616 | −0.245% |
+| edge-api-hono | **2** | 3 | 3 | **4.3372** | 8.6583 | 22.5627 | −1.138% |
+| graphql-engine | 20 | 14.5 | 14 | **24.6816** | 25.1266 | 39.3546 | −0.372% |
+| search-etl-minisearch | 19 | 15 | 19 | 21.118 | 20.5063 | 39.4367 | +0.471% |
+| css-linter-postcss | 13 | 7 | 7 | 15.2324 | 13.216 | 27.9869 | −0.424% |
+| prettier-format-js | 51.5 | 30 | 28 | 57.8878 | 42.1032 | 55.1734 | +0.082% |
+| async-sse-pipeline | 2.5 | 2 | 2.5 | **4.5878** | 7.1444 | 21.7489 | −0.959% |
+| protocols-msgpack-xml-csv | 28 | 12.5 | 14.5 | 30.8012 | 19.7199 | 36.1286 | −0.082% |
+| spatial-delaunay-rbush | 14.25 | 9 | 10.5 | 16.2425 | 14.6864 | 30.1428 | −0.345% |
+| exact3-shop-page | 0.1545 | 0.1545 | 0.2325 | **4.1275** | 7.9 | 22.8485 | −0.441% |
+| server-access-log | **0.331** | 0.338 | 0.539 | **6.4465** | 10.0375 | 26.3705 | −1.015% |
+| server-position-feed | **0.5335** | 0.5595 | 0.6385 | **8.3845** | 12.327 | 28.0165 | −0.619% |
+
+### Verification
+
+The three minis built identical executables. E rebuilt the candidate with the [bilinear test correction](https://github.com/expo/ibex/commit/a9167ca5e8297cd18624ba98d43210baf2971901) and reproduced the timed binary exactly. We used the compiler from the control for all timings. Retesting with the [newer compiler](https://github.com/expo/ibex/commit/d2ab963bd21136389e1ff59c6a0edf0daf97e11b) gave the same runtime hash and 175 passing compiler tests on each architecture. Captured literal dimensions had started folding into a different integer loop on the control. Passing dimensions as arguments restored the test of code generation, scalar results and pauses on both architectures.
+
+The ARM64 test checks method mutations, getters, exceptions and six pause intervals. Six additional programs produced 325 lines matching Bun and Node. Interpreter, control JIT, candidate and disabled probe agreed on output, fuel and status in 180 comparisons, including GC stress. All 195 ARM64 SSA and 253 VM unit tests passed with and without GC stress. All 878 Linux x86-64 SSA and 252 VM tests passed. E also ran the Lean differential tests, conformance, real libraries and Test262 core.
+
+[Raw data](results-js-engines-m6-jit.json) under `arm64CompiledFields` include engine hashes, inputs, paired samples, pilot results, operation counts and correctness checks.
