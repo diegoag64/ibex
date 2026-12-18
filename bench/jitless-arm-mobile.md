@@ -44,7 +44,7 @@ An on-device launcher timed each fresh process from before `fork` through `wait4
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.919× on Pixel 10a, 1.993× on Pixel 5, 2.003× on M6 macOS, 1.941× on iOS Simulator on M6. 8 apps reached 1.67× on all four targets by point estimate and 7 at the lower 95% bound. 5 apps consistently cleared that lower-bound threshold across the recent full-suite comparisons. [Current package results](#link-time-optimization-for-jit-less-android-app-packages)
+Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.919× on Pixel 10a, 1.993× on Pixel 5, 2.003× on M6 macOS, 1.941× on iOS Simulator on M6. 8 apps reached 1.67× on all four targets by point estimate and 7 at the lower 95% bound. 5 apps consistently cleared that lower-bound threshold across the recent full-suite comparisons. [Current package results](#small-integer-and-pointer-stores-in-android-packages)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -849,6 +849,45 @@ The phone and all original and retained binary and bytecode hashes matched the p
 | Suite geometric mean | 1.652× | 1.833× (1.810–1.858) |
 
 Both compiler variants matched Node on the scored and training inputs of all 13 apps. Deferring loads changed five React DOM functions and left the other 12 apps’ bytecode identical. Direct placement changed nine React DOM functions and one Prettier function. The Prettier function had zero calls on both inputs. A separate fixture checked getter order and exceptions, mutations to a shared captured binding and return values. It matched the preceding compiler’s fuel and pause counts at five grants with GC stress on and off. [Compiler changes, package manifests, semantic checks and paired timings](timings-jitless-render-property-prefix.tar.gz)
+
+### Small-integer and pointer stores in Android packages
+
+We counted calls to the shared slot-store helper from the selected packages on both phones at `18ada5c8`. In PostCSS, the helper received 1.74 million small integers on each device. The alternate input also showed repeated writes of small integers in the tokenizer. We screened a faster range and tag check in the C runtime, direct small-integer stores in selected guest functions, and reuse of a compressed small integer between adjacent reads and writes of closure cells. A wider candidate also stores aligned pointers directly and runs the original write barrier.
+
+Each entry below is throughput relative to the existing package. Each device ran at least 20 balanced rounds per application. An empty entry indicates that the transformation did not apply or produced identical binaries on both inputs.
+
+| Phone | Application | Runtime packing | Cell copy | Small integer | Small integer and copy | Pointers, integers and copy |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Pixel 10a | PostCSS | 0.997× | 0.997× | 0.995× | 0.999× | 0.991× |
+| Pixel 10a | MessagePack/XML/CSV | 1.004× | 1.024× | 1.045× | 1.001× | 0.996× |
+| Pixel 10a | Exact shop page | 1.018× | — | — | — | 0.991× |
+| Pixel 10a | GraphQL | 0.967× | — | — | — | 1.003× |
+| Pixel 10a | Prettier | 0.946× | — | 0.995× | — | 1.007× |
+| Pixel 5 | PostCSS | 1.001× | 0.986× | 0.967× | 0.988× | 0.985× |
+| Pixel 5 | MessagePack/XML/CSV | 0.978× | 0.998× | 0.984× | 0.979× | 0.973× |
+| Pixel 5 | Exact shop page | 1.001× | — | — | — | 0.995× |
+| Pixel 5 | GraphQL | 0.985× | — | — | — | 0.974× |
+| Pixel 5 | Prettier | 1.001× | — | — | — | — |
+
+PostCSS call counts below come from separate instrumented launches. The benchmark timed the ordinary executables.
+
+| Phone | Matched calls | Calls with small-integer and pointer guards | Throughput vs. incumbent, 95% interval |
+| --- | ---: | ---: | ---: |
+| Pixel 10a | 3,037,629 | 944,068 | 0.991× (0.988–0.994) |
+| Pixel 5 | 2,434,753 | 671,616 | 0.985× (0.959–1.010) |
+
+The wider guest guards changed the PostCSS executable code section by +3.0% on Pixel 10a and +0.4% on Pixel 5.
+
+Every candidate fell short of the adoption criteria in the initial screens. The criteria required a gain of at least 2% with a lower 95% bound above parity against both the matched control and the incumbent.
+
+| Target | New package choices | 13-app mean vs. original | Apps ≥1.67× | Lower 95% limit ≥1.67× |
+| --- | --- | ---: | ---: | ---: |
+| Pixel 10a | None | 1.919× (1.893–1.940) | 10/13 | 9/13 |
+| Pixel 5 | None | 1.993× (1.981–2.007) | 9/13 | 8/13 |
+| M6 macOS | Carried forward | 2.003× (1.992–2.013) | 13/13 | 11/13 |
+| iOS Simulator on M6 | Carried forward | 1.941× (1.922–1.960) | 13/13 | 10/13 |
+
+Each phone passed 5,000,081 value-packing comparisons and 1,728 store comparisons covering collection barriers, full and stressed nurseries, and numeric boundary cases. The study recorded 1,071 timed launches, 252 on-device fuel-grant checks and 44 diagnostic launches. [Results and reproduction instructions](timings-jitless-android-slot-stores.tar.gz)
 
 ### Link-time optimization for JIT-less Android app packages
 
