@@ -127,6 +127,25 @@ impl Arm64Emitter<'_> {
         self.store_gp(dst, X_SCR0);
     }
 
+    // @ref LLP 0032.001#2.3 — the template helper cannot collect.
+    // A nursery or materialization miss says nothing about the loop guards.
+    #[cfg(target_os = "macos")]
+    pub(super) fn allocate_template(&mut self, dst: ValId, tid: u16, deopt: u32) {
+        let miss = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.mov_x(0, X_VM);
+        a.mov_x(1, X_CAGE);
+        a.mov_imm64(2, u64::from(tid));
+        a.add_x_imm(3, X_SP, 0);
+        self.emit_call_helper(JitHelperId::TryObjectTemplate);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cbz_w(0, miss);
+        a.ldr_x(X_SCR0, X_SP, 0);
+        self.store_gp(dst, X_SCR0);
+        #[cfg(test)]
+        TEMPLATE.set(true);
+    }
+
     pub(super) fn store_field(
         &mut self,
         obj: ValId,
@@ -136,29 +155,31 @@ impl Arm64Emitter<'_> {
         integer: bool,
     ) {
         let miss = self.alloc_deopt_stub(deopt);
-        let HirOp::GuardObjShape {
-            shape_id,
-            min_inline_cap,
-            ..
-        } = self.hir.inst(obj).op
-        else {
-            Arm64Asm::new(&mut self.buf).b(miss);
-            return;
+        let shape = match self.hir.inst(obj).op {
+            HirOp::GuardObjShape { shape_id, min_inline_cap, .. } if slot < min_inline_cap => {
+                Some(shape_id)
+            }
+            // @ref LLP 0032.001#2.3 — PutOwnBySlot names the physical slot.
+            // Recheck the live flags and capacity even for a literal.
+            #[cfg(target_os = "macos")]
+            HirOp::AllocObjBuf { .. } if self.direct_stores && !integer => None,
+            _ => {
+                Arm64Asm::new(&mut self.buf).b(miss);
+                return;
+            }
         };
-        if slot >= min_inline_cap {
-            Arm64Asm::new(&mut self.buf).b(miss);
-            return;
-        }
-        self.writable_header(obj, false, miss);
+        self.writable_header(obj, shape.is_none(), miss);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.mov_w(2, 2);
         a.mov_imm64(X_SCR3, u64::from(slot));
         a.cmp_w(X_SCR1, X_SCR3);
         a.b_cond(ArmCond::Ls, miss);
-        a.ldr_w(X_SCR1, X_SCR2, 4);
-        a.mov_imm64(X_SCR3, u64::from(shape_id));
-        a.cmp_w(X_SCR1, X_SCR3);
-        a.b_cond(ArmCond::Ne, miss);
+        if let Some(shape_id) = shape {
+            a.ldr_w(X_SCR1, X_SCR2, 4);
+            a.mov_imm64(X_SCR3, u64::from(shape_id));
+            a.cmp_w(X_SCR1, X_SCR3);
+            a.b_cond(ArmCond::Ne, miss);
+        }
         let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot);
         if integer {
             // @ref LLP 0032.001#2.1 — bitwise operations on two small integers
@@ -201,6 +222,8 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(target_os = "macos")]
+    pub(super) static TEMPLATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static RECORD_STORES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static INLINE_CALLER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };

@@ -90,7 +90,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + 2 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+    + 3 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -241,6 +241,8 @@ pub enum JitHelperId {
     RecordTree,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     CompactPair,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    TryObjectTemplate,
 }
 
 #[cfg(feature = "jit")]
@@ -779,14 +781,8 @@ unsafe extern "C" {
     ) -> i32;
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     fn ibex_jit_compact_call_site(
-        vm: *mut VmState,
-        fp: *mut CallFrame,
-        fm: *mut crate::abi::FuncExecMeta,
-        site: u64,
-        out_ret: *mut u64,
-        cv: u64,
-        tv: u64,
-        args: *const u64,
+        vm: *mut VmState, fp: *mut CallFrame, fm: *mut crate::abi::FuncExecMeta,
+        site: u64, out_ret: *mut u64, cv: u64, tv: u64, args: *const u64,
     ) -> i32;
     #[cfg(not(all(feature = "jit", target_arch = "aarch64", target_os = "macos")))]
     fn ibex_jit_compact_call_noleaf(
@@ -805,6 +801,8 @@ unsafe extern "C" {
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     fn ibex_jit_pair_site(vm: *mut VmState, fp: *mut CallFrame, fm: *mut crate::abi::FuncExecMeta,
         site: u64, out: *mut u64, cv: u64, first: u64, second: u64) -> i32;
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    fn ibex_aot_try_new_object_buf(vm: *mut VmState, cage: *mut u8, tid: u32, out: *mut u64) -> i32;
     fn ibex_jit_compact_construct(
         vm: *mut VmState,
         fp: *mut CallFrame,
@@ -1105,6 +1103,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(tree::run as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(ibex_jit_pair_site as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(ibex_aot_try_new_object_buf as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

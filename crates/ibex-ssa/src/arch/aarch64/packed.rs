@@ -577,6 +577,83 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn call_supplied_arrays_preserve_effects_and_literal_fields_across_refills() {
+        let src = r#"
+          var hits=0, items=[2,4,8,16,32];
+          function supply(i) {
+            hits++;
+            if (i===46) throw i;
+            return items;
+          }
+          function measure(source,i) {
+            var a=source(i), sum=0, squares=0;
+            for(var k=0;k<a.length;k++) {
+              var x=a[k];
+              sum+=x;
+              squares+=x*x;
+            }
+            return {sum:sum, squares:squares, last:a[a.length-1], items:a};
+          }
+          for(var j=0;j<68;j++) {
+            if (j===37) items[1]=0.5;
+            if (j===42) items[2]=-0;
+            if (j===51) items=[3,6,9,12];
+            if (j===55) Object.defineProperty(items,"2",{
+              get:function(){++hits;return 7;}
+            });
+            try {
+              var r=measure(supply,j);
+              print(hits,r.sum,r.squares,r.last,r.items===items);
+            } catch(e) { print(e,hits); }
+          }
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            call::CALL_ARITIES.set(0);
+            slot::TEMPLATE.set(false);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if indexed::enabled() && slot::enabled() && [
+            "IBEX_JIT_NO_ARM_ARRAY_CALL", "IBEX_JIT_NO_ARM_CALL",
+            "IBEX_JIT_NO_ARM_COLD", "IBEX_JIT_NO_ARM_TEMPLATE",
+        ].iter().all(|key| std::env::var_os(key).is_none()) {
+            assert_ne!(call::CALL_ARITIES.get() & 2, 0);
+            assert!(slot::TEMPLATE.get());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn captured_keys_reload_and_fall_back_before_observable_reads() {
+        let src = r#"
+          function make(key) {
+            return function(a) {
+              var sum=0;
+              for(var i=0;i<5;i++) sum+=a[key]*i;
+              return sum;
+            };
+          }
+          var calls=0, sym=Symbol(), read=make(sym), other=make("x"), row={x:12};
+          row[sym]=3;
+          for(var n=0;n<56;n++) {
+            if(n===33) row[sym]=4;
+            if(n===37) Object.defineProperty(row,sym,{
+              get:function(){if (++calls===8) throw calls;return calls;}
+            });
+            try { print(read(row),other(row),calls); } catch(e) { print(e,calls); }
+          }
+          print(make(0)([7]),make({toString:function(){calls++;return "x";}})(row),calls);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            indexed::CAPTURED_READ.set(false);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if indexed::enabled() && std::env::var_os("IBEX_JIT_NO_ARM_CAPTURED_READ").is_none() {
+            assert!(indexed::CAPTURED_READ.get());
+        }
+    }
+
     #[test]
     fn indexed_calls_preserve_results_and_effects_across_refills() {
         let src = r#"

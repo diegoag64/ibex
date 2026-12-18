@@ -134,7 +134,8 @@ pub fn emit_aarch64(
         indexed_calls: indexed::adds_call_result(hir),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
-            && (crate::build_cfg::compares_records(hir)
+            && (indexed::reads_call_result(hir)
+                || crate::build_cfg::compares_records(hir)
                 || crate::build_cfg::updates_fields(hir) || crate::build_cfg::rebuilds_pair(hir)
                 || packed_doubles()
                 && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
@@ -1367,6 +1368,11 @@ impl<'a> Arm64Emitter<'a> {
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::Call { deopt, .. } | HirOp::CallProp { deopt, .. } | HirOp::Construct { deopt, .. } => {
                 self.guest_call(inst, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            HirOp::AllocObjBuf { tid, deopt } if self.direct_stores && self.cold_calls
+                && std::env::var_os("IBEX_JIT_NO_ARM_TEMPLATE").is_none() => {
+                self.allocate_template(dst, *tid, *deopt);
             }
             HirOp::ArrayPushRet { deopt, .. }
             | HirOp::CallBuiltinOp { deopt, .. }
