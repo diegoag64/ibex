@@ -44,7 +44,7 @@ An on-device launcher timed each fresh process from before `fork` through `wait4
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.919× on Pixel 10a, 1.993× on Pixel 5, 1.978× on M6 macOS, 1.944× on iOS Simulator on M6. 8 apps reached 1.67× on all four targets by point estimate and 7 at the lower 95% bound. 5 apps consistently cleared that lower-bound threshold across the recent full-suite comparisons. [Current package results](#retraining-the-arm64-interpreter-dispatcher)
+Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.919× on Pixel 10a, 1.993× on Pixel 5, 2.003× on M6 macOS, 1.941× on iOS Simulator on M6. 8 apps reached 1.67× on all four targets by point estimate and 7 at the lower 95% bound. 5 apps consistently cleared that lower-bound threshold across the recent full-suite comparisons. [Current package results](#full-rust-profiles-for-the-arm64-application-packages)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -849,6 +849,54 @@ The phone and all original and retained binary and bytecode hashes matched the p
 | Suite geometric mean | 1.652× | 1.833× (1.810–1.858) |
 
 Both compiler variants matched Node on the scored and training inputs of all 13 apps. Deferring loads changed five React DOM functions and left the other 12 apps’ bytecode identical. Direct placement changed nine React DOM functions and one Prettier function. The Prettier function had zero calls on both inputs. A separate fixture checked getter order and exceptions, mutations to a shared captured binding and return values. It matched the preceding compiler’s fuel and pause counts at five grants with GC stress on and off. [Compiler changes, package manifests, semantic checks and paired timings](timings-jitless-render-property-prefix.tar.gz)
+
+### Full Rust profiles for the ARM64 application packages
+
+The two Pixels, the M6 and the iOS simulator each ran five alternate application inputs to train Rust's optimizer at `2610d51b`. Each candidate used the same guest and C compiler settings as the matched control. All four previously selected Android dispatcher objects rebuilt byte for byte from the measured source. The matched control used the shipping Rust profile. The individually trained candidates used one application's alternate data, and the pooled build used all five. Android combined profiles from both phones. The two Apple targets each trained their own build.
+
+In the optimized VM crate, LLVM attached a positive function-entry count to the following numbers of functions. The counts precede final link-time optimization.
+
+| Rust profile | Android | M6 macOS | iOS Simulator |
+| --- | ---: | ---: | ---: |
+| Shipping | 20 | 20 | 20 |
+| Pooled | 598 | 597 | 597 |
+| Shop only | 263 | 263 | 263 |
+
+Each table entry below gives throughput relative to the matched build in 20 balanced rounds on the scored input. The ranges and measurements against each incumbent are in the archive.
+
+| Application and training input | Pixel 10a | Pixel 5 | M6 macOS | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Exact shop page · individual | 0.967× | 1.020× | 1.049× | 1.032× |
+| Exact shop page · pooled | 1.032× | 1.028× | 1.044× | 1.043× |
+| GraphQL · individual | 1.014× | 1.008× | 1.015× | 0.985× |
+| GraphQL · pooled | 1.006× | 1.014× | 0.973× | 1.015× |
+| MessagePack/XML/CSV · individual | 1.001× | 1.008× | 1.010× | 0.975× |
+| MessagePack/XML/CSV · pooled | 1.003× | 1.023× | 1.011× | 1.005× |
+| PostCSS · individual | 1.051× | 1.039× | 1.028× | 1.061× |
+| PostCSS · pooled | 1.068× | 1.026× | 1.031× | 1.060× |
+| Prettier · individual | 1.043× | 1.021× | 1.001× | 1.010× |
+| Prettier · pooled | 1.057× | 1.008× | 1.001× | 1.011× |
+
+M6 mini E collected the simulator training profiles. Competing builds held up its first timing round for 15 minutes, so mini F was queued with the same images and protocol. Mini E returned the first complete set of simulator comparisons. Each estimate uses one host.
+
+The second simulator completed all five screens and its independent PostCSS repeat. We released it after the primary full suite finished. The archive preserves its 6 complete supplementary suite rounds.
+
+Adoption required at least 2% more throughput and a lower 95% bound above parity against both the matched build and incumbent. Qualifying candidates repeated independently for 42 rounds, or 90 for the shop. A final 18-round comparison with all 13 applications had to clear parity against the incumbent at the lower 95% bound. The table gives the selected-package results against original Ibex. An unchanged target carries its preceding full-suite measurement.
+
+| Target | Adopted profiles | 13-app geometric mean | Apps ≥1.67× | Lower 95% limit ≥1.67× |
+| --- | --- | ---: | ---: | ---: |
+| Pixel 10a | None | 1.919× (1.893–1.940) | 10/13 | 9/13 |
+| Pixel 5 | None | 1.993× (1.981–2.007) | 9/13 | 8/13 |
+| M6 macOS | Exact shop page (individual), PostCSS (pooled) | 2.003× (1.992–2.013) | 13/13 | 11/13 |
+| iOS Simulator on M6 | PostCSS (individual) | 1.941× (1.922–1.960) | 13/13 | 10/13 |
+
+| Adopted application | Target | Vs. previous package | Vs. original Ibex |
+| --- | --- | ---: | ---: |
+| Exact shop page | M6 macOS | 1.067× (1.021–1.105) | 1.884× (1.825–1.939) |
+| PostCSS | M6 macOS | 1.034× (1.021–1.052) | 2.002× (1.983–2.018) |
+| PostCSS | iOS Simulator on M6 | 1.039× (1.013–1.064) | 1.928× (1.886–1.966) |
+
+The study recorded 4,132 timed launches and 360 scored and alternate checks at three fuel grants. The archive includes the raw training counters, paired timing rows, compiler profiles, target grants and package hashes. [Measurements and reproduction instructions](timings-jitless-arm64-rust-profiles.tar.gz)
 
 ### Retraining the ARM64 interpreter dispatcher
 
