@@ -44,7 +44,7 @@ An on-device launcher timed each fresh process from before `fork` through `wait4
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.888× on Pixel 10a, 1.964× on Pixel 5, 1.960× on M6 macOS, 1.912× on iOS Simulator on M6. 8 applications reached 1.67× on all four targets by point estimate, with 7 reaching it at the lower 95% bound. Five apps cleared that lower-bound threshold in this study and both preceding full-suite comparisons. [Current results by application](#native-utf-8-decoding-on-the-unchanged-protocol-application)
+Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.869× on Pixel 10a, 1.982× on Pixel 5, 1.978× on M6 macOS, 1.944× on iOS Simulator on M6. 8 apps reached 1.67× on all four targets by point estimate and 7 reached it at the lower 95% bound. 5 apps consistently cleared that lower-bound threshold across the recent full-suite comparisons. [Current results by application](#skipping-empty-graphql-validation-callbacks)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -835,6 +835,51 @@ The phone and all original and retained binary and bytecode hashes matched the p
 | Suite geometric mean | 1.652× | 1.833× (1.810–1.858) |
 
 Both compiler variants matched Node on the scored and training inputs of all 13 apps. Deferring loads changed five React DOM functions and left the other 12 apps’ bytecode identical. Direct placement changed nine React DOM functions and one Prettier function. The Prettier function had zero calls on both inputs. A separate fixture checked getter order and exceptions, mutations to a shared captured binding and return values. It matched the preceding compiler’s fuel and pause counts at five grants with GC stress on and off. [Compiler changes, package manifests, semantic checks and paired timings](timings-jitless-render-property-prefix.tar.gz)
+
+### Skipping empty GraphQL validation callbacks
+
+GraphQL’s validation visitors iterate over rules that can supply an enter or leave callback. The two native loops accounted for 7.0% of sampled cycles on Pixel 10a and 7.4% on Pixel 5. On the unchanged scored input, including warmup, the enter loop advanced past 689,922 empty callback slots and the leave loop advanced past 742,801. A guard restricted to packed tagged arrays matched zero slots. The arrays used holey tagged storage, and the individual entries held explicit null or undefined values. The compiler checks each slot and resumes ordinary execution at the first hole or callback.
+
+The prototype used the retained compilers, runtimes, native selections and separate guest training source. The two Android control executables matched their preceding package hashes. Both individual and batched checks ran for 26 rounds per phone. The batched version qualified for an independent 42-round repeat.
+
+| Phone | One slot vs. retained, 26 rounds | Consecutive slots vs. retained, 26 rounds | Consecutive slots vs. retained, 42 new rounds |
+| --- | ---: | ---: | ---: |
+| Pixel 10a | 1.020× (1.014–1.026) | 1.054× (1.046–1.062) | 1.052× (1.047–1.058) |
+| Pixel 5 | 1.013× (0.996–1.029) | 1.047× (1.016–1.077) | 1.065× (1.049–1.081) |
+
+The production compiler recognizes the loop from bytecode and checks register liveness. Each device compared the historical toolchain with the change, the current toolchain with the change, the current ordinary compiler, the incumbent and original Ibex in 36 balanced rounds. Eligibility required at least a 2% gain over the incumbent with a lower 95% bound over parity. The current optimized emitter also had to beat the ordinary emitter on the same runtime. The fastest eligible package entered an independent 18-round run of all 13 apps. A target kept the package when its GraphQL gain over the incumbent again cleared parity at the lower bound.
+
+| Target | Historical compiler with change vs. incumbent | Current compiler with change vs. incumbent | Retained toolchain | GraphQL vs. incumbent in 13-app repeat | Final GraphQL vs. original Ibex |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Pixel 10a | 1.054× (1.051–1.058) | 1.036× (1.032–1.040) | Historical | 1.060× (1.049–1.070) | 1.688× (1.677–1.700) |
+| Pixel 5 | 1.061× (1.042–1.080) | 1.021× (1.003–1.039) | Historical | 1.050× (1.029–1.070) | 1.589× (1.564–1.615) |
+| M6 macOS | 1.059× (1.043–1.075) | 1.065× (1.057–1.075) | Current | 1.061× (1.055–1.067) | 1.714× (1.697–1.735) |
+| iOS Simulator on M6 | 1.048× (1.027–1.069) | 1.036× (1.018–1.054) | Historical | 1.055× (1.039–1.069) | 1.705× (1.682–1.730) |
+
+With the runtime held fixed, the change in the current compiler increased GraphQL throughput by 5.1% on Pixel 10a, 5.4% on Pixel 5, 7.7% on M6 macOS, 5.7% on iOS Simulator on M6.
+
+Clean rebuilds reproduced the C, bytecode, guest objects and executables of all 12 compiler packages byte for byte. The historical runtime is `1f1ab6a3`. The current runtime in this study is `eb990a15`. Both complete input sequences matched Node. All four targets reproduced the expected answers, fuel and pauses for each of four GraphQL packages under three fuel grants. Separate mutation fixtures covered thrown callbacks, inherited indexed getters, truncation and garbage collection. Compiling every function in all 13 inputs produced identical C and bytecode for the 12 other apps, whose timed packages also retained their preceding hashes. The table gives each target’s latest full-suite measurements relative to original Ibex at `e4126815`.
+
+| Application vs. original Ibex | Pixel 10a | Pixel 5 | M6 macOS | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.631× | 1.671× | 1.702× | 1.666× |
+| `server-access-log` | 2.322× | 3.260× | 2.540× | 2.543× |
+| `server-position-feed` | 1.726× | 2.186× | 2.212× | 2.119× |
+| `react-tsx-native` | 1.775× | 2.023× | 1.938× | 1.790× |
+| `edge-api-hono` | 2.107× | 2.142× | 1.918× | 2.048× |
+| `graphql-engine` | 1.688× | 1.589× | 1.714× | 1.705× |
+| `react-dom-ssr` | 1.740× | 1.735× | 1.735× | 1.722× |
+| `search-etl-minisearch` | 2.066× | 2.046× | 2.018× | 2.008× |
+| `css-linter-postcss` | 1.570× | 1.485× | 1.935× | 1.877× |
+| `prettier-format-js` | 1.641× | 1.584× | 1.744× | 1.695× |
+| `async-sse-pipeline` | 3.228× | 3.847× | 3.174× | 2.965× |
+| `protocols-msgpack-xml-csv` | 1.587× | 1.539× | 1.709× | 1.696× |
+| `spatial-delaunay-rbush` | 1.738× | 1.797× | 1.822× | 1.823× |
+| 13-app geometric mean | 1.869× (1.841–1.896) | 1.982× (1.971–1.993) | 1.978× (1.957–1.998) | 1.944× (1.915–1.974) |
+| Applications ≥1.67× | 9/13 | 9/13 | 13/13 | 12/13 |
+| Applications with lower bound ≥1.67× | 8/13 | 8/13 | 12/13 | 12/13 |
+
+Across all four targets, 8 apps reached 1.67× by point estimate and 7 reached it at the lower 95% bound. Across this and the preceding full-suite comparisons, 5 apps consistently cleared that lower bound. Android used its default scheduler. The Apple mobile measurement used Simulator on an M6. [Raw samples, package manifests, profiles and rebuild instructions](timings-jitless-graphql-nullish-visitors.tar.gz)
 
 ### Bound GraphQL calls and PostCSS position lookups on Android
 
