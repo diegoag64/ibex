@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.618× on Pixel 10a, 1.877× on Pixel 5, 1.834× on macOS M6, 1.786× on iOS Simulator on M6. 4 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-edit-distance-rows)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.637× on Pixel 10a, 1.897× on Pixel 5, 1.871× on macOS M6, 1.817× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-indexed-buffer-walks)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -538,6 +538,64 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 ```
 
 The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
+
+## Delaunay nearest-neighbor search on ARM64
+
+In the retained Delaunay/RBush package, nearest-neighbor walking (Delaunay’s `_step`) accounted for 18.4% of sampled Pixel 10a cycles. Edge legalization accounted for 15.9%. The walk follows triangle indices through typed arrays and compares squared distances. A compiler experiment counted 1,048,767 completed walk iterations. An early continue in edge legalization completed only nine fast iterations in 353,736 entries. Restricting the optimization to loop headers with one backedge removed that check from edge legalization. A separate 32-launch sample of the selected Pixel 10a package put the walk at 10.8% of cycles and edge legalization at 18.4%.
+
+Ibex compiles the guarded, read-only walk from ordinary bytecode. The straight-line calculation before the loop shares its checked array views and numeric registers with the loop. If the walk leaves the supported path, ordinary code resumes with the values and fuel from the last completed iteration. Across the 13 applications’ selected functions, the compiler emitted one such region, in Delaunay. In a 32-round Pixel 10a screen, guarding the two layouts measured 1.692× (1.686–1.698) against original Ibex. Using a general numeric-kind load measured 1.665× (1.661–1.669). Arrays that supply subscripts use a guarded signed or unsigned 32-bit load. Other loop arrays use a guarded Float64 load. Alternative layouts take the ordinary path.
+
+All four targets used the same 50 selected functions and the same compiler variant. The matched control used those functions, the same runtime archives and flags, and a guest profile trained on the same separate input. Each target completed 72 balanced confirmation rounds. Intervals are paired 95% bootstrap intervals. The linked Android executable was 1,240 bytes smaller than the matched control. The two Apple executable sizes were identical to their controls.
+
+| Delaunay throughput | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Previous package / original Ibex | 1.486× (1.484–1.488) | 1.468× (1.453–1.483) | 1.557× (1.552–1.562) | 1.522× (1.512–1.532) |
+| Indexed walk / matched control | 1.142× (1.139–1.144) | 1.144× (1.131–1.159) | 1.186× (1.183–1.188) | 1.171× (1.161–1.182) |
+| Indexed walk / previous package | 1.143× (1.141–1.146) | 1.207× (1.192–1.221) | 1.184× (1.182–1.185) | 1.172× (1.163–1.182) |
+| Indexed walk / original Ibex | 1.699× (1.695–1.703) | 1.771× (1.753–1.791) | 1.843× (1.837–1.849) | 1.784× (1.771–1.797) |
+
+The two held-out inputs used 3,989 points from a different random seed. One grouped the points into 21 clusters and issued 827 nearest-neighbor queries. The other skipped those queries and retained triangulation, Voronoi and RBush work. Each input ran for 36 balanced rounds per target.
+
+| Held-out throughput vs. matched control | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Clustered points and queries | 1.227× (1.221–1.234) | 1.285× (1.264–1.307) | 1.281× (1.277–1.285) | 1.265× (1.251–1.280) |
+| Construction only | 1.004× (0.992–1.013) | 0.999× (0.981–1.016) | 1.003× (0.997–1.011) | 1.000× (0.978–1.023) |
+
+Early macOS screening ran on M6 mini F. A concurrent JIT study occupied F during the later rounds. The final layout comparisons, held-out inputs, confirmation and full macOS suite ran on M6 mini E, serialized with its iOS Simulator runs.
+
+Mini F subsequently completed a separate 72-round confirmation, measuring 1.840× (1.838–1.843) against original Ibex and 1.190× (1.186–1.194) against the matched control.
+
+### All 13 applications after indexed buffer walks
+
+All 13 applications ran for 18 balanced rounds per target against original Ibex at `e4126815`. The other 12 applications used the preceding suite’s exact binaries and bytecode, checked by SHA-256. The suite gives each application equal weight.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.411× | 1.690× | 1.675× | 1.767× |
+| `server-access-log` | 1.770× | 3.280× | 2.527× | 2.369× |
+| `server-position-feed` | 1.390× | 2.191× | 2.170× | 1.988× |
+| `react-tsx-native` | 1.468× | 1.590× | 1.647× | 1.519× |
+| `edge-api-hono` | 1.803× | 2.110× | 1.934× | 2.017× |
+| `graphql-engine` | 1.550× | 1.525× | 1.618× | 1.599× |
+| `react-dom-ssr` | 1.438× | 1.522× | 1.555× | 1.521× |
+| `search-etl-minisearch` | 2.048× | 2.052× | 2.048× | 2.001× |
+| `css-linter-postcss` | 1.413× | 1.392× | 1.646× | 1.620× |
+| `prettier-format-js` | 1.569× | 1.569× | 1.459× | 1.443× |
+| `async-sse-pipeline` | 2.625× | 3.849× | 3.161× | 2.806× |
+| `protocols-msgpack-xml-csv` | 1.468× | 1.446× | 1.627× | 1.611× |
+| `spatial-delaunay-rbush` | 1.698× | 1.752× | 1.843× | 1.796× |
+| **Suite** | **1.637×** | **1.897×** | **1.871×** | **1.817×** |
+| Apps at ≥1.67× | 5/13 | 7/13 | 7/13 | 7/13 |
+
+5 of 13 applications reached 1.67× across all four targets. All four lower confidence bounds exceeded 1.67× for `server-access-log`, `edge-api-hono`, `search-etl-minisearch`, `async-sse-pipeline`, `spatial-delaunay-rbush`. The Apple mobile target is an iOS Simulator running on an M6.
+
+A second 18-round macOS suite on mini F measured 1.865× (1.855–1.872) over original Ibex across all 13 applications. Delaunay measured 1.834× (1.827–1.841) in that suite.
+
+### Reproducing the Delaunay measurements
+
+The study verified 10,510 timed launches across screening, held-out inputs, confirmation and the full suite. Each launch checked the Node result, full sequence and iteration count. Every optimized package matched the expected bytecode fuel. Both phones recorded thermal status zero before and after each accepted round. A separate 292-launch fixture checked interpreted and native output, fuel and pause counts across fuel grants and GC stress settings. A further 146 native launches with Clang’s undefined-behavior sanitizer matched the same bytecode results. [Raw observations and build metadata](results-jitless-arm-67-percent.json)
+
+Use `26b54210` for the indexed walks and `46f23029` for the matched control. The selected profile is `entry.profdata`. Use the `110180f3` runtime archives and the general runtime profiles. Compile the scored file at the pathname in the manifest. For the alternate inputs, pass stdin with `--filename` set to the same pathname. Use `--aot-select selection.json --emit-c guest.c -o app.ibc`, then compile with the manifest flags and `-fprofile-instr-use=<profile>`. Use the platform SDKs and link commands below, with output names `android`, `mac` and `sim`. Rebuilding from the landed compiler reproduced the scored bytecode, generated C, three object files and three executables by SHA-256. When applying the macOS-trained guest profile on Android, Clang ignored mismatched counters for five of 112 functions in the selected package. The manifest includes the diagnostics. [Inputs, selection and guest profiles](profiles-jitless-arm64-indexed-walks.tar.gz) · [Runtime profiles](profiles-jitless-arm-symbol-captures.tar.gz)
 
 ## MiniSearch fuzzy search on ARM64
 
