@@ -2700,3 +2700,28 @@ On the larger formatter input, Pixel 10a reached 1.044× (0.998–1.111) against
 Across both phones the study recorded 1,712 timed launches, 102 release checks of results, fuel and suspensions, 14 training launches, and 18 diagnostic launches. The benchmark used engine source at 4a62b1c2. The archive includes the ordinary and experimental compiler patches, release profiles and image hashes, generated-code comparison, instructions to rebuild the packages and samples for every timing round. [Rebuild recipe and measurements](timings-jitless-android-typed-prettier.tar.gz)
 
 Across both physical phones, native M6 and iOS Simulator, 8/13 workloads reach 1.67× original JIT-less Ibex by point estimate. 7/13 clear that mark at all four lower confidence bounds, and 5/13 also have prior independent confirmation.
+
+### Optional closure arguments and string methods in Android Prettier
+
+On both phones the typed callers entered the previously rejected scanner closure 438 times on the scored formatter input. All 438 calls executed the cached native `String.prototype.charAt` and then returned to ordinary code at the global read of `RegExp`. On the larger input, 3,351 calls reached the same read and two exited at the preceding method call. The stock compiler had exited at the call to the scanner itself. An isolated host probe found that lockdown left the global’s ordinary property cache populated, while the typed tier’s writable-slot lookup returned no slot.
+
+We compiled each selection with stock Ibex and with an experimental compiler that can leave the optional property read to ordinary code and execute checked one-argument string calls. The five-function selection used the entry functions and closure targets seen on the alternate input. Of the intermediate selections of 9, 17, 25 and 33 functions, 25 was the smallest that emitted the scanner and both observed callers. The 43-function selection came from the preceding experiment. Each phone trained its guest profiles separately on the alternate input.
+
+| Selection, experimental vs. stock compiler | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| 5 functions | 0.964× (0.905–1.019) | 1.001× (0.988–1.014) |
+| 25 functions | 1.000× (0.998–1.002) | 1.004× (0.991–1.015) |
+| 43 functions | 1.006× (0.952–1.074) | 0.996× (0.983–1.009) |
+
+The table gives paired throughput ratios and 95% bootstrap intervals for the scored formatter. Each candidate also had to improve on both the retained package and its freshly relinked guest by at least 2%, with each lower confidence bound above parity, to enter a repeat. The 25-function screen ran separately. The archive includes the control comparisons, individual times and the larger-input results.
+
+| Scored formatter | Retained vs. original Ibex | Best selection vs. retained in screening | Selected package |
+| --- | ---: | ---: | --- |
+| Pixel 10a | 1.687× (1.628–1.748) | small-strings 1.005× (0.939–1.078) | Preceding package |
+| Pixel 5 | 1.649× (1.630–1.667) | core-strings 0.995× (0.983–1.009) | Preceding package |
+
+In a separate ARM64 macOS diagnostic, a checked read from the existing own-data property cache handled 661 global loads on the scored input and 5,327 on the larger input. In the scored run, all 438 scanner calls then returned to their callers, which exited when they attempted the next closure at offset 23. On the larger input, 3,351 calls reached that same closure. Selecting it explicitly still produced no typed call target on either input. The compiler trace stopped at the first one-argument method call, at offset 10. Both inputs matched the Node sequence and original fuel. This diagnostic measures execution paths. The Android timing table uses the compiler without that experimental global read.
+
+The correctness fixture uncovered a shared VM bug in which `null.length` and `undefined.length` could skip the required TypeError. Commit `31ff3c67` fixes the property-read slow path. The scanner fixture matches Node in ordinary, forced-typed and normal execution with four fuel settings, both with and without GC stress. The phones completed 84 additional checks in total on the corrected runtime, covering outputs, fuel and suspension counts. The timing screens and original study comparisons used runtime source at `2043541a`.
+
+Across both phones, native M6 and iOS Simulator, 8/13 workloads reach 1.67× the original JIT-less Ibex by point estimate, 7/13 clear that threshold at all four lower bounds, and 5/13 also have prior independent confirmation. The study recorded 940 timed launches. [Rebuild instructions, input checks and paired samples](timings-jitless-android-optional-closure.tar.gz)
