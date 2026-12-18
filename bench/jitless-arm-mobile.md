@@ -751,6 +751,51 @@ In an independent 18-round run of all 13 apps on Pixel 5, React DOM measured 1.7
 
 The shipping compiler reproduced the tested bytecode for both inputs of all 13 apps and all four current-emitter C outputs. A focused test of mutable captures and a catch handler returned the same value, fuel and pause counts at five grants with GC stress on and off. [Builds, compiler patch, profiles, opcode counts and paired measurements](timings-jitless-render-captures.tar.gz)
 
+### Loading captures after the renderer reads a task
+
+React DOM’s retry function reads a task’s properties before choosing its object, text or empty path. The compiler experiment deferred its capture loads past at most six entry instructions. Each property access ran in source order and could invoke a getter or throw. A strict comparison could stay ahead of the loads only when its target needed no captures. The compiler kept the original load before a protected access, so catch handlers could see the same values.
+
+We also tested placing the loads directly at branch destinations with a single predecessor. Branches into shared destinations kept the preceding compiler’s behavior. Separately, two packages compiled the hot retry function (342) ahead of time, one with the preceding compiler and one with deferred capture loads. Each native selection used a profile trained on the alternate input. For direct placement, every selected native function body matched its deferred-load build byte for byte on both inputs, allowing the same guest profile to be used.
+
+| Throughput vs. preceding package, except where labeled (paired 95% interval) | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| Deferred loads, screen | 1.019× (1.016–1.023) | 1.022× (0.998–1.047) |
+| Deferred loads and native retry, screen | 0.984× (0.977–0.990) | 0.986× (0.966–1.006) |
+| Native retry with preceding compiler, screen | 1.006× (0.943–1.078) | 0.935× (0.917–0.952) |
+| Direct load placement, screen | 1.113× (1.014–1.224) | 1.008× (0.986–1.031) |
+| Direct placement / deferred loads, screen | 1.029× (0.933–1.131) | 1.003× (0.983–1.023) |
+| Direct load placement, 45 paced rounds (screen) | 1.024× (1.016–1.031) | — |
+| Direct placement / deferred loads, paced screen | 1.002× (0.994–1.009) | — |
+
+The initial screens used 25 rounds on Pixel 10a and 24 on Pixel 5. During the first direct-placement screen, the Pixel 10a battery rose from 36.0 °C to 37.9 °C. The same retained binary ranged from 33.0 to 94.9 ms per iteration. We therefore ran a separate balanced study with two seconds idle between rounds and 45 rounds per stage. Each stage kept the default scheduler and compared original Ibex, the selected package, the preceding compiler and both compiler changes. The screens required at least 2% higher throughput than the selected package with a lower confidence bound above parity, followed by an independent confirmation. The direct-placement candidate also had to beat the deferred-load build. Timings used fresh processes, balanced execution orders, the default heap and normal Android scheduling.
+
+On Pixel 10a, the scored render loaded 15,523,947 captured values with the preceding compiler, 13,671,441 with deferred loads and 13,671,441 with direct placement. Their interpreter dispatch totals were 42,765,048, 42,905,277 and 42,461,343, respectively. On Pixel 5, the scored render loaded 16,052,887 captured values with the preceding compiler, 14,200,381 with deferred loads and 14,200,381 with direct placement. Their interpreter dispatch totals were 47,630,167, 47,770,396 and 47,326,462, respectively.
+
+Both phones retained their preceding package. A fresh 18-round run of all 13 apps on Pixel 10a used the standard timing protocol and the previously selected packages. The latest complete runs put 8 of 13 apps at or above 1.67× the original on all four targets. 5 meet that threshold at the lower 95% bound on all four.
+
+The direct-placement build in the paced screen was 1.783× (1.772–1.794) relative to original Ibex and 1.007× (0.998–1.016) relative to its matched shipping compiler. In the full suite the retained React DOM package measured 1.692× (1.662–1.724) relative to original Ibex. Rebuilding that package with the shipping compiler measured 1.713× (1.687–1.739) relative to original Ibex and 1.012× (0.991–1.035) relative to the retained package.
+
+The phone and all original and retained binary and bytecode hashes matched the previous full suite. The battery sensor ranged from 24.3–26.0 °C in that run and 39.6–41.2 °C in this run. Median React DOM time rose from 47.5 to 114.7 ms for original Ibex and from 29.4 to 68.6 ms for the retained package. Both slowed in absolute terms. The three additional point estimates above 1.67× in the warmer run were position feed, the TSX dashboard and React DOM. Their intervals crossed the threshold. Five apps clear the target on all four platforms in both comparisons.
+
+| Pixel 10a application | Previously selected vs. original, preceding full suite | Same package vs. original, fresh full suite |
+| --- | ---: | ---: |
+| `exact3-shop-page` | 1.292× | 1.549× (1.344–1.770) |
+| `server-access-log` | 1.767× | 2.360× (2.108–2.677) |
+| `server-position-feed` | 1.449× | 1.704× (1.571–1.866) |
+| `react-tsx-native` | 1.569× | 1.726× (1.643–1.826) |
+| `edge-api-hono` | 1.737× | 2.057× (1.957–2.174) |
+| `graphql-engine` | 1.549× | 1.566× (1.529–1.589) |
+| `react-dom-ssr` | 1.617× | 1.692× (1.662–1.724) |
+| `search-etl-minisearch` | 2.027× | 2.051× (2.021–2.072) |
+| `css-linter-postcss` | 1.447× | 1.544× (1.497–1.586) |
+| `prettier-format-js` | 1.636× | 1.649× (1.636–1.669) |
+| `async-sse-pipeline` | 2.522× | 3.365× (3.086–3.704) |
+| `protocols-msgpack-xml-csv` | 1.468× | 1.492× (1.472–1.518) |
+| `spatial-delaunay-rbush` | 1.696× | 1.720× (1.699–1.746) |
+| Suite geometric mean | 1.652× | 1.833× (1.810–1.858) |
+
+Both compiler variants matched Node on the scored and training inputs of all 13 apps. Deferring loads changed five React DOM functions and left the other 12 apps’ bytecode identical. Direct placement changed nine React DOM functions and one Prettier function. The Prettier function had zero calls on both inputs. A separate fixture checked getter order and exceptions, mutations to a shared captured binding and return values. It matched the preceding compiler’s fuel and pause counts at five grants with GC stress on and off. [Compiler changes, package manifests, semantic checks and paired timings](timings-jitless-render-property-prefix.tar.gz)
+
 ### Bound GraphQL calls and PostCSS position lookups on Android
 
 We tested two changes on the original bundled JavaScript inputs under ordinary Android scheduling. Throughput ratios use balanced rotations of native packages on the same phone. Parentheses give 95% intervals from 4,000 bootstrap samples of paired rounds. A new package needed at least 2% higher throughput than the retained one, with the lower bound above parity in screening and fresh confirmation. Adding native visitors or the lookup also had to beat the matched build.
