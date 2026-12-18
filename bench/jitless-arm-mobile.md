@@ -2550,3 +2550,34 @@ In separate protocol launches pinned to CPU 7, the hardware counters below cover
 | Pixel 5 | flow | 0.998× | 1.021× | 0.998× |
 
 The study recorded 1,466 timed launches, 20 transition-counting launches, 43 LLVM training runs and 263 device checks of output and metering. The matched protocol control exceeded four minutes at a grant of 97 and 150 seconds at a grant of 32,749 on both phones. All five configurations agreed on output, fuel and pauses at 32,749 on Pixel 5 Prettier. Across the two physical Pixels, native M6 and iOS Simulator, 8/13 clear 1.67× original Ibex on all four point estimates and 7/13 clear it at all four lower 95% bounds. [Exit counts, profiles, correctness checks, package recipe and timings](timings-jitless-android-dispatch-successors.tar.gz)
+
+### Repeated JSON strings and field names in the Android shop
+
+We compared six JSON parser changes on the unchanged Exact shop workload at `adbf4318`. Two parsers reused immutable ASCII string values within a single document. Two used word-sized comparisons for repeated field names. Two more copied verified matches from the persistent key table into the per-document predictor. Each comparison had a freshly rebuilt stock parser, the retained shop package and original Ibex. All six candidates used the same JavaScript, guest machine code and release profiles as the stock parser. The table gives paired throughput ratios and 95% intervals from 80 rounds per phone under normal Android scheduling. The last column uses a separate, larger catalog and 36 rounds.
+
+| Phone | Parser change | Scored / stock | Scored / retained | Larger catalog / stock |
+| --- | --- | ---: | ---: | ---: |
+| Pixel 10a | Short string values | 0.973× (0.937–1.010) | 0.992× (0.956–1.031) | 0.995× (0.981–1.009) |
+| Pixel 10a | String values up to 32 bytes | 1.016× (0.970–1.065) | 1.036× (0.993–1.081) | 0.991× (0.974–1.007) |
+| Pixel 10a | Overlapping key reads | 0.996× (0.957–1.038) | 1.031× (0.997–1.070) | 0.986× (0.970–1.002) |
+| Pixel 10a | Cached key words | 0.960× (0.928–0.993) | 0.994× (0.962–1.026) | 0.985× (0.969–1.001) |
+| Pixel 10a | Promote matched keys | 1.004× (0.966–1.044) | 1.024× (0.986–1.063) | 0.983× (0.970–0.996) |
+| Pixel 10a | Promote and cache key words | 1.009× (0.967–1.053) | 1.029× (0.992–1.068) | 0.988× (0.974–1.002) |
+| Pixel 5 | Short string values | 0.981× (0.947–1.007) | 0.975× (0.941–1.000) | 0.998× (0.982–1.015) |
+| Pixel 5 | String values up to 32 bytes | 0.982× (0.971–0.994) | 0.977× (0.968–0.986) | 0.987× (0.970–1.004) |
+| Pixel 5 | Overlapping key reads | 0.980× (0.970–0.990) | 0.967× (0.956–0.977) | 0.977× (0.962–0.993) |
+| Pixel 5 | Cached key words | 0.980× (0.969–0.990) | 0.966× (0.956–0.977) | 0.969× (0.954–0.985) |
+| Pixel 5 | Promote matched keys | 1.019× (1.006–1.032) | 1.004× (0.992–1.015) | 1.009× (0.993–1.027) |
+| Pixel 5 | Promote and cache key words | 0.986× (0.969–1.002) | 0.971× (0.954–0.987) | 0.992× (0.975–1.008) |
+
+Across 776 document parses in one scored process, the short-value cache reused 46,366 of 145,888 strings (31.8%). The 32-byte variant reused 29,682 (20.3%). The key trace found 105,814 local predictor hits in 243,664 field reads. Of those local hits, 36,704 had a key and colon totaling eight to sixteen bytes. Both phones produced the same counts.
+
+Copying a verified persistent hit into the local predictor changed local hits from 105,814 to 195,552 of the same 243,664 field reads. The stock parser found 131,626 matches in the persistent table and the promotion variant found 41,888 there.
+
+Pixel 5 used a median of 6 minor collections in the scored stock process and 6 with the short-value cache. Median process peak RSS was 10.5 and 10.5 MiB respectively. The archive includes the same measurements for Pixel 10a and resource readings from the other four Android workloads still below the target on either phone.
+
+All eight major collections in each scored PostCSS process started at 1,024 live dictionary shapes. The callback table held 46 entries against its threshold of 16,384. Across four diagnostic launches per phone, cumulative major pauses had a median of 38.6 ms on Pixel 10a and 33.5 ms on Pixel 5. The larger PostCSS input triggered 64 major collections per process.
+
+Adoption required at least 2% more throughput with a lower 95% bound above parity against both stock and the retained package in screening and an independent repeat. A replacement also had to beat the retained package at the lower bound in a full-suite run. The retained packages keep their scores. None of the six parser changes cleared the adoption criteria. Across the two Pixels, native M6 and iOS Simulator, 8/13 applications clear 1.67× original Ibex on all four point estimates and 7/13 at all four lower confidence bounds.
+
+The study includes 4,008 timed launches, 108 device checks of output and metering, 108 process counter measurements on CPU 7 and 16 parser traces, 32 collection traces and 96 process memory and collection measurements. Both inputs were independently recompiled and relinked for every measured parser. [Patches, input hashes, device samples, checks and rebuild recipe](timings-jitless-android-shop-json.tar.gz)
