@@ -153,16 +153,7 @@ impl Arm64Emitter<'_> {
     }
 
     pub(super) fn unpack_present(&mut self, miss: Label) {
-        let mut a = Arm64Asm::new(&mut self.buf);
-        a.cmp_w_imm(X_SCR0, SV_EMPTY_BITS);
-        a.b_cond(ArmCond::Eq, miss);
-        // Indexed reads still defer BigInts, symbols and host capabilities.
-        a.and_w_low_three(X_SCR1, X_SCR0);
-        a.cmp_w_imm(X_SCR1, ibex_value::value_core::STAG_BIGINT);
-        a.b_cond(ArmCond::Eq, miss);
-        a.cmp_w_imm(X_SCR1, SV_TAG_SYM_OR_CAP);
-        a.b_cond(ArmCond::Eq, miss);
-        self.emit_unpack_sv_scr0();
+        self.emit_unpack_sv_scr0(Some(miss));
     }
 
     pub(super) fn indexed_store(&mut self, obj: ValId, key: ValId, val: ValId, deopt: u32) {

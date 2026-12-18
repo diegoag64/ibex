@@ -494,7 +494,7 @@ impl<'a> Arm64Emitter<'a> {
     }
 
     // SCR0 comes from a 32-bit load, so bits 32..47 are already clear.
-    fn emit_unpack_sv_scr0(&mut self) {
+    fn emit_unpack_sv_scr0(&mut self, miss: Option<Label>) {
         let lbl_far = self.buf.new_label();
         // @ref LLP 0032.001#2.3 — the low tag selects the high pointer bits.
         const {
@@ -513,6 +513,17 @@ impl<'a> Arm64Emitter<'a> {
 
             a.buf.set_section(Section::Far);
             a.buf.bind(non_object);
+            // Checked reads defer holes, BigInts, symbols and host capabilities.
+            // None can be an object. Reuse the tag that sent us here.
+            if let Some(miss) = miss {
+                const { assert!(SV_EMPTY_BITS & SV_TAG_MASK != SV_TAG_OBJECT) }
+                a.cmp_w_imm(X_SCR0, SV_EMPTY_BITS);
+                a.b_cond(ArmCond::Eq, miss);
+                for tag in [ibex_value::value_core::STAG_BIGINT, SV_TAG_SYM_OR_CAP] {
+                    a.cmp_w_imm(X_SCR1, tag);
+                    a.b_cond(ArmCond::Eq, miss);
+                }
+            }
             a.cmp_w_imm(X_SCR1, SV_TAG_STRING);
             a.b_cond(ArmCond::Ne, non_pointer);
             a.eor_w(X_SCR0, X_SCR0, X_SCR1);
@@ -568,32 +579,19 @@ impl<'a> Arm64Emitter<'a> {
 
             a.buf.bind(lbl_imm);
             a.lsr_w_imm(X_SCR0, X_SCR0, 3);
-            let l1 = a.buf.new_label();
-            let l2 = a.buf.new_label();
-            let l3 = a.buf.new_label();
-            let l4 = a.buf.new_label();
-            a.cmp_w_imm(X_SCR0, 1);
-            a.b_cond(ArmCond::Eq, l1);
-            a.cmp_w_imm(X_SCR0, 2);
-            a.b_cond(ArmCond::Eq, l2);
-            a.cmp_w_imm(X_SCR0, 3);
-            a.b_cond(ArmCond::Eq, l3);
-            a.cmp_w_imm(X_SCR0, 4);
-            a.b_cond(ArmCond::Eq, l4);
+            let tags = [VAL_ETAG_UNDEFINED, VAL_ETAG_NULL, VAL_ETAG_FALSE, VAL_ETAG_TRUE];
+            let labels = tags.map(|_| a.buf.new_label());
+            for (i, label) in labels.into_iter().enumerate() {
+                a.cmp_w_imm(X_SCR0, i as u32 + 1);
+                a.b_cond(ArmCond::Eq, label);
+            }
             a.mov_imm64(X_SCR0, VAL_ETAG_EMPTY);
             a.b(lbl_done);
-            a.buf.bind(l1);
-            a.mov_imm64(X_SCR0, VAL_ETAG_UNDEFINED);
-            a.b(lbl_done);
-            a.buf.bind(l2);
-            a.mov_imm64(X_SCR0, VAL_ETAG_NULL);
-            a.b(lbl_done);
-            a.buf.bind(l3);
-            a.mov_imm64(X_SCR0, VAL_ETAG_FALSE);
-            a.b(lbl_done);
-            a.buf.bind(l4);
-            a.mov_imm64(X_SCR0, VAL_ETAG_TRUE);
-            a.b(lbl_done);
+            for (label, tag) in labels.into_iter().zip(tags) {
+                a.buf.bind(label);
+                a.mov_imm64(X_SCR0, tag);
+                a.b(lbl_done);
+            }
         }
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_done);
@@ -1001,13 +999,13 @@ impl<'a> Arm64Emitter<'a> {
             }
             HirOp::LoadObjSlot { obj, slot } => {
                 self.load_field_bits(*obj, *slot, None);
-                self.emit_unpack_sv_scr0();
+                self.emit_unpack_sv_scr0(None);
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::LoadObjOverflowSlot { obj, ov_slot, deopt } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_field_bits(*obj, *ov_slot, Some(dlbl));
-                self.emit_unpack_sv_scr0();
+                self.emit_unpack_sv_scr0(None);
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::GetUpval(idx) => {
@@ -1017,7 +1015,7 @@ impl<'a> Arm64Emitter<'a> {
                     a.add_x(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, (CL_OFF_UPVALS + (*idx as usize) * 4) as u32);
                 }
-                self.emit_unpack_sv_scr0();
+                self.emit_unpack_sv_scr0(None);
                 self.store_gp(dst, X_SCR0);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
@@ -1048,7 +1046,7 @@ impl<'a> Arm64Emitter<'a> {
                     a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, UPVAL_OFF_VALUE as u32);
                 }
-                self.emit_unpack_sv_scr0();
+                self.emit_unpack_sv_scr0(None);
                 self.store_gp(dst, X_SCR0);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]

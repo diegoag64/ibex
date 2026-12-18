@@ -74,6 +74,12 @@ impl Arm64Emitter<'_> {
         }
     }
 
+    // @ref LLP 0032.002#2.3 — the snapshot retains only private own-slot pairs.
+    pub(super) fn inline_pair(&self, ic: u8) -> Option<crate::hir::InlinePair> {
+        let &(_, pair) = self.hir.inline_pairs.iter().find(|&&(site, _)| site == ic)?;
+        std::env::var_os("IBEX_JIT_NO_INLINE_PAIR").is_none().then_some(pair)
+    }
+
     pub(super) fn cached_field(&mut self, dst: ValId, obj: ValId, atom: u16, ic: u8, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
         // @ref LLP 0032.002#2.3 — capture the live next property once.
@@ -89,9 +95,16 @@ impl Arm64Emitter<'_> {
         // The helper remains authoritative on any miss. In particular,
         // a new layout or a replaced value can now require a getter.
         let done = self.buf.new_label();
-        if let Some(&(_, slots)) = self.hir.soft_reads.iter().find(|&&(v, _)| v == dst)
-            && std::env::var_os("IBEX_JIT_NO_SOFT_READ").is_none()
-        {
+        let slots = self.hir.soft_reads.iter().find(|&&(v, _)| v == dst)
+            .filter(|_| std::env::var_os("IBEX_JIT_NO_SOFT_READ").is_none())
+            .map(|&(_, slots)| slots)
+            .or_else(|| {
+                let [a, b] = self.inline_pair(ic)?;
+                #[cfg(test)]
+                EMITTED.set(EMITTED.get() | 32);
+                Some(crate::hir::InlineSlots([a, b, (0, 0), (0, 0)]))
+            });
+        if let Some(slots) = slots {
             let slow = self.buf.new_label();
             self.read_slots(obj, &slots, slow);
             Arm64Asm::new(&mut self.buf).b(done);
@@ -205,7 +218,7 @@ impl Arm64Emitter<'_> {
         const { assert!(OBJ_OFF_SLOTS == SVA_OFF_DATA) }
         a.add_x_lsl(2, 2, 3, 2);
         a.ldr_w(X_SCR0, 2, OBJ_OFF_SLOTS as u32);
-        self.emit_unpack_sv_scr0();
+        self.emit_unpack_sv_scr0(None);
         self.store_gp(dst, X_SCR0);
     }
 
