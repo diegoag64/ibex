@@ -2,13 +2,18 @@
 export function init(standalone = false, heapLimit = 0x7fffffff) {
   // @ref LLP 0019.003#63-script-contexts — keep the private codec usable
   // after a context replaces its public typed array constructors.
-  const {Array,ArrayBuffer,DataView,Math,Number,Object,SharedArrayBuffer,String,Symbol,Uint8Array,Uint32Array} = globalThis;
+  const {Array,ArrayBuffer,DataView,Math,Number,Object,SharedArrayBuffer,String,Symbol,SyntaxError,Uint8Array,Uint32Array} = globalThis;
+  // @ref LLP 0019.003#32-binary-data — capture before userland can replace the codecs.
+  const {toHex, toBase64} = Uint8Array.prototype;
+  const {fromHex, fromBase64} = Uint8Array;
+  const urlOptions = {alphabet:"base64url", omitPadding:true};
   const _te = new TextEncoder();
   const _td = new TextDecoder("utf-8", { ignoreBOM: true });
 
   function toUtf8Bytes(str) { return _te.encode(String(str)); }
 
   function encodeHex(bytes) {
+    if (toHex && viewTag.call(bytes) === "Uint8Array") return toHex.call(bytes);
     let out = "";
     for (let i = 0; i < bytes.length; i++) {
       const b = bytes[i];
@@ -24,6 +29,14 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   }
   function decodeHex(str) {
     const clean = String(str);
+    if (host?.bufferDecode) {
+      const bytes = host.bufferDecode(clean,true,false);
+      if (bytes) return bytes;
+    } else if (fromHex) {
+      try { return fromHex(clean); }
+      catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+    }
+    // Node truncates at the first invalid pair, including an odd trailing digit.
     const len = clean.length >> 1;
     const out = new Uint8Array(len);
     for (let i = 0; i < len; i++) {
@@ -47,17 +60,27 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   _b64Lut[95] = 63;
 
   function encodeBase64(bytes) {
+    if (toBase64 && viewTag.call(bytes) === "Uint8Array") return toBase64.call(bytes);
     let bin = "";
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
     return btoa(bin);
   }
 
   function encodeBase64Url(bytes) {
+    if (toBase64 && viewTag.call(bytes) === "Uint8Array") return toBase64.call(bytes,urlOptions);
     return encodeBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
 
-  function decodeBase64(str) {
+  function decodeBase64(str, url) {
     const s = String(str);
+    if (host?.bufferDecode) {
+      const bytes = host.bufferDecode(s,false,url);
+      if (bytes) return bytes;
+    } else if (fromBase64) {
+      try { return fromBase64(s,url ? urlOptions : undefined); }
+      catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+    }
+    // Keep the permissive mixed-alphabet, invalid-byte and padding rules.
     const out = new Uint8Array(Math.floor((s.length * 3) / 4));
     let outLen = 0;
     let buf = 0;
@@ -239,7 +262,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   function encodeString(value, encoding) {
     const enc = typeof encoding === "string" && encoding ? requireEncoding(encoding) : "utf8";
     if (enc === "hex") return decodeHex(value);
-    if (enc === "base64" || enc === "base64url") return decodeBase64(value);
+    if (enc === "base64" || enc === "base64url") return decodeBase64(value,enc === "base64url");
     if (enc === "utf16le") return encodeUtf16le(value);
     if (enc === "latin1" || enc === "ascii") return encodeLatin1(value);
     return toUtf8Bytes(value);
@@ -320,7 +343,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
           const pad = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
           return Math.floor((n - pad) * 3 / 4);
         }
-        default: return toUtf8Bytes(value).byteLength;
+        default: return host?.bufferUtf8Length?.(value) ?? toUtf8Bytes(value).byteLength;
       }
     },
     concat: function concat(list, totalLength) {
@@ -577,6 +600,10 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     const limit = end - n;
     const start = reverse ? Math.min(pos,limit) : Math.max(0,pos);
     const first = start - start % stride;
+    if (host?.bufferFind && stride === 1 && end >= 32) {
+      const at = host.bufferFind(buf,value,first,end,reverse);
+      if (at !== undefined) return at;
+    }
     if (n >= 32) return findLong(buf,value,n,first,end,stride,reverse);
     const step = reverse ? -stride : stride;
     outer: for (let i = first; i >= 0 && i <= limit; i += step) {
@@ -640,6 +667,10 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   function compareBytes(a, start, end, b, other, limit) {
     const left = Math.max(0, end - start), right = Math.max(0, limit - other);
     const n = Math.min(left, right);
+    if (host?.bufferCompare && n >= 16) {
+      const result = host.bufferCompare(a,start,end,b,other,limit);
+      if (result !== undefined) return result;
+    }
     for (let i = 0; i < n; i++) {
       const x = a[start + i], y = b[other + i];
       if (x !== y) return x < y ? -1 : 1;

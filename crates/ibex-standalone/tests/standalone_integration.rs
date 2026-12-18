@@ -1195,6 +1195,25 @@ function expectEq(label, actual, expected) {{
   if (a !== e) failures.push(label + ": got " + a + " expected " + e);
 }}
 
+// @ref LLP 0019.003#32-binary-data — preserve Node's permissive decoders,
+// relative offsets and unsigned ordering on nonzero-offset byte views.
+expectEq("latin length", Buffer.byteLength(String.fromCharCode(200,231)), 4);
+expectEq("wide length", Buffer.byteLength("😃\ud800x\udc00"), 11);
+expectEq("hex partial", Buffer.from("01fae","hex").toString("hex"), "01fa");
+expectEq("hex stop", Buffer.from("ab0zff","hex").toString("hex"), "ab");
+expectEq("base64 stop", Buffer.from("YQ==YQ==","base64").toString(), "a");
+expectEq("base64 mixed", Buffer.from(" -! /8=AA","base64").toString("hex"), "fbff");
+const range = Buffer.alloc(180,65).subarray(10,170);
+range[70] = range[159] = 255;
+const same = Buffer.from(range.toString("base64url"),"base64url");
+expectEq("bulk equality", range.equals(same), true);
+const pat = same.subarray(32,71);
+expectEq("find", range.indexOf(pat,33), 121);
+expectEq("rfind", range.lastIndexOf(pat,120), 32);
+same[159] = 127;
+expectEq("bulk compare", Buffer.compare(range,same), 1);
+expectEq("range compare", same.compare(range,1,159,1,159), 0);
+
 // 1. Buffer base64 vs base64url (both directions + byteLength/write/alloc/indexOf/isEncoding)
 expectEq("b64Std", Buffer.from([0xfb, 0xff]).toString("base64"), "+/8=");
 expectEq("b64Url2", Buffer.from([0xfb, 0xff]).toString("base64url"), "-_8");

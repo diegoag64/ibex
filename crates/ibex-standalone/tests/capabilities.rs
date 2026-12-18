@@ -735,9 +735,30 @@ fs.writeSync(fd,'42');
 fs.closeSync(fd);
 const r=fs.openSync('out','r');
 assert.throws(()=>fs.writeSync(r,'oops'),{code:'ERR_ACCESS_DENIED'});
+// Both file and asset reads must honor the requested view and preserve the
+// cursor on positioned reads, even on a short read.
+const asset=fs.openSync('/$ibex/assets/in','r');
+for (const id of [r,asset]) {
+  const buf=Buffer.alloc(9,46);
+  assert.equal(fs.readSync(id,buf.subarray(2,8),1,4,1n),1);
+  assert.equal(buf.toString(),'...2.....');
+  assert.equal(fs.readSync(id,new DataView(buf.buffer,4,2)),2);
+  assert.equal(buf.toString(),'...242...');
+  assert.equal(fs.readSync(id,buf),0);
+  assert.equal(buf.toString(),'...242...');
+}
+fs.closeSync(asset);
+const stats=fs.fstatSync(r);
+assert(stats instanceof fs.Stats && stats.isFile());
+assert.deepEqual(Object.keys(stats),Object.keys(fs.statSync('out')));
+assert.equal(stats.size,2);
+assert.equal(fs.statSync('out',{bigint:true}).size,2n);
 fs.closeSync(r);
 const w=fs.openSync('out','a');
 assert.throws(()=>fs.readFileSync(w),{code:'ERR_ACCESS_DENIED'});
+const sentinel=Buffer.from("safe");
+assert.throws(()=>fs.readSync(w,sentinel),{code:'ERR_ACCESS_DENIED'});
+assert.equal(sentinel.toString(),"safe");
 fs.closeSync(w);
 console.log(fs.readFileSync('out','utf8'));
 "#,

@@ -12,6 +12,13 @@ pub(super) fn dispatch_cli_host(
         return result;
     }
     match op {
+        bytes::DECODE => bytes::decode(vm, args),
+        bytes::COMPARE => Ok(bytes::compare(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::FIND => Ok(bytes::find(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::UTF8_LENGTH => Ok(args
+            .first()
+            .and_then(|&v| bytes::utf8_length(vm, v))
+            .unwrap_or(Value::UNDEFINED)),
         strings::NORMALIZE => strings::normalize(vm, this_val, args),
         #[cfg(feature = "intl")]
         strings::COLLATE => strings::collate(vm, args),

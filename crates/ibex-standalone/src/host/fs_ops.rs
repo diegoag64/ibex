@@ -276,36 +276,41 @@ fn stat_fields<'a>(
 
 // @ref LLP 0019.003#41-file-io — preserve inode numbers and nanosecond
 // fractions before any conversion to a JavaScript Number.
-fn stat_value(vm: &mut Vm, meta: &fs::Metadata, big: bool) -> Result<Value, Value> {
+fn stat_value(
+    vm: &mut Vm,
+    meta: &fs::Metadata,
+    big: bool,
+    proto: Option<Value>,
+) -> Result<Value, Value> {
     use ibex_vm::bigint::{BigIntVal, alloc_bigint};
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 16)
+    // @ref LLP 0019.003#41-file-io — a synchronous numeric stat can build
+    // the final Stats directly when all fields are available in Node order.
+    let proto = proto
+        .filter(|v| cfg!(unix) && !big && v.is_object())
+        .and_then(|v| v.as_ptr());
+    let obj = alloc_object_with_proto(vm, proto.unwrap_or(vm.roots.intrinsics.object_proto), 16)
         .map_err(|_| throw_io(vm, "OOM"))?;
     let root = vm.push_root(Value::from_object(obj));
     let result = (|| -> Result<(), Value> {
+        #[cfg(unix)]
+        let fields = [
+            ("dev", meta.dev()),
+            ("mode", u64::from(meta.mode())),
+            ("nlink", meta.nlink()),
+            ("uid", u64::from(meta.uid())),
+            ("gid", u64::from(meta.gid())),
+            ("rdev", meta.rdev()),
+            ("blksize", meta.blksize()),
+            ("ino", meta.ino()),
+            ("size", meta.len()),
+            ("blocks", meta.blocks()),
+        ];
+        #[cfg(not(unix))]
         let fields = [
             ("size", meta.len()),
-            #[cfg(unix)]
-            ("mode", u64::from(meta.mode())),
-            #[cfg(not(unix))]
             ("mode", if meta.is_dir() { 0o40755 } else { 0o100644 }),
-            #[cfg(unix)]
-            ("dev", meta.dev()),
-            #[cfg(unix)]
-            ("ino", meta.ino()),
-            #[cfg(unix)]
-            ("rdev", meta.rdev()),
-            #[cfg(unix)]
-            ("nlink", meta.nlink()),
-            #[cfg(unix)]
-            ("blocks", meta.blocks()),
-            #[cfg(unix)]
-            ("blksize", meta.blksize()),
-            #[cfg(unix)]
-            ("uid", u64::from(meta.uid())),
-            #[cfg(unix)]
-            ("gid", u64::from(meta.gid())),
         ];
         stat_fields(vm, root, fields, big)?;
         let time = |value: io::Result<std::time::SystemTime>| -> i128 {
@@ -316,15 +321,15 @@ fn stat_value(vm: &mut Vm, meta: &fs::Metadata, big: bool) -> Result<Value, Valu
             }
         };
         for (ms_key, ns_key, ns) in [
-            ("mtimeMs", "mtimeNs", time(meta.modified())),
             ("atimeMs", "atimeNs", time(meta.accessed())),
-            ("birthtimeMs", "birthtimeNs", time(meta.created())),
+            ("mtimeMs", "mtimeNs", time(meta.modified())),
             #[cfg(unix)]
             (
                 "ctimeMs",
                 "ctimeNs",
                 i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
             ),
+            ("birthtimeMs", "birthtimeNs", time(meta.created())),
         ] {
             if big {
                 let seconds = BigIntVal::from_i64((ns / 1_000_000_000) as i64);
@@ -337,6 +342,9 @@ fn stat_value(vm: &mut Vm, meta: &fs::Metadata, big: bool) -> Result<Value, Valu
                 let millis = (ns / 1_000_000) as f64 + (ns % 1_000_000) as f64 / 1e6;
                 set_prop(vm, root, ms_key, Value::from_f64(millis))?;
             }
+        }
+        if proto.is_some() {
+            return Ok(());
         }
         for (key, value) in [
             ("isFile", meta.is_file()),
@@ -490,7 +498,7 @@ pub(super) fn remove_fd(id: i32) -> Option<Arc<Descriptor>> {
     FD_TABLE.with_borrow_mut(|table| table.1.remove(&id))
 }
 
-fn descriptor(id: i32, op: FileOp) -> Operation {
+fn descriptor(id: i32, op: FileOp<'_>) -> Operation<'_> {
     #[cfg(unix)]
     let standalone = EMBEDDED_CONFIG.with(|c| c.borrow().is_none());
     // Source workers share the process streams but use an embedded config
@@ -533,7 +541,7 @@ fn descriptor(id: i32, op: FileOp) -> Operation {
     Operation::Descriptor(file, op)
 }
 
-fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request, Value> {
+fn prepare(vm: &mut Vm, args: &[Value], op: u16) -> Result<Request<'static>, Value> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(Value::UNDEFINED);
     let flag = |i| arg(i).as_bool().unwrap_or(false);
     let int = |i, fallback: i32| arg(i).as_f64().map_or(fallback, |n| n as i32);
@@ -701,7 +709,7 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
             install_fd(id, Arc::new(file));
             Ok(Value::from_f64(id as f64))
         }
-        Output::Stat(meta, big) => stat_value(vm, &meta, big),
+        Output::Stat(meta, big) => stat_value(vm, &meta, big, proto),
         Output::StatFs(fields, big) => {
             let names = [
                 "type", "bsize", "frsize", "blocks", "bfree", "bavail", "files", "ffree",
@@ -715,6 +723,7 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
             result.map(|()| out)
         }
         Output::AssetStat(size, dir) => asset_stat(vm, size, dir),
+        Output::Names(names) => alloc_str_array(vm, &names),
         Output::Entries(entries, types) => dir_values(vm, entries, types, proto),
         Output::Path(s) => alloc_str_val(vm, &s),
         Output::Bytes(bytes, false) => alloc_u8_array(vm, bytes),
@@ -728,8 +737,17 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
 
 pub fn dispatch_fs(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
     if op != OP_FS_ASYNC {
-        let request = prepare(vm, args, op)?;
-        return finish(vm, request.run(), args.get(3).copied());
+        let mut request: Request<'_> = prepare(vm, args, op)?;
+        if let Operation::Descriptor(Some(file), action) = &mut request.op
+            && matches!(file.as_ref(), Descriptor::Disk(_))
+            && let FileOp::Read(size, pos) = *action
+            && let Some(view) = args.get(3)
+            && let Some(dest) = super::bytes::read_target(vm, *view, size)
+        {
+            *action = FileOp::ReadInto(dest, pos);
+        }
+        let result = request.run();
+        return finish(vm, result, args.get(3).copied());
     }
     let [name, id, args @ ..] = args else {
         return Err(throw_io(vm, "Invalid file request"));
