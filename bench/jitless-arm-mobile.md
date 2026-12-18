@@ -1481,6 +1481,28 @@ The table gives geometric mean throughput relative to original Ibex at `e4126815
 
 Point estimates set the counts in the table. Using the lower end of each 95% interval instead gives 2/13, 2/13, 3/13, 3/13 in column order. 2 applications cleared that stricter threshold on every target.
 
+### Where the protocol package spends its time on Android
+
+Twelve pairs of ordinary and instrumented launches with alternating order measured four checked iterations after one warmup. Each percentage is the median share of in-app elapsed time in the instrumented package. The median elapsed time for the ordinary and instrumented packages was 481 and 479 ms on Pixel 10a and 461 and 460 ms on Pixel 5.
+
+| Phone | MessagePack encode | MessagePack decode | XML parse | XML build | CSV parse |
+|---|---:|---:|---:|---:|---:|
+| Pixel 10a | 20.5% | 49.9% | 20.7% | 6.5% | 2.3% |
+| Pixel 5 | 22.5% | 45.6% | 22.6% | 7.0% | 2.4% |
+
+A counter on the alternate input found that 20.6% of decoded tags reached the 31 integer equality checks. Float64 was the most frequent tag in that group. On the scored input, 55,240 of 270,100 tags reached those checks. The package decoded 45,000 uncached value strings through its UTF-8 helper, including 18,000 longer than eight bytes. These counts include the warmup.
+
+Each diagnostic changed only the bundled JavaScript. The first moved frequently matched tags earlier, using the alternate input to choose their order. The second used the compiler’s existing integer switch. The last two sent shorter strings through the bundle’s TextDecoder path. A standalone probe verified that both timed Android runtimes use the bundle’s JavaScript fallback for TextDecoder. Each screen ran the retained executable, a matched rebuild from standard input, and two probes in 24 balanced rounds on each phone. All modes reproduced the complete result sequence. The table gives throughput relative to the matched rebuild with paired 95% intervals.
+
+| Change | Pixel 10a | Pixel 5 |
+|---|---:|---:|
+| Frequency-ordered tags | 1.003× (1.000–1.005) | 0.996× (0.980–1.012) |
+| Integer switch | 0.997× (0.995–1.000) | 0.990× (0.968–1.009) |
+| TextDecoder for all nonempty value strings | 0.932× (0.929–0.935) | 0.918× (0.899–0.943) |
+| TextDecoder for value strings over eight bytes | 0.976× (0.973–0.979) | 0.945× (0.926–0.971) |
+
+Frequency ordering gained 0.3% on Pixel 10a and showed no clear gain on Pixel 5. Routing every nonempty value string through the fallback decoder cut throughput by 7–8% on both phones. The scorecard uses the unchanged protocol application. [Phase samples, tag counts, source diffs and paired timings](results-jitless-protocol-decode.json) · [Unmodified inputs, native selections and guest profiles](profiles-jitless-arm64-protocol-masks.tar.gz)
+
 ### Reproducing the protocol packages
 
 Use the compiler and JIT-less runtime from `285a52aa` and the LLVM 23 target flags from the [decimal study](#reproducing-the-comparison). The archive contains the scored and alternate JavaScript, every package’s selected function list and LLVM profile, and the training driver. The rebuilt objects and executables matched their recorded hashes on Android, macOS and iOS Simulator. LLVM reported between 2 and 4 mismatched function profiles in the builds with warnings. It skipped those records when compiling the scored module. The complete compiler diagnostics are in the results file. The iOS results come from Simulator on an M6 Mac.
