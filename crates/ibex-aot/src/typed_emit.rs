@@ -102,7 +102,9 @@ fn emit(
     let mut graph = Graph { roots: roots.iter().map(|&id| {
         let b = &bodies[&id];
         (id, !plan.owner.contains_key(&id) && (b.has_dyn || b.callees.contains(&id)))
-    }).collect(), decls: include_str!("typed_entry.h").to_owned(), code: String::new() };
+    }).collect(), decls: include_str!("typed_entry.h").to_owned(),
+        // Bodies declare every register and argument, used or not.
+        code: "#pragma GCC diagnostic push\n#pragma GCC diagnostic ignored \"-Wunused\"\n#pragma GCC diagnostic ignored \"-Wunused-parameter\"\n".to_owned() };
     let out = &mut graph.code;
     let any_dyn_root = |start: u32| -> bool {
         let (mut seen, mut todo) = (BTreeSet::new(), vec![start]);
@@ -660,6 +662,7 @@ IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState
             1u32 << c
         );
     }
+    out.push_str("#pragma GCC diagnostic pop\n");
     graph
 }
 
