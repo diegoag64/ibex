@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, the macOS ARM64 JIT used **1.19% less CPU on PostCSS** and 0.16% less CPU across 13 apps. Ibex led Bun and Node on **2/8 V8-v7 tests** across both engine orders, **4/13 in-app timings** and **8/13 whole-process timings**. [Measurements and controls](#native-character-reads-and-number-predicates-on-macos-arm64).
+
 On December 18, 2026, the macOS ARM64 JIT used **0.82% less CPU on MiniSearch** and 0.21% less CPU across 13 apps. Ibex led Bun and Node on **2/8 V8-v7 tests**, **3/13 in-app timings** and **8/13 whole-process timings**. [Measurements and controls](#opening-map-iterators-and-comparing-two-numbers-on-macos-arm64).
 
 On December 18, 2026, the macOS ARM64 JIT used **2.84% less CPU on fixed-work DeltaBlue** and 0.13% less CPU across 13 apps. Ibex led Bun and Node on **2/8 V8-v7 tests**, **3/13 in-app timings** and **9/13 whole-process timings**. [Measurements and controls](#choosing-arguments-and-forwarding-array-appends-on-macos-arm64).
@@ -5678,3 +5680,150 @@ The runner occupied 4,559,872 bytes compared with 4,559,856 before. All measured
 Five JavaScript cases exercised iterator replacement, getters, exceptions, mutation during iteration, numeric coercion and writes during argument evaluation. Node and Bun agreed on 3,056 lines. The interpreter, previous JIT, updated JIT and updated JIT with the compiled key filter disabled also agreed across 150 comparisons including fuel limits, GC stress and changes to the compilation threshold.
 
 [Raw measurements](results-js-engines-m6-jit.json) under `arm64MapOpeningAndMath` include hashes, samples, CPU time, counters, load, pilot summaries and correctness checks.
+
+## Native character reads and Number predicates on macOS ARM64
+
+**December 18, 2026.** [0ff9eff0](https://github.com/expo/ibex/commit/0ff9eff06832c6d5a4439f6ef4a4517ba13e1f18) shares a UTF-16 read between `charAt` and `charCodeAt` and a numeric type check between four `Number` predicates. These operations can now finish in the first C switch for native calls. The change applies to the shared runtime. We measured the JIT build on macOS ARM64.
+
+Against [4c74b509](https://github.com/expo/ibex/commit/4c74b50965504234a3c7d4f255d068047ea6eeb5), total CPU time across 13 applications changed by **−0.158% (−0.260% to −0.070%)** on the first run and −0.090% (−0.155% to −0.028%) on a repeat. The corresponding changes for PostCSS were −1.192% (−1.436% to −0.903%) and −0.654% (−0.787% to −0.452%). The eight fixed-work V8 inputs together changed by +0.591% (−0.618% to +3.077%). The timed V8-v7 score changed by −5.926% (−15.891% to +12.927%) in six pairs.
+
+Minis D, E and F built matching executables with Rust 1.99.1 and used identical bytecode. Each ran 72 paired application rounds and eight fixed-work rounds. Each round shuffled workloads. Within each pair of rounds we randomized which release went first for each workload and reversed the order for the next round. Changes are medians of paired percent differences. Totals add times before computing each ratio. Parentheses give 95% bootstrap intervals over pairs with 4,000 resamples. These are exploratory comparisons across many workloads.
+
+Ibex beat Bun 1.4.5 and Node v26.15.1 on **1 of 8 timed V8-v7 tests**. Higher scores win. Each score is the median of nine runs with three engine orders per mini. Each mini separately ran the two Ibex versions twice in opposite orders. Lower CPU time wins on the fixed inputs.
+
+| V8-v7 | Ibex JIT | Bun | Node | Fixed CPU change, 24 pairs | Timed score change, 6 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Richards | 8,850 | 92,527 | 87,277 | +0.333% (−0.588% to +1.924%) | −10.374% (−22.773% to +2.087%) |
+| DeltaBlue | 11,392 | 131,343 | 221,165 | +0.322% (−1.407% to +8.053%) | −5.522% (−19.325% to +16.428%) |
+| Crypto | 33,651 | 133,854 | 91,443 | −0.468% (−3.511% to +0.325%) | −7.552% (−26.713% to +11.954%) |
+| RayTrace | 31,566 | 292,962 | 242,198 | +0.310% (−0.945% to +4.910%) | −11.497% (−23.482% to +46.972%) |
+| EarleyBoyer | 25,784 | 140,043 | 168,873 | +0.626% (−0.368% to +2.682%) | −5.159% (−18.562% to +7.300%) |
+| RegExp | 38,860 | 41,458 | 23,025 | +0.327% (−1.304% to +1.453%) | −3.148% (−20.827% to +12.684%) |
+| Splay | 44,649 | 64,606 | 30,653 | −1.112% (−1.460% to +0.238%) | +3.350% (−8.894% to +16.014%) |
+| NavierStokes | **113,229** | 71,457 | 67,967 | +0.320% (−0.499% to +5.356%) | +4.400% (−11.663% to +24.090%) |
+| Score | 28,683 | 97,474 | 92,054 | — | −5.926% (−15.891% to +12.927%) |
+
+Ibex led on **4 of 13 in-app timings** and **8 of 13 whole-process timings**. Times are medians of host medians in milliseconds. Each host took 48 samples per standalone application and 36 per additional application. Whole-process time includes startup. Lower wins. The paired CPU comparison uses separate runs. Treat close outcomes as sensitive to sampling and host load.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | CPU change, 216 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 10 | 10 | 17 | **14.2067** | 19.188 | 48.8213 | +0.129% (−0.198% to +0.492%) |
+| react-dom-ssr | 21 | 14 | 18.5 | 27.8914 | 26.9087 | 52.0925 | +0.179% (−0.005% to +0.501%) |
+| edge-api-hono | **3** | 4 | 3.5 | **5.2022** | 9.3384 | 24.6053 | −0.758% (−1.232% to −0.255%) |
+| graphql-engine | 28 | 22 | 22 | **34.1998** | 39.0963 | 55.2257 | −0.055% (−0.219% to +0.190%) |
+| search-etl-minisearch | 25 | 22 | 28 | **29.0708** | 30.401 | 55.0851 | −0.283% (−0.557% to +0.066%) |
+| css-linter-postcss | 17.5 | 10 | 10 | 20.9973 | 18.1393 | 36.8758 | −1.192% (−1.436% to −0.903%) |
+| prettier-format-js | 70 | 42 | 39 | 78.3451 | 58.5286 | 74.2931 | −0.051% (−0.267% to +0.095%) |
+| async-sse-pipeline | 4 | 3 | 4 | **7.1473** | 10.1424 | 29.8106 | −0.637% (−1.162% to −0.067%) |
+| protocols-msgpack-xml-csv | 39 | 17.5 | 20.5 | 43.7259 | 27.0123 | 47.3067 | −0.178% (−0.567% to +0.092%) |
+| spatial-delaunay-rbush | 20 | 13 | 15 | 23.1555 | 21.2963 | 41.9025 | +0.129% (−0.533% to +0.423%) |
+| exact3-shop-page | **0.166** | 0.206 | 0.316 | **5.475** | 10.931 | 29.172 | −0.166% (−0.730% to +0.922%) |
+| server-access-log | **0.365** | 0.459 | 0.743 | **8.486** | 14.554 | 35.984 | +0.595% (+0.078% to +0.980%) |
+| server-position-feed | **0.641** | 0.733 | 0.763 | **10.747** | 15.968 | 34.067 | +0.166% (−0.188% to +0.357%) |
+
+### Host load and repeat measurements
+
+We kept all hosts in the main comparison. The first three numeric columns show peak one-minute load during the paired, three-engine and repeat runs. The last two columns give changes in CPU time summed across the applications.
+
+| Mini | First peak | Three-engine peak | Repeat peak | First CPU change | Repeat CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| D | 17.4 | 14.4 | 6.0 | −0.238% | −0.194% |
+| E | 9.3 | 12.6 | 7.5 | −0.120% | −0.033% |
+| F | 5.2 | 5.0 | 5.4 | −0.128% | −0.011% |
+
+For comparison with the previous report we also calculated results without E. Excluding E gives −0.192% (−0.271% to −0.071%) across all apps in the first comparison. After the three-engine runs, each mini ran 60 more paired rounds of all apps and 14 of Crypto, EarleyBoyer and Splay. The repeat uses the same protocol as the first comparison. We report it separately.
+
+| Workload | First | Repeat | Repeat without E |
+| --- | ---: | ---: | ---: |
+| total | −0.158% (−0.260% to −0.070%) | −0.090% (−0.155% to −0.028%) | −0.106% (−0.159% to −0.037%) |
+| react-tsx-native | +0.129% (−0.198% to +0.492%) | +0.097% (−0.111% to +0.293%) | +0.067% (−0.134% to +0.306%) |
+| react-dom-ssr | +0.179% (−0.005% to +0.501%) | +0.134% (−0.074% to +0.293%) | +0.078% (−0.152% to +0.220%) |
+| edge-api-hono | −0.758% (−1.232% to −0.255%) | −0.193% (−0.615% to +0.095%) | −0.000% (−0.508% to +0.287%) |
+| graphql-engine | −0.055% (−0.219% to +0.190%) | −0.182% (−0.315% to +0.031%) | −0.191% (−0.327% to +0.025%) |
+| search-etl-minisearch | −0.283% (−0.557% to +0.066%) | −0.040% (−0.268% to +0.092%) | −0.087% (−0.459% to +0.060%) |
+| css-linter-postcss | −1.192% (−1.436% to −0.903%) | −0.654% (−0.787% to −0.452%) | −0.598% (−0.756% to −0.431%) |
+| prettier-format-js | −0.051% (−0.267% to +0.095%) | +0.057% (−0.077% to +0.187%) | +0.077% (−0.062% to +0.184%) |
+| async-sse-pipeline | −0.637% (−1.162% to −0.067%) | −0.368% (−0.705% to −0.088%) | −0.415% (−0.694% to −0.200%) |
+| protocols-msgpack-xml-csv | −0.178% (−0.567% to +0.092%) | −0.087% (−0.299% to +0.148%) | −0.087% (−0.299% to +0.162%) |
+| spatial-delaunay-rbush | +0.129% (−0.533% to +0.423%) | −0.070% (−0.340% to +0.223%) | −0.074% (−0.435% to +0.222%) |
+| exact3-shop-page | −0.166% (−0.730% to +0.922%) | −0.184% (−0.753% to +0.272%) | −0.253% (−0.814% to +0.477%) |
+| server-access-log | +0.595% (+0.078% to +0.980%) | +0.583% (+0.234% to +0.769%) | +0.601% (+0.270% to +0.782%) |
+| server-position-feed | +0.166% (−0.188% to +0.357%) | +0.086% (−0.191% to +0.277%) | +0.157% (−0.241% to +0.386%) |
+| fixed-crypto | −0.468% (−3.511% to +0.325%) | +0.456% (−0.217% to +2.193%) | −0.035% (−0.580% to +1.989%) |
+| fixed-eb | +0.626% (−0.368% to +2.682%) | +0.001% (−0.610% to +0.936%) | −0.077% (−0.610% to +0.395%) |
+| fixed-splay | −1.112% (−1.460% to +0.238%) | −0.279% (−0.953% to +0.153%) | −0.503% (−1.212% to −0.181%) |
+
+React TSX native tied Bun at 10 ms in the application. Excluding E changed only the RegExp winner, moving the lead from Bun to Ibex. The intervals for the overall fixed-work CPU and timed V8-v7 score changes both include zero.
+
+### Reversing the engine order
+
+Because RegExp changed winners when excluding E, each mini ran the entire V8-v7 suite again in reverse engine order within each round. Ibex led on 2 of eight tests on the repeat and 2 of eight after pooling all 18 runs per engine. Higher scores win.
+
+| V8-v7 | Ibex repeat | Bun repeat | Node repeat | Ibex pooled | Bun pooled | Node pooled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Richards | 10,908 | 102,386 | 89,653 | 9,867.0 | 98,614.0 | 87,609.0 |
+| DeltaBlue | 15,042 | 153,962 | 226,487 | 13,127.5 | 148,478.0 | 225,138.0 |
+| Crypto | 42,707 | 166,375 | 111,892 | 38,487.5 | 143,805.0 | 101,550.0 |
+| RayTrace | 37,073 | 343,577 | 242,346 | 34,614.5 | 338,064.0 | 242,272.0 |
+| EarleyBoyer | 31,559 | 173,940 | 205,157 | 30,482.5 | 172,793.0 | 196,599.5 |
+| RegExp | **49,690** | 43,909 | 28,576 | **48,486.0** | 43,614.5 | 27,074.5 |
+| Splay | 46,800 | 70,398 | 48,512 | 46,238.0 | 69,082.0 | 47,028.5 |
+| NavierStokes | **120,973** | 74,942 | 84,588 | **113,229.0** | 73,235.5 | 82,354.0 |
+| Score | 34,544 | 117,542 | 103,694 | 32,127.0 | 113,716.5 | 96,151.5 |
+
+In the pooled results, we also checked how much the outcomes depend on a single host. Each row leaves one mini out and reports the median of 12 runs per engine.
+
+| Mini omitted | Ibex wins out of 8 | Ibex RegExp | Bun RegExp | Node RegExp |
+| --- | ---: | ---: | ---: | ---: |
+| D | 2 | **46,550.5** | 43,660.0 | 27,288.5 |
+| E | 2 | **49,715.0** | 43,820.5 | 27,802.5 |
+| F | 2 | **41,135.5** | 40,497.5 | 25,776.0 |
+
+### Rechecking the previous regressions
+
+An additional comparison used the executable from before the Map change, [2610d51b](https://github.com/expo/ibex/commit/2610d51bdaad3a17c1871b5aa297f14d300e8fbd). Rebuilding it reproduced the original binary hash. Each mini rotated all three executables for 42 application rounds and 12 EarleyBoyer rounds, with the same bytecode. The last column compares the two most recent builds directly within this set of runs.
+
+| Workload | 4c74b509 vs 2610d51b | 0ff9eff0 vs 2610d51b | 0ff9eff0 vs 4c74b509 |
+| --- | ---: | ---: | ---: |
+| total | −0.405% (−1.144% to +0.032%) | −0.389% (−1.149% to −0.078%) | −0.117% (−0.440% to +0.178%) |
+| css-linter-postcss | +0.737% (−0.397% to +1.703%) | +0.046% (−0.471% to +1.207%) | −0.670% (−1.680% to −0.206%) |
+| fixed-eb | +0.472% (−1.778% to +3.276%) | +0.464% (−1.574% to +3.560%) | −0.711% (−3.057% to +1.154%) |
+| search-etl-minisearch | −0.827% (−2.068% to −0.074%) | −1.102% (−1.768% to −0.443%) | +0.436% (−0.179% to +1.486%) |
+| protocols-msgpack-xml-csv | −0.555% (−1.953% to +0.292%) | −1.291% (−2.121% to −0.558%) | −0.369% (−1.165% to +0.324%) |
+| server-access-log | +0.348% (−0.872% to +1.996%) | +1.032% (−0.065% to +1.901%) | +0.430% (−0.727% to +2.230%) |
+
+PostCSS improved relative to 4c74b509. Compared with 2610d51b its median CPU time was nearly unchanged. The intervals still allow a slowdown for both PostCSS and EarleyBoyer, so [the earlier issue](../issues/20261218-postcss-cpu-rises-with-arm64-iterator.md) remains open.
+
+### Server access log
+
+[Server access log CPU](../issues/20261218-server-access-log-cpu-rises-after.md) increased in both paired comparisons. We tried sending JSON parsing and serialization directly to Rust after the first native dispatch switch, reserving array capacity before splitting long Latin-1 strings, and combining both changes. Each trial compared one alternative with [0ff9eff0](https://github.com/expo/ibex/commit/0ff9eff06832c6d5a4439f6ef4a4517ba13e1f18) on the same host. The JSON change gave inconclusive results on both architectures. Reserving space slowed down the server log on both. We left these changes out.
+
+| Host and trial | Pairs | Server log CPU | All 13 apps CPU |
+| --- | ---: | ---: | ---: |
+| F, JSON | 64 | −0.880% (−2.563% to +0.099%) | +0.218% (−0.246% to +0.395%) |
+| D, split | 64 | +1.251% (+0.122% to +2.477%) | −0.031% (−0.303% to +0.080%) |
+| E, both | 64 | +0.986% (+0.454% to +1.536%) | +0.041% (−0.010% to +0.118%) |
+| 450b, JSON | 96 | −0.481% (−2.036% to +0.938%) | −0.125% (−0.293% to +0.159%) |
+| 450b, split | 76 | +2.646% (+1.952% to +3.896%) | −0.079% (−0.282% to +0.222%) |
+
+### Choosing the implementation
+
+An instrumented run counted 95,353 one-argument `charCodeAt` calls through saved native functions, including 50,625 external string reads in PostCSS and 8,640 inline reads on the Exact shop page. Adding a dedicated check in the general method handler reduced work on those two inputs but raised instruction counts on most other applications. A separate profile on D showed 16,204 calls to `Number.isSafeInteger` reaching the second native switch in the protocol workload.
+
+After 23 exploratory trials, each mini ran 44 rounds of the previous release and three alternatives, rotating execution order. These comparisons use the same paired CPU measure. The middle row had the largest median reduction across the application set. Each mini then rebuilt that version for the measurements above and verified the binary hash.
+
+| Variant | Total | PostCSS | Exact shop | MiniSearch |
+| --- | ---: | ---: | ---: | ---: |
+| Character reads | −0.081% (−0.163% to −0.029%) | −0.324% (−0.561% to −0.132%) | −0.704% (−1.262% to −0.034%) | +0.236% (+0.152% to +0.462%) |
+| Character reads and Number predicates | −0.178% (−0.225% to −0.094%) | −0.789% (−0.988% to −0.652%) | −0.684% (−1.167% to +0.101%) | −0.213% (−0.422% to +0.047%) |
+| Also move String conversion | −0.131% (−0.236% to −0.040%) | −0.586% (−0.785% to −0.385%) | −0.547% (−1.093% to −0.033%) | +0.279% (+0.138% to +0.403%) |
+
+Six further rounds per host with `/usr/bin/time -lp` gave changes in median retired instructions of −1.455% in PostCSS, −0.886% on the shop page, −0.318% in the protocol workload and +0.053% in the server log workload.
+
+### Verification
+
+The runner occupied 4,559,872 bytes compared with 4,559,872 before. The measured Ibex configurations agreed on results and fuel. D passed 201 ARM64 SSA and 261 VM tests. Linux x86-64 passed 880 SSA tests with JIT support, 54 with default features and 258 VM tests. Both interpreter and JIT runs passed conformance, real libraries, Test262 core and GC stress checks on E.
+
+Four JavaScript programs exercised index conversion, UTF-16, saved methods, coercion side effects, repeated scans, sliced strings and Number tests. Node and Bun agreed on 507 lines. Both Ibex builds matched those outputs. The two builds in interpreter and JIT modes also agreed across 120 comparisons with fuel limits, GC stress, a deadline or different compilation thresholds.
+
+[Raw measurements](results-js-engines-m6-jit.json) under `arm64NativeCharacterAndNumberCalls` include hashes, samples, CPU time, counters, load, pilot summaries and correctness checks.
