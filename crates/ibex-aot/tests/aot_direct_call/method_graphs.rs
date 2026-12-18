@@ -248,7 +248,7 @@ fn method_graph_without_checks_knows_every_object_it_can_reach() {
 #[test]
 fn method_graph_without_checks_follows_types_to_the_end() {
     // The type of `x` is known only after eight rounds of the loop.
-    check_graph("graph_long_loop_facts", r#"
+    check_graph("graph_long_loop_facts", &(unused() + r#"
         function R() { this.n = 0; this.x = 1; this.s = 0; }
         R.prototype.peek = function() { return this.x; };
         R.prototype.run = function() {
@@ -261,10 +261,10 @@ fn method_graph_without_checks_follows_types_to_the_end() {
             return this.s;
         };
         for (var k = 0; k < 2; k++) { var r = new R(); console.log(r.run(), r.x); }
-    "#, 0, 2);
+    "#), 0, 2);
     // Here it arrives through 25 returns.
     let chain: String = (0..24).map(|k| format!("R.prototype.g{k} = function() {{ return this.g{}(); }};\n", k + 1)).collect();
-    check_graph("graph_long_call_facts", &format!(r#"
+    check_graph("graph_long_call_facts", &format!(r#"{}
         function R() {{ this.n = 0; this.x = 1; this.s = 0; this.f = true; }}
         {chain}
         R.prototype.g24 = function() {{ return this.f; }};
@@ -278,7 +278,7 @@ fn method_graph_without_checks_follows_types_to_the_end() {
             return this.s;
         }};
         for (var k = 0; k < 2; k++) {{ var r = new R(); console.log(r.run(), r.x); }}
-    "#), 0, 2);
+    "#, unused()), 0, 2);
 }
 
 #[test]

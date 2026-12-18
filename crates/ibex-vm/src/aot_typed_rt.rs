@@ -347,4 +347,25 @@ mod graph_refill_tests {
         assert_eq!(polls.get(), 1);
         assert!(vm.timed_out());
     }
+    /// Typed code keeps what it learned per VM serial: another VM, or this one after a reset, gets
+    /// a new one and so starts over.
+    #[test]
+    fn graph_state_belongs_to_one_vm_at_a_time() {
+        let allowed = |vm: &mut Vm| {
+            let state = vm.state.as_ptr();
+            unsafe {
+                (*state).vm_ptr = core::ptr::NonNull::from(&mut *vm).as_ptr().cast();
+                ibex_aot_ty_allowed(state, 0)
+            }
+        };
+        let (mut a, mut b) = (Vm::new(VmConfig::default()).unwrap(), Vm::new(VmConfig::default()).unwrap());
+        let first = allowed(&mut a);
+        assert_ne!(first, 0);
+        assert_eq!(allowed(&mut a), first);
+        assert_ne!(allowed(&mut b), first);
+        let template = a.capture_realm_template().unwrap();
+        a.reset_from_template(&template).unwrap();
+        let after = allowed(&mut a);
+        assert!(after != 0 && after != first);
+    }
 }
