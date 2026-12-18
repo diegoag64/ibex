@@ -218,6 +218,25 @@ fn hex(data: &[u8]) -> Text {
     Text::Ascii(hex_simd::encode_to_string(data, hex_simd::AsciiCase::Lower).into_bytes())
 }
 
+// @ref LLP 0019.003#32-binary-data — shared hash inputs cannot be borrowed
+// as Rust slices. Read only the view's bytes using the VM's atomic copy.
+#[cfg(feature = "crypto")]
+pub(super) fn copy_digest_input(vm: &mut Vm, view: Value) -> Result<Vec<u8>, Value> {
+    #[cfg(feature = "workers")]
+    if let Some(s) = span(vm, view)
+        && vm.heap.ept.is_shared_buffer(s.handle)
+        && let Some((backing, offset, len)) =
+            ibex_vm::typed_array_shared::ta_shared_backing_and_range(vm, view.as_ptr().unwrap())
+        && (offset, len) == (s.offset, s.len)
+    {
+        let mut data = vec![0; len];
+        if backing.read_bytes_relaxed(offset, &mut data) {
+            return Ok(data);
+        }
+    }
+    super::extract_bytes(vm, view)
+}
+
 #[cfg(feature = "crypto")]
 pub(super) fn hex_digest(vm: &mut Vm, data: &[u8]) -> Result<Value, Value> {
     hex(data).charged(vm, data.len())

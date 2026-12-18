@@ -485,7 +485,7 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             if let Some(bytes) = super::bytes::bytes(vm, *data) {
                 engine.update(bytes);
             } else {
-                engine.update(&extract_bytes(vm, *data)?);
+                engine.update(&super::bytes::copy_digest_input(vm, *data)?);
             }
             engine.finish(
                 vm,
@@ -522,7 +522,7 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             let bytes = if let Some(b) = super::bytes::bytes(vm, value) {
                 b
             } else {
-                copy = extract_bytes(vm, value)?;
+                copy = super::bytes::copy_digest_input(vm, value)?;
                 &copy
             };
             HASHES
