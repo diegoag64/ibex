@@ -25,6 +25,15 @@ pub(super) fn guard(
         OP_READ_STDIN_ALL | OP_STDIN_START if !p.stdin => "stdin",
         // @ref LLP 0019.004#4-what-a-grant-buys — receive signals without kill or TTY control.
         OP_SIGNAL_WATCH if p.signal_watch => return None,
+        // @ref LLP 0019.004#4-what-a-grant-buys — only the host's own redraw sink.
+        OP_TUI_INVALIDATE
+            if EMBEDDED_CONFIG.with_borrow(|cfg| {
+                cfg.as_ref()
+                    .is_some_and(|host| host.on_invalidate.is_some())
+            }) =>
+        {
+            return None;
+        }
         OP_CHDIR | OP_SIGNAL_WATCH | OP_STDIN_SET_RAW_MODE | OP_TUI_INVALIDATE | OP_RSS => {
             "process.control"
         }
