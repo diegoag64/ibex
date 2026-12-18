@@ -893,6 +893,19 @@ scalar:
 #endif
 
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0032.003#2.3 — check both lengths before borrowing a
+ * packed or holey value array. Each scan still checks individual tags. */
+static const uint32_t *scan_value_slots(const uint8_t *cage, uint64_t value, uint32_t limit) {
+    if ((value & PTAG_MASK) != PTAG_OBJECT) return NULL;
+    const uint8_t *a = cage + (uint32_t)value;
+    uint32_t meta = rd_u32(a);
+    if ((meta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
+        ((meta >> 16) != 1u && (meta >> 16) != 2u) || rd_u32(a + OFF_HDR_EXTRA) < limit) return NULL;
+    uint32_t storage = rd_u32(a + OFF_ARR_STORAGE);
+    if (!storage || rd_u32(cage + storage + OFF_SVA_LEN) < limit) return NULL;
+    return (const uint32_t *)(cage + storage + OFF_SVA_SLOTS);
+}
+
 /* @ref LLP 0032.003#2.3 — the region resumes at the final unpaid backedge.
  * Before appending anything, prove that all skipped reads are data reads
  * and that the ordinary method call would have enough stack and fuel. */
@@ -912,13 +925,10 @@ uint32_t ibex_jit_append_method(VmState *vm, CallFrame *fp, uint64_t layout,
     uint32_t i;
     if (!decode_nonnegative_index(u64_to_f64(regs[index]), &i)) return 0;
     const uint8_t *arr = cage + (uint32_t)regs[array];
-    uint32_t am = rd_u32(arr), length = rd_u32(arr + OFF_HDR_EXTRA);
-    uint32_t storage = rd_u32(arr + OFF_ARR_STORAGE);
-    if ((am & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
-        ((am >> 16) != 1u && (am >> 16) != 2u) || length > INT32_MAX ||
-        length <= i + skip || !storage || rd_u32(cage + storage + OFF_SVA_LEN) < length) return 0;
-    const uint32_t *slots = (const uint32_t *)(cage + storage + OFF_SVA_SLOTS);
-    if ((slots[i] & STAG_MASK) != STAG_STRING) return 0;
+    uint32_t length = rd_u32(arr + OFF_HDR_EXTRA);
+    if (length > INT32_MAX || length <= i + skip) return 0;
+    const uint32_t *slots = scan_value_slots(cage, regs[array], length);
+    if (!slots || (slots[i] & STAG_MASK) != STAG_STRING) return 0;
     uint64_t method;
     const Pic4 *pic = vm->funcs[fp->fn_id].ics + ic;
     if (ibex_aot_compact_get_by_id(vm, cage, regs[recv], atom, pic, &method) != 1 ||
@@ -953,6 +963,49 @@ uint32_t ibex_jit_append_method(VmState *vm, CallFrame *fp, uint64_t layout,
     if (postfix) {
         regs[postfix - 1u] = f64_to_u64((double)(i - 1u));
         regs[postfix] = f64_to_u64(1.0);
+    }
+    regs[index] = f64_to_u64((double)i);
+    return 1;
+}
+
+/* @ref LLP 0032.003#2.3 — a hole is a miss even in a clean array.
+ * Layout holds the bound array, index and length registers, padding,
+ * then two register / SmallValue pairs. Zero omits the second read. */
+uint32_t ibex_jit_nullish_scan(VmState *vm, uint64_t *regs, uint64_t layout,
+                               uint64_t guards, uint64_t writes) {
+    static const uint64_t literals[] = {0, ETAG_UNDEFINED, ETAG_NULL, ETAG_FALSE, ETAG_TRUE};
+    const uint8_t *cage = vm->cage_base;
+    uint64_t a = regs[(uint8_t)layout];
+    uint8_t index = layout >> 8, length = layout >> 16;
+    uint32_t start;
+    if (vm->fuel_budget_left <= 1u || (a & PTAG_MASK) != PTAG_OBJECT ||
+        cage[(uint32_t)a] != CELL_ARRAY || regs[index] >= UINT64_C(0x41e0000000000000) ||
+        !decode_nonnegative_index(u64_to_f64(regs[index]), &start)) return 0;
+    uint32_t limit = rd_u32(cage + (uint32_t)a + OFF_HDR_EXTRA);
+    if (limit > INT32_MAX || start >= limit) return 0;
+    for (; guards; guards >>= 16) {
+        if (regs[(uint8_t)guards] == literals[(uint8_t)(guards >> 8)]) return 0;
+    }
+    const uint32_t *left = scan_value_slots(cage, regs[(uint8_t)(layout >> 32)], limit);
+    if (!left) return 0;
+    uint8_t x = layout >> 40, y = layout >> 56;
+    uint32_t stop = limit;
+    if (stop - start >= vm->fuel_budget_left) stop = start + vm->fuel_budget_left - 1u;
+    uint32_t i = start;
+    if (y) {
+        const uint32_t *right = scan_value_slots(cage, regs[(uint8_t)(layout >> 48)], limit);
+        if (!right) return 0;
+        while (i < stop && left[i] == x && right[i] == y) ++i;
+    } else {
+        while (i < stop && left[i] == x) ++i;
+    }
+    if (i == start) return 0;
+    /* Publish the last completed row, including any overwrite of length.
+     * The dispatcher charges its jump and rechecks the next row. */
+    vm->fuel_budget_left -= i - start - 1u;
+    regs[length] = f64_to_u64((double)limit);
+    for (; writes; writes >>= 16) {
+        regs[(uint8_t)writes] = literals[(uint8_t)(writes >> 8)];
     }
     regs[index] = f64_to_u64((double)i);
     return 1;

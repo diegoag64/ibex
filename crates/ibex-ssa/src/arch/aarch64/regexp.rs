@@ -139,3 +139,75 @@ fn emit_scan(
         deopt_stubs: 0,
     })
 }
+
+// @ref LLP 0032.003#2.3 — pack up to four invariant comparisons and four
+// constant outputs as register / immediate pairs. Zero ends either list.
+#[cfg(target_os = "macos")]
+fn constants(values: impl IntoIterator<Item = (u8, u64)>) -> Option<u64> {
+    let mut bytes = [0; 8];
+    for (i, (reg, bits)) in values.into_iter().enumerate() {
+        let kind = match bits {
+            VAL_ETAG_UNDEFINED => 1,
+            VAL_ETAG_NULL => 2,
+            VAL_ETAG_FALSE => 3,
+            VAL_ETAG_TRUE => 4,
+            _ => return None,
+        };
+        bytes
+            .get_mut(i * 2..i * 2 + 2)?
+            .copy_from_slice(&[reg, kind]);
+    }
+    Some(u64::from_le_bytes(bytes))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn nullish(
+    id: u32,
+    code: &[ibex_bc::decode::DecodedInst],
+    sampled_pc: Option<u32>,
+    nregs: u16,
+) -> Option<(u32, CompiledCode)> {
+    use crate::arch::array_scan::{select, trace};
+    use ibex_bc::decode::DecodedOp as Op;
+    for (end, jump) in code.iter().enumerate() {
+        let (Op::Jmp { target } | Op::Jmp32 { target }) = jump.op else {
+            continue;
+        };
+        if target == 0 || target >= jump.pc || sampled_pc.is_some_and(|pc| pc as usize != target) {
+            continue;
+        }
+        let start = code.binary_search_by_key(&target, |d| d.pc).ok()?;
+        let Some(scan) = select(&code[start..=end], nregs) else {
+            continue;
+        };
+        let Some(path) = trace(&scan) else { continue };
+        if std::env::var_os("IBEX_JIT_NO_NULLISH_SCAN").is_some() {
+            return None;
+        }
+        let guards = constants(path.different)?;
+        let writes = constants(
+            path.outputs
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, v)| Some((i as u8, v?))),
+        )?;
+        let mut layout = [scan.array, scan.index, scan.length, 0, 0, 0, 0, 0];
+        for (pair, (base, small)) in layout[4..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(path.reads)
+        {
+            *pair = [scan.bases[base], small as u8];
+        }
+        let header = target as u32;
+        let body = emit_scan(id, JitHelperId::NullishScan, header, jump.pc as u32, |a| {
+            a.ldr_x(1, 1, FP_OFF_REGS as u32);
+            a.mov_imm64(2, u64::from_le_bytes(layout));
+            a.mov_imm64(3, guards);
+            a.mov_imm64(4, writes);
+        })?;
+        return Some((header, body));
+    }
+    None
+}

@@ -41,4 +41,12 @@ unsafe extern "C" {
         result: u64,
         postfix: u32,
     ) -> u32;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn ibex_jit_nullish_scan(
+        vm: *mut VmState,
+        regs: *mut u64,
+        layout: u64,
+        guards: u64,
+        writes: u64,
+    ) -> u32;
 }

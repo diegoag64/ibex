@@ -90,7 +90,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + 4 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+    + 5 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -245,6 +245,8 @@ pub enum JitHelperId {
     TryObjectTemplate,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     AppendMethod,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    NullishScan,
 }
 
 #[cfg(feature = "jit")]
@@ -1085,6 +1087,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_aot_try_new_object_buf as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(scans::ibex_jit_append_method as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_nullish_scan as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

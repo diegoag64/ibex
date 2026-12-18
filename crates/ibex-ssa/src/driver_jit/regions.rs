@@ -45,6 +45,13 @@ pub(super) fn try_loop_region(
         {
             return publish_regions(vm, module, id, vec![None, Some(scan)], started);
         }
+        #[cfg(target_os = "macos")]
+        if meta.exc_count == 0
+            && let Some(scan) =
+                crate::arch::aarch64::regexp::nullish(id, code, sampled_pc, meta.num_regs)
+        {
+            return publish_regions(vm, module, id, vec![None, Some(scan)], started);
+        }
         let regions = crate::arch::regexp_scan::select(
             code,
             sampled_pc,
