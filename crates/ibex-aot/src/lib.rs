@@ -18,6 +18,7 @@ mod literal;
 mod map_filter;
 mod edit_distance;
 mod indexed_walk;
+mod record_diff;
 mod method_targets;
 pub mod loop_opt;
 pub mod loop_opt_call;
