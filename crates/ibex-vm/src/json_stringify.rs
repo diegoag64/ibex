@@ -190,6 +190,13 @@ fn release_stringify_scratch(mut s: FastStringifyScratch) {
     });
 }
 
+#[derive(Clone, Copy, Default)]
+struct QuotedField {
+    string: HeapPtr32,
+    start: usize,
+    end: usize,
+}
+
 pub(super) struct FastStringifyCtx {
     a_to_json: u32,
     cached_proto_epoch: u32,
@@ -203,6 +210,7 @@ pub(super) struct FastStringifyCtx {
     entries: Vec<CachedProp>,
     shape_inline: [(u32, CachedShape); SHAPE_INLINE_CAP],
     shape_inline_used: u8,
+    quoted_fields: [QuotedField; 8],
     shape_overflow: Option<Vec<CachedShape>>,
     visiting: Vec<usize>,
 }
@@ -228,6 +236,7 @@ impl FastStringifyCtx {
             entries,
             shape_inline: [(u32::MAX, CachedShape::Unknown); SHAPE_INLINE_CAP],
             shape_inline_used: 0,
+            quoted_fields: [QuotedField::default(); 8],
             shape_overflow: None,
             visiting,
         };
@@ -926,6 +935,31 @@ mod tests {
                 bytes[pos] = b' ';
             }
         }
+    }
+
+    #[test]
+    fn repeated_quoted_fields_survive_growth_and_slot_replacement() {
+        let source = r#"
+            const a = 'x"\n🚏', b = 'y\\é';
+            const rows = [];
+            for (let i = 0; i < 64; i++) {
+                rows.push({a, b}, {a: b, b: a}, {a: b, b: a}, {a, b}, {a, b});
+            }
+            globalThis.rows = rows;
+        "#;
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.run_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+        let atom = vm.roots.atoms.intern("toJSON");
+        let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
+        let mut out = Vec::new();
+        let mut parents = [HeapPtr32::NULL; 32];
+        let rows = vm.get_global("rows");
+        assert!(json_stringify_obj::write_plain(&vm, rows, &mut out, &mut ctx, &mut parents, 0));
+        let ab = r#"{"a":"x\"\n🚏","b":"y\\é"}"#;
+        let ba = r#"{"a":"y\\é","b":"x\"\n🚏"}"#;
+        let block = [ab, ba, ba, ab, ab].join(",");
+        assert_eq!(String::from_utf8(out).unwrap(), format!("[{}]", vec![block; 64].join(",")));
+        assert!(!ctx.all_ascii);
     }
 
     #[test]
