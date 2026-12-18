@@ -1010,6 +1010,10 @@ pub(super) mod tests {
           var m=new Map([["a",7],["b",11],["c",13]]);
           for (var n=0;n<48;n++) total+=walk(m,n,visit,"p");
           print(total,hits);
+          m.delete("b"); m.set("b",19);
+          print(walk(m,48,visit,"p"));
+          Map.prototype.get=Map.prototype.has;
+          print(walk(m,49,visit,"p"));
           m.get=function(k){++hits;return this.has(k)?91:0;};
           print(walk(m,50,visit,"q"),hits);
           Object.defineProperty(m,"get",{get:function(){throw ++hits;}});

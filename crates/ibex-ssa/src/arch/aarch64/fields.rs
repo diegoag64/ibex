@@ -76,6 +76,16 @@ impl Arm64Emitter<'_> {
 
     pub(super) fn cached_field(&mut self, dst: ValId, obj: ValId, atom: u16, ic: u8, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
+        // @ref LLP 0032.002#2.3 — capture the live next property once.
+        // The iterator step checks the captured value before using it.
+        if self.iterators
+            && self.method_pic(ic)
+            && matches!(self.hir.inst(obj).op, HirOp::IterOpen { .. })
+        {
+            self.method(obj, atom, ic, miss);
+            self.store_gp(dst, 5);
+            return;
+        }
         // The helper remains authoritative on any miss. In particular,
         // a new layout or a replaced value can now require a getter.
         let done = self.buf.new_label();
@@ -120,12 +130,16 @@ impl Arm64Emitter<'_> {
         }
     }
 
+    pub(super) fn method_pic(&self, ic: u8) -> bool {
+        cfg!(target_os = "macos")
+            && u16::from(ic) < self.hir.num_ics
+            && std::env::var_os("IBEX_JIT_NO_ARM_METHOD_PIC").is_none()
+    }
+
     // @ref LLP 0032.002#2.1 — only a live prototype data hit can skip the
     // helper. Both paths must check the actual closure before calling it.
     pub(super) fn method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
-        let direct = cfg!(target_os = "macos")
-            && u16::from(ic) < self.hir.num_ics
-            && std::env::var_os("IBEX_JIT_NO_ARM_METHOD_PIC").is_none();
+        let direct = self.method_pic(ic);
         let done = self.buf.new_label();
         if direct {
             let slow = self.buf.new_label();
