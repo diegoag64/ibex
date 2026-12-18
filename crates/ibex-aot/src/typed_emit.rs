@@ -1033,18 +1033,16 @@ pub(crate) fn compute_batch_need(
         res
     }
     let pre_roots: Vec<u32> = bodies.keys().copied().filter(|&id| all[id as usize].as_ref().unwrap().has_loops).collect();
-    let mut root_reach: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for &r in &pre_roots {
-        let (mut tree, mut todo) = (BTreeSet::new(), vec![r]);
+    let roots: BTreeSet<u32> = pre_roots.iter().copied().collect();
+    let reach = |from: &mut dyn Iterator<Item = u32>| {
+        let (mut seen, mut todo): (BTreeSet<u32>, Vec<u32>) = (BTreeSet::new(), from.collect());
         while let Some(f) = todo.pop() {
-            if tree.insert(f) {
+            if seen.insert(f) {
                 todo.extend(&bodies[&f].callees);
             }
         }
-        for f in tree {
-            root_reach.entry(f).or_default().push(r);
-        }
-    }
+        seen
+    };
     // A nested loop can spend the caller's remaining credit on backedges,
     // even if its own body makes zero calls. Its refill must also cover the
     // caller's unchecked continuation. If another entry path cannot batch,
@@ -1056,26 +1054,26 @@ pub(crate) fn compute_batch_need(
             bounds.insert(r, b);
         }
     }
-    loop {
-        let before = bounds.len();
-        for r in &pre_roots {
-            let callers = &root_reach[r];
-            if callers.iter().any(|id| !bounds.contains_key(id)) {
-                for id in callers {
-                    bounds.remove(id);
-                }
-            }
+    // Trees of roots with a bound stay small, so only they are walked one by one.
+    let trees: BTreeMap<u32, BTreeSet<u32>> = bounds.keys().map(|&r| (r, reach(&mut [r].into_iter()))).collect();
+    let unbounded = loop {
+        let unbounded = reach(&mut pre_roots.iter().copied().filter(|r| !bounds.contains_key(r)));
+        // A root another root without a bound reaches makes every root that calls it lose its bound.
+        let shared: Vec<u32> = bounds.keys().copied().filter(|q| trees[q].iter().any(|f| roots.contains(f) && unbounded.contains(f))).collect();
+        if shared.is_empty() {
+            break unbounded;
         }
-        if before == bounds.len() {
-            break;
+        for q in shared {
+            bounds.remove(&q);
         }
-    }
+    };
     let mut out = BTreeMap::new();
-    for (f, roots) in root_reach {
-        if let Some(need) = roots.iter().try_fold(0, |n, r| Some(n.max(*bounds.get(r)?)))
-            && need > 0
-        {
-            out.insert(f, need);
+    for (q, &need) in &bounds {
+        for &f in &trees[q] {
+            if need > 0 && !unbounded.contains(&f) {
+                let e = out.entry(f).or_insert(0);
+                *e = need.max(*e);
+            }
         }
     }
     out
@@ -1160,7 +1158,7 @@ pub(crate) fn helpers(
         }
     }
     let mut types = Types::infer(view, &all, &classes);
-    let flows = all.iter().flatten().map(|fa| (fa.fn_id, types.flow(view, &all, &classes, fa))).collect();
+    let flows = all.iter().flatten().map(|fa| (fa.fn_id, types.flow(view, &classes, fa))).collect();
     let mut writes: BTreeMap<u32, BTreeSet<&[u8]>> = BTreeMap::new();
     let mut calls: BTreeMap<u32, BTreeSet<&[u8]>> = BTreeMap::new();
     for id in all_ids(&owner, &plain, &closures) {

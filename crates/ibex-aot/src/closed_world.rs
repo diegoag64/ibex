@@ -222,6 +222,8 @@ pub(crate) struct Types<'a> {
     globals: BTreeMap<&'a [u8], u32>,
     /// Elements of the array kept in a field.
     elems: BTreeMap<(usize, &'a [u8]), u32>,
+    /// The function each name belongs to, `None` when several share it.
+    named: BTreeMap<&'a [u8], Option<u32>>,
     changed: bool,
 }
 
@@ -229,10 +231,15 @@ impl<'a> Types<'a> {
     /// Run `flow` over every function until the tables stop growing.
     pub(crate) fn infer(view: &ModuleView<'a>, all: &[Option<FuncAnalysis>], classes: &[Class<'a>]) -> Self {
         let mut types = Types::default();
+        for f in all.iter().flatten() {
+            if let Some(n) = name(view, f.meta.name_str) {
+                types.named.entry(n).and_modify(|id| *id = None).or_insert(Some(f.fn_id));
+            }
+        }
         loop {
             types.changed = false;
             for fa in all.iter().flatten() {
-                types.flow(view, all, classes, fa);
+                types.flow(view, classes, fa);
             }
             if !types.changed {
                 break;
@@ -253,7 +260,6 @@ impl<'a> Types<'a> {
     pub(crate) fn flow(
         &mut self,
         view: &ModuleView<'a>,
-        all: &[Option<FuncAnalysis>],
         classes: &[Class<'a>],
         fa: &FuncAnalysis,
     ) -> Vec<Vec<u32>> {
@@ -301,13 +307,8 @@ impl<'a> Types<'a> {
                     let Some(n) = n else { return Vec::new() };
                     among(ty, &|c| classes[c].methods.contains_key(n)).into_iter().map(|c| classes[c].methods[n].1).collect()
                 };
-                let function = |n: Option<&[u8]>| -> Vec<u32> {
-                    let mut hits = all.iter().flatten().filter(|f| n.is_some() && name(view, f.meta.name_str) == n);
-                    match (hits.next(), hits.next()) {
-                        (Some(f), None) => vec![f.fn_id],
-                        _ => Vec::new(),
-                    }
-                };
+                let named = &self.named;
+                let function = |n: Option<&[u8]>| -> Vec<u32> { n.and_then(|n| named.get(n).copied().flatten()).into_iter().collect() };
                 let range = |s: &[u32], base: u8, argc: u8| s[base as usize + 2..][..argc as usize].to_vec();
                 let mut read = None;
                 let value = match inst.op {
