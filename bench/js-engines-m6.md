@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, MiniSearch used **1.25% less CPU time** over 1,356 paired runs after Ibex started reusing checked Map entries. On three M6 minis Ibex led Bun and Node on **2/8 V8-v7 tests**, **3/13 in-app timings** (one additional tie) and **8/13 whole-process timings**. [Numeric Map lookups](#numeric-map-lookups-on-arm64) includes the repeat results.
+
 On December 18, 2026, the macOS ARM64 JIT recorded **1.22% less CPU time on fixed-work Splay** across 492 pairs. RayTrace changed by +0.33% across 192 pairs, with an interval spanning zero. Ibex led Bun and Node on **2/8 V8-v7 tests**, **3/13 in-app timings** and **8/13 whole-process timings**. [Tree construction](#writing-sibling-leaves-together-on-macos-arm64).
 
 On December 18, 2026, the macOS ARM64 JIT recorded **0.76% less CPU time on fixed-work Richards** across 84 pairs. Ibex led Bun and Node on **2/8 V8-v7 tests**, **3/13 in-app timings** and **8/13 whole-process timings**. [Direct call frames](#initializing-direct-call-frames-on-macos-arm64).
@@ -6599,3 +6601,84 @@ On macOS ARM64, 467 VM and SSA library tests passed. The new test mutates every 
 Four further programs covered mutation, reversed fields, retained trees and fallback after coercion or replacement of a global. Their complete outputs matched Node and Bun. Both Ibex builds in interpreter and JIT modes agreed on output, exit and fuel across 30 configurations per program. The Linux runner reproduced the full outputs and fuel totals. Only one of the four original programs compiled the tree entry. We changed the zero comparison from `===` to `==` in the other three to keep the equality and branch separate. All four programs then compiled the entry and passed the same 30 configurations. We also [adjusted the Rust test](https://github.com/expo/ibex/commit/95955825f528cb2124aed4328f44424ec2735ebc) to use the separate equality and branch, verified tree compilation by tracing both field orders, and repeated the SSA suite.
 
 See `arm64PostorderPairs` in [the recorded measurements](results-js-engines-m6-jit.json) for input hashes, pilot descriptions, samples, load averages and test sources.
+
+## Numeric Map lookups on ARM64
+
+On three shared M6 minis, [540cde06](https://github.com/expo/ibex/commit/540cde06e778f662262ddc1437539e9563e72253) used **1.25% less process CPU time on MiniSearch** than [e0fd5a94](https://github.com/expo/ibex/commit/e0fd5a94793dadae92517acc3f782f36f680f5b0). The median instruction count changed by −2.091%. Total CPU across the 13 apps changed by −0.293% (−0.354% to −0.208%) over 216 paired rounds. The eight fixed workloads together changed by +0.815% (+0.140% to +1.758%) over 48 paired rounds.
+
+A separate instrumented run on `5d6ed194` counted 359,100 calls through the checked Map and Set helper in MiniSearch. Of 293,839 numeric calls, 80,005 reached the general lookup. A nonnegative small integer miss can now continue directly into the numeric search using the entries already checked. On macOS ARM64, dispatch also inlines the checked lookup for a cached one-argument native Map method. A hint from another Map or an earlier iteration must still match a live key. See [the lookup rules](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md).
+
+| MiniSearch | Pairs | CPU change | Process wall change |
+| --- | ---: | ---: | ---: |
+| First suite | 108 | −1.166% (−1.380% to −0.964%) | −0.975% (−1.376% to −0.498%) |
+| Second suite | 108 | −1.066% (−1.534% to −0.563%) | −1.422% (−2.009% to −0.531%) |
+| MiniSearch alone | 600 | −1.413% (−1.717% to −1.132%) | −1.316% (−1.917% to −0.918%) |
+| Four-app repeat | 540 | −1.232% (−1.330% to −1.126%) | −1.253% (−1.433% to −1.079%) |
+| Combined | 1,356 | −1.254% (−1.340% to −1.158%) | −1.258% (−1.405% to −1.083%) |
+
+Leaving out each mini in turn, the median MiniSearch CPU reduction ranged from 1.21% to 1.31%. A diagnostic executable switched between three paths at startup. Across 675 rounds, continuing the numeric probe changed CPU by −0.652% (−0.788% to −0.492%) against restarting the lookup. Adding the inline check changed CPU by −1.314% (−1.500% to −1.135%) against continuation alone. Together they changed CPU by −1.946% (−2.113% to −1.796%) against restarting. This comparison holds binary layout fixed. All modes include the shared numeric search and diagnostic branches.
+
+### Checks for slower workloads
+
+The extra comparisons used 540 pairs per app and 48 pairs per fixed workload. The last column compares both changes enabled and disabled in one executable over 270 pairs per app and 48 per fixed workload. The two suites and four-app repeat together gave −0.369% (−0.494% to −0.270%) for protocol parsing.
+
+| Workload | Two suites | Extra pairs | Combined | Same executable |
+| --- | ---: | ---: | ---: | ---: |
+| css-linter-postcss | +0.447% (+0.220% to +0.819%) | +0.393% (+0.274% to +0.516%) | +0.415% (+0.294% to +0.525%) | +0.054% (−0.087% to +0.211%) |
+| edge-api-hono | +0.177% (−0.383% to +0.612%) | +0.021% (−0.249% to +0.278%) | +0.057% (−0.167% to +0.272%) | −0.043% (−0.302% to +0.283%) |
+| fixed-richards | +1.404% (+0.261% to +2.478%) | +0.598% (−1.340% to +2.738%) | +0.938% (−0.192% to +2.139%) | +0.080% (−0.648% to +0.860%) |
+| fixed-eb | +0.677% (+0.259% to +1.712%) | +0.979% (−0.148% to +4.476%) | +0.736% (+0.294% to +1.783%) | −0.048% (−1.857% to +1.375%) |
+
+Across the release pairs, EarleyBoyer used 0.74% more CPU and PostCSS used 0.42% more. The intervals for the same-executable tests both included zero. The earlier profiling build recorded four string lookups through this helper in PostCSS, all for Set.has. Its instruction count changed by +0.067% in the release comparison. Richards and EarleyBoyer changed by −0.013% and +0.000% respectively. These results leave the cause of the timing differences open.
+
+The timed comparison of the two Ibex builds gave −15.257% (−27.430% to +2.780%) for the overall score in six pairs. The range of scores within a build was wide on the shared minis. The engine comparison below used a separate set of runs.
+
+### Smaller implementation and Linux results
+
+The smaller build kept the numeric continuation and the original dispatch code. On M6 its 108 app rounds changed total CPU by −0.144% (−0.214% to −0.057%) and its 24 fixed rounds by −0.111% (−0.714% to +0.850%). In a further 360 rounds rotating all three builds, the smaller build changed MiniSearch CPU by −0.670% (−1.044% to −0.312%) and PostCSS by +0.023% (−0.401% to +0.292%) against the control. The inline version gave −1.146% (−1.475% to −0.844%) and +0.234% (−0.193% to +0.630%) against the same control. The smaller build led Bun and Node on 2/8 V8-v7 scores, 3/13 in-app timings and 8/13 whole-process timings in a separate comparison.
+
+On 450b, an AMD Ryzen 5 3600 running Linux, total CPU for the ten standalone apps changed by +0.077% (+0.010% to +0.147%) with the inline build and by +0.447% (+0.400% to +0.492%) with the smaller build. These figures combine 48 rounds on CPU 4 and 48 on CPU 2 using the M6 bytecode. The inline dispatch path only compiles on macOS ARM64. Both builds change the numeric search on Linux. For the inline build, MiniSearch changed by −0.358% (−0.513% to −0.131%), GraphQL by +0.336% (+0.181% to +0.515%) and Prettier by +0.358% (+0.231% to +0.420%).
+
+We kept the inline version. It produced the larger MiniSearch gain in the direct comparison and the smaller Linux slowdown. The smaller build had a better point estimate for fixed V8-v7 CPU. Both implementations beat Bun and Node on the same two V8-v7 tests. [The regression issue](../issues/20261218-recover-cpu-time-on-workloads-outside.md) tracks the costs on other workloads.
+
+### Engine results after the Map change
+
+The V8-v7 columns give median scores from nine runs per engine, with higher scores better. The CPU column compares the two Ibex commits on identical fixed work. Engine order rotated across three rounds per host.
+
+| V8-v7 | Ibex JIT | Bun 1.4.5 | Node 26.15.1 | Fixed CPU change |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 8,225 | 80,457 | 80,016 | +1.404% (+0.261% to +2.478%) |
+| DeltaBlue | 11,736 | 129,314 | 170,644 | −0.034% (−0.764% to +0.686%) |
+| Crypto | 36,724 | 148,325 | 77,954 | −0.032% (−1.049% to +0.417%) |
+| RayTrace | 30,087 | 292,296 | 204,237 | −0.170% (−0.928% to +1.017%) |
+| EarleyBoyer | 27,468 | 142,185 | 157,277 | +0.677% (+0.259% to +1.712%) |
+| RegExp | **47,779** | 40,266 | 21,547 | −0.110% (−0.733% to +0.097%) |
+| Splay | 44,942 | 65,062 | 28,489 | +0.419% (−0.743% to +0.962%) |
+| NavierStokes | **111,152** | 69,827 | 65,824 | +0.073% (−0.639% to +0.492%) |
+| Score | 30,560 | 100,347 | 82,510 | — |
+
+Each timing below is in milliseconds. The Ibex columns use the JIT build. Bold Ibex values beat both peers. Take the median of three host medians using 48 samples per standalone app and 36 per additional app on each host. The last column compares the two Ibex commits over 216 pairs. Ibex led on 3/13 in-app timings with one additional tie, and on 8/13 whole-process timings. The repeat gave 5/13 and 8/13 respectively. MiniSearch took 26 ms in both batches. Bun took 25 ms and 27 ms, so the lead changed hands.
+
+| App | Ibex | Bun | Node | Ibex wall | Bun wall | Node wall | CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 5 | 9 | **8.4133** | 10.0704 | 29.2633 | +0.196% (−0.037% to +0.513%) |
+| react-dom-ssr | 16 | 10 | 13 | 20.0213 | 18.6533 | 36.6205 | −0.060% (−0.296% to +0.194%) |
+| edge-api-hono | 3 | 3 | 3 | **5.1619** | 9.2307 | 23.8602 | +0.177% (−0.383% to +0.612%) |
+| graphql-engine | 21 | 16.5 | 15 | **26.1302** | 28.093 | 41.8033 | −0.112% (−0.287% to +0.016%) |
+| search-etl-minisearch | 26 | 25 | 33 | **29.8017** | 34.4214 | 62.2055 | −1.106% (−1.314% to −0.929%) |
+| css-linter-postcss | 18 | 9 | 10 | 21.4568 | 17.3228 | 35.938 | +0.447% (+0.220% to +0.819%) |
+| prettier-format-js | 56.5 | 33.5 | 31.5 | 64.026 | 46.7388 | 60.897 | −0.085% (−0.379% to +0.083%) |
+| async-sse-pipeline | 4 | 3 | 4 | **6.6476** | 9.4825 | 29.9129 | +0.052% (−0.475% to +0.476%) |
+| protocols-msgpack-xml-csv | 35 | 18 | 21.5 | 38.92 | 27.2328 | 48.7384 | −0.393% (−0.577% to −0.184%) |
+| spatial-delaunay-rbush | 20 | 14 | 16 | 22.8491 | 21.5224 | 42.3942 | −0.266% (−0.551% to +0.000%) |
+| exact3-shop-page | **0.227** | 0.236 | 0.34 | **5.867** | 11.345 | 32.317 | −0.949% (−1.948% to −0.130%) |
+| server-access-log | **0.418** | 0.469 | 0.698 | **8.459** | 13.169 | 35.211 | −0.433% (−0.980% to −0.116%) |
+| server-position-feed | **0.576** | 0.581 | 0.708 | **9.141** | 13.124 | 30.723 | −0.213% (−0.625% to +0.104%) |
+
+### Reproduction and checks
+
+Use Rust 1.99.1 and `cargo build --offline --release --locked -p ibex-cli -p ibex-compiler-cli --bin ibex3 --bin ibex3c --features jit -j 4` on macOS 27.3 arm64. All three minis produced the same binary hash for each revision. The control includes the typed AOT merge in PR 121. The subsequent Android report changed no code used in these runs. The comparison used Node 26.15.1 and Bun 1.4.5 on ARM64. Each engine evaluated the V8 suite as a classic script. Freeze bytecode across builds and run `ibex3 --jit --print-fuel` in fresh processes, adding `--no-lockdown --max-heap-mb 512` for V8-v7. For app comparisons use [real-apps.mjs](real-apps.mjs) and [run.mjs](run.mjs) with the same compiler and dependencies.
+
+Randomize starting order and reverse it in adjacent pairs. Report median paired percentage changes with 95% percentile bootstrap intervals over pairs, 4,000 resamples and seed 6062. The intervals are exploratory and do not adjust for multiple comparisons or shared host load. The [raw data](results-js-engines-m6-jit.json) under `arm64MapNumericProbes` include host load, hashes, pilot runs, repeat timings and the diagnostic patch.
+
+Outputs and fuel matched on every paired input. Four mutation and key tests matched Node and Bun. Both Ibex builds in interpreter and JIT modes agreed under 30 settings per program, including fuel limits, collection stress and different compilation thresholds. On M6, 264 VM, 206 SSA and 20 collection tests passed along with conformance, real libraries, Test262 core and stress runs. On x86-64 Linux, 261 VM tests and 934 SSA tests passed. All 20 collection tests passed with and without JIT support.
