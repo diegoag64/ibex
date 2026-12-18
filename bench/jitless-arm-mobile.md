@@ -44,7 +44,7 @@ An on-device launcher timed each fresh process from before `fork` through `wait4
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.869× on Pixel 10a, 1.982× on Pixel 5, 1.978× on M6 macOS, 1.944× on iOS Simulator on M6. 8 apps reached 1.67× on all four targets by point estimate and 7 reached it at the lower 95% bound. 5 apps consistently cleared that lower-bound threshold across the recent full-suite comparisons. [Current results by application](#skipping-empty-graphql-validation-callbacks)
+Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.869× on Pixel 10a, 1.982× on Pixel 5, 1.978× on M6 macOS, 1.944× on iOS Simulator on M6. 8 apps reached 1.67× on all four targets by point estimate and 7 at the lower 95% bound. 5 apps consistently cleared that lower-bound threshold across the recent full-suite comparisons. [Current results by application](#android-profiles-and-code-layout-on-the-remaining-five-workloads)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -835,6 +835,68 @@ The phone and all original and retained binary and bytecode hashes matched the p
 | Suite geometric mean | 1.652× | 1.833× (1.810–1.858) |
 
 Both compiler variants matched Node on the scored and training inputs of all 13 apps. Deferring loads changed five React DOM functions and left the other 12 apps’ bytecode identical. Direct placement changed nine React DOM functions and one Prettier function. The Prettier function had zero calls on both inputs. A separate fixture checked getter order and exceptions, mutations to a shared captured binding and return values. It matched the preceding compiler’s fuel and pause counts at five grants with GC stress on and off. [Compiler changes, package manifests, semantic checks and paired timings](timings-jitless-render-property-prefix.tar.gz)
+
+### Android profiles and code layout on the remaining five workloads
+
+The preceding four-target scorecard had five applications below 1.67× original Ibex on at least one target. We profiled all five incumbent packages in 20 checked launches per package on each phone. Only the sampling runs pinned execution to CPU 7. The throughput runs used the default scheduler. The table gives the interpreter dispatcher’s share of whole-process cycles in each measured package.
+
+| Application | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| Exact shop page | 0.2% | 0.2% |
+| GraphQL | 53.4% | 54.6% |
+| MessagePack/XML/CSV | 45.3% | 51.2% |
+| PostCSS | 8.5% | 38.1% |
+| Prettier | 56.8% | 76.7% |
+
+Pixel 5 ran the retained bytecode interpreter for Prettier. Relinking it with a symbol map reproduced the stripped executable byte for byte. Of whole-process cycles, 6.2% mapped exclusively to the narrow named-property read, 4.2% to the one-argument call, and 3.6% to grouped capture loads. The mapping excludes instructions reachable from multiple opcode entries.
+
+On the shop workload, the card builder and its caller occupied about 78 KB of ARM64 instructions. We tested four guest-code layouts on all five workloads using the existing selected functions and separate training profile. Each unchanged native control reproduced the original object and executable. Pixel 5 also timed its incumbent Prettier interpreter alongside the native control taken from Pixel 10a. The experiment compared machine-function splitting, extended TSP basic-block placement, LLVM hot/cold splitting, and machine splitting combined with extended TSP. Each phone ran 20 balanced rounds per workload. All four layouts fell short of the adoption threshold against at least one control on every workload.
+
+We also rebuilt the existing selections and the JIT-less runtime at `52a4a131`, training each current guest profile on its separate alternate input. Both packages reproduced Node’s output sequences on the scored and alternate inputs. At 64 MiB, the two Ibex packages also agreed on fuel consumption and pauses under unlimited fuel and two finite grants. For Prettier the Pixel 5 native candidate used the Pixel 10a selection. The table reports each phone’s highest layout point estimate among the four screened variants and the current native package relative to the incumbent. Parentheses give paired 95% bootstrap intervals.
+
+| Workload | Best layout on 10a | Best layout on 5 | Current native on 10a | Current native on 5 |
+| --- | ---: | ---: | ---: | ---: |
+| Exact shop page | 1.010× (0.917–1.117) | 0.998× (0.974–1.028) | 1.125× (1.006–1.257) | 1.002× (0.983–1.019) |
+| GraphQL | 1.010× (1.001–1.019) | 1.013× (0.992–1.033) | 0.979× (0.974–0.985) | 0.991× (0.968–1.012) |
+| MessagePack/XML/CSV | 1.001× (0.999–1.003) | 1.020× (1.000–1.039) | 1.001× (0.999–1.004) | 0.991× (0.970–1.012) |
+| PostCSS | 1.007× (0.986–1.027) | 1.007× (0.986–1.029) | 1.008× (0.998–1.019) | 1.003× (0.985–1.022) |
+| Prettier | 1.003× (1.000–1.005) | 1.012× (0.995–1.031) | 1.003× (1.000–1.005) | 0.995× (0.981–1.008) |
+
+A further comparison ran Prettier with the current bytecode interpreter against its retained package. The 24-round ratios were 0.930× (0.929–0.932) on Pixel 10a and 0.988× (0.976–1.002) on Pixel 5.
+
+JSON object parsing accounted for 17.4% of process cycles on Pixel 10a and 14.4% on Pixel 5 in the shop package. A prototype used the existing per-parse key predictor to recognize nested scalar records up to 256 bytes. It staged validated fields and filled the object and its strings in a single nursery reservation. A separate instrumented run matched 14,836 of 111,744 nested objects on the scored catalog and 131,529 of 996,624 on the alternate catalog. The four-target 30-round screen compared original Ibex, the incumbent, the current release and the same release with the parser prototype. Each of the six platform/variant shop executables was independently reproduced byte for byte.
+
+| Target | Nested parser vs. same current runtime | Shop nominee vs. incumbent in fresh repeat | Final shop package | Final shop vs. original Ibex |
+| --- | ---: | ---: | --- | ---: |
+| Pixel 10a | 0.904× (0.823–0.994) | 1.056× (1.002–1.110) | Incumbent | 1.631× (1.423–1.855) |
+| Pixel 5 | 0.963× (0.940–0.991) | — | Incumbent | 1.671× (1.633–1.708) |
+| M6 macOS | 0.959× (0.941–0.979) | — | Incumbent | 1.702× (1.556–1.792) |
+| iOS Simulator on M6 | 0.958× (0.894–1.027) | — | Incumbent | 1.666× (1.558–1.763) |
+
+The Pixel 10a shop package built from the current release measured 1.041× (0.905–1.192) against the incumbent in the full suite. The package missed the full-suite confirmation threshold, so the incumbent remained selected. The nested parser qualified on zero of four targets. Its fast path recognized 13.3% of nested objects in the scored catalog. The runtime kept the existing parser.
+
+Adoption required at least 2% over the incumbent with the lower paired 95% bound above parity in screening and fresh confirmation. A parser change also had to beat its matched runtime. Eligible packages repeated for 90 rounds on the phones for the shop and 42 elsewhere. The Pixel 10a reported Android thermal status 2 throughout its 90-round shop repeat. The Pixel 5 reported status 0 in its shop screen. The final 18-round, 13-app comparison required the proposed workload to clear parity at the lower bound again. A target whose proposals were rejected kept its preceding full-suite measurements.
+
+| Application vs. original Ibex | Pixel 10a | Pixel 5 | M6 macOS | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.631× | 1.671× | 1.702× | 1.666× |
+| `server-access-log` | 2.322× | 3.260× | 2.540× | 2.543× |
+| `server-position-feed` | 1.726× | 2.186× | 2.212× | 2.119× |
+| `react-tsx-native` | 1.775× | 2.023× | 1.938× | 1.790× |
+| `edge-api-hono` | 2.107× | 2.142× | 1.918× | 2.048× |
+| `graphql-engine` | 1.688× | 1.589× | 1.714× | 1.705× |
+| `react-dom-ssr` | 1.740× | 1.735× | 1.735× | 1.722× |
+| `search-etl-minisearch` | 2.066× | 2.046× | 2.018× | 2.008× |
+| `css-linter-postcss` | 1.570× | 1.485× | 1.935× | 1.877× |
+| `prettier-format-js` | 1.641× | 1.584× | 1.744× | 1.695× |
+| `async-sse-pipeline` | 3.228× | 3.847× | 3.174× | 2.965× |
+| `protocols-msgpack-xml-csv` | 1.587× | 1.539× | 1.709× | 1.696× |
+| `spatial-delaunay-rbush` | 1.738× | 1.797× | 1.822× | 1.823× |
+| 13-app geometric mean | 1.869× (1.841–1.896) | 1.982× (1.971–1.993) | 1.978× (1.957–1.998) | 1.944× (1.915–1.974) |
+| Applications ≥1.67× | 9/13 | 9/13 | 13/13 | 12/13 |
+| Applications with lower 95% limit ≥1.67× | 8/13 | 8/13 | 12/13 | 12/13 |
+
+Across all four targets, 8 applications reached 1.67× by point estimate and 7 by lower 95% limit. All four targets retained their preceding scorecards. Of the 13 applications, 5 consistently cleared that lower limit across the preceding independent full-suite runs. This study recorded 3,192 checked timing launches and 200 separate profiling launches. [Samples, decisions, package profiles and rebuild instructions](timings-jitless-arm64-layout-and-parser.tar.gz)
 
 ### Skipping empty GraphQL validation callbacks
 
