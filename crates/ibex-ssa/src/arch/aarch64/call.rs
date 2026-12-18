@@ -328,8 +328,7 @@ impl Arm64Emitter<'_> {
                 post_pc,
                 deopt,
             } if args.len() <= 2 && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
-                self.probe_field(*obj, *atom, *ic, miss);
-                Arm64Asm::new(&mut self.buf).ldr_x(5, X_SP, 0);
+                self.method(*obj, *atom, *ic, miss);
                 #[cfg(test)]
                 METHOD_ARITIES.set(METHOD_ARITIES.get() | (1 << args.len()));
                 (Some(*obj), args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)
