@@ -138,10 +138,6 @@ pub enum HttpServerEvent {
     ConnectionClosed {
         id: u64,
     },
-    ResponseFlushed {
-        server_id: u64,
-        req_id: u64,
-    },
     Stopped {
         server_id: u64,
     },
@@ -238,12 +234,7 @@ impl Drop for ResponseFlushGuard {
                     req_id: self.req_id,
                 }));
         }
-        let _ = self
-            .event_tx
-            .send(HostEvent::HttpServer(HttpServerEvent::ResponseFlushed {
-                server_id: self.server_id,
-                req_id: self.req_id,
-            }));
+        let _ = self.event_tx.send(HostEvent::HttpResponseFlushed);
     }
 }
 
@@ -1197,10 +1188,12 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             // the phrase before committing its response and uses Latin-1.
             let reason = if args.len() > 4 {
                 let text = to_string_val(vm, args[2])?;
-                let bytes: Result<Vec<u8>, _> = text.chars().map(u8::try_from).collect();
-                bytes
-                    .ok()
-                    .and_then(|v| hyper::ext::ReasonPhrase::try_from(v).ok())
+                let bytes = if text.is_ascii() {
+                    Some(text.into_bytes())
+                } else {
+                    text.chars().map(u8::try_from).collect::<Result<Vec<_>, _>>().ok()
+                };
+                bytes.and_then(|v| hyper::ext::ReasonPhrase::try_from(v).ok())
             } else {
                 None
             };
@@ -1263,6 +1256,13 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 if args.get(11).and_then(|v| v.as_bool()) == Some(true) {
                     ch.corked = Some(Box::new(response::Corked(head_tx, reply)));
                     return Ok(Value::TRUE);
+                }
+                // @ref LLP 0019.003#5-http-server — a complete frame owns EOF.
+                // Keep the exchange only if a stream or upload still needs it.
+                if ch.stream_tx.is_none() && ch.upload.is_none() {
+                    map.remove(&req_id);
+                    drop(map);
+                    return Ok(Value::from_bool(head_tx.send(reply).is_ok()));
                 }
                 let ok = head_tx.send(reply).is_ok();
                 if !ok {
@@ -1449,15 +1449,6 @@ pub fn handle_http_server_event(
             }
         }
         HttpServerEvent::ConnectionClosed { id } => connection::closed(vm, server_handle_root, id),
-        HttpServerEvent::ResponseFlushed {
-            server_id: _,
-            req_id: _,
-        } => {
-            EVENT_LOOP.with(|el| {
-                let mut el = el.borrow_mut();
-                el.in_flight_http_requests = el.in_flight_http_requests.saturating_sub(1);
-            });
-        }
         HttpServerEvent::Stopped { server_id } => {
             let hp_opt = EVENT_LOOP.with(|el| {
                 el.borrow_mut()

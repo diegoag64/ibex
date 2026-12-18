@@ -680,3 +680,51 @@ console.log('ok');
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — end(buffer) owns the bytes even above
+// the high water mark. Check the lifecycle on a reused connection.
+#[test]
+fn complete_reply_snapshots_the_body_and_preserves_tick_order() {
+    check_http_client(
+        "complete.cjs",
+        r#"const http = require('node:http');
+const assert = require('node:assert/strict');
+const agent = new http.Agent({keepAlive:true,maxSockets:1});
+const events = [];
+const server = http.createServer({highWaterMark:128},(req,res) => {
+  const log = [];
+  events.push(log);
+  const bytes = Buffer.alloc(4096, 97);
+  req.on('resume',()=>log.push('resume'));
+  req.on('end',()=>log.push('end'));
+  req.on('close',()=>log.push('closed'));
+  res.on('drain',()=>log.push('drain'));
+  res.on('finish',()=>log.push('finish'));
+  res.on('close',()=>log.push('close'));
+  process.nextTick(()=>log.push('before'));
+  res.end(bytes,()=>log.push('callback'));
+  process.nextTick(value=>log.push(value),'after');
+  Promise.resolve().then(()=>log.push('promise'));
+  assert.equal(res.writableLength,0);
+  assert.equal(res.writableNeedDrain,false);
+  assert.equal(res.writableEnded,true);
+  assert.equal(res.writableFinished,false);
+  bytes.fill(98);
+});
+server.listen(0,'127.0.0.1',async()=>{
+  for(let i=0;i<2;i++)await new Promise((ok,fail)=>{
+    http.get({host:'127.0.0.1',port:server.address().port,agent},res=>{
+      let body = '';
+      res.on('data',b=>{body+=b});
+      res.on('end',()=>{assert.equal(body,'a'.repeat(4096));ok()});
+    }).on('error',fail);
+  });
+  agent.destroy();
+  const order = ['before','callback','finish','after','resume','close','end','closed','promise'];
+  assert.deepEqual(events,[order,order]);
+  server.close(()=>console.log('ok'));
+});
+"#,
+        "ok\n",
+    );
+}

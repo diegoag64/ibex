@@ -614,3 +614,32 @@ d.run(() => Promise.reject(new Error('rejected')));
         "rejected false false",
     );
 }
+
+// @ref LLP 0019.003#4-scheduling — async tracking can start partway
+// through a batch. Report each throw once, in the originating context.
+#[test]
+fn mixed_ticks_keep_the_receiver_arguments_and_throw_context() {
+    check(
+        "mixed.cjs",
+        r#"'use strict';
+const log = [];
+const {AsyncLocalStorage} = require('node:async_hooks');
+let storage;
+process.on('uncaughtException',e=>log.push(e.message,storage?.getStore() || 'root'));
+process.nextTick(function() {
+  log.push(this===undefined,arguments.length);
+  process.nextTick(()=>log.push('nested'));
+  throw Error('plain');
+});
+process.nextTick(function(x,y) {log.push(this===undefined,x,y)},'with','args');
+storage = new AsyncLocalStorage();
+storage.run('inside',()=>process.nextTick(()=>{throw Error('captured')}));
+process.nextTick(()=>log.push('last'));
+Promise.resolve().then(()=>console.log(log.join(' ')));
+"#,
+        &[],
+        &[],
+        0,
+        "true 0 plain root true with args captured inside last nested",
+    );
+}

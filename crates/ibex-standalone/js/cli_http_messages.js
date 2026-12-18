@@ -359,6 +359,7 @@ export function init(host, handle) {
   }
 
   const bodyLength = Symbol("bodyLength");
+  const sentComplete = Symbol("sentComplete");
   function initOutgoing(msg) {
     Object.defineProperty(msg,"writable",{value:true, writable:true, configurable:true, enumerable:true});
     msg.headersSent = msg.writableEnded = msg.writableFinished = false;
@@ -618,7 +619,11 @@ export function init(host, handle) {
           if (item.callback) held.callbacks.push(item.callback);
           // Empty writes can enqueue callbacks without using channel slots.
           if (held.callbacks.length >= 1024) this._releaseHead(true);
-        } else proc.nextTick(() => this._accepted(item));
+        } else if (!this[sentComplete] || item.callback || ctx.asyncTracking?.()) {
+          // A complete end() resets the charge synchronously in _finish.
+          // Preserve the tick for socket callbacks and async hook observers.
+          proc.nextTick(() => this._accepted(item));
+        }
         return;
       }
       this._blocked = this.writableNeedDrain = true;
@@ -735,7 +740,8 @@ export function init(host, handle) {
           writeWrapped(this,item,write);
           finishWrite = item.callback;
         } else if (tail) this._chargeSocket(tail.length);
-        host.httpSrvRespEnd(this._id, this.chunkedEncoding ? this._trailerPairs : undefined);
+        if (!this[sentComplete])
+          host.httpSrvRespEnd(this._id, this.chunkedEncoding ? this._trailerPairs : undefined);
         if (this._corkedHead) this._releaseHead(false);
         if (finishWrite) proc.nextTick(finishWrite);
         this.writableNeedDrain = false;
@@ -1027,10 +1033,12 @@ export function init(host, handle) {
         if (!this.writableEnded && this._endBytes === undefined)
           proc.nextTick(() => { if (this._corkedHead) this._releaseHead(true); });
       }
-      return host.httpSrvRespHead(this._id, status, message, pairs, this._hasBody,
+      const ack = host.httpSrvRespHead(this._id, status, message, pairs, this._hasBody,
         this._hasBody && first?.length ? first : undefined, complete,
         this._lastAllowed, this.chunkedEncoding, this._closeDelimited, this._expectContinue && !this._sent100,
         !!this._corkedHead);
+      if (complete && ack === true) this[sentComplete] = true;
+      return ack;
     }
     _complete() {
       this._finishPending = false;

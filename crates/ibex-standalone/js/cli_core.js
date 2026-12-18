@@ -1232,7 +1232,13 @@ export function init(host, standalone, buffers, createEvents) {
     if (exiting) return;
     // @ref LLP 0019.003#46-test-runner — report a thrown assertion while
     // the originating async context is still active, as for timers.
-    ticks.push({ fn:handle._ctx.captureTick?.(fn,args) || turn(fn), args });
+    // @ref LLP 0019.003#4-scheduling — most HTTP and stream ticks take no
+    // arguments. Keep the error boundary in the drain for these calls. A
+    // captured task must report a throw inside its own async context.
+    const captured = handle._ctx.captureTick?.(fn,args);
+    if (captured) ticks.push(captured);
+    else if (standalone && !args.length) ticks.push(fn);
+    else ticks.push({fn:turn(fn), args});
   };
   function drainTicks(afterJobs = false) {
     // Destroy hooks can themselves schedule ticks and microtasks.
@@ -1240,7 +1246,16 @@ export function init(host, standalone, buffers, createEvents) {
     while (ticks.length !== 0) {
       const batch = ticks;
       ticks = [];
-      for (const { fn, args } of batch) fn(...args);
+      for (let i = 0; i < batch.length; i++) {
+        const tick = batch[i];
+        if (typeof tick === "function") {
+          try { tick(); } catch (err) { uncaught(err); }
+        } else {
+          const fn = tick.fn;
+          if (tick.args) fn(...tick.args);
+          else fn();
+        }
+      }
     }
     return true;
   }
