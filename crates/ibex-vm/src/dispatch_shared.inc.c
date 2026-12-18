@@ -476,8 +476,8 @@ L_new_object_buf_body: {
      * replace the entire template and the object is returned immediately. */
     const ObjTmplEntry *t = &vm->obj_tmpls[tid];
     const uint8_t *one = ip + OP_LENGTHS[*ip];
-    if (t->ready && t->slot_count == 2 && vm->literals.pairs && vm->jit_stubs && !vm->gc_stress
-            && *one == OP_PUT_OWN_BY_SLOT && one[1] == dst && one[2] == 0 && one[3] != dst) {
+    if (*one == OP_PUT_OWN_BY_SLOT && one[1] == dst && one[2] == 0 && one[3] != dst
+            && t->ready && t->slot_count == 2 && vm->literals.pairs && vm->jit_stubs && !vm->gc_stress) {
         const uint8_t *two = one + OP_LEN_PUT_OWN_BY_SLOT;
         uint32_t x, y, off = vm->nursery_ptr;
         if (*two == OP_PUT_OWN_BY_SLOT && two[1] == dst && two[2] == 1 && two[3] != dst

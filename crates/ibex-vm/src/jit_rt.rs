@@ -90,6 +90,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
+    + cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -236,6 +237,8 @@ pub enum JitHelperId {
     StringFold,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     TryInlineCharge,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    RecordTree,
 }
 
 #[cfg(feature = "jit")]
@@ -245,6 +248,8 @@ mod string_fold;
 
 #[cfg(feature = "jit")]
 mod batch;
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+mod tree;
 #[cfg(feature = "jit")]
 pub(crate) use batch::BatchSample;
 
@@ -258,15 +263,21 @@ unsafe extern "C" fn try_old_batch(
     suffix: u32,
     bytes: u32,
 ) -> u64 {
-    use ibex_heap::{CellHeader, CellKind, FLAG_TWO_BYTE, StringInlineCell, string_inline_size};
     let mut vm = unsafe { crate::slow::vm_from_state(state) };
-    let tag = Value(tag);
-    if !tag.is_string()
-        || vm.heap.is_nursery(vm.state.array_proto)
-        || vm.heap.is_nursery(vm.state.object_proto)
-    {
-        return 0;
-    }
+    reserve_batch::<false>(&mut vm, Value(tag), prefix, suffix, bytes, true)
+}
+
+// @ref LLP 0032.003#2.3 — the reservation and its one immutable string
+// must stay in the same generation. Neither allocator may collect.
+#[cfg(feature = "jit")]
+fn reserve_batch<const NURSERY: bool>(
+    vm: &mut Vm, tag: Value, prefix: u32, suffix: u32, bytes: u32, allow_old: bool,
+) -> u64 {
+    use ibex_heap::{CellHeader, CellKind, FLAG_TWO_BYTE, StringInlineCell, string_inline_size};
+    if !tag.is_string() { return 0; }
+    let old_safe = !vm.heap.is_nursery(vm.state.array_proto)
+        && !vm.heap.is_nursery(vm.state.object_proto);
+    if !NURSERY && !old_safe { return 0; }
     let Some(middle) = tag.as_ptr() else { return 0 };
     // Empty module slots must still be initialized by the usual LoadStr.
     let id = vm.state.cur_module_id as usize;
@@ -300,13 +311,21 @@ unsafe extern "C" fn try_old_batch(
 
     let size = string_inline_size(len);
     let total = size + bytes as usize;
-    let vm = &mut *vm;
     let Some(module) = vm.modules.get_mut(id) else { return 0 };
     let heap = &mut vm.heap;
-    if !module.batch_sample.allow(heap, total) {
-        return 0;
-    }
-    let Some(start) = heap.try_alloc_old(total) else { return 0 };
+    let start = if old_safe && allow_old && module.batch_sample.allow(heap, total) {
+        heap.try_alloc_old(total)
+    } else {
+        None
+    };
+    let start = match start {
+        Some(p) => p,
+        None if NURSERY && total <= vm.state.nursery_end.saturating_sub(heap.nursery_ptr) as usize => {
+            let Some(p) = heap.try_alloc_nursery(total) else { return 0 };
+            p
+        }
+        None => return 0,
+    };
     // SAFETY: size covers the header, payload and alignment. The compiled
     // loop fills exactly the rest of the span, with no possible side exits.
     let dst = heap.ptr_to_raw(start).cast::<StringInlineCell>();
@@ -1077,6 +1096,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(string_fold::run as *const core::ffi::c_void),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         SyncPtr(slow::try_inline_charge as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(tree::run as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

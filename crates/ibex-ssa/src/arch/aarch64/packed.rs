@@ -323,6 +323,55 @@ mod tests {
         }
     }
 
+    // @ref LLP 0032.003#2.3 — force a slice boundary inside each level.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recursive_pairs_replay_calls_and_live_globals_at_fuel_boundaries() {
+        let src = r#"
+          function make(n, x) {
+            if (n === 0) return {text:"<"+x+">", data:[-3,1,7]};
+            return {a:make(n-2,x), b:make(n-2,x)};
+          }
+          make(0, "init"); make(2, "init");
+          for (let i=0; i<5; ++i) {
+            let t=make(10,"x"+i), v=t.b.a.b.a;
+            v.a.data.push(i); v.b.data[1]=i;
+            print(v.a.text, v.b.text, v.a.data[1], v.a.data[3], v.b.data.length,
+                  v.b.data[1], v.a!==v.b, t.a.a.a.a.a.data!==v.a.data);
+          }
+          let count=0;
+          const obj={toString(){if(++count===3)throw 7; return count;}};
+          try {make(6,obj)} catch(e){print(e,count)}
+          print(make(6,"long".repeat(20)).a.b.a.text);
+          const old=make;
+          make=(n,x)=>({n:n,x:x,c:++count});
+          print(JSON.stringify(old(4,"new")));
+        "#;
+        for step in [7, 19, 62, 63, 64, 4096] {
+            assert_eq!(run(src, step, true), run(src, step, false));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recursive_pairs_keep_signed_zero_and_distinct_subtrees() {
+        let src = r#"
+          function make(n,x) {
+            if(n==0) return {data:[1,-0,3,4], text:"["+x+"]"};
+            return {a:make(n-1,x), b:make(n-1,x)};
+          }
+          function other(n,x) {
+            if(n==0) return {data:[1,2,3,4], text:"["+x+"]"};
+            return {a:other(n-1,x), b:other(n-1,"new")};
+          }
+          for(let i=0;i<5;i++) {
+            let t=make(4,"x"),v=other(3,"y");
+            print(1/t.a.a.a.a.data[1],v.a.a.a.text,v.a.b.a.text,v.b.a.a.text);
+          }
+        "#;
+        assert_eq!(run(src, 4096, true), run(src, 4096, false));
+    }
+
     #[test]
     fn strict_equality_across_refills() {
         let src = r#"
