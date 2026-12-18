@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.637× on Pixel 10a, 1.897× on Pixel 5, 1.871× on macOS M6, 1.817× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-indexed-buffer-walks)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.635× on Pixel 10a, 1.941× on Pixel 5, 1.870× on macOS M6, 1.841× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-dashboard-record-comparisons)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -538,6 +538,69 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 ```
 
 The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
+
+## React TSX dashboard record comparisons on ARM64
+
+The dashboard renders a component tree after each action and compares it with the previous tree. The tree diff accounted for 11.9% of sampled cycles on the Pixel 10a. Rendering accounted for 9.4%, and element construction accounted for 5.2%. The diff repeatedly enumerates both property objects, compares their values and counts missing fields. For ordinary objects with the same shape, Ibex can read the cached enumerable keys once and omit both temporary key arrays. It checks the live builtin and property slots first. Getters, proxies, a changed enumeration method, incompatible shapes, GC stress and fuel boundaries take the ordinary bytecode path. A separate 32-launch sample of the selected Pixel 10a image put the tree diff at 8.6% of cycles and rendering at 11.7%.
+
+All four targets kept their existing 30 selected functions. The matched control and the new compiler used identical application bytecode, runtime archives, optimization flags, training input and function selections. Each generated program had its own guest profile. The confirmation ran 64 balanced rounds per target. Ratios measure throughput. Parentheses give paired 95% bootstrap intervals. The compiler emitted the comparison in one selected function across the 13 applications.
+
+| React TSX dashboard throughput | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Previous package / original Ibex | 1.439× (1.427–1.452) | 1.590× (1.533–1.629) | 1.640× (1.618–1.667) | 1.508× (1.466–1.550) |
+| Record comparisons / matched control | 1.072× (1.060–1.083) | 1.120× (1.106–1.134) | 1.129× (1.119–1.138) | 1.106× (1.051–1.160) |
+| Record comparisons / previous package | 1.080× (1.069–1.091) | 1.206× (1.177–1.254) | 1.135× (1.127–1.142) | 1.161× (1.104–1.214) |
+| Record comparisons / original Ibex | 1.554× (1.541–1.568) | 1.918× (1.897–1.938) | 1.861× (1.832–1.894) | 1.751× (1.674–1.819) |
+
+One held-out dashboard used 83 incidents and a seven-row page. The other used 211 incidents and applied the actions in reverse order. Each ran for 28 balanced rounds per target with the existing guest profiles. Both packages matched Node’s full output sequence and one another’s bytecode fuel.
+
+| Held-out throughput against the matched control | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Small dashboard and page | 1.062× (1.015–1.110) | 1.097× (1.028–1.143) | 1.160× (1.141–1.190) | 1.123× (1.055–1.198) |
+| Large dashboard, reversed actions | 1.060× (1.033–1.090) | 1.083× (1.059–1.106) | 1.098× (1.083–1.118) | 1.089× (1.009–1.171) |
+
+We also measured changes to array layout, property copying and builtin calls. The property-copy and bulk-append probe used the feasibility build as its control. The array-layout and native-call probes used the compiler-emitted record comparison as their control. The table reports the incremental effects.
+
+| Additional probes against their controls | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Property copying and bulk append | 0.993× (0.979–1.008) | 1.014× (0.998–1.031) | 1.002× (0.985–1.013) | 0.988× (0.916–1.067) |
+| Packed backing for singleton arrays | 1.015× (0.999–1.031) | 1.012× (0.996–1.027) | 1.010× (0.998–1.028) | 0.997× (0.924–1.075) |
+| Guarded native string, array and maximum calls | 1.007× (0.991–1.024) | 1.030× (1.012–1.048) | 1.037× (1.031–1.042) | 1.051× (0.963–1.149) |
+| Compiler-inferred native calls throughout the selected functions | 1.004× (0.990–1.019) | 1.027× (1.008–1.047) | 1.035× (1.025–1.044) | 1.037× (0.959–1.123) |
+
+A separate Pixel 10a probe returned rendered leaves directly for strings, nulls, booleans and short dense arrays of these values. It measured 1.002× (0.985–1.020) against the record-comparison package in 32 balanced rounds.
+
+An independent four-iteration training workload also chose alternate native function sets. Its selections contained 16, 19, 24, 28 functions in table order. The confirmation isolates the compiler change by retaining the common 30-function selection.
+
+### All 13 applications after dashboard record comparisons
+
+Each application ran for 18 balanced rounds per target against original Ibex at `e4126815`. The other 12 applications used the previous suite’s exact images and bytecode, verified by SHA-256. All applications carry equal weight in the suite.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.279× | 1.747× | 1.705× | 1.801× |
+| `server-access-log` | 1.791× | 3.333× | 2.415× | 2.413× |
+| `server-position-feed` | 1.416× | 2.165× | 2.123× | 2.010× |
+| `react-tsx-native` | 1.585× | 1.913× | 1.866× | 1.748× |
+| `edge-api-hono` | 1.804× | 2.159× | 1.910× | 2.001× |
+| `graphql-engine` | 1.543× | 1.521× | 1.596× | 1.597× |
+| `react-dom-ssr` | 1.436× | 1.532× | 1.520× | 1.521× |
+| `search-etl-minisearch` | 2.039× | 2.041× | 2.050× | 1.983× |
+| `css-linter-postcss` | 1.413× | 1.431× | 1.621× | 1.613× |
+| `prettier-format-js` | 1.562× | 1.559× | 1.473× | 1.444× |
+| `async-sse-pipeline` | 2.584× | 3.870× | 3.170× | 2.831× |
+| `protocols-msgpack-xml-csv` | 1.464× | 1.466× | 1.601× | 1.613× |
+| `spatial-delaunay-rbush` | 1.701× | 1.769× | 1.822× | 1.784× |
+| **Suite** | **1.635×** | **1.941×** | **1.870×** | **1.841×** |
+| Applications ≥1.67× | 5/13 | 8/13 | 8/13 | 8/13 |
+
+5 applications reached 1.67× on all four targets. All four lower interval bounds cleared 1.67× for 5 applications. The Apple mobile target was an iOS Simulator on M6 mini E. Native macOS used M6 mini F.
+
+### Reproducing the dashboard measurements
+
+The study checked 7,032 timed launches across screening, confirmation, held-out inputs and the suite. Both phones recorded thermal status zero before and after every accepted round. A separate fixture ran 292 launches across 73 fuel grants with GC stress on and off. The native and bytecode builds agreed on output, fuel and pause counts. A further 146 native UBSan runs matched the same results. [Raw observations and build metadata](results-jitless-arm-67-percent.json)
+
+Use compiler `c4460f97` for the new package and `26b54210` for the matched control. Both link the `110180f3` runtime archives. The profile archive contains the scored input, separate training input, two held-out inputs, selection, guest profiles and build hashes. Use the filename and flags in its manifest, pass `--aot-select selection.json --emit-c guest.c -o app.ibc`, and compile the guest with the corresponding LLVM profile. For alternate inputs, use stdin and pass the scored pathname through `--filename`. The landed compiler reproduced the scored bytecode, generated C, three object files and three executables by SHA-256. [Dashboard inputs and guest profiles](profiles-jitless-arm64-record-comparisons.tar.gz) · [Runtime profiles](profiles-jitless-arm-symbol-captures.tar.gz)
 
 ## Delaunay nearest-neighbor search on ARM64
 
