@@ -331,6 +331,9 @@ pub(crate) fn optimize_and_lower_lir(
                 prove_loops::fold_predicate_joins(hir);
                 prove_loops::forward_join_stores(hir);
             }
+            if arch::aarch64::fields::numeric_layouts() {
+                slots::fuse_poly_slots(hir);
+            }
             rules::fuse_numeric_slot_loads(hir);
             if cfg.verify_always {
                 check_hir(hir).map_err(CompileError::Verify)?;

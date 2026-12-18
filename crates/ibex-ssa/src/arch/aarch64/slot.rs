@@ -39,14 +39,10 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         if probe_cache {
             // Inline and overflow slots already have a dominating shape guard.
-            a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-            a.and_x(X_SCR2, 2, X_SCR1);
-            a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-            a.cmp_x(X_SCR2, X_SCR1);
+            a.cmp_pointer_tag(2, X_SCR2, VAL_PTAG_OBJECT);
             a.b_cond(ArmCond::Ne, miss);
         }
-        a.mov_w(X_SCR2, 2);
-        a.add_x(X_SCR2, X_CAGE, X_SCR2);
+        a.add_x_uxtw(X_SCR2, X_CAGE, 2);
         a.ldr_w(X_SCR1, X_SCR2, 0);
         let mut mask = C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | 0xff;
         if probe_cache {
@@ -188,8 +184,7 @@ impl Arm64Emitter<'_> {
         let done = a.buf.new_label();
         a.cmp_pointer_tag(4, 5, VAL_PTAG_OBJECT);
         a.b_cond(ArmCond::Ne, slow);
-        a.mov_imm64(5, 7);
-        a.and_w(5, 4, 5);
+        a.and_w_low_three(5, 4);
         a.cbnz_w(5, miss);
         // Use the same unsigned range test as check_write_barrier.
         // An old-to-young edge needs the helper before any write.

@@ -267,8 +267,7 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Cs, slow);
         a.ldr_x(ENTRY, X_VM, VM_OFF_JIT_FNS as u32);
         a.cbz_x(ENTRY, slow);
-        a.add_x_lsl(ENTRY, ENTRY, FID, 3);
-        a.ldr_x(ENTRY, ENTRY, 0);
+        a.ldr_x_scaled(ENTRY, ENTRY, FID);
         a.cbz_x(ENTRY, slow);
         a.ldr_x(FUNCS, X_VM, VM_OFF_FUNCS as u32);
         a.mov_imm64(REGS, SIZE_FUNC_EXEC_META as u64);
@@ -307,8 +306,11 @@ impl Arm64Emitter<'_> {
 
         // Excess actual arguments use the compact helper. Initialize every
         // remaining slot, including missing parameters scanned by the GC.
-        for i in 0..argc {
-            a.str_x(i, BASE, i * 8);
+        match argc {
+            0 => {}
+            1 => a.str_x(0, BASE, 0),
+            2 => a.stp_x(0, 1, BASE, 0),
+            _ => unreachable!("direct entry stages at most two arguments"),
         }
         let scalar = a.buf.new_label();
         let filled = a.buf.new_label();
@@ -345,10 +347,9 @@ impl Arm64Emitter<'_> {
         // post-call continuation. cur_ip still identifies the call itself.
         a.mov_imm64(2, u64::from(self.hir.fn_id) * SIZE_FUNC_EXEC_META as u64);
         a.add_x(FUNCS, FUNCS, 2);
-        a.ldr_x(0, FUNCS, FM_OFF_CODE as u32);
-        a.ldr_x(1, FUNCS, FM_OFF_ICS as u32);
-        a.mov_imm64(2, u64::from(next));
-        a.add_x(2, 0, 2);
+        const { assert!(FM_OFF_CODE == 0 && FM_OFF_ICS == 8) }
+        a.ldp_x(0, 1, FUNCS);
+        a.add_x_offset(2, 0, 2, next);
         // @ref LLP 0032.002#2.2 — adjacent fields share a store before publication.
         const {
             assert!(FP_OFF_SAVED_REGS == FP_OFF_SAVED_IP + 8);
@@ -366,8 +367,7 @@ impl Arm64Emitter<'_> {
             a.mov_imm64(2, u64::from(argc));
         }
         a.stp_w(if argc == 0 { X_ZR } else { 2 }, X_SCR0, CHILD, FP_OFF_ARGC as u32);
-        a.mov_imm64(2, u64::from(pc));
-        a.add_x(0, 0, 2);
+        a.add_x_offset(0, 0, 2, pc);
         a.str_x(0, X_VM, VM_OFF_CUR_IP as u32);
         a.str_x(CHILD, X_VM, VM_OFF_FP as u32);
         a.sub_w_imm(FUEL, FUEL, 1);

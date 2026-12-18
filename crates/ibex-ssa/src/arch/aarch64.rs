@@ -42,7 +42,7 @@ mod call;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod indexed;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-mod fields;
+pub(crate) mod fields;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod iteration;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
@@ -989,6 +989,8 @@ impl<'a> Arm64Emitter<'a> {
             HirOp::LoadObjSlotPoly { obj, slots, deopt } if fields::enabled() => {
                 self.inline_field(dst, *obj, slots, *deopt);
             }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardInlineSlots { val, slots, last, deopt } => self.slot_base(dst, *val, slots, *last, *deopt),
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::LoadObjSlotF64 { obj, slot, deopt } => {
                 self.numeric_field(dst, *obj, *slot, *deopt);

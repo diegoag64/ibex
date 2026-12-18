@@ -6,6 +6,10 @@ pub(super) fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("IBEX_JIT_NO_ARM_FIELDS").is_none())
 }
 
+pub(crate) fn numeric_layouts() -> bool {
+    enabled() && std::env::var_os("IBEX_JIT_NO_POLY_NUMBERS").is_none()
+}
+
 impl Arm64Emitter<'_> {
     pub(super) fn numeric_field(&mut self, dst: ValId, obj: ValId, slot: u16, deopt: u32) {
         // @ref LLP 0032.001#2.1 — a nonnumber replays the original guarded read.
@@ -24,10 +28,15 @@ impl Arm64Emitter<'_> {
             _ => D_SCR0,
         };
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.add_x_uxtw(X_SCR0, X_CAGE, base);
+        let address = if matches!(self.hir.inst(obj).op, HirOp::GuardInlineSlots { .. }) {
+            base
+        } else {
+            a.add_x_uxtw(X_SCR0, X_CAGE, base);
+            X_SCR0
+        };
         a.ldr_w(
             X_SCR0,
-            X_SCR0,
+            address,
             (OBJ_OFF_SLOTS + usize::from(slot) * 4) as u32,
         );
         const { assert!(SV_TAG_MASK == 7) }
@@ -207,6 +216,24 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Ne, miss);
     }
 
+    // @ref LLP 0032.001#2.1 — the guarded base lives only across pure reads.
+    pub(super) fn slot_base(
+        &mut self,
+        dst: ValId,
+        obj: ValId,
+        slots: &crate::hir::InlineSlots,
+        last: u16,
+        deopt: u32,
+    ) {
+        let miss = self.alloc_deopt_stub(deopt);
+        self.load_gp(X_SCR0, obj);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        load_inline_slot(&mut a, slots.entries(), miss, Some(last));
+        self.store_gp(dst, X_SCR0);
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | 16);
+    }
+
     pub(super) fn inline_field(
         &mut self,
         dst: ValId,
@@ -224,14 +251,15 @@ impl Arm64Emitter<'_> {
     fn read_slots(&mut self, obj: ValId, slots: &crate::hir::InlineSlots, miss: Label) {
         self.load_gp(X_SCR0, obj);
         let mut a = Arm64Asm::new(&mut self.buf);
-        load_inline_slot(&mut a, slots.entries(), miss);
+        load_inline_slot(&mut a, slots.entries(), miss, None);
         self.unpack_present(miss);
     }
 }
 
-// @ref LLP 0032.002#2.3 — replace the tagged receiver in X_SCR0 with the packed slot.
-// Even when all shapes use one offset, capacity belongs to the individual object.
-fn load_inline_slot(a: &mut Arm64Asm<'_>, entries: &[(u32, u16)], miss: Label) {
+// @ref LLP 0032.002#2.3 — return the packed slot, or for a numeric group
+// return the object address shifted by the matched layout's displacement.
+// Check the highest accessed slot against this object's live capacity.
+fn load_inline_slot(a: &mut Arm64Asm<'_>, entries: &[(u32, u16)], miss: Label, last: Option<u16>) {
     a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
     a.b_cond(ArmCond::Ne, miss);
     a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
@@ -261,14 +289,26 @@ fn load_inline_slot(a: &mut Arm64Asm<'_>, entries: &[(u32, u16)], miss: Label) {
     a.buf.bind(found);
     if shared {
         let slot = u32::from(first);
-        a.cmp_w_const(X_SCR1, X_TMP, slot);
+        a.cmp_w_const(X_SCR1, X_TMP, slot + u32::from(last.unwrap_or(0)));
         a.b_cond(ArmCond::Ls, miss);
-        a.ldr_w(X_SCR0, X_SCR0, offset + 4 * slot);
+        if last.is_none() {
+            a.ldr_w(X_SCR0, X_SCR0, offset + 4 * slot);
+        } else if slot != 0 {
+            a.add_x_offset(X_SCR0, X_SCR0, X_TMP, slot * 4);
+        }
     } else {
-        a.cmp_w(X_SCR3, X_SCR1);
+        if let Some(n) = last.filter(|&n| n != 0) {
+            a.mov_imm64(X_TMP, u64::from(n));
+            a.add_w(X_TMP, X_TMP, X_SCR3);
+            a.cmp_w(X_TMP, X_SCR1);
+        } else {
+            a.cmp_w(X_SCR3, X_SCR1);
+        }
         a.b_cond(ArmCond::Cs, miss);
         a.add_x_lsl(X_SCR0, X_SCR0, X_SCR3, 2);
-        a.ldr_w(X_SCR0, X_SCR0, offset);
+        if last.is_none() {
+            a.ldr_w(X_SCR0, X_SCR0, offset);
+        }
     }
 }
 
@@ -488,7 +528,7 @@ fn indexed_receiver_reads_follow_the_call_even_if_it_replaces_the_field() {
 #[test]
 fn shared_and_mixed_slots_check_the_live_capacity_and_full_shape() {
     let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
-    let mut check = |entries: &[(u32, u16)]| {
+    let mut check = |entries: &[(u32, u16)], last: Option<u16>| {
         let mut buf = CodeBuf::new();
         let mut a = Arm64Asm::new(&mut buf);
         let miss = a.buf.new_label();
@@ -497,7 +537,10 @@ fn shared_and_mixed_slots_check_the_live_capacity_and_full_shape() {
         saved.enter(&mut a, 0);
         a.mov_x(X_CAGE, 0);
         a.mov_x(X_SCR0, 1);
-        load_inline_slot(&mut a, entries, miss);
+        load_inline_slot(&mut a, entries, miss, last);
+        if let Some(n) = last {
+            a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_SLOTS as u32 + 4 * u32::from(n));
+        }
         a.mov_x(0, X_SCR0);
         a.b(done);
         a.buf.bind(miss);
@@ -514,7 +557,7 @@ fn shared_and_mixed_slots_check_the_live_capacity_and_full_shape() {
         let mut cage = vec![0u32; start + 5001];
         let read = |cage: &[u32]| unsafe { probe(cage.as_ptr(), VAL_PTAG_OBJECT | 8) };
         for &(shape, slot) in entries {
-            let slot = usize::from(slot);
+            let slot = usize::from(slot) + usize::from(last.unwrap_or(0));
             cage[2] = u32::from(CELL_OBJECT) | (((slot + 1) as u32) << 16);
             cage[3] = shape;
             cage[start + slot] = 77;
@@ -532,8 +575,42 @@ fn shared_and_mixed_slots_check_the_live_capacity_and_full_shape() {
         assert_eq!(read(&cage), 0);
         assert_eq!(unsafe { probe(cage.as_ptr(), VAL_ETAG_NULL) }, 0);
     };
-    check(&[]);
-    check(&[(1, 0), (4095, 0), (4097, 0)]);
-    check(&[(1, 3), (2, 1), (4096, 0), (4097, 5000)]);
-    check(&[(4097, 5000)]);
+    check(&[], None);
+    check(&[(1, 0), (4095, 0), (4097, 0)], None);
+    check(&[(1, 3), (2, 1), (4096, 0), (4097, 5000)], None);
+    check(&[(4097, 5000)], None);
+    check(&[(1, 0), (4097, 0)], Some(5000));
+    check(&[(1, 2), (4097, 0)], Some(0));
+    check(&[(1, 3), (2, 1), (4096, 0), (4097, 4999)], Some(1));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn numeric_layouts_replay_changed_fields_once() {
+    use super::packed::tests::run;
+    let src = r#"
+        function total(rows) {
+            let sum=0;
+            for (let i=0;i<rows.length;i++) {
+                let v=rows[i];
+                sum+=v.x*v.y;
+            }
+            return sum;
+        }
+        let rows=[{x:2,y:1},{p:1,x:1.5,y:2},{p:2,q:3,x:4,y:2}];
+        let calls=0;
+        for (let i=0;i<48;i++) print(total(rows));
+        rows[1].y={valueOf(){++calls;return 5;}};
+        print(total(rows),calls);
+        Object.defineProperty(rows[1],"y",{get(){if(++calls===3)throw 31;return 7;}});
+        print(total(rows),calls);
+        try {total(rows);} catch(e) {print(e,calls);}
+    "#;
+    for step in [1, 13, 19, 53, u64::MAX] {
+        EMITTED.set(0);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if numeric_layouts() && std::env::var_os("IBEX_JIT_NO_NUMERIC_FIELDS").is_none() {
+        assert_ne!(EMITTED.get() & 16, 0);
+    }
 }
