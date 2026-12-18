@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, the macOS ARM64 JIT used **9.39% less CPU on MiniSearch** and **3.90% less on fixed-work Splay**. The timed Splay score rose 2.14%. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 6 of 13 whole-process timings. [Results and controls](#map-keys-and-recursive-allocation-on-macos-arm64)
+
 On December 18, 2026, the macOS ARM64 JIT used **1.51% less CPU on fixed-work RayTrace** in 24 paired rounds. The timed RayTrace score was unchanged within measurement uncertainty. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 7 of 13 whole-process timings. [Results and controls](#numeric-calls-feeding-constructors-on-macos-arm64)
 
 On December 18, 2026, the macOS ARM64 JIT used **2.88% less CPU on GraphQL** and **1.95% less on protocol parsing** in 24 paired rounds against the updated parent. Across 13 apps, CPU time fell 0.67%. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 7 of 13 whole-process timings. [Results and controls](#forward-array-reads-and-dataview-calls-on-macos-arm64)
@@ -4708,3 +4710,95 @@ All 3,618 paired measurements matched expected output checks and fuel. Node, Bun
 All three minis produced identical candidate binaries. The control matched the earlier rebuild except for its Mach-O UUID and corresponding code signature hash. The intervening changes on main were outside the measured CLI. On ARM64, 191 compiler tests and 253 VM tests passed normally and under GC stress. The compiler tests also passed with the change disabled. The 10 end-to-end checks, four Lean comparisons, 83 conformance tests, five library tests and 107 active Test262 core cases passed. Linux x86-64 passed 878 compiler tests, 252 VM tests and 11 end-to-end tests. Both platforms passed Clippy and 52 compiler tests with default features disabled.
 
 [Raw data](results-js-engines-m6-jit.json) under `arm64DerivedRecords` include engine hashes, inputs, paired samples, pilot results, exit counts and correctness checks.
+
+## Map keys and recursive allocation on macOS ARM64
+
+**December 18, 2026.** [The VM change](https://github.com/expo/ibex/commit/79906d590c6b47927ff3b1f6502b446de96efdb2) speeds up map searches and allocation of small records. MiniSearch took 19 ms, tying Node and trailing Bun at 15 ms. On Splay, Ibex scored higher than Node and lower than Bun in all six runs.
+
+* When a loop over `Map.keys()` filters keys by a character, the ARM64 JIT can use the same guarded loop as the x86-64 backend. In a separate MiniSearch run on E, the helper rejected 199,309 keys and found 35,393 matches. In 877 calls it skipped some keys and handed the rest back to the interpreter. It checks the current iterator and stops with enough fuel to resume the ordinary loop.
+* Native map lookups can check a recently visited slot or the expected position of an integer key. They read the current backing store and compare the actual key on every attempt. In the same trace, 263,185 of 343,190 calls to the lookup helper found the key this way. In a separate 18-round pilot on F this cut MiniSearch CPU by 2.1% compared with the key filter alone.
+* Small recursive builders already allocate a group of records together. Inlining the two-slot writer saved 4.13% of fixed Splay CPU in 32 pilot rounds on D.
+
+### Paired CPU measurements
+
+Minis D and F compared the candidate with [the earlier main build](https://github.com/expo/ibex/commit/7e6bcf6594bb8163c6b72151060cadec472d7601) and with the same executable running with `IBEX_JIT_NO_KEY_FILTER=1`. **The disabled configuration switches off only the key filter.** It retains the checked lookup and inlined writer. Each mini ran 27 application rounds followed by 12 with a fresh seed. Each set also included six rounds of all eight fixed workloads. Each round shuffled workloads and rotated the three configurations over groups of three. Totals sum CPU times within a round before comparison. The table gives median changes and 95% bootstrap intervals from 4,000 resamples of paired rounds. Lower is better. Peak one-minute load was 2.49.
+
+| Workload | Rounds | CPU change against control | CPU change against filter off |
+| --- | ---: | ---: | ---: |
+| MiniSearch | 78 | −9.389% (−9.468% to −9.175%) | −7.111% (−7.300% to −6.896%) |
+| Protocol parsing | 78 | −0.169% (−0.319% to −0.026%) | −0.116% (−0.280% to +0.007%) |
+| Position feed | 78 | −0.346% (−0.596% to −0.132%) | −0.110% (−0.309% to +0.117%) |
+| GraphQL | 78 | −0.529% (−0.720% to −0.350%) | −0.201% (−0.461% to +0.016%) |
+| Prettier | 78 | +0.074% (−0.055% to +0.222%) | +0.058% (−0.037% to +0.260%) |
+| Thirteen applications | 78 | −1.157% (−1.256% to −1.112%) | −0.773% (−0.873% to −0.654%) |
+| Splay | 24 | −3.902% (−4.536% to −3.654%) | +0.195% (−0.161% to +0.623%) |
+| Richards | 24 | +0.305% (−0.063% to +0.726%) | +0.077% (−0.279% to +0.549%) |
+| DeltaBlue | 24 | −0.089% (−0.338% to +0.153%) | −0.057% (−0.174% to +0.311%) |
+| Crypto | 24 | −0.098% (−0.184% to +0.136%) | −0.021% (−0.124% to +0.159%) |
+| RayTrace | 24 | −0.146% (−0.251% to +0.207%) | −0.104% (−0.565% to +0.301%) |
+| EarleyBoyer | 24 | +0.043% (−0.052% to +0.073%) | −0.013% (−0.171% to +0.126%) |
+| RegExp | 24 | −0.316% (−0.503% to −0.023%) | +0.005% (−0.260% to +0.451%) |
+| NavierStokes | 24 | +0.117% (−0.115% to +0.193%) | +0.023% (−0.292% to +0.291%) |
+| Eight fixed workloads | 24 | −0.169% (−0.252% to −0.073%) | −0.060% (−0.218% to +0.160%) |
+
+Across both batches, MiniSearch used 9.39% less CPU than the previous build and 7.11% less than the same build with filtering switched off. Total application CPU fell 1.16% and 0.77% respectively. MiniSearch was the only application whose CPU interval excluded zero in both comparisons. Fixed Splay used 3.90% less CPU and the eight fixed workloads together used 0.17% less than the earlier build. Both intervals include zero when toggling only the key filter.
+
+In a separate experiment on E, trying the scan on the first iterator step as well as on backedges reduced MiniSearch CPU by 1.23% in 24 paired rounds in one binary. The interval for total application CPU included zero. This experiment and an earlier trial inlining the field-read helper stayed out of the measured release.
+
+### Timed suite
+
+Six paired rounds of the original timed V8-v7 suite compared the three Ibex configurations. Higher scores are better. Splay gained 2.14% against the previous build. All other intervals against that build, including the overall score, include zero.
+
+| V8-v7 score | Change against control | Change against filter off |
+| --- | ---: | ---: |
+| Richards | −0.864% (−1.771% to +0.762%) | −0.580% (−1.040% to +0.629%) |
+| DeltaBlue | −0.024% (−0.624% to +0.337%) | −0.270% (−0.812% to +0.310%) |
+| Crypto | +0.255% (−0.155% to +0.533%) | −0.133% (−0.543% to +0.210%) |
+| RayTrace | +0.581% (−0.048% to +1.453%) | +0.146% (−0.531% to +0.627%) |
+| EarleyBoyer | −0.075% (−1.013% to +0.960%) | −0.016% (−1.100% to +0.216%) |
+| RegExp | −0.712% (−2.001% to +1.477%) | +0.050% (−1.462% to +0.852%) |
+| Splay | +2.141% (+1.171% to +4.754%) | +0.314% (−0.823% to +1.049%) |
+| NavierStokes | −0.067% (−0.704% to +0.367%) | +0.068% (−0.483% to +0.412%) |
+| Score | +0.309% (−0.023% to +0.530%) | −0.196% (−0.343% to +0.172%) |
+
+### Engine comparisons
+
+Ibex led Bun 1.4.5 and Node v26.15.1 on **2 of 8 V8-v7 workloads** (RegExp and NavierStokes). Scores are medians of six runs of the original timed suite, with three engine orders per mini. Higher scores win. The CPU column compares the candidate with the control on separate fixed workloads.
+
+| V8-v7 | Ibex JIT | Bun | Node | Fixed CPU change |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 10,511 | 103,969.5 | 90,309.5 | +0.305% |
+| DeltaBlue | 14,800.5 | 157,136 | 231,446 | −0.089% |
+| Crypto | 43,982.5 | 169,306 | 121,651.5 | −0.098% |
+| RayTrace | 38,275 | 357,896 | 250,745 | −0.146% |
+| EarleyBoyer | 31,582 | 176,941.5 | 210,297 | +0.043% |
+| RegExp | **50,286** | 46,187 | 28,985.5 | −0.316% |
+| Splay | 51,372 | 72,818 | 48,626 | −3.902% |
+| NavierStokes | **124,741.5** | 76,350 | 89,485 | +0.117% |
+| Score | 35,785.5 | 120,522 | 107,130 | — |
+
+Ibex led on **4 of 13 in-app timings** and **6 of 13 whole-process timings**. Times are medians of host medians in milliseconds. Each host took 48 samples per standalone application and 36 per additional application. The standalone in-app timers use whole milliseconds per sample. On whole-process GraphQL, Bun led by 0.08 ms. Ibex had led by 0.02 ms in the previous comparison. The ordering is sensitive to small changes.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.1036** | 9.6176 | 27.5601 | −0.769% |
+| react-dom-ssr | 16 | 9 | 12 | 19.9324 | 17.6955 | 34.5125 | −0.496% |
+| edge-api-hono | **2** | 3 | 3 | **4.1259** | 8.1291 | 21.5651 | −0.798% |
+| graphql-engine | 20 | 14 | 14 | 24.608 | 24.527 | 38.4506 | −0.529% |
+| search-etl-minisearch | 19 | 15 | 19 | 21.0519 | 20.281 | 39.0189 | −9.389% |
+| css-linter-postcss | 13 | 7 | 7 | 15.3348 | 12.9231 | 27.4504 | −0.083% |
+| prettier-format-js | 51 | 29.5 | 28 | 57.367 | 41.7089 | 54.7413 | +0.074% |
+| async-sse-pipeline | 2.25 | 2 | 3 | **4.6142** | 6.9744 | 21.3537 | −0.725% |
+| protocols-msgpack-xml-csv | 27.5 | 12.5 | 14.5 | 30.6305 | 19.512 | 35.5666 | −0.169% |
+| spatial-delaunay-rbush | 14 | 9 | 10.5 | 16.1224 | 14.5042 | 29.587 | −0.447% |
+| exact3-shop-page | **0.15** | 0.157 | 0.2305 | **4.0865** | 7.75 | 21.865 | −0.762% |
+| server-access-log | **0.326** | 0.3345 | 0.534 | **6.37** | 9.8305 | 25.7995 | +0.030% |
+| server-position-feed | **0.528** | 0.5355 | 0.602 | **8.168** | 11.62 | 26.3925 | −0.346% |
+
+### Verification
+
+All 3,618 paired measurements matched expected output checks and fuel. Node, Bun and four Ibex configurations agreed on 2,059 lines from four additional programs. The interpreter, old JIT, new JIT and new JIT with the key filter disabled agreed on status, output and fuel at 25 fuel budgets, three JIT thresholds, a 60-second deadline and under GC stress.
+
+All three minis produced identical candidate binaries. E reproduced the same release binary after the regression test was extended to cross a fuel slice and trigger compilation. The intervening changes on main were outside the measured CLI. On ARM64, 192 compiler tests and 253 VM tests passed normally and under GC stress. The compiler tests also passed with key filtering disabled. The 10 end-to-end checks, four Lean comparisons, 83 conformance tests, five library tests and 107 active Test262 core cases passed. Linux x86-64 passed 878 compiler tests, 252 VM tests and 11 end-to-end tests. Both platforms passed Clippy and 52 compiler tests with default features disabled.
+
+[Raw data](results-js-engines-m6-jit.json) under `arm64MapKeys` include engine hashes, inputs, paired samples, pilot results, operation counts and correctness checks.
