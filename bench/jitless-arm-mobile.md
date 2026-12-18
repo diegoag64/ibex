@@ -616,6 +616,14 @@ A second native M6 mini repeated the primary 18-round suite independently. Its g
 
 The same sampling harness ran each retained package 32 times per phone and verified its output and fuel. In PostCSS, tokenization (nextToken) and source-position lookup (fromOffset) together accounted for 17.6% of sampled cycles on Pixel 10a and 15.2% on Pixel 5. In GraphQL, interpreter dispatch accounted for 51.1% and 51.3%, respectively. These profiles identify different places to investigate for the two workloads.
 
+### Checking the larger formatter selection at the default heap limit
+
+On the 33-pass alternate input, we compared subsets of the 32 additional functions in the 121-function list against the 89-function list. Compiling function 2546 (`my`) reproduced the default-heap failure. Compiling the other 31 together succeeded. We rebuilt that 120-function list with the corrected compiler and a fresh LLVM profile trained on the alternate input. It includes the spread-call function 403 and omits 2546 and 2297. The earlier 120-function experiment omitted 403 and 2297 and included 2546.
+
+The independently rebuilt list finished all three finite-grant tests on the alternate input, including 93,462,154 fuel units and 934 pauses at 64 MiB. Its instrumented training binary exhausted the default heap with unlimited fuel. It was excluded before throughput timing. The qualified 89-function package passed both grant policies. The raw data preserve the function-table isolation and the independent rebuild.
+
+To reproduce a release package, extract its selected IDs and guest LLVM profile from the formatter archive for an accepted build. Build the compiler and runtime at `aa2fd1f3`. Compile the scored input at the recorded filename and compile the alternate input from stdin with the same filename. Use the manifest’s target and floating-point flags when compiling the generated C with Clang 23. Link the JIT-less runtime with its general target profiles. The data record source, generated C, module, guest object, runtime and image hashes. [Formatter inputs, function lists and LLVM profiles](profiles-jitless-arm64-type-branches.tar.gz) · [General runtime profiles](profiles-jitless-arm-symbol-captures.tar.gz)
+
 ### All 13 applications after the Prettier study
 
 Each platform ran 18 fresh balanced rounds with original Ibex, the preceding package and the selected package. Application counts use unrounded estimates.
