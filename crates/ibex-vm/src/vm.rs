@@ -446,7 +446,7 @@ impl Vm {
             record_box_end: 0,
             jit_root_sp: core::ptr::null_mut(),
             jit_root_end: core::ptr::null_mut(),
-            jit_helpers: crate::jit_rt::jit_helper_table(),
+            jit_helpers: crate::jit_rt::initial_helper_table(),
             jit_stubs: core::ptr::null(),
             #[cfg(feature = "jit")]
             jit_fns: core::ptr::null_mut(),

@@ -187,7 +187,7 @@ unsafe fn read_raw_loc(
 /// Shared two-phase GC-safe exit handler called by all RIP-relative exit trampolines
 /// (`LLP 0032.001` §2.2).
 #[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "ssa-abi", unsafe(no_mangle))]
 pub unsafe extern "C" fn ibex_jit_handle_exit(
     state: *mut VmState,
     fp: *mut CallFrame,
@@ -373,4 +373,15 @@ fn put_vobj_own_slot(vm: &mut Vm, obj: Value, slot: u16, val: Value) -> Result<(
         return Ok(());
     };
     crate::object::write_own_slot(vm, ptr, slot as u32, val).map_err(|_| ())
+}
+
+#[test]
+fn only_compiled_code_needs_the_exit_table() {
+    use crate::jit_rt::{ensure_jit_root_stack, jit_helper_table};
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    assert_eq!(vm.state.jit_helpers.is_null(), !cfg!(feature = "ssa-abi"));
+    assert!(vm.roots.jit_root_stack.is_empty());
+    ensure_jit_root_stack(&mut vm);
+    assert_eq!(vm.state.jit_helpers, jit_helper_table());
+    assert!(!vm.state.jit_root_sp.is_null());
 }

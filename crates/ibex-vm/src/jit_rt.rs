@@ -398,7 +398,7 @@ pub type JitLifecycleHook = Box<dyn FnMut(&mut Vm, bool)>;
 ///
 /// @ref LLP 0029#32-explicit-deopt-trampoline-osr-entry-leaf-entry-fuel--jit_depth-fallback — ibex_jit_deopt_to_interp
 #[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "ssa-abi", unsafe(no_mangle))]
 pub unsafe extern "C" fn ibex_jit_deopt_to_interp(
     state: *mut VmState,
     fp: *mut CallFrame,
@@ -550,7 +550,7 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp_with_reason(
 /// - If a handler covers `throw_pc`: stores `vm->exception` into `fp->regs[h.exc_reg]`, resets
 ///   `vm->status = DISPATCH_OK`, and resumes `fp` in `dispatch.c` at `h.handler_pc`!
 #[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "ssa-abi", unsafe(no_mangle))]
 pub unsafe extern "C" fn ibex_jit_throw_to_interp(
     state: *mut VmState,
     fp: *mut CallFrame,
@@ -963,6 +963,16 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+// @ref LLP 0029#35-realistic-compilation-cap--strict-0-b-feature-gate — the table
+// would keep every compiled exit reachable in an interpreter-only shared library.
+pub(crate) fn initial_helper_table() -> *const *const core::ffi::c_void {
+    if cfg!(feature = "ssa-abi") {
+        jit_helper_table()
+    } else {
+        core::ptr::null()
+    }
+}
+
 /// Static immutable helper-pointer table bound into `VmState::jit_helpers` so compiled machine
 /// code calls runtime slow paths indirectly via `[vm + OFF_JIT_HELPERS]` (position-independent).
 pub fn jit_helper_table() -> *const *const core::ffi::c_void {
@@ -1126,6 +1136,8 @@ pub fn ensure_jit_root_stack(vm: &mut Vm) {
             vec![Value::UNDEFINED; DEFAULT_JIT_ROOT_STACK_LEN].into_boxed_slice();
         let base = stack.as_mut_ptr() as *mut u64;
         let end = unsafe { base.add(stack.len()) };
+        // An embedder can also enter the SSA runtime explicitly through the Rust API.
+        vm.state.jit_helpers = jit_helper_table();
         vm.state.jit_root_sp = base;
         vm.state.jit_root_end = end;
         vm.roots.jit_root_stack = stack;
