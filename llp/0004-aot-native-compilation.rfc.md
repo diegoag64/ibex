@@ -133,7 +133,7 @@ For two additions separated by a string literal load, copy the three operands in
 
 ### Map value filters
 
-Expanded AOT code may skip a prefix of a `Map.values()` loop when each value has the same cached own inline data slot and its flat Latin-1 string is unequal to the loop’s comparison operand. Require the builtin iterator and next method, the current entries cell, and a strict inequality branch back to the same iterator step. Stop at the first match, tombstone, unsupported value, changed storage or fuel boundary. Publish the last rejected item and field, advance the logical cursor, and charge one backedge per rejection. The ordinary step owns completion, getters, fallback, and pausing.
+Expanded AOT code may skip a prefix of a `Map.values()` loop when each value has the same cached own inline data slot and its flat Latin-1 string is unequal to the loop’s comparison operand. Require the builtin iterator and next method, the current entries cell, and a strict inequality branch back to the same iterator step. Enter the batch from the taken rejection branch so a matching item continues directly into the loop body. Stop at the first match, tombstone, unsupported value, changed storage or fuel boundary. Publish the last rejected item and field, advance the logical cursor, and charge one backedge per rejection. The ordinary step owns completion, getters, fallback, and pausing.
 
 ### Recursive object literals
 

@@ -5,8 +5,9 @@ use crate::analyze::DecodedOp;
 use crate::emit::EmitCtx;
 use std::fmt::Write;
 
-pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, i: usize) {
+pub(crate) fn emit_after_rejection(out: &mut String, ctx: &EmitCtx<'_>, cmp_idx: usize) {
     use DecodedOp::{GetById, IterNext, JStrictNeq, Jmp, Jmp32};
+    let Some(i) = cmp_idx.checked_sub(2) else { return };
     let insts = &ctx.fa.insts;
     let IterNext {
         dst, iter, next, ..
@@ -14,7 +15,7 @@ pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, i: usize) {
     else {
         return;
     };
-    let Some(get) = insts.get(i + 1) else { return };
+    let get = &insts[i + 1];
     let GetById {
         dst: field,
         obj,
@@ -24,7 +25,7 @@ pub(crate) fn emit(out: &mut String, ctx: &EmitCtx<'_>, i: usize) {
     else {
         return;
     };
-    let Some(cmp) = insts.get(i + 2) else { return };
+    let cmp = &insts[cmp_idx];
     let JStrictNeq { a, b, target } = cmp.op else {
         return;
     };

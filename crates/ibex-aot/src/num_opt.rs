@@ -777,6 +777,9 @@ pub(crate) fn emit_jstrict(
     let _ = writeln!(out, " }}");
     let _ = writeln!(out, "      else _eq = 0u;");
     let _ = writeln!(out, "      if ({cond}) {{");
+    if negate {
+        crate::map_filter::emit_after_rejection(out, ctx, inst_idx);
+    }
     if target <= pc {
         out.push_str("          ");
         ctx.backedge(out, target);

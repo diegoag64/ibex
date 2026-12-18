@@ -1279,7 +1279,6 @@ fn emit_inst(
             let _ = writeln!(out, " }} r{dst} = _it; }}");
         }
         DecodedOp::IterNext { dst, iter, next, target } => {
-            crate::map_filter::emit(out, ctx, inst_idx);
             let _ = writeln!(out, "    {{ uint64_t _iv = ETAG_UNDEFINED; uint32_t _id;");
             let _ = writeln!(out, "      int _itr = ibex_try_iter_next_raw(vm, cage, r{iter}, r{next}, &_iv);");
             let _ = writeln!(out, "      if (__builtin_expect(_itr != 0, 1)) {{ _id = (_itr == 2) ? 1u : 0u; if (!_id) r{dst} = _iv; }}");
