@@ -428,3 +428,33 @@ fn global_read_after_warmup_observes_replacement_getters_and_deletion() {
         assert_ne!(EMITTED.get() & 8, 0);
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn indexed_receiver_reads_follow_the_call_even_if_it_replaces_the_field() {
+    use super::packed::tests::run;
+    let src = r#"
+      var calls=0, reads=0;
+      function Item(key){this.key=key;}
+      Item.prototype.touch=function(){++calls;};
+      function select(i){
+        var v=this.items[i];
+        if(v==null) return v;
+        v.touch();
+        if(v.key>this.best.key) return v;
+        return this.best;
+      }
+      var item=new Item(3), state={items:[item,null],best:new Item(1),pick:select};
+      for(var i=0;i<80;i++) print(state.pick(i%2)?.key,calls);
+      Item.prototype.touch=function(){state.best=new Item(7); ++calls;};
+      print(state.pick(0).key,calls);
+      Object.defineProperty(state,"best",{get:function(){++reads;return new Item(9);}});
+      Item.prototype.touch=function(){if(++calls%2)throw 11;};
+      for(var j=0;j<20;j++){
+        try{print(state.pick(0).key,reads,calls);}catch(e){print(e,reads,calls);}
+      }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+}
