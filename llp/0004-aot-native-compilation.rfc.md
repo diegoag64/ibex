@@ -131,6 +131,10 @@ Expanded AOT code can initialize up to eight consecutive own slots while allocat
 
 For two additions separated by a string literal load, copy the three operands into a single nursery string when they are flat Latin-1, the literal is resolved, and their combined length is at most 256 code units. Preserve the literal register as well as the sum. Both paths leave branch targets, instruction order on fallback and fuel accounting intact, and use ordinary execution under GC stress.
 
+### Map value filters
+
+Expanded AOT code may skip a prefix of a `Map.values()` loop when each value has the same cached own inline data slot and its flat Latin-1 string is unequal to the loop’s comparison operand. Require the builtin iterator and next method, the current entries cell, and a strict inequality branch back to the same iterator step. Stop at the first match, tombstone, unsupported value, changed storage or fuel boundary. Publish the last rejected item and field, advance the logical cursor, and charge one backedge per rejection. The ordinary step owns completion, getters, fallback, and pausing.
+
 ### Recursive object literals
 
 A recursive literal builder can reserve one nursery range when every child receives

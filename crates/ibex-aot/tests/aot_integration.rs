@@ -256,6 +256,9 @@ fn assert_selected_fuel_parity(ibc: &[u8], names: &[&[u8]], cases: &[(&[&str], &
     }
 }
 
+#[path = "aot_integration/map_value_filter.rs"]
+mod map_value_filter;
+
 #[test]
 fn literal_fields_and_string_addition_preserve_layout_coercion_and_fuel() {
     let ibc = compile_js(include_str!("fixtures/literal_initialization.js"));
