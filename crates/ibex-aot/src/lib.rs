@@ -6,6 +6,7 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — ibex-aot C11 backend & build pipeline
 
+mod append_loop;
 pub mod analyze;
 pub mod dataview_opt;
 pub mod direct_call;

@@ -556,6 +556,9 @@ pub(super) fn emit_function_inner(
             crate::record_diff::emit(out, &mut helpers.code, &ctx, inst_idx);
         }
         if fa.has_loops && counted.is_none() && fa.cfg_label_pcs.contains(&pc) {
+            if let Some(module) = module {
+                crate::append_loop::emit(out, &mut helpers.code, module, fa, inst_idx, prefix);
+            }
             crate::loop_opt_grid::emit(out, fa, inst_idx);
             if let Some(walk) = indexed_walks.get(&inst_idx) {
                 walk.emit(out, &ctx);

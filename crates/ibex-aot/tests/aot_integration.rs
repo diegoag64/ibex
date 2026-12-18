@@ -1472,3 +1472,13 @@ fn named_native_calls_preserve_lookup_coercions_and_fuel() {
         ],
     );
 }
+
+#[test]
+fn indexed_appends_keep_captures_lookups_and_fuel() {
+    let ibc = compile_js(include_str!("fixtures/captured_append.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(generated.contains("uint32_t n = ibex_aot_append_loop("));
+    assert_selected_fuel_parity(
+        &ibc, &[b"push", b"flush"], &[(&[], "aβdexyz123a11c|aβde|aβdex!!!")],
+    );
+}
