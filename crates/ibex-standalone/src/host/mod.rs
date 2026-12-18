@@ -564,7 +564,7 @@ fn attach_restored_cli_host_inner(
     if embedded.is_none() {
         vm.enable_rejection_events();
     }
-    let install_signals = !crate::capabilities::restricted()
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
         && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
         && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
@@ -852,7 +852,7 @@ fn install_cli_host_inner(
     } else {
         embedded
     };
-    let install_signals = !crate::capabilities::restricted()
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
         && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
         && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());

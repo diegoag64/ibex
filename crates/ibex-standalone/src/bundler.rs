@@ -531,6 +531,10 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool, source_loader: bool) -> St
             }
             _ => {}
         }
+    } else if name == "node:worker_threads" {
+        // @ref LLP 0019.003#45-worker-threads — permit optional imports in a
+        // compiler-free package. Like the CJS property, the value is undefined.
+        exports.push("Worker");
     }
     // Keep the exported names fixed while allowing an explicit refresh to
     // update their values, including bindings already re-exported elsewhere.

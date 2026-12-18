@@ -67,6 +67,9 @@ Authority (put these first or immediately after run or build):
   --allow-import=DIR         Load code and package metadata under DIR
   --allow-env=NAME           Copy a named environment value
   --allow-stdin              Read stdin as data
+  --allow-signal-watch       Handle incoming process signals
+  --allow-lock-dir=PATH      Create, timestamp and remove one directory lock
+  --allow-os=NAME            Read release or hostname on macOS and Linux
   --allow-worker             Start workers with the same grants
   --allow-listen=IP:PORT     Bind a TCP listener
   --allow-connect=IP:PORT    Connect to a TCP peer

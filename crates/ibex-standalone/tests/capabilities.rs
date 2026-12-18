@@ -961,3 +961,140 @@ console.log('ok');
     let result = launch(&d).args(["--allow-read=tree/", "metadata.mjs"]).output().unwrap();
     assert_eq!(ok(result), "ok\n");
 }
+
+// @ref LLP 0019.004#4-what-a-grant-buys — signal delivery and the OS release are independent.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn receive_signals_without_process_control_or_machine_identity() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let dir = tempdir().unwrap();
+    write(
+        &dir,
+        "os.cjs",
+        r#"
+const os = require('node:os'), assert = require('node:assert/strict');
+assert.ok(os.release().length > 0);
+assert.throws(()=>os.hostname(), /ERR_ACCESS_DENIED/);
+assert.throws(()=>os.version(), /ERR_ACCESS_DENIED/);
+assert.throws(()=>process.on('SIGINT',()=>{}), /ERR_ACCESS_DENIED/);
+"#,
+    );
+    write(
+        &dir,
+        "signal.cjs",
+        r#"
+const assert = require('node:assert/strict');
+assert.throws(()=>require('node:os').release(), /ERR_ACCESS_DENIED/);
+assert.throws(()=>process.kill(0,0), /ERR_ACCESS_DENIED/);
+assert.throws(()=>process.chdir('.'), /ERR_ACCESS_DENIED/);
+process.once('SIGINT',()=>{ console.log('received'); clearTimeout(timer); });
+const timer = setTimeout(()=>process.exit(9),5000);
+console.log('ready');
+"#,
+    );
+    denied(launch(&dir).arg("os.cjs").output().unwrap());
+    denied(launch(&dir).arg("signal.cjs").output().unwrap());
+    ok(launch(&dir)
+        .args(["--allow-os=release", "os.cjs"])
+        .output()
+        .unwrap());
+    let mut child = launch(&dir)
+        .args(["--allow-signal-watch", "signal.cjs"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    // SAFETY: the child has not been reaped and the PID belongs to this test.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(lines.next().unwrap().unwrap(), "received");
+}
+
+// @ref LLP 0019.004#4-what-a-grant-buys — a no-op cannot create a directory or follow links.
+#[test]
+fn recursive_mkdir_may_confirm_a_readable_directory() {
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("home/state")).unwrap();
+    fs::create_dir(dir.path().join("outside")).unwrap();
+    symlink("../outside", dir.path().join("home/link")).unwrap();
+    write(
+        &dir,
+        "mkdir.mjs",
+        r#"
+import fs from "node:fs";
+import assert from "node:assert/strict";
+const opts = {recursive:true,mode:0};
+assert.equal(fs.mkdirSync("home",opts),undefined);
+assert.equal(await fs.promises.mkdir("home/state",opts),undefined);
+for (const path of ["home/absent","outside","home/link"]) {
+  await assert.rejects(fs.promises.mkdir(path,opts), {code:"ERR_ACCESS_DENIED"});
+}
+assert.throws(()=>fs.mkdirSync("home"),{code:"ERR_ACCESS_DENIED"});
+"#,
+    );
+    ok(launch(&dir)
+        .args(["--allow-read=home/", "--allow-write=home/", "mkdir.mjs"])
+        .output()
+        .unwrap());
+    assert!(!dir.path().join("home/absent").exists());
+}
+
+// @ref LLP 0019.004#4-what-a-grant-buys — proper-lockfile has a dedicated directory name.
+#[test]
+fn lock_dir_is_one_name_and_never_authorizes_files_or_siblings() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("state")).unwrap();
+    write(&dir, "state/value", "private");
+    write(
+        &dir,
+        "lock.mjs",
+        r#"
+import fs from "node:fs";
+import assert from "node:assert/strict";
+const path = "state/value.lock", other = "state/other.lock";
+fs.mkdirSync(path);
+assert.throws(()=>fs.mkdirSync(path),{code:"EEXIST"});
+const t = new Date(1700000000005);
+await fs.promises.utimes(path,t,t);
+assert.equal(fs.statSync(path).mtimeMs, t.getTime());
+for (const fn of [()=>fs.mkdirSync(other),()=>fs.rmdirSync(other),
+  ()=>fs.unlinkSync("state/value"),()=>fs.writeFileSync(path+"/file","no"),
+  ()=>fs.chmodSync(path,0),()=>fs.utimesSync("state/value",t,t),
+  ()=>fs.rmSync(path,{recursive:true})]) {
+  assert.throws(fn,{code:"ERR_ACCESS_DENIED"});
+}
+await fs.promises.rmdir(path);
+await fs.promises.mkdir(path);
+fs.rmdirSync(path);
+assert.ok(!fs.existsSync(path));
+"#,
+    );
+    denied(
+        launch(&dir)
+            .args(["--allow-read=state/", "--allow-write=state/", "lock.mjs"])
+            .output()
+            .unwrap(),
+    );
+    ok(launch(&dir)
+        .args([
+            "--allow-read=state/",
+            "--allow-lock-dir=state/value.lock",
+            "lock.mjs",
+        ])
+        .output()
+        .unwrap());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("state/value")).unwrap(),
+        "private"
+    );
+    assert!(!dir.path().join("state/value.lock").exists());
+    symlink("value", dir.path().join("state/value.lock")).unwrap();
+    let refused = launch(&dir)
+        .args(["--allow-lock-dir=state/value.lock", "lock.mjs"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("cannot pin"));
+}

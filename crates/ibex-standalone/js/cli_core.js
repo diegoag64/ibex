@@ -601,7 +601,7 @@ export function init(host, standalone, buffers, createEvents) {
         if (s._emitClose) {
           s._closeEmitted = true;
           s.emit("close");
-        }
+        } else handle._ctx.silentClose?.(s);
       });
     };
     if (!s._destroy) return finish(err ?? null);

@@ -797,6 +797,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     function cleanup() {
       called = true;
       stream.removeListener("error",fail);
+      unwatch?.();
       stream.removeListener("end",end);
       stream.removeListener("finish",finish);
       stream.removeListener("close",close);
@@ -828,6 +829,7 @@ export function init(host, handle, listenerAccess, comparisons) {
     };
     const fail = err => done(err);
     const abort = () => done(abortError(opts.signal));
+    const unwatch = handle._ctx.observeSilentClose(stream,close);
     stream.on("end", end).on("finish", finish).on("close", close);
     if (opts?.error !== false) stream.on("error", fail);
     if (opts?.signal?.aborted) proc.nextTick(abort);
