@@ -930,7 +930,10 @@ pub(super) mod tests {
             total+=y.head+y.tail.head+y.tail.tail.head;
           }
           print(total,calls);
-          x.head=-0;
+          x.head="name"; x.tail.head=x;
+          var linked=map(x);
+          print(linked.head,linked.tail.head===x,linked.tail.tail.tail===null,calls);
+          x.head=-0; x.tail.head=4;
           print(Object.is(map(x).head,-0),calls);
           Pair.prototype={};
           print(Object.getPrototypeOf(map(x))===Pair.prototype,calls);

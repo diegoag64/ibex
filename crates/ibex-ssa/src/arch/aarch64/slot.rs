@@ -223,10 +223,26 @@ impl Arm64Emitter<'_> {
         TEMPLATE.set(true);
     }
 
+    // @ref LLP 0032.001#2.3 — mirror pack_sv_noalloc. FJCVTZS sets Z
+    // only for an exact i32, excluding -0 and all NaN-boxed tags.
+    fn store_number(a: &mut Arm64Asm<'_>, offset: u32, slow: Label) {
+        a.fmov_d_x(D_SCR0, 4);
+        a.fjcvtzs_w_d(5, D_SCR0);
+        a.b_cond(ArmCond::Ne, slow);
+        // The signed payload must survive losing three high bits.
+        a.lsl_w_imm(6, 5, 3);
+        a.asr_w_imm(7, 6, 3);
+        a.cmp_w(5, 7);
+        a.b_cond(ArmCond::Ne, slow);
+        a.add_x_imm(6, 6, SV_TAG_SMI);
+        a.str_w(6, X_SCR2, offset);
+    }
+
     // @ref LLP 0032.001#2.3 — the guard leaves the live object address in X_SCR2.
     fn inline_value(&mut self, offset: u32, val: ValId, miss: Label) -> bool {
+        let boxed = matches!(self.hir.inst(val).op, HirOp::BoxF64(_));
         if !cfg!(target_os = "macos")
-            || matches!(self.hir.inst(val).op, HirOp::BoxF64(_))
+            || (boxed && !self.use_jscvt)
             || std::env::var_os("IBEX_JIT_NO_SLOT_REF").is_some()
         {
             return false;
@@ -247,14 +263,32 @@ impl Arm64Emitter<'_> {
         }
         // W2 still holds the container offset. Keep X4 intact for
         // the general packer if the tag or generation check fails.
-        #[cfg(all(test, target_os = "macos"))]
-        REFERENCE_WRITE.set(true);
         self.load_gp(4, val);
         let mut a = Arm64Asm::new(&mut self.buf);
         let slow = a.buf.new_label();
         let done = a.buf.new_label();
-        Self::check_reference(&mut a, 4, slow, miss, slow);
-        a.str_w(4, X_SCR2, offset);
+        if boxed {
+            #[cfg(all(test, target_os = "macos"))]
+            NUMBER_WRITE.set(true);
+            Self::store_number(&mut a, offset, slow);
+        } else {
+            #[cfg(all(test, target_os = "macos"))]
+            REFERENCE_WRITE.set(true);
+            let other = if self.use_jscvt {
+                a.buf.new_label()
+            } else {
+                slow
+            };
+            Self::check_reference(&mut a, 4, other, miss, slow);
+            a.str_w(4, X_SCR2, offset);
+            if self.use_jscvt {
+                a.buf.set_section(Section::Far);
+                a.buf.bind(other);
+                Self::store_number(&mut a, offset, slow);
+                a.b(done);
+                a.buf.set_section(Section::Hot);
+            }
+        }
         a.buf.bind(done);
         a.buf.set_section(Section::Far);
         a.buf.bind(slow);
@@ -353,6 +387,7 @@ thread_local! {
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
     static REFERENCE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NUMBER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESULT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -423,7 +458,8 @@ fn guarded_field_stores_preserve_references_and_recheck_the_receiver() {
         key = update(row, item, key);
         print(row.next === item, row.next.id, row.last, key);
       }
-      var values = [row, null, void 0, true, -0, 0.25, 268435456, "leaf", 21n, Symbol()];
+      var values = [row, null, void 0, true, -0, 0.25, 268435455, 268435456,
+                    -268435456, -268435457, NaN, Infinity, "leaf", 21n, Symbol()];
       for (var j = 0; j < values.length; j++) {
         update(row, values[j], j);
         print(Object.is(row.next, values[j]), row.last);
@@ -437,6 +473,36 @@ fn guarded_field_stores_preserve_references_and_recheck_the_receiver() {
     }
     if enabled() && std::env::var_os("IBEX_JIT_NO_SLOT_REF").is_none() {
         assert!(REFERENCE_WRITE.get());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn numeric_field_stores_preserve_signed_zero_and_smi_boundaries() {
+    use super::packed::tests::run;
+    let src = r#"
+      function put(row, x) {
+        for (var k = 0; k < 3; k++) row.value = x * 2;
+        return row.value;
+      }
+      var row = {value:0};
+      for (var i = 0; i < 96; i++) print(put(row, i - 48));
+      var edge = [-134217728.5, -134217728, -0, 0, 0.125, 134217727.5,
+                  134217728, 2147483648, NaN, Infinity, -Infinity];
+      for (var j = 0; j < edge.length; j++) {
+        var x = edge[j];
+        print(Object.is(put(row, x), x * 2), Object.is(row.value, x * 2));
+      }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        NUMBER_WRITE.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled()
+        && ibex_vm::simd::has_hw_jscvt()
+        && std::env::var_os("IBEX_JIT_NO_SLOT_REF").is_none()
+    {
+        assert!(NUMBER_WRITE.get());
     }
 }
 

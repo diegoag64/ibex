@@ -108,6 +108,16 @@ IBEX_ALWAYS_INLINE uint32_t ibex_init_direct(
     if (!shape) return 0;
     for (uint32_t i = 0; i < argc; ++i) {
         uint64_t v = args[i];
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        /* @ref LLP 0007.019#2.2 — check links before numbers in two-field
+         * records. Include the alignment bits in both pointer tests. */
+        if (argc == 2u) {
+            uint64_t tag = v & (PTAG_MASK | STAG_MASK);
+            if (tag == PTAG_OBJECT) { values[i] = (uint32_t)v | STAG_OBJECT; continue; }
+            if (v == ETAG_NULL) { values[i] = SV_NULL; continue; }
+            if (tag == PTAG_STRING) { values[i] = (uint32_t)v | STAG_STRING; continue; }
+        }
+#endif
         if ((v & PTAG_MASK) == PTAG_CELL || v == ETAG_EMPTY || !pack_sv_noalloc(v, &values[i])) return 0;
     }
     memcpy(inst + OFF_OBJ_SLOTS, values, argc * sizeof values[0]);
