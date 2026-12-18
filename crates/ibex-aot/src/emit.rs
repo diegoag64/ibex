@@ -508,6 +508,7 @@ pub(super) fn emit_function_inner(
         emit_dv_header_guard(out, &ctx.dv_plan, inst_idx);
         if fa.has_loops && counted.is_none() && fa.cfg_label_pcs.contains(&pc) {
             crate::loop_opt_grid::emit(out, fa, inst_idx);
+            crate::edit_distance::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {

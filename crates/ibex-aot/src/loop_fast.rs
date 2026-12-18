@@ -85,7 +85,7 @@ fn eligible(fa: &FuncAnalysis) -> bool {
 
 // A cached read must never stand in for a write, or for a different property.
 // Inspect the whole function, even for sites outside the selected loop.
-fn distinct_sites(fa: &FuncAnalysis) -> bool {
+pub(crate) fn distinct_sites(fa: &FuncAnalysis) -> bool {
     let mut seen = RegSet::EMPTY;
     for inst in &fa.insts {
         let ic = match inst.op {

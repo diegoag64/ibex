@@ -16,6 +16,7 @@ pub mod leaf_cache;
 mod leaf_link;
 mod literal;
 mod map_filter;
+mod edit_distance;
 mod method_targets;
 pub mod loop_opt;
 pub mod loop_opt_call;
