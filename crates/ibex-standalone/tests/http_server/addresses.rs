@@ -728,3 +728,80 @@ server.listen(0,'127.0.0.1',async()=>{
         "ok\n",
     );
 }
+
+// @ref LLP 0019.003#5-http-server — Node 26.7 calls through an overridden
+// read even at EOF. Unshift during resume can restore buffered data.
+#[test]
+fn empty_request_polls_keep_read_hooks_and_close_order() {
+    check_http_client(
+        "empty-lifecycle.cjs",
+        r#"const http = require('node:http');
+const assert = require('node:assert/strict');
+const agent = new http.Agent({keepAlive:true,maxSockets:1});
+let socket;
+const traces = [];
+const server = http.createServer((req,res)=>{
+  socket ??= req.socket;
+  assert.equal(req.socket,socket);
+  const log = [];
+  traces.push(log);
+  const parser = req.socket.parser;
+  const read = req.read;
+  req.read = function(size) {
+    log.push('read'+(size??''));
+    return read.apply(this,arguments);
+  };
+  req.on('resume',()=>{
+    log.push('resume');
+    if(req.url==='/unshift'){
+      req.unshift(Buffer.from('x'));
+      const b=req.read(1);
+      log.push('unshift:'+b);
+    }
+  });
+  req.on('end',()=>{
+    log.push('end');
+    assert.equal(req.signal.aborted,false);
+    assert.equal(req.destroyed,false);
+    assert.equal(parser.incoming,req);
+    process.nextTick(()=>{
+      log.push('destroyed:'+req.destroyed+' closed:'+req.closed);
+      assert.equal(parser.incoming,null);
+      process.nextTick(()=>log.push('closed:'+req.closed));
+    });
+  });
+  req.on('close',()=>{
+    log.push('close:'+req.listenerCount('end'));
+    assert.equal(req.closed,true);
+    assert.equal(req.signal.aborted,false);
+  });
+  res.on('finish',()=>log.push('finish'));
+  res.on('close',()=>log.push('reply'));
+  if(req.url==='/custom'){
+    req._destroy=(e,cb)=>{log.push('custom');cb(e)};
+  }
+  if(req.url==='/read')req.resume();
+  res.end('ok');
+});
+server.listen(0,'127.0.0.1',async()=>{
+  for(const path of ['/','/unshift','/custom','/read'])await new Promise((ok,fail)=>{
+    http.get({host:'127.0.0.1',port:server.address().port,agent,path},res=>{
+      res.resume();res.once('end',ok);
+    }).on('error',fail);
+  });
+  agent.destroy();
+  const reads = ['finish','read','read0','resume'];
+  const tail = ['read','read0','reply','end'];
+  const closed = ['destroyed:true closed:false','closed:true','close:2'];
+  assert.deepEqual(traces,[
+    [...reads,...tail,...closed],
+    [...reads,'read1','unshift:x',...tail,...closed],
+    [...reads,...tail,'custom','destroyed:true closed:true','close:2','closed:true'],
+    ['read0','resume','read','read0','finish','read','end','reply',...closed],
+  ]);
+  server.close(()=>console.log('ok'));
+});
+"#,
+        "ok\n",
+    );
+}

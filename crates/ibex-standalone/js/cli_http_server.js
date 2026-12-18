@@ -702,6 +702,13 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
   };
 
   function cancelRequest() { this.socket?.destroy(); }
+  function waitForEof() {}
+  // @ref LLP 0019.003#5-http-server — an end listener's tick observes
+  // destroyed before closed. Stream teardown queues close after this tick.
+  function destroyEmpty(err, done) {
+    if (!err && this.readableEnded) proc.nextTick(done);
+    else done(err);
+  }
   function detachRequest() {
     this.socket = null;
     this._cancelBody = undefined;
@@ -1154,7 +1161,8 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           } else if (!body?.length && !tunnel && !req.headers.upgrade) {
             // The parser completes an empty message after dispatch.
             // A synchronous read(0) during dispatch only requests input.
-            req._read = () => {};
+            req._read = waitForEof;
+            req._destroy ??= destroyEmpty;
             proc.nextTick(() => {
               req.complete = true;
               if (!req.destroyed) req.push(null);

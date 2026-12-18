@@ -1193,7 +1193,13 @@ L_call_prop1_body: {
                 /* @ref LLP 0032.004#2.2 — the live property already resolved to this native function */
                 uint64_t res;
                 slow_abuf[0] = a0;
-                if (ibex_try_coll_lookup_fast(vm, cage, ov, slow_abuf, (nbid << 16) | 1u, &res)) {
+                /* @ref LLP 0032.003#2.3 — recheck the last iterated slot against this map. */
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+                int hit = ibex_jit_coll_lookup(vm, cage, ov, slow_abuf, (nbid << 16) | 1u, &res);
+#else
+                int hit = ibex_try_coll_lookup_fast(vm, cage, ov, slow_abuf, (nbid << 16) | 1u, &res);
+#endif
+                if (hit) {
                     regs[dst] = res;
                     NEXT_AT(ret_ip);
                 }
