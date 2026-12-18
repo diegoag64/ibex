@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, the macOS ARM64 JIT used **0.78% less CPU for MiniSearch** and **3.08% less for fixed-work Crypto**. CPU time rose slightly for GraphQL and Prettier. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 8 of 13 whole-process timings. [Results and controls](#indexed-arithmetic-and-map-key-iterators-on-macos-arm64)
+
 On December 18, 2026, the macOS ARM64 JIT used **3.11% less CPU for MiniSearch** and **1.36% less for fixed-work Splay**. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 8 of 13 whole-process timings. [Results and controls](#shared-field-offsets-and-map-calls-on-macos-arm64)
 
 On December 18, 2026, the macOS ARM64 JIT used **7.31% less CPU for fixed-work Richards** and **0.67% less across the 13 applications**. The timed V8-v7 score fell under variable load. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 7 of 13 whole-process timings. [Results and controls](#predicate-walks-and-call-frames-on-macos-arm64)
@@ -5324,3 +5326,74 @@ A trial shortening the checks for writes on E showed no clear improvement in tot
 All three minis produced identical binaries. All 3,852 measured executions in the two fixed-work and application batches matched the control’s output and fuel. Five additional programs produced 657 lines matching Bun and Node. The interpreter, control JIT, candidate and candidate with field specialization disabled agreed on output, status and fuel in 150 checks. The new tests cover shape IDs and slots beyond the immediate range, capacity misses, Map reinsertion, method replacement and shadowing. All 198 ARM64 compiler tests and 18 collection tests passed on D. On Linux x86-64, 878 compiler tests and the same 18 collection tests passed.
 
 [Raw measurements](results-js-engines-m6-jit.json) under `arm64SharedFieldOffsets` include binary and input hashes, pilot summaries, host load, timing pairs and correctness results.
+
+## Indexed arithmetic and Map key iterators on macOS ARM64
+
+**December 18, 2026.** In [`e5f4bcf7`](https://github.com/expo/ibex/commit/e5f4bcf75b34acd9131878c42a0ccf75aaa8caab), the ARM64 JIT checks whether a numeric index is exact with the processor’s JSCVT instruction where available. In a loop that updates an integer array, it loads the source and destination with scaled offsets and checks both tagged integers together. The two arrays can overlap. For zero-argument calls on a Map, the macOS ARM64 dispatcher checks the live method before allocating a key iterator. The interpreter-only mobile builds are unchanged.
+
+Against [`5585a204`](https://github.com/expo/ibex/commit/5585a204bf81fb7e8478e8dbe28c92a334481593), MiniSearch used 0.78% less CPU and fixed-work Crypto used 3.08% less. Across 13 applications the change was +0.126% (−0.020% to +0.245%). The eight fixed V8 workloads together changed by −0.531% (−1.793% to +0.308%).
+
+### Paired runs and peer comparisons
+
+Minis D, E and F ran the same release builds. Each host ran 24 application rounds and six fixed-work rounds, then a second batch of 18 and six after the three-engine runs. Within a round, each workload ran once on each binary with identical bytecode. We shuffled workloads, randomized binary order for each workload and reversed it in the next round. The CPU columns report median paired changes in child CPU time with 95% bootstrap intervals across host-round pairs. We summed each round before computing total changes. These intervals are exploratory and do not adjust for multiple comparisons.
+
+Ibex beat Bun 1.4.5 and Node v26.15.1 on **2 of 8 timed V8-v7 tests**. Each score is the median of nine runs of the original suite, with three engine orders per mini. Higher wins. For the last column, each mini separately ran four alternating pairs of the control and candidate on the full timed suite. The paired score change was +0.064% (−3.397% to +5.976%). RegExp and NavierStokes led on all three minis by host median. On Splay, Ibex beat Node in the pooled median but only led it on D. One-minute load averages reached 81.5 across the measurements.
+
+| V8-v7 | Ibex JIT | Bun | Node | Fixed CPU change, 36 pairs | Timed score change, 12 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Richards | 10,629 | 87,164 | 92,897 | +0.347% (−0.793% to +1.214%) | −0.123% (−2.832% to +3.953%) |
+| DeltaBlue | 14,143 | 131,013 | 224,266 | +0.116% (−0.204% to +1.812%) | −0.335% (−1.376% to +5.976%) |
+| Crypto | 41,701 | 133,774 | 102,807 | −3.083% (−4.846% to −1.967%) | +2.804% (+1.117% to +12.532%) |
+| RayTrace | 34,705 | 280,530 | 245,602 | −0.381% (−2.824% to +0.314%) | +0.194% (−6.652% to +6.915%) |
+| EarleyBoyer | 29,550 | 158,285 | 192,198 | −0.515% (−1.667% to +0.076%) | −0.419% (−5.506% to +6.361%) |
+| RegExp | **46,960** | 42,998 | 28,093 | +0.249% (−0.140% to +0.647%) | +0.140% (−5.597% to +5.425%) |
+| Splay | 49,302 | 65,543 | 48,245 | +0.204% (−0.722% to +1.300%) | −1.702% (−3.435% to +2.709%) |
+| NavierStokes | **109,668** | 71,232 | 81,620 | +0.405% (−0.083% to +0.565%) | −2.951% (−13.539% to +2.320%) |
+| Score | 31,558 | 105,446 | 100,863 | — | +0.064% (−3.397% to +5.976%) |
+
+Ibex led on **4 of 13 in-app timings** and **8 of 13 whole-process timings**. Times are medians of host medians in milliseconds. Lower wins. Each host took 48 samples per standalone application and 36 per additional application. Whole-process time includes startup. The paired CPU comparison uses separate runs. Treat close outcomes as sensitive to sampling and host load.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | CPU change, 126 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 5 | 9 | **8.4911** | 9.9048 | 28.8005 | +0.354% (+0.091% to +0.553%) |
+| react-dom-ssr | 15 | 9 | 12 | 19.2516 | 17.8547 | 35.6445 | +0.223% (−0.039% to +0.641%) |
+| edge-api-hono | **2** | 3 | 3 | **4.3425** | 8.2233 | 22.3043 | +0.356% (−0.405% to +0.776%) |
+| graphql-engine | 20 | 14 | 14 | **24.669** | 24.7946 | 39.2918 | +0.250% (+0.133% to +0.476%) |
+| search-etl-minisearch | 18 | 15 | 19 | **19.8504** | 20.4795 | 39.8692 | −0.776% (−1.042% to −0.320%) |
+| css-linter-postcss | 13 | 7 | 7 | 15.4084 | 13.0645 | 28.2687 | +0.129% (−0.199% to +0.381%) |
+| prettier-format-js | 52 | 30 | 28 | 58.1826 | 41.9636 | 55.7565 | +0.379% (+0.062% to +0.693%) |
+| async-sse-pipeline | 3 | 2 | 3 | **4.6123** | 7.0471 | 21.9904 | −0.516% (−0.969% to +0.371%) |
+| protocols-msgpack-xml-csv | 28 | 13 | 15 | 30.8919 | 19.6572 | 36.4235 | −0.214% (−0.434% to +0.201%) |
+| spatial-delaunay-rbush | 14.5 | 9 | 11 | 16.3012 | 14.5751 | 30.0627 | +0.132% (−0.061% to +0.404%) |
+| exact3-shop-page | **0.155** | 0.159 | 0.233 | **4.249** | 7.977 | 23.156 | −0.553% (−1.402% to +0.458%) |
+| server-access-log | **0.33** | 0.338 | 0.538 | **6.457** | 10.116 | 26.784 | −0.290% (−0.805% to +0.364%) |
+| server-position-feed | **0.532** | 0.542 | 0.604 | **8.317** | 11.751 | 27.074 | −0.127% (−0.593% to +0.366%) |
+
+### What the pilots showed
+
+The first MiniSearch trial with a cached check for `Map.keys` used 0.63% less CPU on D. Sharing the live method check with `get` and `has` saved 0.73% on E. Trying to combine a field read with a following Map call showed no similar gain on F.
+
+We also tried two ways of walking checked ranges. Counting down with post-indexed memory instructions took 1.00% less CPU on fixed-work Crypto on D. Using the number of completed writes as a scaled offset took 2.68% less on F. Those were separate experiments on different hosts. We kept the scaled offsets, which leave the completed count available at every exit.
+
+### Checks for host load and small changes
+
+E reached a one-minute load average of 81.5. We retained every run. Recomputing with D and F alone gave −3.083% (−5.233% to −2.358%) for fixed-work Crypto and −0.676% (−1.025% to −0.247%) for MiniSearch.
+
+In a separate untimed run, the direct iterator allocation succeeded 50,896 times on MiniSearch. We also selected MiniSearch and five possible regressions from the first two batches for follow-up. Each mini used 96 additional rounds, rotating the control, candidate and a third build. The table compares only the candidate and control. These data are separate from the primary comparison.
+
+| Application | Follow-up CPU change, 288 pairs |
+| --- | ---: |
+| search-etl-minisearch | −0.588% (−0.780% to −0.439%) |
+| react-tsx-native | +0.239% (−0.006% to +0.451%) |
+| edge-api-hono | −0.142% (−0.547% to +0.374%) |
+| spatial-delaunay-rbush | +0.143% (−0.012% to +0.289%) |
+| graphql-engine | +0.426% (+0.303% to +0.493%) |
+| prettier-format-js | +0.490% (+0.411% to +0.606%) |
+
+GraphQL and Prettier used more CPU in both batches of comparisons. Neither used the new iterator shortcut in the instrumented run. Neither showed the integer product loop in the optimized instruction dumps. We tried removing individual changes, checking the cache before the receiver and aligning the dispatcher to 64, 128 and 4,096 bytes. None established a consistent recovery. We [recorded both regressions](../issues/20261218-recover-graphql-and-prettier-cpu-time.md).
+
+### Verification
+
+All three minis produced identical binaries. All 3,852 measured executions in the two fixed-work and application batches matched the control’s output and fuel. Five additional programs produced 1,069 lines matching Bun and Node. The interpreter, control JIT, candidate and candidate with wide products disabled agreed on output, status and fuel in 150 checks. The regression tests cover fractional and oversized keys, negative zero, overlapping writes, late failures in the loop, clearing a Map while iterating, method replacement and shadowing.
+
+[Raw measurements](results-js-engines-m6-jit.json) under `arm64IndexedProductsAndMapKeys` include binary and input hashes, pilot summaries, host load, timing pairs and correctness results.
