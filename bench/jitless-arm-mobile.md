@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.635× on Pixel 10a, 1.941× on Pixel 5, 1.870× on macOS M6, 1.841× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-dashboard-record-comparisons)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.639× on Pixel 10a, 1.940× on Pixel 5, 1.886× on macOS M6, 1.848× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-native-builtin-calls)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -538,6 +538,55 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 ```
 
 The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
+
+## Native builtin calls in the React TSX dashboard
+
+The compiler used the callee load or property name to predict three native operations. It checked the live unbound builtin after ordinary lookup. It could return an existing string from `String`, check an ordinary value for `Array.isArray`, and compare two nonnegative numbers for `Math.max`. Coercion, proxies and other argument types followed the existing call paths. Seven call sites qualified in the dashboard’s 30 selected functions.
+
+Each target completed 54 new confirmation rounds on the unmodified dashboard. The control already included the record-comparison optimization. The two held-out dashboards ran for 28 paired rounds each. A position feed and the Delaunay/RBush application each ran for 40 rounds using identical function selections, runtime archives and training inputs between each pair of builds. Parentheses give paired 95% bootstrap intervals.
+
+| Native-call throughput | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Dashboard / record-comparison control | 1.012× (1.000–1.023) | 1.036× (1.021–1.052) | 1.047× (1.040–1.058) | 1.025× (0.971–1.082) |
+| Dashboard / original Ibex | 1.584× (1.572–1.598) | 2.007× (1.984–2.032) | 1.948× (1.941–1.954) | 1.795× (1.724–1.868) |
+| Small dashboard and page / control | 1.038× (0.978–1.101) | 1.025× (1.006–1.044) | 1.043× (1.030–1.056) | 1.034× (0.952–1.119) |
+| Large dashboard, reversed actions / control | 1.013× (0.981–1.047) | 1.009× (0.989–1.031) | 1.032× (1.022–1.043) | 1.019× (0.941–1.104) |
+| Position feed / matched control | 0.987× (0.960–1.014) | 1.014× (0.927–1.103) | 0.997× (0.988–1.009) | 0.987× (0.931–1.045) |
+| Delaunay / matched control | 1.002× (1.000–1.004) | 1.005× (0.993–1.017) | 1.000× (0.996–1.003) | 1.004× (0.987–1.020) |
+
+Adoption required at least 2% higher throughput in fresh confirmation, a lower interval bound above parity and an upper bound of at least 0.97 on both held-out dashboards. The general compiler change needed two qualifying targets and the same regression check on the two other applications.
+
+The dashboard package uses the new calls on Pixel 5, macOS M6. The other targets retain the record-comparison package.
+
+The primary native macOS measurements used M6 mini E. A separate 54-round confirmation on mini F measured 1.049× (1.039–1.064) against the record-comparison control.
+
+### All 13 applications after native builtin calls
+
+All 13 applications ran for 18 balanced rounds per target against original Ibex at `e4126815`. Twelve kept the preceding suite’s exact images and bytecode. Only the dashboard package selection varied.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.274× | 1.673× | 1.700× | 1.755× |
+| `server-access-log` | 1.809× | 3.399× | 2.450× | 2.392× |
+| `server-position-feed` | 1.432× | 2.173× | 2.169× | 2.031× |
+| `react-tsx-native` | 1.598× | 2.022× | 1.922× | 1.760× |
+| `edge-api-hono` | 1.829× | 2.084× | 1.933× | 2.068× |
+| `graphql-engine` | 1.548× | 1.534× | 1.598× | 1.592× |
+| `react-dom-ssr` | 1.431× | 1.505× | 1.545× | 1.525× |
+| `search-etl-minisearch` | 2.020× | 2.025× | 2.044× | 1.991× |
+| `css-linter-postcss` | 1.410× | 1.425× | 1.641× | 1.621× |
+| `prettier-format-js` | 1.562× | 1.570× | 1.471× | 1.461× |
+| `async-sse-pipeline` | 2.595× | 3.925× | 3.122× | 2.856× |
+| `protocols-msgpack-xml-csv` | 1.461× | 1.455× | 1.627× | 1.617× |
+| `spatial-delaunay-rbush` | 1.706× | 1.775× | 1.845× | 1.788× |
+| **Suite** | **1.639×** | **1.940×** | **1.886×** | **1.848×** |
+| Applications ≥1.67× | 5/13 | 8/13 | 8/13 | 8/13 |
+
+5 applications reached 1.67× on all four targets. All four lower bounds cleared 1.67× for 5 applications.
+
+Compiler `30493b5f` reproduced both generated dashboard inputs and the scored executables for Android, macOS and iOS Simulator by SHA-256. The archive contains the selected functions, matched guest profiles, inputs, compiler flags, diagnostics and build hashes. All packages used the same `110180f3` runtime archives. [Inputs and guest profiles](profiles-jitless-arm64-named-native-calls.tar.gz)
+
+This follow-up verified 4,978 timed launches. Every launch checked its full output sequence, and optimized packages matched their expected bytecode fuel. The physical phones recorded thermal status zero before and after each accepted round. A regression fixture exercised method replacement, a bound maximum function, proxies, getters, coercions, signed zeros and NaN under GC stress and stepped fuel. A separate deterministic check of the record optimization compared 1,024 varied pairs three times each. Native and interpreted execution agreed on the result, getter count, fuel and pauses under six grant and GC configurations. [Raw observations and build metadata](results-jitless-arm-67-percent.json)
 
 ## React TSX dashboard record comparisons on ARM64
 
