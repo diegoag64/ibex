@@ -644,6 +644,37 @@ Each Apple target then ran all 13 applications for 18 balanced rounds. PostCSS w
 | Suite geometric mean | 1.652× | 1.959× | 1.932× | 1.907× |
 | Applications ≥1.67× | 5/13 | 9/13 | 10/13 | 11/13 |
 
+### Exact app JavaScript on Android compared with Hermes
+
+We ran five JavaScript workloads with both JITs off on two physical phones. The shop workload ports Exact3’s shop helpers to JavaScript. It parses product pages, formats cards and builds keyed rows. The TSX workload updates a dashboard and renders a component tree in JavaScript. The other three are ports of Exact’s virtual list height index, spring motion and typed feed filter. The in-app timer starts after one warmup and covers a batch of checked iterations. It excludes process startup, network access and native rendering.
+
+Each phone ran 18 balanced rounds in fresh processes. Both bytecode interpreters used the same JavaScript and checked every result against Node. The two previously selected Ibex packages for the shop and dashboard also ran in the same rounds. They include ahead-of-time native code for selected functions, built before launch. The tables show throughput relative to Hermes and paired 95% bootstrap intervals.
+
+| JavaScript workload | Pixel 10a, Ibex bytecode | Pixel 5, Ibex bytecode | Pixel 10a, selected Ibex package | Pixel 5, selected Ibex package |
+| --- | ---: | ---: | ---: | ---: |
+| Shop page data preparation | 1.94× (1.84–2.06) | 3.08× (2.14–4.52) | 2.20× (2.05–2.38) | 4.97× (3.49–6.98) |
+| TSX dashboard update and render | 2.17× (2.15–2.19) | 2.17× (1.87–2.44) | 2.64× (2.58–2.70) | 3.04× (2.61–3.40) |
+| Virtual list height index | 1.49× (1.47–1.51) | 1.45× (1.37–1.55) | — | — |
+| Spring and drag velocity | 1.03× (1.02–1.03) | 1.19× (1.11–1.30) | — | — |
+| Filter and score typed feed rows | 1.05× (1.03–1.07) | 1.12× (1.02–1.25) | — | — |
+
+| Median ms per iteration | Pixel 10a, Hermes / Ibex bytecode | Pixel 5, Hermes / Ibex bytecode |
+| --- | ---: | ---: |
+| Shop page data preparation | 2.099 / 1.099 | 3.964 / 0.833 |
+| TSX dashboard update and render | 33.000 / 15.292 | 66.750 / 28.000 |
+| Virtual list height index | 53.875 / 36.250 | 107.812 / 75.750 |
+| Spring and drag velocity | 22.625 / 22.156 | 52.750 / 43.969 |
+| Filter and score typed feed rows | 9.656 / 9.203 | 22.281 / 17.953 |
+
+We repeated the shop and dashboard independently for 42 rounds per phone because the initial Pixel 5 shop timings varied widely. Android used its default scheduler in both runs.
+
+| Independent repeat | Pixel 10a, Ibex bytecode | Pixel 5, Ibex bytecode | Pixel 10a, selected package | Pixel 5, selected package |
+| --- | ---: | ---: | ---: | ---: |
+| Shop page data preparation | 1.98× (1.91–2.05) | 4.99× (4.01–6.19) | 2.25× (2.15–2.36) | 4.71× (3.64–6.17) |
+| TSX dashboard update and render | 2.17× (2.16–2.19) | 2.09× (1.83–2.37) | 2.62× (2.58–2.65) | 2.83× (2.51–3.18) |
+
+Hermes used Exact’s Android ARM64 hermes-v260318099.0.4 release bundle at d412d3bd, built with MinSizeRel. The on-device host linked the lean VM and ran HBC 99 built by the pinned compiler with -O. Ibex used its release bytecode interpreter at 6aeec667 with the existing ARM64 optimization profiles and the default heap. Rust used ordinary optimization at functions whose profiles no longer matched. A compiler rebuilt at the same revision reproduced every timed bytecode input byte for byte. The separate 1.67× study uses original Ibex as its baseline. [Inputs, engine hashes, host, timing driver and paired samples](timings-exact-hermes-android.tar.gz)
+
 ### Closure captures in PostCSS and React DOM
 
 The PostCSS tokenizer loaded 40 captured values on entry. Over 32 launches of the selected packages, the function accounted for 10.6% of sampled cycles on Pixel 10a and 10.2% on Pixel 5. We sampled separate binaries built with source-line information because that flag changed instruction scheduling. The entry loads accounted for 4.2% and 4.6% of total cycles in those diagnostic builds. Both sets of binaries used the default heap and reproduced the result sequence and fuel.
