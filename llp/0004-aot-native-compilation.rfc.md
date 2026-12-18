@@ -224,7 +224,7 @@ and leave the final fuel unit to ordinary code for pause and refill.
 
 ### Spread calls to JavaScript closures
 
-For a spread call lowered to the three-argument Reflect.apply builtin, resume the interpreter at the call when its target is a JavaScript closure. This records the caller’s continuation and uses the interpreter’s fuel charge for the forwarded target.
+For a spread call lowered to the three-argument Reflect.apply builtin, resume the interpreter at the call when its target is a JavaScript closure. This records the caller’s continuation and uses the interpreter’s fuel charge for the forwarded target. A dynamic call to the native `apply` method or `Reflect.apply` uses the original call site to forward a local guest closure. A packed argument list can enter the same frame as an interpreted call, retaining its destination, post-call PC and resumable entry charge.
 
 ### Super constructor calls
 

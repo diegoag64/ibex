@@ -167,21 +167,6 @@ fn aot_tight_loops_and_fuel_parity() {
 }
 
 #[test]
-fn spread_method_call_preserves_forwarded_callback_fuel() {
-    let ibc = compile_js(
-        r#"
-        function method(callback, x) { return callback(x) }
-        function wrap(receiver, args) { return receiver.call(x => x + 1, ...args) }
-        let sum = 0;
-        for (let i = 0; i < 7; i++) sum += wrap({call: method}, [i]);
-        try { wrap({call() { throw 3 }}, []); } catch (e) { sum += e; }
-        print(sum);
-        "#,
-    );
-    assert_selected_fuel_parity(&ibc, &[b"wrap"], &[(&[], "31")]);
-}
-
-#[test]
 fn aot_named_store_resumes_cached_setters_with_the_same_fuel() {
     let ibc = compile_js(
         r#"
@@ -271,6 +256,8 @@ fn assert_selected_fuel_parity(ibc: &[u8], names: &[&[u8]], cases: &[(&[&str], &
     }
 }
 
+#[path = "aot_integration/forwarded_calls.rs"]
+mod forwarded_calls;
 #[path = "aot_integration/indexed_walk.rs"]
 mod indexed_walk;
 #[path = "aot_integration/record_diff.rs"]
