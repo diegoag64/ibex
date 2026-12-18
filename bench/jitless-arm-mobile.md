@@ -2581,3 +2581,52 @@ All eight major collections in each scored PostCSS process started at 1,024 live
 Adoption required at least 2% more throughput with a lower 95% bound above parity against both stock and the retained package in screening and an independent repeat. A replacement also had to beat the retained package at the lower bound in a full-suite run. The retained packages keep their scores. None of the six parser changes cleared the adoption criteria. Across the two Pixels, native M6 and iOS Simulator, 8/13 applications clear 1.67× original Ibex on all four point estimates and 7/13 at all four lower confidence bounds.
 
 The study includes 4,008 timed launches, 108 device checks of output and metering, 108 process counter measurements on CPU 7 and 16 parser traces, 32 collection traces and 96 process memory and collection measurements. Both inputs were independently recompiled and relinked for every measured parser. [Patches, input hashes, device samples, checks and rebuild recipe](timings-jitless-android-shop-json.tar.gz)
+
+### Last-property deletion in PostCSS on Android
+
+On both phones, the scored PostCSS run allocated 7,308 private dictionary shapes. Every allocation came from deleting an object’s last inline property. The larger stylesheet made 57,005 such deletions. The candidate clears the slot and restores the preceding shared shape when the property and object have ordinary data semantics. It uses the existing general deletion path for other cases. The JavaScript, compiler settings, runtime profiles, result sequence, and fuel stayed fixed within each comparison.
+
+| Phone and comparison | Candidate / stock | Candidate / retained | Candidate / original |
+| --- | ---: | ---: | ---: |
+| Pixel 10a, 36-round screen | 1.138× (1.130–1.146) | 1.129× (1.122–1.136) | 1.831× (1.821–1.842) |
+| Pixel 10a, 48-round repeat | 1.132× (1.125–1.139) | 1.127× (1.120–1.133) | 1.832× (1.823–1.840) |
+| Pixel 10a, 18-round full suite | — | 1.131× (1.114–1.150) | 1.810× (1.784–1.835) |
+| Pixel 10a, larger stylesheet | 1.105× (1.104–1.106) | — | — |
+| Pixel 5, 36-round screen | 1.097× (1.075–1.119) | 1.092× (1.074–1.110) | 1.659× (1.631–1.688) |
+| Pixel 5, 48-round repeat | 1.091× (1.075–1.107) | 1.071× (1.055–1.087) | 1.649× (1.630–1.669) |
+| Pixel 5, 18-round full suite | — | 1.080× (1.053–1.109) | 1.662× (1.637–1.688) |
+| Pixel 5, larger stylesheet | 1.098× (1.092–1.107) | — | — |
+
+Ratios use the geometric mean of within-round throughput ratios with paired 95% bootstrap intervals. The screen and repeat each required at least 2% higher throughput and a lower bound above parity against both controls. Full-suite selection required a lower bound above parity against the retained PostCSS package. The other twelve applications in that suite ran their previously selected packages.
+
+| Phone and stylesheet | Major GCs, stock → candidate | Minor GCs, stock → candidate | Peak RSS MiB, stock → candidate |
+| --- | ---: | ---: | ---: |
+| Pixel 10a, scored | 8 → 0 | 19 → 25 | 17.3 → 26.1 |
+| Pixel 10a, alternate | 64 → 3 | 149 → 230 | 17.6 → 49.1 |
+| Pixel 5, scored | 8 → 0 | 19 → 25 | 15.7 → 25.1 |
+| Pixel 5, alternate | 64 → 3 | 149 → 238 | 16.3 → 57.7 |
+
+Removing dictionary allocations also removed the collection trigger that reclaimed other objects early. Under the default 64 MiB VM heap cap, that raises process peak RSS. The table below uses the existing heap-cap option on both packages and shows median RSS and in-app time from four CPU-7 runs per cell. These runs do not affect package selection.
+
+| Phone and stylesheet | VM heap cap | Stock / candidate peak RSS, MiB | Stock / candidate ms per iteration |
+| --- | ---: | ---: | ---: |
+| Pixel 10a, scored | 8 MiB | 14.7 / 23.7 | 62.9 / 69.2 |
+| Pixel 10a, alternate | 8 MiB | 15.1 / 25.0 | 67.3 / 74.2 |
+| Pixel 10a, scored | 16 MiB | 15.0 / 29.2 | 62.5 / 61.0 |
+| Pixel 10a, alternate | 16 MiB | 15.9 / 30.0 | 67.7 / 66.8 |
+| Pixel 5, scored | 8 MiB | 13.0 / 28.0 | 59.1 / 60.6 |
+| Pixel 5, alternate | 8 MiB | 13.1 / 22.8 | 63.6 / 67.5 |
+| Pixel 5, scored | 16 MiB | 13.9 / 30.4 | 61.1 / 59.1 |
+| Pixel 5, alternate | 16 MiB | 14.3 / 33.0 | 65.8 / 62.1 |
+
+At an 8 MiB VM heap cap the candidate used more process memory and took longer on both inputs on both phones. At 16 MiB it ran faster than stock by median on both inputs on each phone, while still using more process memory.
+
+A separate macOS bytecode-interpreter run with the same source measured the shape table at exit. On the larger stylesheet the stock and candidate had 1,130 and 1,131 shared transitions, and 1.4 and 5.7 MiB of occupied old-generation space. These counts describe the interpreter on the host. The peak RSS measurements above come from the physical phones.
+
+Each default-cap collection and RSS entry is the median of six separate processes. The full-suite comparison selected the updated package on Pixel 10a and Pixel 5. The archive supplies the faster package recipe. The default VM keeps its existing deletion and collection behavior. Including the existing Apple measurements, 8/13 workloads clear 1.67× original Ibex on every target by point estimate, 7/13 clear it at all four lower confidence bounds, and 5/13 also have preceding independent confirmations.
+
+The two phones ran 2,172 timed launches and checked 24 release executions across the scored and larger inputs, including fuel and suspension counts. Both inputs were independently rebuilt and relinked. [Source patch, rebuild recipe, device observations and test results](timings-jitless-android-postcss-delete.tar.gz)
+
+#### Coverage of the newly merged typed AOT tier
+
+The compiler at `e0fd5a94` recompiled the five Android workloads still below target on either phone, using each phone’s retained function selections. It emitted typed function graphs for 0/5 scored Pixel 10a packages and 0/5 scored Pixel 5 packages. The larger inputs produced graphs for 0/5 and 0/5 respectively. All 20 device/input combinations reproduced the previous guest C and bytecode byte for byte. With unrestricted AOT selection, the compiler emitted graphs for 3/5 scored workloads. The compiler’s method-graph control produced 4 typed functions. This checks emitted code. The runtime comparisons above use their recorded source revision. The archive includes compiler, input, selection and generated-code hashes.
