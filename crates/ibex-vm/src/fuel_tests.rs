@@ -737,6 +737,46 @@ fn check_getter_boundaries(name: &str) {
 }
 
 #[test]
+fn preverification_preserves_forwarded_call_fuel() {
+    for call in ["Reflect.apply(f, obj, args)", "f.apply(obj, args)", "obj.target(...args)"] {
+        let source = r#"
+            function target(node) { return node.value + this.offset; }
+            const obj = { offset: 4, get target() { ++reads; return target; } };
+            let reads = 0;
+            function invoke(f, args) { return CALL; }
+            let answer = 0;
+            for (let i = 0; i < 4; ++i) answer += invoke(target, [{value:i}, 0]);
+            globalThis.answer = answer;
+            globalThis.reads = reads;
+        "#.replace("CALL", call);
+        let code = ibex_compile::compile_source(&source, &Default::default()).unwrap();
+        for step in [1, 3, u64::MAX] {
+            let run = |preverify| {
+                let mut vm = Vm::new(VmConfig { fuel_budget: step, ..VmConfig::default() }).unwrap();
+                vm.load_module(code.clone()).unwrap();
+                if preverify {
+                    for id in 0..vm.state.num_funcs {
+                        vm.ensure_verified(id).unwrap();
+                    }
+                }
+                let mut outcome = vm.run_loaded_module_stepped().unwrap();
+                let mut stops = Vec::new();
+                while matches!(outcome, RunOutcome::OutOfFuel) {
+                    stops.push(vm.fuel_spent());
+                    outcome = vm.resume_with_fuel(step).unwrap();
+                }
+                assert!(matches!(outcome, RunOutcome::Completed(_)));
+                assert_eq!(vm.get_global("answer").as_f64(), Some(22.0));
+                let reads = if call.starts_with("obj.target") { 4.0 } else { 0.0 };
+                assert_eq!(vm.get_global("reads").as_f64(), Some(reads));
+                (stops, vm.fuel_spent())
+            };
+            assert_eq!(run(false), run(true), "{call}, grant={step}");
+        }
+    }
+}
+
+#[test]
 fn constructor_entry_cost_is_independent_of_allocation_path() {
     let code = ibex_compile::compile_source(
         r#"

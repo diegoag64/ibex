@@ -561,6 +561,7 @@
                  * must push a VM frame rather than recursively enter Rust. */
                 if (argc == 3u && (regs[base] & PTAG_MASK) == PTAG_OBJECT
                     && (regs[base + 2] & PTAG_MASK) == PTAG_OBJECT) {
+                    if (!verify_forward_target(vm, regs[base], fp, ip, budget)) return vm->status;
                     uint64_t result = ETAG_UNDEFINED;
                     forwarded = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, ret_ip, dst,
                         regs[base], regs + base + 1, 2u, 1, &snxt, &scode, &result);

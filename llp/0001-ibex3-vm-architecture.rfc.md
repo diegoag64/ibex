@@ -268,6 +268,8 @@ Split into three independent gates so each subsystem can fail and be fixed on it
 
 ## 8. Deterministic resumable fuel (`crates/ibex-vm/src/fuel.rs`)
 
+A guest closure forwarded by `Function.prototype.call`, `Function.prototype.apply`, or `Reflect.apply` pays the same entry cost before and after verification. Verify a cold target in place after method lookup, including at the spread-call builtin, so a property getter executes once.
+
 To support frame-budgeted UI execution, exact regression-testable operation costs, and bit-identical session replay across heterogeneous CPUs, `ibex3` implements **deterministic, resumable fuel accounting** directly in `VmState` and `dispatch.c`:
 
 - **Two zero-overhead modes:**

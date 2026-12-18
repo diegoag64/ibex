@@ -222,6 +222,10 @@ writes remain committed. Clear cached receiver headers before entering the
 copy, since a miss may skip their producers. Debit each completed backedge
 and leave the final fuel unit to ordinary code for pause and refill.
 
+### Spread calls to JavaScript closures
+
+For a spread call lowered to the three-argument Reflect.apply builtin, resume the interpreter at the call when its target is a JavaScript closure. This records the caller’s continuation and uses the interpreter’s fuel charge for the forwarded target.
+
 ### Super constructor calls
 
 For direct, spread or forwarded `super()` with an object receiver, C11 code spills live registers and finishes the current constructor in the interpreter, starting at the call instruction. The current frame is the return and exception boundary for this dispatch. The interpreter charges entry to the base constructor and owns any fuel pause there. Forwarded arguments remain in the incoming frame slots. Code before the call executes once. Superclass and prototype lookups use the existing builtin paths.
