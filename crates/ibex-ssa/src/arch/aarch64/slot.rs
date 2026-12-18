@@ -322,7 +322,15 @@ fn numeric_result_keeps_effects_across_a_cold_global_and_replaced_constructor() 
         var row=make(i%9,value);
         print(row.input,row.out,builds,hits);
       }
-      print(make(90,value).out,builds,hits);
+      for(var j=0;j<20;j++) print(make(90+j,value).out,builds,hits);
+      var saved=Math.sqrt;
+      Math.sqrt=function(x){ ++sets; return this===Math ? x+1 : -1; };
+      print(make(90,value).out,builds,hits,sets);
+      Object.defineProperty(Math,"sqrt",{configurable:true,get:function(){ throw ++sets; }});
+      try{ make(91,value); }catch(e){ print(e,builds,hits,sets); }
+      Object.defineProperty(Math,"sqrt",{configurable:true,writable:true,value:saved});
+      print(make(92,value).out,builds,hits,sets);
+      sets=0;
       Row=function(){
         ++builds;
         return {set input(v){if(++sets===3)throw v;}};

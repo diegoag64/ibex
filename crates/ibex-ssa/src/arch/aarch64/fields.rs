@@ -140,7 +140,11 @@ impl Arm64Emitter<'_> {
     // Accept only own data. Missing bindings can throw a ReferenceError.
     #[cfg(target_os = "macos")]
     pub(super) fn cached_global(&mut self, dst: ValId, ic: u8, deopt: u32) {
-        let miss = self.alloc_deopt_stub(deopt);
+        let miss = if self.result_branch {
+            self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP)
+        } else {
+            self.alloc_deopt_stub(deopt)
+        };
         #[cfg(test)]
         EMITTED.set(EMITTED.get() | 8);
         self.load_pic(4, ic);

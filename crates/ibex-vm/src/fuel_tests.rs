@@ -1174,6 +1174,32 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
         try { flag.empty(); throw 33; } catch (e) { if (e !== 32 || gets !== 1) throw 34; }
         Flag.prototype.empty = function() { return 35; };
         if (flag.empty() !== 35 || gets !== 1) throw 36;
+        function Stack(items) { this.items = items; }
+        Stack.prototype.add = function(x) { this.items.push(x); };
+        Stack.prototype.take = function() { return this.items.pop(); };
+        var s = new Stack([]), count = 0;
+        for (var k = 0; k < 30; ++k) {
+            var obj = {k:k};
+            if (s.add(obj) !== undefined || s.items.length !== 1) throw 41;
+            if (s.take() !== obj || s.items.length || s.take() !== undefined) throw 42;
+        }
+        s.items = [1.25, -0];
+        if (!Object.is(s.take(), -0) || s.take() !== 1.25) throw 43;
+        s.items = [1, 2];
+        Object.defineProperty(s.items, "1", {configurable:true, get() { ++count; return 3; }});
+        if (s.take() !== 3 || count !== 1 || s.items.length !== 1) throw 44;
+        s.items.push = function(x) { ++count; this[0] = x; return 7; };
+        if (s.add(obj) !== undefined || count !== 2 || s.items[0] !== obj) throw 45;
+        s.items = [obj];
+        var oldPop = Array.prototype.pop;
+        Array.prototype.pop = 19;
+        try { s.take(); throw 46; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+        Array.prototype.pop = oldPop;
+        if (s.take() !== obj || s.items.length) throw 47;
+        Object.defineProperty(s, "items", {get() { ++count; throw 48; }});
+        try { s.add(obj); throw 49; } catch (e) { if (e !== 48 || count !== 3) throw 50; }
+        Stack.prototype.take = function() { return 51; };
+        if (s.take() !== 51 || count !== 3) throw 52;
         globalThis.answer = hits;
     "#;
     let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
@@ -1209,7 +1235,7 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
                 if std::env::var_os("IBEX_JIT_NO_FIELD_ARRAY").is_none() {
                     assert_eq!(plans(17), 2);
                     if std::env::var_os("IBEX_JIT_NO_FORWARD_ARRAY").is_none() {
-                        assert_eq!(plans(18), 2);
+                        assert_eq!(plans(18), 3);
                     }
                 }
                 if std::env::var_os("IBEX_JIT_NO_FIELD_CHOICE").is_none() {
@@ -1219,6 +1245,8 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
                     assert_eq!(plans(20), 1);
                     assert_eq!(plans(21), 1);
                 }
+                let pushes = usize::from(std::env::var_os("IBEX_JIT_NO_FIELD_PUSH").is_none());
+                assert_eq!(plans(23), pushes);
                 assert_eq!(plans(22), usize::from(std::env::var_os("IBEX_JIT_NO_FIELD_NOT").is_none()));
             }
             (stops, vm.fuel_spent())

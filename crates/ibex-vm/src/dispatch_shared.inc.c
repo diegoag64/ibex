@@ -1051,7 +1051,7 @@ L_new_closure1_body: {
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0007.019#2.2 — after the ordinary closure and stack checks. */
 #define TRY_FIELD_READ(argc_, arg_) do { \
-    if ((uint32_t)(_fm->init_kind - FIELD_ARRAY_READ) <= FIELD_NOT - FIELD_ARRAY_READ) { \
+    if ((uint32_t)(_fm->init_kind - FIELD_ARRAY_READ) <= FIELD_PUSH - FIELD_ARRAY_READ) { \
         uint32_t ticks = try_field_read(vm, cage, _fm, _fn_id, ov, argc_, arg_, budget, \
                                          _nxt, new_regs, regs + dst); \
         if (ticks) { budget -= ticks; NEXT_AT(ret_ip); } \
@@ -1085,29 +1085,7 @@ L_call_prop0_body: {
     if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT && (ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
         uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
         if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_ARRAY_POP, 0)) {
-            uint8_t *ar = cage + (uint32_t)ov;
-            uint64_t ah; memcpy(&ah, ar, 8);
-            uint32_t am = (uint32_t)ah, al = (uint32_t)(ah >> 32), st_o;
-            memcpy(&st_o, ar + 12, 4);
-            if (__builtin_expect((am & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == CELL_ARRAY && st_o != 0u, 1)) {
-                if (al == 0u) { regs[dst] = ETAG_UNDEFINED; NEXT_AT(ret_ip); }
-                uint32_t nl = al - 1u, stl; uint8_t *st = cage + st_o;
-                memcpy(&stl, st + 8, 4);
-                uint16_t ek = (uint16_t)(am >> 16);
-                if (ek == 1u && nl < stl) {
-                    uint32_t sv; memcpy(&sv, st + 16 + (size_t)nl * 4u, 4);
-                    if (__builtin_expect(sv != SV_EMPTY, 1)) {
-                        uint32_t emp = SV_EMPTY;
-                        memcpy(st + 16 + (size_t)nl * 4u, &emp, 4);
-                        memcpy(st + 8, &nl, 4); memcpy(ar + 4, &nl, 4);
-                        regs[dst] = unpack_sv(cage, sv); NEXT_AT(ret_ip);
-                    }
-                } else if (ek == 0u && nl < stl) {
-                    double dv; memcpy(&dv, st + 16 + (size_t)nl * 8u, 8);
-                    memcpy(st + 8, &nl, 4); memcpy(ar + 4, &nl, 4);
-                    regs[dst] = f64_to_u64(dv); NEXT_AT(ret_ip);
-                }
-            }
+            if (pop_array_element(cage, (uint32_t)ov, regs + dst)) NEXT_AT(ret_ip);
         }
     }
     slow_callee = callee_v; slow_this = ov;

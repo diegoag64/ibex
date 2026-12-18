@@ -136,6 +136,36 @@ impl Arm64Emitter<'_> {
     }
 
     pub(super) fn guest_call(&mut self, inst: &crate::hir::HirInst, deopt: u32) {
+        // @ref LLP 0032.002#2.4 — the global may have warmed after compilation.
+        // Probe without running getters. A replacement resumes at the call PC,
+        // with the evaluated receiver and argument still live.
+        #[cfg(target_os = "macos")]
+        if self.result_branch
+            && let HirOp::CallProp { obj, atom, ic, args, bc_pc, .. } = &inst.op
+            && let [arg] = args.as_slice()
+            && matches!(self.hir.inst(*obj).op, HirOp::GetGlobalById { .. })
+            && matches!(self.hir.inst(*arg).op, HirOp::BoxF64(_))
+            && *bc_pc == self.hir.deopts[deopt as usize].bc_pc
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+            && std::env::var_os("IBEX_JIT_NO_RESULT_GLOBAL").is_none()
+        {
+            let miss = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
+            self.method(*obj, *atom, *ic, miss);
+            self.guard_native(5, ibex_vm::builtin_ids::BuiltinId::MathSqrt as u32, miss);
+            self.load_gp(0, *arg);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            a.fmov_d_x(D_SCR0, 0);
+            a.fsqrt_d(D_SCR0, D_SCR0);
+            a.fmov_x_d(0, D_SCR0);
+            // Preserve -0 and canonicalize NaNs before returning to tagged code.
+            let num = a.buf.new_label();
+            a.fcmp_d(D_SCR0, D_SCR0);
+            a.b_cond(ArmCond::Eq, num);
+            a.mov_imm64(0, VAL_CANONICAL_NAN);
+            a.buf.bind(num);
+            self.store_gp(inst.val, 0);
+            return;
+        }
         // @ref LLP 0032.001#2.2 — calling out of an admitted loop is independent of its guards.
         let miss = if matches!(inst.op, HirOp::Call { .. })
             && (self.cold_calls || self.indexed_calls || self.iterators && iteration::calls())

@@ -440,6 +440,20 @@ impl<'a> Arm64Emitter<'a> {
         }
     }
 
+    fn guard_native(&mut self, callee: u32, builtin_id: u32, miss: Label) {
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cmp_pointer_tag(callee, X_SCR2, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, miss);
+        a.add_x_uxtw(X_SCR2, X_CAGE, callee);
+        a.ldrb_w(X_SCR1, X_SCR2, 0);
+        a.cmp_w_imm(X_SCR1, CELL_NATIVE_FN as u32);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(X_SCR1, X_SCR2, 4);
+        a.mov_imm64(X_SCR3, u64::from(builtin_id));
+        a.cmp_w(X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Ne, miss);
+    }
+
     fn materialize_val_to_scr0(&mut self, v: ValId) {
         let ty = self.hir.val_ty(v);
         match ty.repr {
@@ -883,17 +897,7 @@ impl<'a> Arm64Emitter<'a> {
             } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_gp(X_SCR0, *val);
-                let mut a = Arm64Asm::new(&mut self.buf);
-                a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
-                a.b_cond(ArmCond::Ne, dlbl);
-                a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
-                a.ldrb_w(X_SCR1, X_SCR2, 0);
-                a.cmp_w_imm(X_SCR1, CELL_NATIVE_FN as u32);
-                a.b_cond(ArmCond::Ne, dlbl);
-                a.ldr_w(X_SCR1, X_SCR2, 4);
-                a.mov_imm64(X_SCR3, *builtin_id as u64);
-                a.cmp_w(X_SCR1, X_SCR3);
-                a.b_cond(ArmCond::Ne, dlbl);
+                self.guard_native(X_SCR0, *builtin_id, dlbl);
             }
             HirOp::InlineStrLen(s) => {
                 self.load_gp(X_SCR0, *s);
@@ -1382,17 +1386,17 @@ impl<'a> Arm64Emitter<'a> {
                 self.allocate_template(dst, *tid, *deopt);
             }
             #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
-            // @ref LLP 0032.002#2.4 — an unprofiled global read on the
-            // alternate path need not evict the common numeric path.
+            // @ref LLP 0032.002#2.4 — a branch can populate its cache after compilation.
+            HirOp::GetGlobalById { ic, deopt, .. }
+                if fields::enabled() && u16::from(*ic) < self.hir.num_ics
+                    && std::env::var_os("IBEX_JIT_NO_LIVE_GLOBAL").is_none()
+                    && (!self.result_branch || std::env::var_os("IBEX_JIT_NO_RESULT_GLOBAL").is_none()) => {
+                self.cached_global(dst, *ic, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
             HirOp::GetGlobalById { deopt, .. } if self.result_branch => {
                 let miss = self.exit_stub(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
                 Arm64Asm::new(&mut self.buf).b(miss);
-            }
-            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
-            HirOp::GetGlobalById { ic, deopt, .. }
-                if fields::enabled() && u16::from(*ic) < self.hir.num_ics
-                    && std::env::var_os("IBEX_JIT_NO_LIVE_GLOBAL").is_none() => {
-                self.cached_global(dst, *ic, *deopt);
             }
             #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
             HirOp::CallBuiltinOp { bid, args, deopt, .. } if args.len() == 1
