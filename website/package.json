@@ -2,7 +2,8 @@
   "name": "ibex-website",
   "private": true,
   "scripts": {
-    "build": "rm -rf dist && cargo run --manifest-path \"${EXACT3:-../../exact3}/Cargo.toml\" -p exact-cli --bin exact -- --static-web build . --out dist && bun scripts/inject-meta.mjs",
-    "start": "bunx serve dist"
+    "build": "rm -rf dist && bun scripts/inject-meta.mjs --landing",
+    "start": "bunx serve dist",
+    "build:exact": "rm -rf dist && cargo run --manifest-path \"${EXACT3:-../../exact3}/Cargo.toml\" -p exact-cli --bin exact -- --static-web build . --out dist && bun scripts/inject-meta.mjs"
   }
 }
