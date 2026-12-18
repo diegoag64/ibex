@@ -539,6 +539,70 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 
 The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
 
+## Position-feed serialization and runtime profiles
+
+The position feed serializes 12 GeoJSON responses per iteration. In 32 verified processes on Pixel 10a CPU 7, 6,819 cycle samples placed 28.8% of cycles in the plain JSON container walk, 26.4% in the compiled application function and 6.1% in the short string-field writer. The original Ibex reference is `e4126815`. The preceding package selection is `93c86e99`.
+
+Ibex now reuses the quoted bytes of a repeated string field when it reaches the general string writer during a read-only JSON traversal. Eight slots store string identity and offsets into the current output. This keeps the existing path for short ASCII values. An earlier prototype cached the complete prefixed field on every string. That prototype slowed distinct ASCII labels on macOS by 4.6% in 32 paired rounds. [Runtime change](https://github.com/expo/ibex/commit/110180f35d5261bf96a5c749c5009e8eb58ec7d4)
+
+Each cell gives release throughput divided by matched reference throughput in 40 paired rounds, with a 95% interval in parentheses. Both use the same native guest object. The three input variations retain the vehicle data, query and response structure. The repeated-label case uses fixed strings containing escaping and non-ASCII text. The distinct-label cases use the vehicle identifier in place of each type label. The escaped distinct case also changes the identifier prefix.
+
+| Input | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+| --- | ---: | ---: | ---: | ---: |
+| Canonical feed | 0.973× (0.941–1.006) | 0.995× (0.979–1.011) | 1.015× (1.007–1.024) | 1.001× (0.946–1.059) |
+| Repeated escaped labels | 1.113× (1.092–1.134) | 1.197× (1.178–1.216) | 1.136× (1.130–1.144) | 1.150× (1.102–1.198) |
+| Distinct escaped labels | 1.015× (1.004–1.025) | 1.014× (0.997–1.032) | 1.006× (1.000–1.012) | 0.988× (0.955–1.021) |
+| Distinct ASCII labels | 1.001× (0.972–1.031) | 1.001× (0.986–1.016) | 1.007× (1.000–1.015) | 0.981× (0.928–1.035) |
+
+On Pixel 10a, a further 72 matched pairs gave 0.999× (0.993–1.005) on CPU 7 and 1.008× (0.984–1.032) under ordinary scheduling on the canonical feed.
+
+### Runtime training and other experiments
+
+For the application-trained Rust runtime, the alternate input used 1,139 vehicles and 384 repetitions. The canonical input used 1,024 vehicles and 48 repetitions. The guest, native-function selection and C runtime profile were fixed. Android trained on the physical Pixel 10a, macOS on an M1 Max, and iOS on the M6 simulator. Android and macOS reused the Rust profile collected before the quoted-field change. iOS collected its profile with the change present. Each comparison below uses the released code in both arms. The canonical input used 72 paired rounds and each holdout used 36.
+
+| Target | Canonical, app/general profile | Repeated escaped labels | Distinct escaped labels | Selected position-feed package |
+| --- | ---: | ---: | ---: | --- |
+| Pixel 10a | 1.018× (0.997–1.039) | 0.830× (0.813–0.846) | 0.852× (0.844–0.861) | retained |
+| Pixel 5 | 0.994× (0.983–1.005) | 0.909× (0.896–0.923) | 0.941× (0.928–0.955) | retained |
+| macOS M6 | 0.991× (0.982–0.998) | 0.863× (0.851–0.871) | 0.853× (0.848–0.857) | retained |
+| iOS Simulator | 1.023× (0.957–1.093) | 0.884× (0.843–0.928) | 0.913× (0.882–0.945) | retained |
+
+In a separate 50-round screen, the M6 application-trained binary built from the preceding runtime delivered 1.054× (1.048–1.059) the throughput of the retained package. A 64-round repeat with that same binary gave 1.058× (1.049–1.066) over the retained package. Against a matched general profile on the preceding runtime, the repeated and distinct escaped-label cases gave 0.896× (0.887–0.912) and 0.862× (0.856–0.870).
+
+The generated-code scan prototype compared the cached data slots for the two numeric fields and processed several dense records per loop. Its throughput relative to the current guest was 1.059× (1.048–1.069) on Pixel 10a CPU 7 and 1.071× (1.062–1.079) on Pixel 5 CPU 7. With each phone scheduling normally, the same comparison gave 1.015× (0.992–1.038) and 1.044× (0.979–1.085), respectively. The prototype stayed in the experiment. Importing compact C helpers into the guest through LLVM IR also left both phones without a clear gain.
+
+### All 13 applications after the position-feed study
+
+Each target completed 18 balanced rounds. Every unchanged application used the exact preceding binary and bytecode, verified by SHA-256. The ratios below use original Ibex as the denominator. The suite is the equal-weight geometric mean across all 13 applications.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.357× | 1.697× | 1.716× | 1.669× |
+| `server-access-log` | 1.847× | 3.216× | 2.520× | 2.421× |
+| `server-position-feed` | 1.439× | 2.207× | 2.177× | 2.035× |
+| `react-tsx-native` | 1.459× | 1.632× | 1.630× | 1.485× |
+| `edge-api-hono` | 1.778× | 2.143× | 1.930× | 1.947× |
+| `graphql-engine` | 1.540× | 1.536× | 1.590× | 1.588× |
+| `react-dom-ssr` | 1.425× | 1.512× | 1.530× | 1.517× |
+| `search-etl-minisearch` | 1.567× | 1.562× | 1.523× | 1.483× |
+| `css-linter-postcss` | 1.410× | 1.406× | 1.630× | 1.602× |
+| `prettier-format-js` | 1.558× | 1.567× | 1.464× | 1.443× |
+| `async-sse-pipeline` | 2.522× | 3.863× | 3.152× | 2.723× |
+| `protocols-msgpack-xml-csv` | 1.464× | 1.454× | 1.611× | 1.612× |
+| `spatial-delaunay-rbush` | 1.489× | 1.489× | 1.552× | 1.513× |
+| **Suite** | **1.582×** | **1.842×** | **1.799×** | **1.736×** |
+| Apps at ≥1.67× | 3/13 | 5/13 | 5/13 | 4/13 |
+
+All four point estimates reach 1.67× for `server-access-log`, `edge-api-hono`, `async-sse-pipeline`. All four lower confidence bounds reach it for `server-access-log`, `edge-api-hono`, `async-sse-pipeline`. The iOS measurements use the simulator on an M6.
+
+### Reproduction and checks
+
+All 198 VM library tests passed, including quoted-field reuse across output growth and cache replacement. The raw results contain 9,682 timed, output-checked process launches from this study, including screening and confirmation. Every process returned the expected Node checksum, full sequence and iteration count. Each candidate matched its expected fuel. Android recorded thermal status zero before and after every retained round. Each interval resamples complete paired rounds 4,000 times. The JSON object `experiments.positionFeedSerialization` contains the decisions and bootstrap intervals, and `studies.positionFeedSerialization` contains durations, rotation orders, thermal or host-load readings, and binary hashes. [Raw measurements](results-jitless-arm-67-percent.json)
+
+Build the embedded runtime with Rust 1.99.1 and existing JIT-less ARM64 runtime settings. Use the Android general C and Rust profiles on Android and the simulator general C and Rust profiles on both Apple targets. To reproduce application training, keep the general C profile, instrument Rust with `-Cprofile-generate`, link the selected native training guest and the target profiler runtime from Rust 1.99.1, run the alternate input and merge the raw counters with that toolchain’s `llvm-profdata`. Substitute the resulting Rust profile for the general Rust profile. The archive includes each target’s application profile, the five native function IDs, the guest profile, the exact inputs and the build and executable hashes. [Application profiles and inputs](profiles-jitless-arm64-position-feed.tar.gz) · [General runtime profiles](profiles-jitless-arm-symbol-captures.tar.gz)
+
+The measured compiler is `4e27d0d7`. Compile the scored input as a file using the pathname in the archive manifest. Compile alternate inputs through stdin with `--filename` set to the scored pathname. Use `--aot-select guest/selection.json --emit-c guest.c -o app.ibc`. Compile the emitted C with Clang 23, the target and SDK from the ARM64 instructions, the guest flags in the manifest, and the archived guest profile. Keep the output image basename `android`, `mac` or `sim` when checking hashes. Re-emitting the guest, recompiling its object and relinking the measured runtime archives reproduced all nine reference, release and application-profile image hashes.
+
 ## Filtering Map values and selecting native functions
 
 Hono repeatedly iterates over a Map and compares a record’s category with a requested string. On Pixel 10a, the preceding package spent 8.3% of sampled CPU cycles inside the compiled filter function, 3.9% in string equality and 3.6% advancing iterators. The new compiler can skip a run of records with a cached own string field that differs from the requested string. The ordinary iterator resumes at the first potential match, getter, deleted entry or fuel boundary. The regression tests checked output, pause counts and fuel with stepped execution, garbage collection stress and both lockdown settings on all four targets.
