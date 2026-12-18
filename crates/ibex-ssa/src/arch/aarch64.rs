@@ -85,6 +85,8 @@ struct Arm64Emitter<'a> {
     last_store: Option<(ValId, StoreSource, (usize, usize))>,
     use_jscvt: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    result_branch: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     cold_calls: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     indexed_calls: bool,
@@ -110,6 +112,8 @@ pub fn emit_aarch64(
     let bb_labels: Vec<Label> = (0..hir.blocks.len()).map(|_| buf.new_label()).collect();
     let total_spills = (lir.num_int_stack as u32) + (lir.num_fp_stack as u32);
     let frame_bytes = (32 + total_spills * 8 + 15) & !15;
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    let result_branch = crate::build_cfg::rebuild::branches_on_result(hir);
     let mut em = Arm64Emitter {
         hir,
         lir,
@@ -133,8 +137,10 @@ pub fn emit_aarch64(
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         indexed_calls: indexed::adds_call_result(hir),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        result_branch,
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
-            && (indexed::reads_call_result(hir)
+            && (result_branch || indexed::reads_call_result(hir)
                 || crate::build_cfg::compares_records(hir)
                 || crate::build_cfg::updates_fields(hir) || crate::build_cfg::rebuilds_pair(hir)
                 || packed_doubles()
@@ -1015,7 +1021,8 @@ impl<'a> Arm64Emitter<'a> {
                 self.store_field(*obj, *slot, *val, *deopt, true);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-            HirOp::PutById { obj, atom, ic, val, deopt } if self.direct_stores => {
+            HirOp::PutById { obj, atom, ic, val, deopt }
+                if self.direct_stores || self.result_branch && self.can_store_field(*deopt) => {
                 self.cached_store(*obj, *atom, *ic, *val, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
@@ -1373,6 +1380,18 @@ impl<'a> Arm64Emitter<'a> {
             HirOp::AllocObjBuf { tid, deopt } if self.direct_stores && self.cold_calls
                 && std::env::var_os("IBEX_JIT_NO_ARM_TEMPLATE").is_none() => {
                 self.allocate_template(dst, *tid, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            // @ref LLP 0032.002#2.4 — an unprofiled global read on the
+            // alternate path need not evict the common numeric path.
+            HirOp::GetGlobalById { deopt, .. } if self.result_branch => {
+                let miss = self.exit_stub(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
+                Arm64Asm::new(&mut self.buf).b(miss);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            HirOp::CallBuiltinOp { bid, args, deopt, .. } if args.len() == 1
+                && *bid == ibex_vm::builtin_ids::BuiltinId::MathLog as u16 => {
+                self.unary_log(dst, args[0], *deopt);
             }
             HirOp::ArrayPushRet { deopt, .. }
             | HirOp::CallBuiltinOp { deopt, .. }

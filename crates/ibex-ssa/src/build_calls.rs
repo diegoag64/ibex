@@ -445,6 +445,42 @@ pub(crate) fn lower_get_by_val(
     hir.emit(bb, pc, ValueType::ANY_TAGGED, op)
 }
 
+// @ref LLP 0032.003#2.3 — the target can change between lookup and call.
+// Keep the original argument and receiver in the recovery map for coercion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_unary_math(
+    hir: &mut HirFunction,
+    bb: BlockId,
+    pc: u32,
+    callee: ValId,
+    bid: u32,
+    arg: ValId,
+    dst: u8,
+    deopt: u32,
+) -> Option<ValId> {
+    use crate::abi::{BID_MATH_ABS, BID_MATH_FLOOR, BID_MATH_SQRT};
+    let log = cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+        && bid == ibex_vm::builtin_ids::BuiltinId::MathLog as u32
+        && std::env::var_os("IBEX_JIT_NO_ARM_LOG").is_none();
+    if !log && !matches!(bid, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT) {
+        return None;
+    }
+    hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: callee, builtin_id: bid, deopt });
+    let op = if log {
+        let arg = ensure_tagged(hir, bb, pc, arg);
+        HirOp::CallBuiltinOp { bid: bid as u16, args: vec![arg], dst_bc_reg: dst, bc_pc: pc, deopt }
+    } else {
+        let x = unbox_f64(hir, bb, pc, arg, deopt);
+        let op = match bid {
+            BID_MATH_ABS => HirOp::F64Abs(x),
+            BID_MATH_FLOOR => HirOp::F64Floor(x),
+            _ => HirOp::F64Sqrt(x),
+        };
+        HirOp::BoxF64(hir.emit(bb, pc, ValueType::UNBOXED_F64, op))
+    };
+    Some(hir.emit(bb, pc, ValueType::TAGGED_NUMBER, op))
+}
+
 /// Specialize calls to known scalar math builtins.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_lower_known_math_call(

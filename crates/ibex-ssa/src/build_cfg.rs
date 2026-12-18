@@ -368,6 +368,9 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
         return true;
     }
     if !has_back_branch {
+        if num_branches > 0 && pre_compute_ops >= 3 && pre_call_ops >= 2 && rebuild::initialized_result(insts) {
+            return true;
+        }
         // @ref LLP 0032.002#2.4 — a method may call a member and then
         // return a live field, or update fields on separate branches.
         if cfg!(all(feature = "jit", unix, target_arch = "aarch64")) {
@@ -1085,6 +1088,7 @@ pub(crate) fn is_hir_worth_compiling(
     let mut loop_native_ops = 0usize;
     let mut loop_pure_compute_ops = 0usize;
     let mut compares_fields = false;
+    let mut compares_keys = false;
     let mut loop_call_ops = 0usize;
     let mut loop_helper_ops = 0usize;
     for (bi, b) in hir.blocks.iter().enumerate() {
@@ -1160,6 +1164,14 @@ pub(crate) fn is_hir_worth_compiling(
                     if in_loop {
                         loop_call_ops += 1;
                         if let HirOp::Call { args, .. } = &inst.op {
+                            // @ref LLP 0032.002#2.4 — before the loop warms up,
+                            // two reads of the same key can still use the live caches.
+                            if cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+                                && let [x, y] = args.as_slice()
+                            {
+                                compares_keys = matches!((&hir.inst(*x).op, &hir.inst(*y).op),
+                                    (HirOp::GetById { atom: a, .. }, HirOp::GetById { atom: b, .. }) if a == b);
+                            }
                             compares_fields = args.len() == 2 && args.iter().all(|&a| matches!(hir.inst(a).op,
                                 HirOp::LoadObjSlot { .. } | HirOp::LoadObjOverflowSlot { .. }));
                         }
@@ -1190,6 +1202,9 @@ pub(crate) fn is_hir_worth_compiling(
     }
     // @ref LLP 0032.002#2.4 — recheck arithmetic and remaining calls before admission.
     if !has_native_loop {
+        if code_len <= 400 && (2..=12).contains(&call_ops) && rebuild::branches_on_result(hir) {
+            return true;
+        }
         if cfg!(all(feature = "jit", unix, target_arch = "aarch64"))
             && !hir.has_cold_deopt && !hir.has_exc_handlers && call_ops <= 1 && code_len <= 320
             && hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::LoadThis))
@@ -1258,6 +1273,12 @@ pub(crate) fn is_hir_worth_compiling(
         && rebuild::linked_constructors(hir, &loop_block_set) { return true; }
     if has_native_loop && code_len <= 180 && loop_native_ops >= 4 && loop_helper_ops == 2
         && loop_call_ops == 2 && rebuild::typed_visit(hir, &loop_block_set) { return true; }
+    if compares_keys && has_native_loop && !hir.has_cold_deopt && !hir.has_exc_handlers
+        && code_len <= 320 && loop_call_ops == 1 && call_ops <= 2 && loop_helper_ops <= 6
+        && compares_records(hir) && std::env::var_os("IBEX_JIT_NO_ARM_COMPARE").is_none()
+    {
+        return true;
+    }
     // @ref LLP 0032.002#2.4 — a single comparison on two guarded fields in a direct traversal.
     if RECORD_JIT
         && has_native_loop && code_len <= 320 && loop_call_ops == 1

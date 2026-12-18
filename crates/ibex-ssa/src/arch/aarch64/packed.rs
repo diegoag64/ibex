@@ -164,13 +164,13 @@ thread_local! {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{CompileConfig, driver_jit::install_runtime_jit};
     use ibex_vm::{RunOutcome, Vm, VmConfig};
     use std::sync::{Arc, Mutex};
 
-    fn run(src: &str, step: u64, jit: bool) -> (String, Vec<u64>) {
+    pub(in super::super) fn run(src: &str, step: u64, jit: bool) -> (String, Vec<u64>) {
         run_checked(src, step, jit, |_| {})
     }
 

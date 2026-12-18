@@ -192,3 +192,62 @@ fn remainder_handles_fractional_dividends_and_preserves_input_on_miss() {
         }
     }
 }
+
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+impl Arm64Emitter<'_> {
+    // @ref LLP 0032.003#2.3 — GuardNativeFn checked the callee. The
+    // noncollecting helper accepts only a number. The two scratch words
+    // hold separate input and output slots below the first spill.
+    pub(super) fn unary_log(&mut self, dst: ValId, arg: ValId, deopt: u32) {
+        #[cfg(test)]
+        LOG_EMITTED.set(true);
+        let miss = self.alloc_deopt_stub(deopt);
+        self.load_gp(3, arg);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.str_x(3, X_SP, 8);
+        a.mov_x(0, X_VM);
+        a.mov_x(1, X_CAGE);
+        a.mov_imm64(2, ibex_vm::builtin_ids::BuiltinId::MathLog as u64);
+        a.mov_imm64(3, VAL_ETAG_UNDEFINED);
+        a.add_x_imm(4, X_SP, 8);
+        a.mov_imm64(5, 1);
+        a.add_x_imm(6, X_SP, 0);
+        self.emit_call_helper(JitHelperId::TryCallNativeFast);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cbz_w(0, miss);
+        a.ldr_x(X_SCR0, X_SP, 0);
+        self.store_gp(dst, X_SCR0);
+    }
+}
+
+#[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+thread_local! {
+    static LOG_EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn logarithm_rechecks_the_target_and_defers_coercion() {
+    use super::packed::tests::run;
+    let src = r#"
+      var calls=0, saved=Math.log;
+      function scale(x,y) {
+        var v=Math.log(x + y * y);
+        return (v + y) * (v - y) + 2 * v;
+      }
+      for (var n=0;n<50;n++) print(scale(n,2));
+      print(scale(-4,2),scale(-5,2),scale(Infinity,2));
+      print(scale("2",3));
+      Math.log=function(x){calls++;if(x===7)throw x;return this===Math ? 4 : -1;};
+      print(scale(1,2),calls);
+      try { scale(3,2); } catch(e) { print(e,calls); }
+      Math.log=saved;
+    "#;
+    for step in [1, 13, 19, u64::MAX] {
+        LOG_EMITTED.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if std::env::var_os("IBEX_JIT_NO_ARM_LOG").is_none() {
+        assert!(LOG_EMITTED.get());
+    }
+}

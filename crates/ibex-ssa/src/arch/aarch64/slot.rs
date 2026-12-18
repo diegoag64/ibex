@@ -69,6 +69,10 @@ impl Arm64Emitter<'_> {
         a.mov_x(0, X_VM);
         a.mov_x(1, X_CAGE);
         a.mov_imm64(4, u64::from(atom));
+        #[cfg(all(test, target_os = "macos"))]
+        if self.result_branch {
+            RESULT_WRITE.set(true);
+        }
         self.emit_call_helper(JitHelperId::CompactPutById);
         Arm64Asm::new(&mut self.buf).cbz_w(0, miss);
         #[cfg(test)]
@@ -227,4 +231,49 @@ thread_local! {
     pub(super) static RECORD_STORES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static INLINE_CALLER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static RESULT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn numeric_result_keeps_effects_across_a_cold_global_and_replaced_constructor() {
+    use super::packed::tests::run;
+    let src = r#"
+      var builds=0,hits=0,sets=0;
+      function Row(){ builds++; }
+      function value(x){ hits++; return x*2; }
+      function make(x,f) {
+        var r=new Row();
+        r.input=x;
+        var a=f(x);
+        var b=(a*a + x*x) - x*2;
+        if(b>1000) r.out=Math.sqrt(b);
+        else r.out=b;
+        return r;
+      }
+      for(var i=0;i<55;i++){
+        var row=make(i%9,value);
+        print(row.input,row.out,builds,hits);
+      }
+      print(make(90,value).out,builds,hits);
+      Row=function(){
+        ++builds;
+        return {set input(v){if(++sets===3)throw v;}};
+      };
+      for(var n=1;n<6;n++){
+        try{print(make(n,value).out,builds,hits,sets);}
+        catch(e){print(e,builds,hits,sets);}
+      }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        RESULT_WRITE.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none() {
+        assert!(RESULT_WRITE.get());
+    }
 }

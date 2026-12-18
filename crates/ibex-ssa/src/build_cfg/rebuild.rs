@@ -945,3 +945,46 @@ fn compact_cost_credits_only_live_direct_reads() {
     hir.insts.last_mut().unwrap().dead = true;
     assert!(!scanner_pays(&hir, 1, 2));
 }
+
+// @ref LLP 0032.002#2.4 — a result record can take a short path after a numeric test.
+// Register equality here is a cost hint. Check the SSA value again below.
+pub(super) fn initialized_result(code: &[DecodedInst]) -> bool {
+    use DecodedOp::*;
+    let Some(Ret(out)) = code.last().map(|d| d.op) else { return false };
+    cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+        && code.len() <= 96
+        && code.windows(2).any(|p| matches!(
+            (p[0].op, p[1].op),
+            (Construct { dst, argc: 0, .. }, PutById { obj, .. }) if dst == out && obj == out
+        ))
+        && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none()
+}
+
+// @ref LLP 0032.002#2.4 — check work in the entry block before the paths split.
+pub(crate) fn branches_on_result(h: &HirFunction) -> bool {
+    use crate::hir::Terminator;
+    if !cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+        || h.has_exc_handlers || h.has_cold_deopt
+    {
+        return false;
+    }
+    let Some(first) = h.blocks.first() else { return false };
+    let Terminator::Branch { cond, .. } = first.term else { return false };
+    if !matches!(h.inst(cond).op, HirOp::F64Cmp { .. }) { return false; }
+    let mut math = 0;
+    let mut initialized = false;
+    for id in &first.insts {
+        let inst = &h.insts[id.0 as usize];
+        if inst.dead { continue; }
+        match inst.op {
+            HirOp::F64Bin { .. } => math += 1,
+            HirOp::PutById { obj, .. }
+                if matches!(&h.inst(obj).op, HirOp::Construct { args, .. } if args.is_empty()) =>
+            {
+                initialized |= h.blocks.iter().any(|b| matches!(b.term, Terminator::Return(v) if v == obj));
+            }
+            _ => {}
+        }
+    }
+    math >= 3 && initialized && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none()
+}
