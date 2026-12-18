@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, reading numeric fields directly across object layouts used **2.94% less CPU on fixed-work Splay** in a same-binary comparison on three M6 minis. With the full change Ibex led Bun and Node on **2/8 V8-v7 tests**, **4/13 in-app times** and **8/13 whole-process times**. [Measurements and checks](#numeric-fields-across-object-layouts-and-direct-calls-on-arm64).
+
 On December 18, 2026, the macOS ARM64 JIT used **0.78% less CPU for MiniSearch** and **3.08% less for fixed-work Crypto**. CPU time rose slightly for GraphQL and Prettier. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 8 of 13 whole-process timings. [Results and controls](#indexed-arithmetic-and-map-key-iterators-on-macos-arm64)
 
 On December 18, 2026, the macOS ARM64 JIT used **3.11% less CPU for MiniSearch** and **1.36% less for fixed-work Splay**. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 8 of 13 whole-process timings. [Results and controls](#shared-field-offsets-and-map-calls-on-macos-arm64)
@@ -5397,3 +5399,70 @@ GraphQL and Prettier used more CPU in both batches of comparisons. Neither used 
 All three minis produced identical binaries. All 3,852 measured executions in the two fixed-work and application batches matched the control’s output and fuel. Five additional programs produced 1,069 lines matching Bun and Node. The interpreter, control JIT, candidate and candidate with wide products disabled agreed on output, status and fuel in 150 checks. The regression tests cover fractional and oversized keys, negative zero, overlapping writes, late failures in the loop, clearing a Map while iterating, method replacement and shadowing.
 
 [Raw measurements](results-js-engines-m6-jit.json) under `arm64IndexedProductsAndMapKeys` include binary and input hashes, pilot summaries, host load, timing pairs and correctness results.
+
+## Numeric fields across object layouts and direct calls on ARM64
+
+**December 18, 2026.** In [9df7dfec](https://github.com/expo/ibex/commit/9df7dfec00699f9e9ccc47741a15fb99da28787d) the ARM64 JIT can read numbers directly when up to four object layouts place the fields at different offsets. A shape check selects the starting offset. The code checks the furthest field against the live object capacity before reading. A changed layout, getter or nonnumeric value returns control to the interpreter at a safe bytecode position. The release also shortens field writes and direct calls, including the lookup of an installed callee on macOS.
+
+In the last compilation of Splay's tree operation (function 38) on D, the compiler emitted 4,784 hot bytes and 5,752 cold bytes, down from 5,040 hot bytes and 6,640 cold bytes in [43ea662a](https://github.com/expo/ibex/commit/43ea662a89fb8e96b0eaba5334d573709386eb09). The compiler generated checks for three groups of numeric fields in each compilation. We ran 64 additional pairs per host on Splay with the same executable, alternating the default and `IBEX_JIT_NO_POLY_NUMBERS=1`. The median CPU change from enabling this optimization alone was **−2.942% (−3.175% to −2.681%)**. The median changes were −2.993% on D, −2.785% on E and −2.939% on F. With all changes, CPU time across 13 applications changed by −0.420% (−0.743% to −0.220%) and across all eight fixed inputs by −0.669% (−2.044% to +0.851%).
+
+Minis D, E and F ran the same release builds. Each host ran 24 application rounds and six fixed-work rounds, then a second batch of 18 and six after the three-engine runs. Within a round, each workload ran once on each binary with identical bytecode. We shuffled workloads, randomized binary order for each workload and reversed it in the next round. The CPU columns report median paired changes in child CPU time with 95% bootstrap intervals across host-round pairs. We summed each round before computing total changes. These intervals are exploratory and do not adjust for multiple comparisons.
+
+Ibex beat Bun 1.4.5 and Node v26.15.1 on **2 of 8 timed V8-v7 tests**. Each score is the median of nine runs of the original suite, with three engine orders per mini. Higher wins. Each mini separately ran four alternating pairs of the control and candidate on the full timed suite. The paired score change was +1.341% (−0.744% to +2.270%). Richards was the only individual timed score with an interval above zero. Splay scores varied substantially across individual runs. Both Bun and Node led Ibex on the pooled Splay score.
+
+| V8-v7 | Ibex JIT | Bun | Node | Fixed CPU change, 36 pairs | Timed score change, 12 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Richards | 10,767 | 86,377 | 88,520 | −2.074% (−3.823% to −0.700%) | +1.779% (+0.803% to +4.510%) |
+| DeltaBlue | 12,232 | 127,462 | 224,319 | −0.114% (−1.433% to +2.834%) | +0.733% (−1.211% to +2.017%) |
+| Crypto | 38,026 | 122,682 | 117,476 | +0.648% (−1.786% to +1.568%) | +0.257% (−11.489% to +4.151%) |
+| RayTrace | 31,788 | 257,481 | 243,974 | +0.761% (−0.461% to +6.205%) | +3.812% (−1.658% to +6.218%) |
+| EarleyBoyer | 25,386 | 138,808 | 193,983 | +0.042% (−2.566% to +1.815%) | +0.316% (−0.089% to +0.757%) |
+| RegExp | **43,684** | 35,185 | 28,093 | +0.629% (−0.162% to +3.216%) | +0.000% (−1.108% to +0.670%) |
+| Splay | 42,807 | 51,363 | 46,548 | −2.895% (−4.439% to −1.112%) | −0.928% (−7.218% to +0.082%) |
+| NavierStokes | **96,512** | 63,155 | 84,143 | −0.428% (−0.886% to +0.910%) | +0.613% (−9.172% to +2.108%) |
+| Score | 30,513 | 96,081 | 103,987 | — | +1.341% (−0.744% to +2.270%) |
+
+Ibex led on **4 of 13 in-app timings** and **8 of 13 whole-process timings**. Times are medians of host medians in milliseconds. Lower wins. Each host took 48 samples per standalone application and 36 per additional application. Whole-process time includes startup. The paired CPU comparison uses separate runs. Treat close outcomes as sensitive to sampling and host load.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | CPU change, 126 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 7 | 5 | 9 | **8.7932** | 10.5201 | 29.8754 | +0.102% (−0.707% to +0.640%) |
+| react-dom-ssr | 18 | 12 | 16 | 23.2747 | 23.1045 | 43.8218 | +0.080% (−0.807% to +0.583%) |
+| edge-api-hono | **3** | 4 | 4 | **6.7701** | 11.8233 | 29.7867 | +0.921% (−0.301% to +1.723%) |
+| graphql-engine | 24 | 19 | 20 | **29.7398** | 33.3514 | 50.8896 | −0.476% (−0.841% to +0.004%) |
+| search-etl-minisearch | 19 | 17 | 22 | **22.1024** | 24.7486 | 45.5689 | −0.233% (−0.872% to +0.209%) |
+| css-linter-postcss | 15 | 9 | 9 | 18.9472 | 16.3848 | 35.1735 | −0.094% (−0.720% to +0.576%) |
+| prettier-format-js | 71 | 46.5 | 43.5 | 80.0891 | 63.086 | 79.6863 | −0.423% (−0.975% to +0.111%) |
+| async-sse-pipeline | 4 | 3 | 4 | **7.0174** | 9.8243 | 29.3394 | +0.408% (−0.929% to +1.657%) |
+| protocols-msgpack-xml-csv | 37 | 17.5 | 21 | 41.7742 | 27.1227 | 50.3415 | −0.362% (−1.249% to +0.005%) |
+| spatial-delaunay-rbush | 20 | 13 | 16 | 23.0609 | 20.8208 | 42.259 | −0.921% (−1.087% to −0.448%) |
+| exact3-shop-page | **0.2** | 0.226 | 0.354 | **6.936** | 13.267 | 34.46 | +0.205% (−0.824% to +2.121%) |
+| server-access-log | **0.391** | 0.46 | 0.761 | **8.996** | 14.29 | 37.161 | −0.111% (−1.779% to +1.057%) |
+| server-position-feed | **0.649** | 0.735 | 0.774 | **10.544** | 16.043 | 34.037 | −0.179% (−1.126% to +0.559%) |
+
+### Host load and controls
+
+We retained every measured pair. One-minute load averages reached 15.3 on D, 169.2 on E and 7.5 on F. Concurrent builds were visible on E. Using D and F alone, the full CPU change was −0.265% (−0.503% to −0.043%) for applications and −2.801% (−5.423% to −1.072%) on Splay.
+
+Separate trials tested branch weighting, alignment and tail duplication in the interpreter. None showed a reliable application gain. Selecting a slot without branching for two different layouts used 5.94% more CPU on Splay in the trial on E. We retained the branch.
+
+### Comparison with the earlier build
+
+The previous [GraphQL and Prettier measurements](#indexed-arithmetic-and-map-key-iterators-on-macos-arm64) showed small CPU increases. On D and F we rebuilt [5585a204](https://github.com/expo/ibex/commit/5585a204bf81fb7e8478e8dbe28c92a334481593) and checked that its executable matched the one from that study. We ran that build, [43ea662a](https://github.com/expo/ibex/commit/43ea662a89fb8e96b0eaba5334d573709386eb09) and [9df7dfec](https://github.com/expo/ibex/commit/9df7dfec00699f9e9ccc47741a15fb99da28787d) in rotating groups of three. Each host ran 96 rounds of four apps and 24 rounds of two fixed workloads. Each column compares the first build in its heading with the second.
+
+| Workload | Control vs earlier | Selected vs control | Selected vs earlier |
+| --- | ---: | ---: | ---: |
+| graphql-engine | +0.616% (+0.405% to +0.752%) | −0.332% (−0.598% to −0.096%) | +0.281% (−0.093% to +0.489%) |
+| prettier-format-js | +0.440% (+0.352% to +0.593%) | −0.167% (−0.324% to −0.038%) | +0.203% (+0.071% to +0.348%) |
+| search-etl-minisearch | −0.859% (−1.137% to −0.613%) | +0.069% (−0.166% to +0.277%) | −0.664% (−1.052% to −0.415%) |
+| spatial-delaunay-rbush | +0.087% (−0.049% to +0.275%) | −0.771% (−0.975% to −0.561%) | −0.595% (−0.770% to −0.292%) |
+| fixed-crypto | −2.722% (−3.238% to −2.201%) | −0.002% (−1.002% to +0.516%) | −2.831% (−3.527% to −2.283%) |
+| fixed-splay | +0.204% (−0.502% to +0.794%) | −2.766% (−3.539% to −2.209%) | −2.787% (−3.319% to −1.767%) |
+
+Against the control, both GraphQL and Prettier used less CPU in the focused comparison. Relative to the earlier build, GraphQL’s interval still included zero and Prettier remained slightly slower. MiniSearch and Crypto retained their earlier improvements. The [regression issue](../issues/20261218-recover-graphql-and-prettier-cpu-time.md) stays open.
+
+### Verification
+
+All three minis produced identical executables. The input check caught an older timed bytecode file in a deployment archive. We restored the pinned version and verified both script and bytecode before timing. The fixed inputs were unchanged. The JIT-enabled CLI grew by 16 bytes. The paired application and fixed-work batches had 3,852 measured executions. Output checks and fuel matched throughout. The macOS ARM64 SSA suite passed 201 tests and the Linux x86-64 suite passed 880. Each of the conformance, library and Test262-core suites passed in the interpreter and with JIT. Conformance and library runs also passed with GC stress. Five additional programs produced 4,463 lines of matching output across Node, Bun and Ibex. Across 150 settings and program combinations we compared the interpreter, control JIT, selected JIT and selected JIT with numeric layout fusion disabled at different fuel limits and compilation thresholds and with GC stress enabled.
+
+[Raw measurements](results-js-engines-m6-jit.json) under `arm64NumericLayoutsAndCalls` include input hashes, release hashes, samples, load, pilot summaries and correctness checks.

@@ -18,3 +18,7 @@ Build the two revisions with `cargo build --release --locked -p ibex-cli --featu
 Neither application allocated a key iterator through the new shortcut in the instrumented run. Neither showed a wide product in the optimized instruction dump. On F the product change alone reproduced the cost. Omitting the Map shortcut on D still showed a Prettier increase. Varying dispatcher alignment failed to show a consistent recovery across hosts. The cause remains open.
 
 Recheck both applications alongside MiniSearch and fixed-work Crypto so a fix preserves the measured gains.
+
+## Follow-up at 9df7dfec
+
+Minis D and F reproduced the earlier executable and each ran 96 rounds of all three builds with the same bytecode. Against `43ea662a`, GraphQL used 0.332% less CPU and Prettier used 0.167% less. Against `5585a204`, GraphQL measured +0.281% (−0.093% to +0.489%) and Prettier +0.203% (+0.071% to +0.348%). The remaining Prettier increase keeps this issue open. MiniSearch and fixed-work Crypto still used less CPU than at `5585a204`. See [the three-build comparison](../bench/js-engines-m6.md#numeric-fields-across-object-layouts-and-direct-calls-on-arm64) and `arm64NumericLayoutsAndCalls.recovery`.
