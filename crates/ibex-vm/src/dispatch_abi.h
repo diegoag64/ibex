@@ -332,7 +332,7 @@ struct VmState {
     uint32_t factory_owners[4][4];
 #elif defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
     LiteralCache literals;
-    uint8_t forward_index, direct_view;
+    uint8_t forward_index, direct_view, compiled_fields;
 #endif
 #endif
 #ifdef IBEX_HOST_ASYNC_CONTEXT

@@ -366,7 +366,7 @@ IBEX_ALWAYS_INLINE int field_stack(
     return 1;
 }
 
-static __attribute__((noinline)) uint32_t try_field_read(
+__attribute__((noinline)) uint32_t ibex_try_field_read(
     VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t id,
     uint64_t receiver, uint32_t argc, uint64_t arg, uint32_t budget,
     const CallFrame *pending, const uint64_t *base, uint64_t *out

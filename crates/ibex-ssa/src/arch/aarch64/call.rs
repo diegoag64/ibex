@@ -803,3 +803,48 @@ fn instance_probe_rechecks_the_live_entry_and_slot() {
     assert_eq!(check(entry, &cage, VAL_ETAG_NULL, rhs), 2);
     assert_eq!(check(entry, &cage, lhs, rhs), 2);
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn compiled_field_calls_preserve_mutation_and_resume_boundaries() {
+    use super::packed::tests::run;
+    let src = r#"
+      var mode={left:1}, calls=0;
+      function List(items){this.items=items;}
+      List.prototype.size=function(){return this.items.length;};
+      List.prototype.at=function(i){return this.items[i];};
+      List.prototype.add=function(v){this.items.push(v);};
+      function Row(k){this.k=k;}
+      Row.prototype.active=function(){return this.k!=mode.left;};
+      function copy(pair,out){
+        var skip=pair.skip, src=pair.list;
+        for(var i=0;i<src.size();++i){
+          var row=src.at(i);
+          if(row!=skip && row.active()) out.add(row);
+        }
+      }
+      var rows=[new Row(0),new Row(1),new Row(2)];
+      var p={list:new List(rows),skip:rows[2]}, out=new List([]);
+      for(var i=0;i<80;i++) copy(p,out);
+      print(out.size(),out.at(0).k);
+      mode.left=0;
+      copy(p,out);
+      print(out.size(),out.items[out.size()-1].k);
+      Object.defineProperty(rows[0],"k",{get:function(){++calls;return 7;}});
+      copy(p,out);
+      print(out.size(),calls);
+      Object.defineProperty(rows,1,{get:function(){++calls;throw 76;}});
+      try{copy(p,out);}catch(e){print(e,calls,out.size());}
+      out.items.push=function(row){++calls;this[0]=row;};
+      try{copy(p,out);}catch(e){print(e,calls,out.size());}
+    "#;
+    for step in [1, 2, 7, 19, 53, u64::MAX] {
+        METHOD_ARITIES.set(0);
+        let expected = run(src, step, false);
+        assert!(expected.0.contains("76 6 84"));
+        assert_eq!(run(src, step, true), expected, "step {step}");
+    }
+    if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none() {
+        assert_eq!(METHOD_ARITIES.get() & 3, 3);
+    }
+}

@@ -62,6 +62,11 @@ enum {
     FIELD_ARRAY_READ = 17, FORWARD_ARRAY_READ, FIELD_CHOICE, FIELD_EQ, FIELD_NE, FIELD_NOT, FIELD_PUSH
 };
 
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+uint32_t ibex_try_field_read(VmState *, uint8_t *, const FuncExecMeta *, uint32_t,
+    uint64_t, uint32_t, uint64_t, uint32_t, const CallFrame *, const uint64_t *, uint64_t *);
+#endif
+
 #ifdef __x86_64__
 #if defined(__unix__) || defined(__APPLE__)
 const uint8_t *ibex_resume_parent(VmState *, CallFrame *, const struct ParentMethods *, int *);
