@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.652× on Pixel 10a, 1.959× on Pixel 5, 1.928× on macOS M6, and 1.871× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-the-android-lookup-study)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.652× on Pixel 10a, 1.959× on Pixel 5, 1.932× on macOS M6, 1.907× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets, including at the lower 95% bound for 5. [Current results by application](#postcss-position-lookups-on-native-macos-and-ios-simulator)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -611,6 +611,38 @@ A second native M6 mini repeated the primary 18-round suite independently. Its g
 ### CPU samples of PostCSS and GraphQL on the two phones
 
 The same sampling harness ran each retained package 32 times per phone and verified its output and fuel. In PostCSS, tokenization (nextToken) and source-position lookup (fromOffset) together accounted for 17.6% of sampled cycles on Pixel 10a and 15.2% on Pixel 5. In GraphQL, interpreter dispatch accounted for 51.1% and 51.3%, respectively. These profiles identify different places to investigate for the two workloads.
+
+### PostCSS position lookups on native macOS and iOS Simulator
+
+The same 49-function PostCSS package ran on macOS M6 mini F and in iOS Simulator on M6 mini E. Each target compared the preceding package with the guarded interval search. Rebuilding the control reproduced the addresses, sizes and contents of all 14 Mach-O sections. The scored and training inputs matched the bytecode interpreter at 64 MiB with unlimited fuel and grants of 100,003 and 200,000,000 units. Clang matched the profiles of all 49 selected functions on both targets.
+
+The 25-round screen included builds with and without `-mtune=apple-m5`. This flag produced identical executables for both inputs in both arms. The 27 fresh confirmation rounds compared original Ibex, the preceding package and the guarded package. Intervals use 4,000 bootstrap samples of paired rounds.
+
+| PostCSS throughput | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: |
+| Screen vs. preceding package | 1.144× (1.131–1.153) | 1.153× (1.129–1.176) |
+| Confirmation vs. preceding package | 1.146× (1.141–1.152) | 1.128× (1.097–1.158) |
+| Confirmation vs. original Ibex | 1.856× (1.850–1.861) | 1.810× (1.772–1.845) |
+
+Each Apple target then ran all 13 applications for 18 balanced rounds. PostCSS was the only package that changed. The native Prettier estimate moved from 1.692× to 1.669× with the same binaries. The simulator shop-page estimate moved from 1.666× to 1.786× with the same binaries. The Android columns use the preceding physical-phone runs. [Apple timings and verification](profiles-jitless-arm64-postcss-apple.tar.gz) · [Sources, function lists and guest profiles](profiles-jitless-arm64-bound-calls.tar.gz)
+
+| Application vs. original Ibex | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.292× | 1.686× | 1.756× | 1.786× |
+| `server-access-log` | 1.767× | 3.327× | 2.384× | 2.451× |
+| `server-position-feed` | 1.449× | 2.181× | 2.123× | 2.095× |
+| `react-tsx-native` | 1.569× | 2.011× | 1.915× | 1.795× |
+| `edge-api-hono` | 1.737× | 2.107× | 1.895× | 1.975× |
+| `graphql-engine` | 1.549× | 1.522× | 1.585× | 1.594× |
+| `react-dom-ssr` | 1.617× | 1.707× | 1.749× | 1.729× |
+| `search-etl-minisearch` | 2.027× | 2.057× | 2.036× | 1.984× |
+| `css-linter-postcss` | 1.447× | 1.437× | 1.854× | 1.816× |
+| `prettier-format-js` | 1.636× | 1.574× | 1.669× | 1.696× |
+| `async-sse-pipeline` | 2.522× | 3.907× | 3.150× | 2.781× |
+| `protocols-msgpack-xml-csv` | 1.468× | 1.460× | 1.610× | 1.609× |
+| `spatial-delaunay-rbush` | 1.696× | 1.751× | 1.826× | 1.803× |
+| Suite geometric mean | 1.652× | 1.959× | 1.932× | 1.907× |
+| Applications ≥1.67× | 5/13 | 9/13 | 10/13 | 11/13 |
 
 ### Bound GraphQL calls and PostCSS position lookups on Android
 
