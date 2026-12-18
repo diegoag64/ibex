@@ -389,6 +389,29 @@ impl<'a> Arm64Asm<'a> {
         self.buf.record_fixup(off, target, FixupKind::Arm64Cond19);
     }
 
+    pub fn cbz_x(&mut self, rt: u32, target: Label) {
+        let off = self.buf.cur_buf().len();
+        self.ins(0xB400_0000 | rt);
+        self.buf.record_fixup(off, target, FixupKind::Arm64Cond19);
+    }
+
+    pub fn cbnz_x(&mut self, rt: u32, target: Label) {
+        let off = self.buf.cur_buf().len();
+        self.ins(0xB500_0000 | rt);
+        self.buf.record_fixup(off, target, FixupKind::Arm64Cond19);
+    }
+
+    // STP without writeback, positive byte offset scaled by register width.
+    pub fn stp_x(&mut self, r: u32, t: u32, n: u32, off: u32) {
+        assert!(off < 512 && off & 7 == 0);
+        self.ins(0xA900_0000 | ((off / 8) << 15) | (t << 10) | (n << 5) | r);
+    }
+
+    pub fn stp_w(&mut self, r: u32, t: u32, n: u32, off: u32) {
+        assert!(off < 256 && off & 3 == 0);
+        self.ins(0x2900_0000 | ((off / 4) << 15) | (t << 10) | (n << 5) | r);
+    }
+
     pub fn cbz_w(&mut self, rt: u32, target: Label) {
         let off = self.buf.cur_buf().len();
         self.ins(0x3400_0000 | rt);

@@ -55,6 +55,8 @@ mod slot;
 mod type_test;
 mod typed;
 mod math;
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+mod predicate;
 
 pub(crate) fn packed_doubles() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -601,6 +603,8 @@ impl<'a> Arm64Emitter<'a> {
         self.buf.set_section(Section::Hot);
         let lbl = self.bb_labels[bi];
         self.buf.bind(lbl);
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        self.emit_predicate_walk(bi);
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         if let Some(product) = super::products::select(self.hir, bi)
             && std::env::var_os("IBEX_JIT_NO_WIDE_PRODUCTS").is_none()

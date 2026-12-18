@@ -266,21 +266,17 @@ impl Arm64Emitter<'_> {
         a.cmp_w(FID, REGS);
         a.b_cond(ArmCond::Cs, slow);
         a.ldr_x(ENTRY, X_VM, VM_OFF_JIT_FNS as u32);
-        a.cmp_x(ENTRY, X_ZR);
-        a.b_cond(ArmCond::Eq, slow);
+        a.cbz_x(ENTRY, slow);
         a.add_x_lsl(ENTRY, ENTRY, FID, 3);
         a.ldr_x(ENTRY, ENTRY, 0);
-        a.cmp_x(ENTRY, X_ZR);
-        a.b_cond(ArmCond::Eq, slow);
+        a.cbz_x(ENTRY, slow);
         a.ldr_x(FUNCS, X_VM, VM_OFF_FUNCS as u32);
         a.mov_imm64(REGS, SIZE_FUNC_EXEC_META as u64);
         a.madd_x(META, FID, REGS, FUNCS);
         a.ldr_x(REGS, META, FM_OFF_CODE as u32);
-        a.cmp_x(REGS, X_ZR);
-        a.b_cond(ArmCond::Eq, slow);
+        a.cbz_x(REGS, slow);
         a.ldr_x(REGS, META, FM_OFF_AOT_FN as u32);
-        a.cmp_x(REGS, X_ZR);
-        a.b_cond(ArmCond::Ne, slow);
+        a.cbnz_x(REGS, slow);
         a.ldrh_w(REGS, META, FM_OFF_FLAGS as u32);
         a.mov_imm64(2, u64::from(C_FUNC_FLAG_CLASS_CTOR));
         a.and_w(REGS, REGS, 2);
@@ -353,18 +349,23 @@ impl Arm64Emitter<'_> {
         a.ldr_x(1, FUNCS, FM_OFF_ICS as u32);
         a.mov_imm64(2, u64::from(next));
         a.add_x(2, 0, 2);
-        a.str_x(2, CHILD, FP_OFF_SAVED_IP as u32);
-        a.str_x(REGS, CHILD, FP_OFF_SAVED_REGS as u32);
-        a.str_x(1, CHILD, FP_OFF_SAVED_ICS as u32);
-        a.str_x(BASE, CHILD, FP_OFF_REGS as u32);
-        a.str_x(5, CHILD, FP_OFF_CLOSURE as u32);
-        a.str_x(6, CHILD, FP_OFF_THIS_VAL as u32);
+        // @ref LLP 0032.002#2.2 — adjacent fields share a store before publication.
+        const {
+            assert!(FP_OFF_SAVED_REGS == FP_OFF_SAVED_IP + 8);
+            assert!(FP_OFF_REGS == FP_OFF_SAVED_ICS + 8);
+            assert!(FP_OFF_THIS_VAL == FP_OFF_CLOSURE + 8);
+            assert!(FP_OFF_MOD_ID == FP_OFF_ARGC + 4);
+        }
+        a.stp_x(2, REGS, CHILD, FP_OFF_SAVED_IP as u32);
+        a.stp_x(1, BASE, CHILD, FP_OFF_SAVED_ICS as u32);
+        a.stp_x(5, 6, CHILD, FP_OFF_CLOSURE as u32);
         a.add_x_lsl(FID, FID, COUNT, 32);
         a.movk_x(FID, u16::from(dst), 48);
         a.str_x(FID, CHILD, FP_OFF_FN_ID as u32);
-        a.mov_imm64(2, u64::from(argc));
-        a.str_w(2, CHILD, FP_OFF_ARGC as u32);
-        a.str_w(X_SCR0, CHILD, FP_OFF_MOD_ID as u32);
+        if argc != 0 {
+            a.mov_imm64(2, u64::from(argc));
+        }
+        a.stp_w(if argc == 0 { X_ZR } else { 2 }, X_SCR0, CHILD, FP_OFF_ARGC as u32);
         a.mov_imm64(2, u64::from(pc));
         a.add_x(0, 0, 2);
         a.str_x(0, X_VM, VM_OFF_CUR_IP as u32);
