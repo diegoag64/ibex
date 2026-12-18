@@ -1167,3 +1167,29 @@ fn array_proofs_check_each_direct_return_and_ignore_nested_functions() {
         assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 6.0);
     }
 }
+
+#[test]
+fn branch_dependent_captures_preserve_cells_and_exception_paths() {
+    let params = (0..16).map(|i| format!("p{i}")).collect::<Vec<_>>();
+    let values = (1..=16).map(|i| i.to_string()).collect::<Vec<_>>();
+    let source = format!(
+        "function factory({}) {{
+            return function visit(x) {{
+                if (x == null) return ++p0;
+                if (typeof x === 'string') return p15;
+                try {{ if (x.fail) throw x; return {}; }}
+                catch (e) {{ return p7 + p13; }}
+            }};
+        }}
+        function benchMain() {{
+            let visit = factory({});
+            return visit(null) + visit('s') + visit({{}}) + visit({{fail:true}}) + visit(null);
+        }}",
+        params.join(","), params.join("+"), values.join(",")
+    );
+    let module = compile(&source);
+    let visit = code(&module, "visit");
+    assert_ne!(Opcode::from_u8(visit[0]), Some(Opcode::GetUpvals));
+    assert!(count(&visit, Opcode::GetUpvals) >= 1);
+    assert_eq!(crate::oracle::evaluate(&module, "benchMain"), 180.0);
+}

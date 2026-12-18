@@ -2,6 +2,7 @@
 //!
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — instruction-relative branches
 
+mod capture_entry;
 mod compact;
 mod literal_edges;
 
@@ -224,6 +225,7 @@ impl Ir {
         self.compact_locals(temp_start, num_params);
         *max_regs = self.compute_max_regs(num_params);
         crate::opt::fuse_upval_runs(&mut self);
+        capture_entry::split(&mut self);
         loop {
             let (positions, labels) = self.positions();
             let mut changed = false;
