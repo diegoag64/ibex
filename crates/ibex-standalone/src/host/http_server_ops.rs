@@ -251,8 +251,15 @@ enum StreamFrame {
     Abort,
 }
 
+// @ref LLP 0019.003#5-http-server — one-shot end() owns a snapshot just
+// like a queued write, with the same framing and disconnect accounting.
+enum ResponseFrames {
+    Complete(Option<StreamFrame>),
+    Channel(tokio_mpsc::Receiver<StreamFrame>),
+}
+
 struct StreamingRespBody {
-    rx: tokio_mpsc::Receiver<StreamFrame>,
+    frames: ResponseFrames,
     done_guard: Option<ResponseFlushGuard>,
     remaining: Option<u64>,
     ended: bool,
@@ -269,7 +276,11 @@ impl hyper::body::Body for StreamingRespBody {
         if self.ended {
             return Poll::Ready(None);
         }
-        match self.rx.poll_recv(cx) {
+        let next = match &mut self.frames {
+            ResponseFrames::Complete(first) => Poll::Ready(first.take()),
+            ResponseFrames::Channel(rx) => rx.poll_recv(cx),
+        };
+        match next {
             Poll::Ready(Some(StreamFrame::Chunk(b))) => {
                 // Hyper can drop a fixed-length body immediately after
                 // the last byte. No final poll for EOF is guaranteed.
@@ -1193,15 +1204,18 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
             if args.len() > 4 && status.is_informational() {
                 return response::inform(vm, req_id, status, headers);
             }
-            let (stream_tx, stream_rx) = tokio_mpsc::channel::<StreamFrame>(OUTBOUND_CHUNK_CHANNEL_CAP);
-            // @ref LLP 0019.003#5-http-server — queue the first write
-            // before waking Hyper. It occupies one normal channel slot.
-            if let Some(&chunk) = args.get(5).filter(|v| !v.is_undefined()) {
-                let frame = StreamFrame::Chunk(Bytes::from(extract_bytes(vm, chunk)?));
-                if stream_tx.try_send(frame).is_err() {
+            let first = args.get(5).filter(|v| !v.is_undefined())
+                .map(|&chunk| extract_bytes(vm, chunk).map(|b| StreamFrame::Chunk(Bytes::from(b))))
+                .transpose()?;
+            let (stream_tx, frames) = if args.get(6).and_then(|v| v.as_bool()) == Some(true) {
+                (None, ResponseFrames::Complete(first))
+            } else {
+                let (tx, rx) = tokio_mpsc::channel(OUTBOUND_CHUNK_CHANNEL_CAP);
+                if let Some(frame) = first && tx.try_send(frame).is_err() {
                     return Ok(Value::FALSE);
                 }
-            }
+                (Some(tx), ResponseFrames::Channel(rx))
+            };
             let shared = shared_pending_map();
             let mut map = shared.lock().unwrap();
             if let Some(ch) = map.get_mut(&req_id)
@@ -1223,11 +1237,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                 if remaining == Some(0) && let Some(g) = &mut guard {
                     g.finished_normally = true;
                 }
-                if args.get(6).and_then(|v| v.as_bool()) == Some(true) {
-                    drop(stream_tx);
-                } else {
-                    ch.stream_tx = Some(stream_tx);
-                }
+                ch.stream_tx = stream_tx;
                 if args.get(8).and_then(|v| v.as_bool()) == Some(true) {
                     ch.trailers = Some(response::Trailers::default());
                 }
@@ -1239,7 +1249,7 @@ pub fn dispatch_http_server(vm: &mut Vm, args: &[Value], op: u16) -> Result<Valu
                     reason,
                     headers,
                     body: OutboundBody::Stream(StreamingRespBody {
-                        rx: stream_rx,
+                        frames,
                         done_guard: guard,
                         remaining,
                         ended: false,

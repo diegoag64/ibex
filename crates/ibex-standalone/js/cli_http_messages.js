@@ -5,6 +5,17 @@ export function init(host, handle) {
   const utcString = globalThis.Date.prototype.toUTCString;
   const ctx = handle._ctx;
   const {Date} = globalThis;
+  const now = Date.now;
+  let dateSecond, dateHeader;
+  function httpDate() {
+    const ms = now();
+    const second = Math.floor(ms / 1000);
+    if (second !== dateSecond) {
+      dateHeader = utcString.call(new Date(ms));
+      dateSecond = second;
+    }
+    return dateHeader;
+  }
   const {EventEmitter, Readable, Writable, Buffer, modules, proc} = ctx;
   const finished = modules["node:diagnostics_channel"].channel("http.server.response.finish");
   const error = (code, message, Type = Error) => Object.assign(new Type(message), {code});
@@ -433,7 +444,9 @@ export function init(host, handle) {
     }
     getHeader(name) { return this._headers[headerKey(name)]; }
     _headerPairs(unique) {
-      return headerPairs(this.getHeaderNames().map(key => [this._names[key],this._headers[key]]),unique);
+      const keys = this.getHeaderNames();
+      if (!keys.length) return keys;
+      return headerPairs(keys.map(key => [this._names[key],this._headers[key]]),unique);
     }
     getHeaderNames() { return Object.keys(this._headers); }
     getRawHeaderNames() { return Object.values(this._names); }
@@ -916,7 +929,7 @@ export function init(host, handle) {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
       }
       const pairs = this._headerPairs(this._server?._uniqueHeaders);
-      if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", utcString.call(new Date())]);
+      if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", httpDate()]);
       this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
       const implicit = this._hasBody && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding");
       const knownLength = implicit && !this._removedLength && this._endBytes !== undefined && !this.hasHeader("trailer");
@@ -928,7 +941,7 @@ export function init(host, handle) {
         const requested = this.req.headers.connection;
         const close = this._closeDelimited || this._expectContinue && !this._sent100 ||
           this.req.httpVersionMinor === 0 && !/\bkeep-alive\b/i.test(requested) ||
-          /(?:^|,)\s*close\s*(?:,|$)/i.test(requested) ||
+          requested !== undefined && /(?:^|,)\s*close\s*(?:,|$)/i.test(requested) ||
           (status === 204 || status === 304) && /\bchunked\b/i.test(this.getHeader("transfer-encoding"));
         this._lastAllowed = !close && max > 0 && this._requestNumber >= max;
         pairs.push(["Connection", close || this._lastAllowed ? "close" : "keep-alive"]);
@@ -962,8 +975,13 @@ export function init(host, handle) {
       // invoking _implicitHeader. Keep the snapshot after Hyper takes the head.
       const framing = this.chunkedEncoding && !this.hasHeader("transfer-encoding")
         ? "Transfer-Encoding: chunked\r\n" : "";
-      this._header = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n" +
-        pairs.map(([k, v]) => k + ": " + v + "\r\n").join("") + framing + "\r\n";
+      const lines = new Array(pairs.length);
+      const block = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n";
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
+        lines[i] = pair[0] + ": " + pair[1] + "\r\n";
+      }
+      this._header = block + lines.join("") + framing + "\r\n";
       this.headersSent = true;
       return this;
     }
@@ -997,7 +1015,6 @@ export function init(host, handle) {
       else if (this._endBytes !== undefined && this.req._uploadId !== undefined &&
           !this.req.complete && !this.req._consuming && !this.req.headers.expect &&
           this.req.readableHighWaterMark > 0) this.req._requestRead();
-      this.socket?._touch();
       if (this._lastAllowed) this._transport._exhausted = true;
       // The first end() can commit a short prefix before the implicit
       // head reveals its declared length. A second end() may complete it.

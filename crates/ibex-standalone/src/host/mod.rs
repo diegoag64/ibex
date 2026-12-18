@@ -1010,6 +1010,7 @@ fn install_cli_host_inner(
         ("osInfo", proc_ops::OP_OS_INFO),
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
+        ("bufferEncode", bytes::ENCODE),
         ("bufferDecode", bytes::DECODE),
         ("bufferCompare", bytes::COMPARE),
         ("bufferFind", bytes::FIND),

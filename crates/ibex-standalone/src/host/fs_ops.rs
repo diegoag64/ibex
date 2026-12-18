@@ -727,11 +727,7 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
         Output::Entries(entries, types) => dir_values(vm, entries, types, proto),
         Output::Path(s) => alloc_str_val(vm, &s),
         Output::Bytes(bytes, false) => alloc_u8_array(vm, bytes),
-        Output::Bytes(bytes, true) if bytes.is_ascii() => vm
-            .alloc_ascii_owned(bytes)
-            .map(Value::from_string)
-            .map_err(|_| throw_io(vm, "Out of memory allocating string")),
-        Output::Bytes(bytes, true) => alloc_str_val(vm, &String::from_utf8_lossy(&bytes)),
+        Output::Bytes(bytes, true) => super::bytes::file_text(vm, bytes),
     }
 }
 

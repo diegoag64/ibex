@@ -18,6 +18,8 @@ pub(super) struct Grant {
     dir: File,
     #[cfg(unix)]
     identity: Arc<std::sync::Mutex<Option<File>>>,
+    #[cfg(target_os = "macos")]
+    parents: unix::Parents,
 }
 
 pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
@@ -330,6 +332,55 @@ mod unix {
         let meta = file.metadata()?;
         Ok((meta.dev(), meta.ino()))
     }
+    // @ref LLP 0019.004#5-where-to-enforce — retain only intermediate
+    // directories of a read tree. Every traversal still starts at its root.
+    #[cfg(target_os = "macos")]
+    #[derive(Default)]
+    pub(super) struct Parents(std::sync::Mutex<Vec<(Directory, Arc<File>)>>);
+
+    #[cfg(target_os = "macos")]
+    #[derive(PartialEq)]
+    struct Directory {
+        inode: u64,
+        changed: (i64, i64),
+        mode: libc::mode_t,
+        user: libc::uid_t,
+        group: libc::gid_t,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Parents {
+        fn get(&self, dir: &File, leaf: &CString, st: &libc::stat) -> io::Result<Arc<File>> {
+            // A fresh no-follow lookup established type and device. Reject
+            // stale handles on replacement or metadata (including ACL) changes.
+            // The next lookup checks search permission on this directory.
+            let key = Directory {
+                inode: st.st_ino,
+                changed: (st.st_ctime, st.st_ctime_nsec),
+                mode: st.st_mode,
+                // SAFETY: these calls take no arguments and cannot fail.
+                user: unsafe { libc::geteuid() },
+                group: unsafe { libc::getegid() },
+            };
+            {
+                let parents = self.0.lock().map_err(|_| DENIED)?;
+                if let Some((_, file)) = parents.iter().find(|p| p.0 == key) {
+                    return Ok(file.clone());
+                }
+            }
+            let file = Arc::new(at(dir, leaf, libc::O_DIRECTORY, 0)?);
+            if id(&file)? != (st.st_dev as u64, key.inode) {
+                return Err(DENIED.into());
+            }
+            let mut parents = self.0.lock().map_err(|_| DENIED)?;
+            if parents.len() == 8 {
+                parents.remove(0);
+            }
+            parents.push((key, file.clone()));
+            Ok(file)
+        }
+    }
+
     impl Grant {
         #[cfg(feature = "builder")]
         pub(super) fn share_binding(&mut self, old: &Self) -> io::Result<()> {
@@ -380,6 +431,8 @@ mod unix {
                     tree,
                     right: self.right,
                     dir: self.dir.try_clone()?,
+                    #[cfg(target_os = "macos")]
+                    parents: Default::default(),
                     identity: self.identity.clone(),
                 });
             }
@@ -430,6 +483,8 @@ mod unix {
                 tree,
                 right,
                 dir,
+                #[cfg(target_os = "macos")]
+                parents: Default::default(),
                 identity: Arc::new(std::sync::Mutex::new(identity)),
             })
         }
@@ -448,6 +503,8 @@ mod unix {
                 .transpose()?;
             'resolve: for _ in 0..32 {
                 let mut child;
+                #[cfg(target_os = "macos")]
+                let mut parent;
                 let mut dir = &self.dir;
                 let mut here = if self.tree {
                     self.name.clone()
@@ -519,6 +576,17 @@ mod unix {
                                 || (kind != libc::S_IFDIR && kind != libc::S_IFREG)
                             {
                                 return Err(DENIED.into());
+                            }
+                            #[cfg(target_os = "macos")]
+                            if !last
+                                && kind == libc::S_IFDIR
+                                && self.tree
+                                && self.right == Right::Read
+                            {
+                                parent = self.parents.get(dir, &leaf, &st)?;
+                                dir = &parent;
+                                here.push(part);
+                                continue;
                             }
                             Some((dev, st.st_ino as u64))
                         }
@@ -613,4 +681,43 @@ pub(crate) fn directory_entries(file: File) -> io::Result<Vec<(String, u8)>> {
         entries.push((name.to_owned(), e.d_type));
     }
     Ok(entries)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn read_tree_rechecks_parents_after_rename_and_mode_changes() {
+    use std::io::Read;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let grant = Grant::pin(root.clone(), true, Right::Read).unwrap();
+    let dir = root.join("parent");
+    let leaf = dir.join("file");
+    let read = || -> io::Result<String> {
+        let (mut file, _) = grant.open(&leaf, libc::O_RDONLY, 0)?;
+        let mut out = String::new();
+        file.read_to_string(&mut out)?;
+        Ok(out)
+    };
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&leaf, "original").unwrap();
+    assert_eq!(read().unwrap(), "original");
+    assert_eq!(read().unwrap(), "original");
+    // Search is still allowed. Dropping read permission must force a reopen.
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o111)).unwrap();
+        assert!(read().is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(read().unwrap(), "original");
+    }
+    let old = root.join("moved");
+    std::fs::rename(&dir, &old).unwrap();
+    assert!(read().is_err());
+    symlink(&old, &dir).unwrap();
+    assert!(read().is_err());
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&leaf, "replacement").unwrap();
+    assert_eq!(read().unwrap(), "replacement");
 }
