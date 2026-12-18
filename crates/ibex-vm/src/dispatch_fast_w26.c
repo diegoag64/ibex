@@ -16,6 +16,9 @@
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 #include <string.h>
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#include "ibex_isa_gen.h"
+#endif
 
 extern int ibex_try_apply_from_char_code_fast(VmState *vm, uint8_t *cage, uint64_t target, uint64_t arr_v, uint64_t *out_res);
 extern int ibex_try_call_coll_obj_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
@@ -79,6 +82,45 @@ int ibex_try_coll_iter_create_fast(
     *out_res = PTAG_OBJECT | (uint64_t)off;
     return 1;
 }
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0032.004#2.2 — NULL retries the call. After allocation,
+ * resume at the first unhandled instruction so keys() runs only once.
+ * The fresh object fails IsFastArray. A clean epoch proves that opening
+ * it returns the same object. */
+const uint8_t *ibex_open_map_keys(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint64_t map
+) {
+    uint8_t dst = ip[1];
+    if (!ibex_try_coll_iter_create_fast(vm, cage, BID_MAP_KEYS, map, regs + dst)) return NULL;
+    const uint8_t *test = ip + OP_LENGTHS[*ip];
+    if (*test != OP_CALL_BUILTIN || rd_u16(test + 2) != BID_IS_FAST_ARRAY ||
+        test[4] != dst || test[5] != 1u || test[1] == dst) return test;
+    const uint8_t *branch = test + OP_LEN_CALL_BUILTIN;
+    if (*branch != OP_JFALSE8 || branch[1] != test[1] || (int8_t)branch[2] <= 0) return test;
+    const uint8_t *open = branch + branch[2];
+    if (*open != OP_ITER_OPEN || open[2] != dst ||
+        vm->iter_proto_clean_epoch != vm->proto_epoch || !vm->proto_epoch) return test;
+    regs[test[1]] = ETAG_FALSE;
+    regs[open[1]] = regs[dst];
+
+    /* The next property read may have its own getter, independent of
+     * Symbol.iterator. Only consume a live data slot on this prototype. */
+    const uint8_t *get = open + OP_LEN_ITER_OPEN;
+    if (*get != OP_GET_BY_ID8 || get[2] != open[1]) return get;
+    const PicEntry *entry = ics[get[4]].entries;
+    if (entry->shape_id != vm->iter_obj_shape || entry->aux_u32 != vm->iter_protos[1] ||
+        entry->kind_epoch != ((vm->proto_epoch << 8) | PIC_PROTO_INLINE)) return get;
+    const uint8_t *proto = cage + entry->aux_u32;
+    uint32_t meta, sv;
+    memcpy(&meta, proto, 4);
+    if (entry->slot >= (meta >> 16)) return get;
+    memcpy(&sv, proto + OFF_OBJ_SLOTS + entry->slot * 4u, 4);
+    if ((sv & STAG_MASK) != STAG_OBJECT || !sv) return get;
+    regs[get[1]] = PTAG_OBJECT | (uint64_t)sv;
+    return get + OP_LEN_GET_BY_ID8;
+}
+#endif
 
 int ibex_try_string_at_fast(
     VmState *vm,

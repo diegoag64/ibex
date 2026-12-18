@@ -177,6 +177,10 @@ IBEX_ALWAYS_INLINE uint32_t cached_map_method(
     return (uint8_t)header == CELL_NATIVE_FN ? (uint32_t)(header >> 32) : 0;
 }
 
+const uint8_t *ibex_open_map_keys(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint64_t map
+);
+
 IBEX_ALWAYS_INLINE int try_cached_map_lookup(
     VmState *vm, uint8_t *cage, const PicEntry *first, uint64_t receiver,
     uint64_t key, uint64_t *result

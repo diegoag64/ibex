@@ -808,6 +808,71 @@ mod tests {
     }
 
     #[test]
+    fn opening_map_keys_observes_iterator_prototype_changes() {
+        let src = r#"
+            const m = new Map([[1, 0], [2, 0]]);
+            const proto = Object.getPrototypeOf(m.keys());
+            const next = proto.next;
+            function scan() {
+                let s = '';
+                for (const k of m.keys()) s += k;
+                return s;
+            }
+            for (let i = 0; i < 32; i++) scan();
+            const out = [scan()];
+            let reads = 0;
+            Object.defineProperty(proto, 'next', {
+                configurable: true, get() { reads++; return next; }
+            });
+            out.push(scan(), reads);
+            Object.defineProperty(proto, 'next', { configurable: true, value: next });
+            proto[Symbol.iterator] = function() { return [7, 8][Symbol.iterator](); };
+            out.push(scan());
+            delete proto[Symbol.iterator];
+            out.push(scan());
+            m.keys = () => [9];
+            out.push(scan());
+            globalThis.__out = out.join('/');
+        "#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(
+                vm.format_value(val),
+                "12/12/1/78/12/9",
+                "gc_stress={gc_stress}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_min_and_max_observe_arguments_and_signed_zero() {
+        let src = r#"
+            const ops = {lo: Math.min, hi: Math.max};
+            // Evaluate an argument after the property read to exercise CallThis2.
+            function arg(x) { return x; }
+            function lo(a, b) { return ops.lo(a, arg(b)); }
+            function hi(a, b) { return ops.hi(a, arg(b)); }
+            for (let i = 0; i < 32; i++) { lo(i, 2); hi(i, 2); }
+            function replace() { ops.lo = (a, b) => a + b; return 3; }
+            let seen = '';
+            const box = n => ({valueOf() { seen += n; return n; }});
+            globalThis.__out = [
+                lo(2, Infinity), hi(-4, 3), Object.is(lo(0, -0), -0),
+                Object.is(hi(-0, 0), 0), Number.isNaN(lo(1, NaN)), Number.isNaN(hi(NaN, 1)),
+                hi(box(8), box(2)), seen, ops.lo(2, replace()), lo(2, 3)
+            ].join('/');
+        "#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(
+                vm.format_value(val),
+                "2/3/true/true/true/true/8/82/2/5",
+                "gc_stress={gc_stress}"
+            );
+        }
+    }
+
+    #[test]
     fn collection_lookup_checks_the_key_and_live_method() {
         let src = r#"
             const m = new Map(), s = new Set();

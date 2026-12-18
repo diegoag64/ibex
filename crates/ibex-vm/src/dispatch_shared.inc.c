@@ -1070,9 +1070,9 @@ L_call_prop0_body: {
     uint64_t ov = regs[ip[2]], callee_v = ETAG_UNDEFINED;
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
     /* @ref LLP 0032.004#2.2 — allocate the ordinary iterator on a live method hit. */
-    if (cached_map_method(vm, cage, ics[sh_u8].entries, ov) == BID_MAP_KEYS &&
-        ibex_try_coll_iter_create_fast(vm, cage, BID_MAP_KEYS, ov, regs + dst)) {
-        NEXT_AT(ip + OP_LENGTHS[*ip]);
+    if (cached_map_method(vm, cage, ics[sh_u8].entries, ov) == BID_MAP_KEYS) {
+        const uint8_t *next = ibex_open_map_keys(vm, cage, ics, regs, ip, ov);
+        if (next) NEXT_AT(next);
     }
 #endif
     if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {

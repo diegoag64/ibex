@@ -847,6 +847,18 @@
 #if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
             // @ref LLP 0007.001#3.2 — probe the live native after evaluating the arguments.
             uint32_t bid = (uint32_t)(header >> 32);
+            /* @ref LLP 0007.022#2.4 — FMIN and FMAX preserve the sign of zero.
+             * Canonicalize NaNs before returning to the tagged register file. */
+            if ((uint8_t)header == CELL_NATIVE_FN && (bid == BID_MATH_MIN || bid == BID_MATH_MAX)) {
+                uint64_t a = regs[ip[4]], b = regs[ip[5]];
+                if (a < FIRST_TAG_BITS && b < FIRST_TAG_BITS) {
+                    float64x2_t left = vdupq_n_f64(u64_to_f64(a));
+                    float64x2_t right = vdupq_n_f64(u64_to_f64(b));
+                    float64x2_t value = bid == BID_MATH_MIN ? vminq_f64(left, right) : vmaxq_f64(left, right);
+                    regs[dst] = f64_to_u64(vgetq_lane_f64(value, 0));
+                    NEXT_AT(ip + OP_LEN_CALL_THIS2);
+                }
+            }
             if ((uint8_t)header == CELL_NATIVE_FN && bid >= BID_DATAVIEW_SET_INT8 &&
                 bid <= BID_DATAVIEW_SET_FLOAT64 && vm->direct_view) {
                 uint64_t args[2] = { regs[ip[4]], regs[ip[5]] };
