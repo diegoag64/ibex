@@ -267,7 +267,7 @@ fn charge(vm: &mut Vm, len: usize) -> Result<(), Value> {
 }
 
 // The mode numbers are shared with codecMode in cli_buffer.js. Keep the
-// permissive hex/Base64 fallback and TextEncoder for non-ASCII UTF-8 input.
+// permissive hex/Base64 fallback and TextEncoder for unsupported layouts.
 pub(super) fn decode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     use base64_simd::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
     let &[s, mode] = args else {
@@ -281,6 +281,26 @@ pub(super) fn decode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let len = raw.len();
     let bytes = match mode.as_f64() {
         Some(0.0) if !wide && raw.is_ascii() => Some(raw.to_vec()),
+        // @ref LLP 0019.003#32-binary-data — keep the maximum temporary
+        // allocation within the heap budget. The encoder replaces lone surrogates.
+        Some(7.0) if !wide && len <= vm.heap.max_heap_bytes / 2 => {
+            let mut bytes = vec![0; len * 2];
+            let n = encoding_rs::mem::convert_latin1_to_utf8(raw, &mut bytes);
+            bytes.truncate(n);
+            Some(bytes)
+        }
+        #[cfg(target_endian = "little")]
+        Some(7.0) if wide && len / 2 <= vm.heap.max_heap_bytes / 3 => {
+            // SAFETY: every u16 bit pattern is valid. Borrow the live string
+            // until conversion ends. Unaligned input retains the JS fallback.
+            let ([], units, []) = (unsafe { raw.align_to::<u16>() }) else {
+                return Ok(Value::UNDEFINED);
+            };
+            let mut bytes = vec![0; units.len() * 3];
+            let n = encoding_rs::mem::convert_utf16_to_utf8(units, &mut bytes);
+            bytes.truncate(n);
+            Some(bytes)
+        }
         Some(1.0) if !wide => hex_simd::decode_to_vec(raw).ok(),
         Some(m @ (2.0 | 3.0)) if !wide => {
             // Node stops at the first padding byte, even between two valid blocks.
@@ -302,7 +322,7 @@ pub(super) fn decode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         Some(6.0) => Some(widen(raw)),
         _ => return Ok(Value::UNDEFINED),
     };
-    charge(vm, len)?;
+    charge(vm, len.max(bytes.as_ref().map_or(0, Vec::len)))?;
     match bytes {
         Some(bytes) => super::alloc_u8_array(vm, bytes),
         None => Ok(Value::UNDEFINED),

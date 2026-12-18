@@ -274,6 +274,12 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       if (!asBuffer) return decoded;
       return allocate(ascii ? value.length : viewLength.call(decoded),decoded);
     }
+    // Mode 7 replaces lone surrogates. Only a non-ASCII string needs
+    // another conversion and a lookup of the actual output length.
+    if (ascii && host?.bufferDecode) {
+      const utf8 = host.bufferDecode(value,7);
+      if (utf8) return asBuffer ? allocate(viewLength.call(utf8),utf8) : utf8;
+    }
     let bytes;
     if (enc === "hex") bytes = decodeHex(value);
     else if (enc === "base64" || enc === "base64url") bytes = decodeBase64(value,enc === "base64url");
@@ -478,6 +484,11 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
         throw Object.assign(new RangeError("Attempt to access memory outside buffer bounds"),{code:"ERR_BUFFER_OUT_OF_BOUNDS"});
       if (typeof value !== "string" && !ArrayBuffer.isView(value)) return super.fill(value, start, end);
       if (value === "") return super.fill(0, start, end);
+      if (typeof value === "string" && value.length === 1) {
+        const unit = value.charCodeAt(0);
+        if ((unit < 128 && (!encoding || encoding === "utf8")) || encoding === "latin1" || encoding === "ascii")
+          return super.fill(unit & 255,start,end);
+      }
       const pattern = typeof value === "string" ? encodeString(value,encoding) : inputBytes(value);
       if (!pattern.length) throw Object.assign(new TypeError("Invalid fill value"), {code:"ERR_INVALID_ARG_VALUE"});
       // @ref LLP 0019.003#32-binary-data — seed the range once, even

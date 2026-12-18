@@ -657,6 +657,24 @@ fn binary_ranges_and_swaps_respect_view_boundaries() {
     check_both(r#"
 import assert from 'node:assert/strict'
 import {StringDecoder} from 'node:string_decoder'
+const encoder = new TextEncoder()
+for (const value of ['é','Ω','😀','\ud800','\udc00','\ufeffA','a'.repeat(200)+'λ']) {
+  const text = ('@'+value+'!').slice(1,-1)
+  const bytes = encoder.encode(text)
+  const buf = Buffer.from(text)
+  assert.equal(buf.length,bytes.length)
+  assert.deepEqual([...buf],[...bytes])
+  assert.equal(Buffer.alloc(7).fill(text).toString('hex'),
+    Buffer.from(Array.from({length:7},(_,i)=>bytes[i%bytes.length])).toString('hex'))
+}
+for (const enc of ['latin1','ascii']) {
+  assert.deepEqual([...Buffer.alloc(5).fill('Ω',1,4,enc)],[0,169,169,169,0])
+}
+assert.equal(Buffer.alloc(5).fill('a','utf16le').toString('hex'),'6100610061')
+const long = Buffer.from('😀'.repeat(17000))
+assert.equal(long.length,68000)
+assert.equal(long.buffer.byteLength,long.length)
+assert.equal(long.toString('utf8',long.length-4),'😀')
 const outer = Buffer.alloc(18,0xff)
 const b = outer.subarray(1,17)
 b.constructor = {[Symbol.species](){throw Error('unexpected species')}}
