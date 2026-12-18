@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.652× on Pixel 10a, 1.951× on Pixel 5, 1.901× on macOS M6, 1.860× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-the-react-dom-study)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.658× on Pixel 10a, 1.945× on Pixel 5, 1.925× on macOS M6, 1.879× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-the-prettier-study)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -538,6 +538,56 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 ```
 
 The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
+
+## Prettier and loose typeof comparisons on ARM64
+
+Prettier’s document printer compares the result of `typeof` with string literals using `==` and `!=`. Both operands are strings, so the compiler can emit the same type-test branch as for strict equality. This eliminated 59 standalone `typeof` instructions from the scored formatter and nine from the MessagePack, XML and CSV application. Bytecode for the other 11 applications was identical. The alternate Prettier workload previously executed at least 8,486,787 `typeof` instructions in functions where the new compiler eliminated every such instruction. The count uses the earlier alternate-input opcode census.
+
+Each target compared the two compilers with a common JIT-less interpreter. Separate runs used inputs made of 23 JavaScript classes and 49 destructuring functions. The two independent renders used different print widths. Times cover complete formatting passes and every launch checked the complete result sequence and fuel. Ratios are throughput with the new bytecode divided by throughput with the preceding bytecode. Parentheses give paired 95% bootstrap intervals.
+
+| Target | Scored Prettier | Scored codecs | 23 classes | 49 destructuring functions |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | 1.014× (1.011–1.017) | 1.002× (0.999–1.006) | 1.003× (0.995–1.011) | 1.015× (1.011–1.018) |
+| Pixel 5 | 1.015× (0.997–1.031) | 0.993× (0.971–1.016) | 1.009× (0.987–1.032) | 1.033× (1.023–1.045) |
+| macOS M6 | 1.035× (1.013–1.078) | 0.994× (0.977–1.004) | 1.006× (1.002–1.011) | 1.013× (1.012–1.015) |
+| iOS Simulator on M6 | 1.004× (0.984–1.017) | 1.001× (0.994–1.010) | 1.021× (0.989–1.056) | 1.013× (1.007–1.020) |
+
+The function-selection study trained on a separate 37-block formatter input. Each target measured two randomized blocks of 64 complementary pairs among 62 eligible functions, then checked candidate lists and small changes to the leading list. Each fixed native package trained a fresh LLVM profile on the full alternate input. On the scored sources we compared each platform’s trained Prettier list and the earlier 24-function list on both compilers. The codec study retained each platform’s previous list. A new package needed at least 2% higher throughput with the lower 95% bound above parity in both screening and fresh confirmation. For the new compiler the same requirement applied against the matched build with the earlier compiler.
+
+| Target | Prettier vs. original | Prettier vs. preceding | Type branches with matched native functions¹ | Codecs vs. preceding |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | 1.639× (1.635–1.643) | 1.047× (1.044–1.050) | 1.014× (1.012–1.016) | 1.000× (1.000–1.000) |
+| Pixel 5 | 1.574× (1.561–1.586) | 1.000× (1.000–1.000) | 1.001× (0.991–1.012) | 1.000× (1.000–1.000) |
+| macOS M6 | 1.637× (1.634–1.641) | 1.114× (1.112–1.116) | 1.013× (1.012–1.015) | 1.000× (1.000–1.000) |
+| iOS Simulator on M6 | 1.606× (1.597–1.619) | 1.106× (1.105–1.108) | 1.012× (1.010–1.014) | 1.000× (1.000–1.000) |
+
+¹ The matched column compares the highest-scoring native list on the new compiler against the same list on the preceding compiler during confirmation. The other columns report the package retained for the full suite.
+
+On the Pixel 10a, 32 checked launches of the preceding native formatter put 34.8% of sampled cycles in the interpreter dispatcher and 4.7% in the compact register-call helper. The type-branch fixture matched Node across 1,224 evaluations and preserved the fuel count under ordinary execution and GC stress. It exercised both operand orders, undeclared names, temporal dead zones, coercion and throwing getters.
+
+### All 13 applications after the Prettier study
+
+Each platform ran 18 fresh balanced rounds with original Ibex, the preceding package and the selected package. Application counts use unrounded estimates.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.374× | 1.679× | 1.790× | 1.707× |
+| `server-access-log` | 1.725× | 3.279× | 2.536× | 2.498× |
+| `server-position-feed` | 1.408× | 2.198× | 2.112× | 1.940× |
+| `react-tsx-native` | 1.562× | 2.023× | 1.944× | 1.797× |
+| `edge-api-hono` | 1.814× | 2.141× | 1.877× | 2.050× |
+| `graphql-engine` | 1.542× | 1.513× | 1.590× | 1.596× |
+| `react-dom-ssr` | 1.616× | 1.677× | 1.765× | 1.742× |
+| `search-etl-minisearch` | 2.033× | 2.043× | 2.044× | 1.984× |
+| `css-linter-postcss` | 1.406× | 1.395× | 1.618× | 1.629× |
+| `prettier-format-js` | 1.637× | 1.564× | 1.634× | 1.591× |
+| `async-sse-pipeline` | 2.600× | 3.925× | 3.168× | 2.876× |
+| `protocols-msgpack-xml-csv` | 1.463× | 1.420× | 1.621× | 1.614× |
+| `spatial-delaunay-rbush` | 1.702× | 1.732× | 1.832× | 1.796× |
+| **Suite geometric mean** | 1.658× | 1.945× | 1.925× | 1.879× |
+| Applications ≥1.67× | 5/13 | 9/13 | 9/13 | 9/13 |
+
+5 of 13 applications reached 1.67× on all four targets by point estimate. For 4, each target’s lower 95% bound also reached 1.67×. The release compiler reproduced all 13 scored bytecode modules. Both compilers reproduced the scored and training guest C for each native package. The archive contains the inputs, function lists, guest profiles and platform flags. Compile each source with its recorded scored filename and link the profiled guest to its target’s JIT-less runtime archive. [Build inputs and profiles](profiles-jitless-arm64-type-branches.tar.gz) · [Timings and verification](results-jitless-arm-67-percent.json)
 
 ## React DOM server rendering on ARM64
 
