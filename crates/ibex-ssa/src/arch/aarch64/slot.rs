@@ -441,6 +441,53 @@ fn numeric_result_keeps_effects_across_a_cold_global_and_replaced_constructor() 
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
+fn reference_barrier_only_defers_old_to_young_edges() {
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    let slow = a.buf.new_label();
+    let done = a.buf.new_label();
+    let saved = exit::SavedPairs::new(&[], 0);
+    saved.enter(&mut a, 0);
+    a.mov_x(X_VM, 0);
+    Arm64Emitter::check_reference(&mut a, 3, slow, slow, slow);
+    a.mov_x(0, 3);
+    a.b(done);
+    a.buf.bind(slow);
+    a.mov_x(0, X_ZR);
+    a.buf.bind(done);
+    saved.leave(&mut a, 0);
+    a.ret();
+    let code = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+    // SAFETY: this AAPCS64 stub preserves pinned registers and reads only
+    // two words in state. Neither synthetic object offset is dereferenced.
+    let probe: unsafe extern "C" fn(*const u32, u64, u64, u64) -> u64 =
+        unsafe { core::mem::transmute(code) };
+    let mut state = [0u32; VM_OFF_NURSERY_SIZE / 4 + 1];
+    let start = 0x8000_0000u32;
+    state[VM_OFF_NURSERY_START / 4] = start;
+    let offsets = [start - 8, start, start + 8, start + 16, 0xffff_fff8];
+    for size in [0, 16] {
+        state[VM_OFF_NURSERY_SIZE / 4] = size;
+        let young = start..start + size;
+        for owner in offsets {
+            for child in offsets {
+                let receiver = VAL_PTAG_OBJECT | u64::from(owner);
+                let value = VAL_PTAG_OBJECT | u64::from(child);
+                let defer = !young.contains(&owner) && young.contains(&child);
+                let result = unsafe { probe(state.as_ptr(), 0, receiver, value) };
+                assert_eq!(
+                    result,
+                    if defer { 0 } else { value },
+                    "{size} {owner} {child}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
 fn guarded_field_stores_preserve_references_and_recheck_the_receiver() {
     use super::packed::tests::run;
     let src = r#"
