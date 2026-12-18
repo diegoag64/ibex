@@ -232,7 +232,7 @@ export function main() {
         ("linux-x64", "a/b|a/b|/|:|/|\\"),
         ("windows-x64", "a\\b|a\\b|\\|;|/|\\"),
     ] {
-        let build = crate::compat::trusted(Command::new(env!("CARGO_BIN_EXE_ibex")))
+        let build = crate::compat::snapshot()
             .current_dir(&dir)
             .arg("build")
             .arg(&entry)

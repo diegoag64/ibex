@@ -2,7 +2,7 @@
 //! worker startup, synchronous receive and queued delivery under GC stress.
 #[cfg(feature = "workers")]
 use super::check_source;
-use super::{Command, TempDir, check_node_entry, ibex_bin};
+use super::{Command, TempDir, check_node_entry};
 
 fn check_both(name: &str, script: &str, expected: &str) {
     let dir = TempDir::new("ports");
@@ -621,7 +621,7 @@ fn snapshot_restores_port_operations_but_rejects_live_inboxes() {
     let exe = dir.path().join("snap");
     let build = |script| {
         std::fs::write(&file, script).unwrap();
-        crate::compat::trusted(Command::new(ibex_bin()))
+        crate::compat::snapshot()
             .args(["build", "--snapshot", "--bundler", "native", "--stub", env!("CARGO_BIN_EXE_ibex-stub")])
             .arg(&file).arg("-o").arg(&exe).output().unwrap()
     };

@@ -502,7 +502,7 @@ export function main() {
         ("sqlite", "true,true,true snapshot live\n"),
     ] {
         let exe = dir.path().join(profile);
-        let build = crate::compat::trusted(Command::new(ibex_bin()))
+        let build = crate::compat::snapshot()
             .args([
                 "build",
                 "--snapshot",
@@ -1302,7 +1302,7 @@ fn node_file_snapshots_reject_pending_requests_and_live_descriptors() {
             format!("import fs from 'node:fs'; {start}\nexport function main() {{}}"),
         )
         .unwrap();
-        let result = crate::compat::trusted(Command::new(ibex_bin()))
+        let result = crate::compat::snapshot()
             .current_dir(dir.path())
             .args([
                 "build",
@@ -1436,7 +1436,7 @@ export function main() {
     let entry = dir.path().join("entry.mjs");
     std::fs::write(&entry, "import {main} from './capture.mjs'; main();").unwrap();
     for snapshot in [true, false] {
-        let mut build = crate::compat::trusted(Command::new(ibex_bin()));
+        let mut build = crate::compat::snapshot();
         build.args([
             "build",
             "--bundler",
