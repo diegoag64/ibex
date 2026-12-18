@@ -208,6 +208,8 @@ IBEX_ALWAYS_INLINE int append_object(
 #endif
 
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#include "dispatch_map_lookup.h"
+
 /* @ref LLP 0032.003#2.3 — the cache identifies a slot. Reload its current
  * function before bypassing the ordinary property call. */
 IBEX_ALWAYS_INLINE uint32_t cached_map_method(
@@ -239,7 +241,8 @@ IBEX_ALWAYS_INLINE int try_cached_map_lookup(
 ) {
     uint32_t bid = cached_map_method(vm, cage, first, receiver);
     if (bid != BID_MAP_GET && bid != BID_MAP_HAS) return 0;
-    return ibex_jit_coll_lookup(vm, cage, receiver, &key, (bid << 16) | 1u, result);
+    if (try_map_key(vm, cage, receiver, key, bid, result)) return 1;
+    return ibex_try_coll_lookup_fast(vm, cage, receiver, &key, (bid << 16) | 1u, result);
 }
 
 /* @ref LLP 0001#3.4 — fill a fresh array from cached numeric fields.

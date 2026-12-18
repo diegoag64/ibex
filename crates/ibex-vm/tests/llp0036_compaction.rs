@@ -61,6 +61,35 @@ fn cached_map_calls_follow_live_methods_and_reinserted_entries() {
 }
 
 #[test]
+fn cached_map_numbers_keep_same_value_zero_after_slot_misses() {
+    // @ref LLP 0032.003#2.3 — the last iterator slot can belong to another map.
+    let src = r#"
+        function read(m, k) { return m.has(k) ? m.get(k) : "absent"; }
+        const m = new Map([[99, "small"], [-0, "zero"], [NaN, "nan"]]);
+        const out = [read(m, 99), read(m, 0), read(m, -0), read(m, NaN), read(m, 1)];
+        for (let i = 127; i >= 1; --i) m.set(i * 3, i);
+        for (let i = 1; i < 128; i += 2) m.delete(i * 3);
+        const other = new Map([[6, "other"], [3, "missing"]]);
+        for (const k of other.keys()) out.push(read(m, k));
+        m.set(3, "again");
+        m.set(268435455, "last");
+        m.set(268435456, "boxed");
+        m.set(1.5, "fraction");
+        out.push(read(m, 3), read(m, 0), read(m, -0), read(m, NaN),
+                 read(m, 268435455), read(m, 268435456), read(m, 1.5));
+        m.clear();
+        out.push(read(m, 3), read(m, 6), read(m, 0));
+        return out.join(",");
+    "#;
+    for stress in [false, true] {
+        assert_eq!(
+            run_js_with_cap(src, 16, stress),
+            "small,zero,zero,nan,absent,2,absent,again,zero,zero,nan,last,boxed,fraction,absent,absent,absent"
+        );
+    }
+}
+
+#[test]
 fn cached_map_keys_rechecks_the_slot_and_keeps_a_live_cursor() {
     // @ref LLP 0032.004#2.2 — a warm call must observe changes to both the method and map.
     let src = r#"
