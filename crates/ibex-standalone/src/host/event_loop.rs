@@ -60,6 +60,8 @@ pub enum HostEvent {
     Ws(WsEvent),
     #[cfg(feature = "net")]
     HttpServer(HttpServerEvent),
+    #[cfg(feature = "net")]
+    HttpResponseFlushed,
     /// Embedder wake signal (e.g., inbound Contract `Call` or shutdown request).
     Wake,
 }

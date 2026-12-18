@@ -67,10 +67,7 @@ impl Arm64Emitter<'_> {
         self.load_gp(X_SCR0, obj);
         self.load_gp(X_SCR1, key);
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_imm64(X_SCR2, VAL_PTAG_MASK);
-        a.and_x(X_SCR2, X_SCR0, X_SCR2);
-        a.mov_imm64(X_SCR3, VAL_PTAG_OBJECT);
-        a.cmp_x(X_SCR2, X_SCR3);
+        a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
         a.b_cond(ArmCond::Ne, miss);
 
         // Unsigned comparison of the double bits excludes tagged keys,
@@ -79,13 +76,17 @@ impl Arm64Emitter<'_> {
         a.cmp_x(X_SCR1, X_SCR2);
         a.b_cond(ArmCond::Cs, miss);
         a.fmov_d_x(D_SCR0, X_SCR1);
-        a.fcvtzs_x_d(X_SCR1, D_SCR0);
-        a.scvtf_d_w(D_SCR1, X_SCR1);
-        a.fcmp_d(D_SCR0, D_SCR1);
+        // @ref LLP 0032.001#2.3 — within this range Z means the key was integral.
+        if self.use_jscvt {
+            a.fjcvtzs_w_d(X_SCR1, D_SCR0);
+        } else {
+            a.fcvtzs_x_d(X_SCR1, D_SCR0);
+            a.scvtf_d_w(D_SCR1, X_SCR1);
+            a.fcmp_d(D_SCR0, D_SCR1);
+        }
         a.b_cond(ArmCond::Ne, miss);
 
-        a.mov_w(X_SCR0, X_SCR0);
-        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
         a.ldr_w(X_SCR3, X_SCR0, 0);
         let flags = C_FLAG_ARRAY_HAS_INDEX_PROPS | if write.is_some() { C_FLAG_FROZEN } else { 0 };
         a.mov_imm64(X_SCR2, u64::from(flags | 0xff));
@@ -152,17 +153,7 @@ impl Arm64Emitter<'_> {
     }
 
     pub(super) fn unpack_present(&mut self, miss: Label) {
-        let mut a = Arm64Asm::new(&mut self.buf);
-        a.cmp_w_imm(X_SCR0, SV_EMPTY_BITS);
-        a.b_cond(ArmCond::Eq, miss);
-        // Indexed reads still defer BigInts, symbols and host capabilities.
-        a.mov_imm64(X_SCR1, u64::from(SV_TAG_MASK));
-        a.and_w(X_SCR1, X_SCR0, X_SCR1);
-        a.cmp_w_imm(X_SCR1, ibex_value::value_core::STAG_BIGINT);
-        a.b_cond(ArmCond::Eq, miss);
-        a.cmp_w_imm(X_SCR1, SV_TAG_SYM_OR_CAP);
-        a.b_cond(ArmCond::Eq, miss);
-        self.emit_unpack_sv_scr0();
+        self.emit_unpack_sv_scr0(Some(miss));
     }
 
     pub(super) fn indexed_store(&mut self, obj: ValId, key: ValId, val: ValId, deopt: u32) {
@@ -225,8 +216,7 @@ impl Arm64Emitter<'_> {
     fn overwrite_integer(&mut self, offset: u32, miss: Label) {
         let mut a = Arm64Asm::new(&mut self.buf);
         a.ldr_w(X_SCR3, X_SCR2, offset);
-        a.mov_imm64(X_SCR1, u64::from(SV_TAG_MASK));
-        a.and_w(X_SCR3, X_SCR3, X_SCR1);
+        a.and_w_low_three(X_SCR3, X_SCR3);
         a.cmp_w_imm(X_SCR3, SV_TAG_SMI);
         a.b_cond(ArmCond::Ne, miss);
         a.fmov_d_x(D_SCR0, X_SCR0);

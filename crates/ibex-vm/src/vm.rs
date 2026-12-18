@@ -155,8 +155,7 @@ pub struct VmRoots {
     pub(crate) live_object_shapes_committed: bool,
     /// Dedicated GC-traced temporary root stack for compiled SSA/JIT frames (`LLP 0029` §3.1).
     pub jit_root_stack: Box<[Value]>,
-    /// Active live prefix of `jit_root_stack` synced from `VmState::jit_root_sp` before GC
-    /// (`LLP 0032.000` §2.4).
+    /// Live prefix of `jit_root_stack`, synced from `VmState::jit_root_sp` before GC (`LLP 0032.000` §2.4).
     pub jit_root_active_len: usize,
     /// Optional GC-traced prototype/constant handle slots used by compiled code (`LLP 0029` §3.4).
     pub jit_handles: Vec<HeapPtr32>,
@@ -229,7 +228,6 @@ pub struct Vm {
     pub nested_overdraw_cap: u64,
     pub(crate) nested_rust_depth: u32,
     pub(crate) overdraw_slice_active: bool,
-    /// Tells this VM apart from every other one, for the caches of typed AOT code.
     pub(crate) aot_serial: u32,
     pub(crate) overdraw_exceeded: bool,
     pub(crate) restore_unlimited_after_drain: bool,
@@ -448,7 +446,7 @@ impl Vm {
             record_box_end: 0,
             jit_root_sp: core::ptr::null_mut(),
             jit_root_end: core::ptr::null_mut(),
-            jit_helpers: crate::jit_rt::jit_helper_table(),
+            jit_helpers: crate::jit_rt::initial_helper_table(),
             jit_stubs: core::ptr::null(),
             #[cfg(feature = "jit")]
             jit_fns: core::ptr::null_mut(),
@@ -475,6 +473,12 @@ impl Vm {
             no_regexp_route: u32::from(std::env::var_os("IBEX_JIT_NO_REGEXP_ROUTE").is_some()),
             #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
             literals: crate::abi::LiteralCache::new(heap.max_heap_bytes),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            forward_index: u8::from(std::env::var_os("IBEX_JIT_NO_FORWARD_INDEX").is_none()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            direct_view: u8::from(std::env::var_os("IBEX_JIT_NO_DIRECT_VIEW").is_none()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            compiled_fields: u8::from(std::env::var_os("IBEX_JIT_NO_COMPILED_FIELDS").is_none()),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             numeric_powers: Default::default(),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -968,8 +972,7 @@ impl Vm {
         }
     }
 
-    /// Sweep unreachable dictionary shapes marked during a committed major GC and release their
-    /// `aux_bytes` back to `Heap`.
+    /// Sweep dictionary shapes left unreachable by a committed major GC; release their `aux_bytes`.
     #[inline]
     pub(crate) fn reclaim_dead_dict_shapes_after_major(&mut self) {
         if self.roots.live_object_shapes_committed {
@@ -1448,8 +1451,7 @@ impl Vm {
     /// runs a compacting major GC treating `WeakRef` target slots as weak after the strong +
     /// ephemeron fixpoint, clears unmarked targets to `undefined`, and rewrites surviving targets
     /// to their evacuated addresses. Returns the number of cleared `WeakRef` cells.
-    /// With `web-apis`, drain microtasks afterwards to run any newly queued
-    /// `FinalizationRegistry` cleanup callbacks.
+    /// With `web-apis`, drain microtasks afterwards to run queued `FinalizationRegistry` callbacks.
     ///
     /// Refuses execution if a JS frame is currently active or fuel-paused.
     ///
@@ -1491,8 +1493,6 @@ impl Vm {
         let g = self.roots.intrinsics.global_obj;
         object::get_prop_by_atom(self, Value::from_object(g), atom)
     }
-
-
 }
 
 #[path = "vm_exec.rs"]

@@ -377,7 +377,11 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             if pre_call_ops == 0 && crate::build_calls::field_branches(insts) {
                 return true;
             }
-            if pre_call_ops == 1 && insts.len() <= 20 && num_branches == 0
+            if pre_call_ops == 1 && insts.len() <= 20
+                && (num_branches == 0 || (cfg!(target_os = "macos") && pre_unsupported_ops == 0
+                    && num_branches <= 3 && insts.windows(2).any(|p| matches!((p[0].op, p[1].op),
+                        (DecodedOp::GetByVal { dst, .. }, DecodedOp::JNotNullish { cond, .. }) if dst == cond))
+                    && std::env::var_os("IBEX_JIT_NO_INDEXED_MEMBER").is_none()))
                 && matches!(insts[0].op, DecodedOp::LoadThis(_))
                 && insts.iter().any(|d| matches!(d.op, DecodedOp::CallProp0 { .. }))
                 && matches!(insts, [.., get, ret] if matches!((get.op, ret.op),
@@ -416,7 +420,8 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             && (pre_unsupported_ops == 0 || (pre_unsupported_ops == 1
                 && insts.iter().any(|d| matches!(d.op, DecodedOp::Throw(_)))))
             && (pre_call_ops <= 2 && std::env::var_os("IBEX_JIT_NO_NUMERIC_FACTORY").is_none()
-                || cfg!(target_arch = "x86_64") && num_branches == 0 && (3..=4).contains(&pre_call_ops) && pre_unsupported_ops == 0
+                || cfg!(any(target_arch = "x86_64", target_os = "macos"))
+                    && num_branches == 0 && (3..=4).contains(&pre_call_ops) && pre_unsupported_ops == 0
                     && std::env::var_os("IBEX_JIT_NO_DERIVED_RECORD").is_none())
         {
             return true;
@@ -1215,6 +1220,20 @@ pub(crate) fn is_hir_worth_compiling(
             {
                 return true;
             }
+            // @ref LLP 0032.002#2.4 — a field read after a method
+            // can still be cold when the indexed receiver is missing.
+            if cfg!(target_os = "macos") && call_ops == 1 && code_len <= 80
+                && let Terminator::Branch { cond, .. } = hir.blocks[0].term
+                && let HirOp::TaggedIsNullish(value) = hir.inst(cond).op
+                && matches!(hir.inst(value).op, HirOp::GetByVal { .. })
+                && hir.insts.iter().any(|i| !i.dead && matches!(&i.op, HirOp::CallProp { obj, args, .. }
+                    if *obj == value && args.is_empty()))
+                && hir.blocks.iter().any(|b| matches!(b.term, Terminator::Return(v)
+                    if matches!(hir.inst(v).op, HirOp::GetById { .. })))
+                && std::env::var_os("IBEX_JIT_NO_INDEXED_MEMBER").is_none()
+            {
+                return true;
+            }
             if call_ops == 1 && code_len <= 80
                 && hir.insts.iter().any(|i| !i.dead && matches!(&i.op, HirOp::CallProp { args, .. } if args.is_empty()))
                 && hir.blocks.iter().any(|b| matches!(b.term, Terminator::Return(v)
@@ -1231,7 +1250,7 @@ pub(crate) fn is_hir_worth_compiling(
         }
         if (native_ops >= 12 && pure_compute_ops > 0 && rebuild::record_result(hir, code_len))
             || crate::build_calls::computed_record(hir, code_len)
-            || crate::build_calls::derived_record(hir, code_len, helper_ops, pure_compute_ops) {
+            || crate::build_calls::derived_record(hir, code_len, helper_ops, call_ops, pure_compute_ops) {
             return true;
         }
         if RECORD_JIT

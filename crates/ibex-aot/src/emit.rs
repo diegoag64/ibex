@@ -337,7 +337,9 @@ pub(crate) fn loop_headers(fa: &FuncAnalysis) -> BTreeSet<usize> {
 pub(crate) fn has_special_loop(module: &crate::PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str) -> bool {
     let mut grid = String::new();
     for pc in &fa.cfg_label_pcs {
+        crate::append_loop::emit(&mut grid, &mut String::new(), module, fa, fa.pc_to_idx[pc], prefix);
         crate::loop_opt_grid::emit(&mut grid, fa, fa.pc_to_idx[pc]);
+        let _ = crate::interval_search::emit(&mut grid, fa, fa.pc_to_idx[pc]);
     }
     (!fa.counted_loops.is_empty() && crate::typed_emit::tagged_fill(fa).is_none())
         || !grid.is_empty()
@@ -638,11 +640,17 @@ pub(super) fn emit_function_inner(
             crate::record_diff::emit(out, &mut helpers.code, &ctx, inst_idx);
         }
         if fa.has_loops && counted.is_none() && fa.cfg_label_pcs.contains(&pc) {
+            if let Some(module) = module {
+                crate::append_loop::emit(out, &mut helpers.code, module, fa, inst_idx, prefix);
+            }
             crate::loop_opt_grid::emit(out, fa, inst_idx);
+            let _ = crate::interval_search::emit(out, fa, inst_idx);
             if let Some(walk) = indexed_walks.get(&inst_idx) {
                 walk.emit(out, &ctx);
             }
             crate::edit_distance::emit(out, &mut helpers.code, &ctx, inst_idx);
+            crate::ascii_decode::emit(out, &mut helpers.code, &ctx, inst_idx);
+            crate::nullish_walk::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
@@ -1191,6 +1199,12 @@ fn emit_inst(
             emit_construct(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after);
         }
         DecodedOp::CallBuiltin { dst, bid, base, argc } => {
+            // @ref LLP 0004#spread-calls-to-javascript-closures — forward guest calls with the caller's continuation.
+            if bid == 254 && argc == 3 {
+                let _ = write!(out, "    if ((r{base} & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)r{base}] == CELL_CLOSURE) {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = writeln!(out, " return ibex_aot_finish_interpreted(vm, out_ret); }}");
+            }
             if matches!(bid, 412 | 413 | 415) && argc >= 2 {
                 // @ref LLP 0004#super-constructor-calls — only an object receiver invokes the base.
                 let receiver = base + 1;
@@ -1308,6 +1322,10 @@ fn emit_inst(
                 ctx.check_slow(out, inst_idx, pc, live_after);
                 let _ = writeln!(out, " r{dst} = _r; }}");
             } else {
+                if bid == 254 && argc == 3 {
+                    let args = base + 2;
+                    let _ = write!(out, "    if (!ibex_aot_try_char_apply(vm, cage, r{base}, r{args}, &r{dst})) ");
+                }
                 let _ = write!(out, "    {{ ");
                 ctx.spill(out, live_in, pc);
                 let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, {bid}u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");

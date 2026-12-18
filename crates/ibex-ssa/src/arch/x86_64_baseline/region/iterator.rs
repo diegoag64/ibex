@@ -58,16 +58,7 @@ pub(super) fn lookup_id(view: &ModuleView<'_>, atom: u16) -> Option<BuiltinId> {
     }
 }
 
-// Only skip an unconditional forward jump over the dense-array arm.
-pub(in super::super) fn after_step(tail: &[DecodedInst]) -> Option<&[DecodedInst]> {
-    let first = tail.first()?;
-    match first.op {
-        Op::Jmp { target } | Op::Jmp32 { target } if target > first.pc => {
-            Some(&tail[tail.binary_search_by_key(&target, |d| d.pc).ok()?..])
-        }
-        _ => Some(tail),
-    }
-}
+pub(in super::super) use crate::arch::key_filter::after_step;
 
 // Prefer a filter that can skip directly to the backedge. Otherwise
 // try a run of lookups that cannot call guest code on the guarded path.

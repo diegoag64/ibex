@@ -121,3 +121,35 @@ impl Arm64Emitter<'_> {
 thread_local! {
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn ascii_scans_preserve_partial_writes_getters_and_fuel() {
+    use super::packed::tests::run;
+    use crate::arch::ascii::{EMITTED, SCANS};
+
+    let tail = r#"
+        for (const s of ["", "abcde", "é", "abcé", "🌐", "0123456789abcdef"]) {
+            copy(s, a, 0); print(count(s)); show();
+        }
+        for (const n of [-0, 0.5, 4, -1, 2147483648, NaN]) {
+            copy("xyz", a, n); show();
+        }
+        const arr = [];
+        copy("abc", arr, 0);
+        print(arr[0], arr[1], arr[2]);
+        let gets = 0, calls = 0;
+        Object.defineProperty(String.prototype, "charCodeAt", {
+            get() { ++gets; return function () { ++calls; return 128; }; }
+        });
+        copy("abc", a, 1); print(count("def"), gets, calls); show();
+    "#;
+    let src = format!("{SCANS}{tail}");
+    for step in [1, 7, 19, 53, u64::MAX] {
+        EMITTED.set(0);
+        assert_eq!(run(&src, step, false), run(&src, step, true), "step {step}");
+        if step == u64::MAX && std::env::var_os("IBEX_JIT_NO_ASCII_SCAN").is_none() {
+            assert_eq!(EMITTED.get(), 3);
+        }
+    }
+}

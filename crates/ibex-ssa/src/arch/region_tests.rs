@@ -13,6 +13,14 @@ pub(crate) fn compare_at_threshold(src: &str, retired: bool, threshold: u16) {
 }
 
 pub(crate) fn compare_refill(src: &str, retired: Option<bool>, threshold: u16, min_refill: u64) {
+    compare_pauses(src, retired, threshold, min_refill, false);
+}
+
+// Under GC stress a constructor can exhaust its grant at a different
+// point. Compare every pause against the interpreter in the same mode.
+pub(super) fn compare_pauses(
+    src: &str, retired: Option<bool>, threshold: u16, min_refill: u64, match_stress: bool,
+) {
     let bc = compile_source(src, &CompileOptions::default()).unwrap();
     for step in [1, 7, 17, u64::MAX] {
         let run = |jit, stress| {
@@ -25,9 +33,11 @@ pub(crate) fn compare_refill(src: &str, retired: Option<bool>, threshold: u16, m
             let lines = Arc::new(Mutex::new(Vec::new()));
             let log = lines.clone();
             vm.print_sink = Some(Box::new(move |s| log.lock().unwrap().push(s.to_owned())));
-            if jit {
+            if jit || match_stress {
                 vm.heap.gc_stress = stress;
                 vm.state.gc_stress = u32::from(stress);
+            }
+            if jit {
                 install_runtime_jit(&mut vm, CompileConfig::default(), threshold);
             }
             let mut outcome = vm.run_module_stepped(bc.clone()).unwrap();
@@ -61,8 +71,16 @@ pub(crate) fn compare_refill(src: &str, retired: Option<bool>, threshold: u16, m
             assert!(!output.is_empty());
             (output, fuel)
         };
-        let expected = run(false, false);
+        let ordinary = run(false, false);
         for stress in [false, true] {
+            let expected = if stress && match_stress {
+                let stressed = run(false, true);
+                assert_eq!(ordinary.0, stressed.0);
+                assert_eq!(ordinary.1.last(), stressed.1.last());
+                stressed
+            } else {
+                ordinary.clone()
+            };
             assert_eq!(run(true, stress), expected, "step={step} stress={stress}");
         }
     }

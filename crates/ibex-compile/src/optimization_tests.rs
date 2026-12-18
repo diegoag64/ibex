@@ -293,6 +293,24 @@ fn fused_conditions_preserve_nan_and_short_circuit_order() {
 }
 
 #[test]
+fn loose_typeof_string_tests_use_the_same_branches_as_strict_tests() {
+    let source = "function f(x){if(typeof x=='string')return 1;if('function'!=(typeof x))return 2;return 3}";
+    let loose = compile(source);
+    let strict = compile(&source.replace("==", "===").replace("!=", "!=="));
+    assert_eq!(code(&loose, "f"), code(&strict, "f"));
+    assert_eq!(count(&code(&loose, "f"), Opcode::JTypeOf), 2);
+    let dynamic = compile("function f(x,obj){if(typeof x==obj)return 1;return 0;}");
+    assert_eq!(count(&code(&dynamic, "f"), Opcode::Eq), 1);
+    for (body, expected) in [
+        ("let n=0;if(typeof (++n)=='number' && 'number'!=(typeof false))n++;return n;", 2.0),
+        ("if(typeof missing=='undefined')return 1;return 0;", 1.0),
+        ("try{if(typeof a=='undefined')return 0;let a;}catch(e){return 1;}return 0;", 1.0),
+    ] {
+        assert_number(body, expected);
+    }
+}
+
+#[test]
 fn discarded_logical_expressions_use_conditional_branches() {
     let bytes =
         compile("function f(a,b){typeof a !== 'symbol' && typeof b !== 'function' && b();}");
@@ -1148,4 +1166,30 @@ fn array_proofs_check_each_direct_return_and_ignore_nested_functions() {
         assert_eq!(count(&code(&bytes, "benchMain"), Opcode::IncAndJLessN) != 0, fused, "{branch}");
         assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 6.0);
     }
+}
+
+#[test]
+fn branch_dependent_captures_preserve_cells_and_exception_paths() {
+    let params = (0..16).map(|i| format!("p{i}")).collect::<Vec<_>>();
+    let values = (1..=16).map(|i| i.to_string()).collect::<Vec<_>>();
+    let source = format!(
+        "function factory({}) {{
+            return function visit(x) {{
+                if (x == null) return ++p0;
+                if (typeof x === 'string') return p15;
+                try {{ if (x.fail) throw x; return {}; }}
+                catch (e) {{ return p7 + p13; }}
+            }};
+        }}
+        function benchMain() {{
+            let visit = factory({});
+            return visit(null) + visit('s') + visit({{}}) + visit({{fail:true}}) + visit(null);
+        }}",
+        params.join(","), params.join("+"), values.join(",")
+    );
+    let module = compile(&source);
+    let visit = code(&module, "visit");
+    assert_ne!(Opcode::from_u8(visit[0]), Some(Opcode::GetUpvals));
+    assert!(count(&visit, Opcode::GetUpvals) >= 1);
+    assert_eq!(crate::oracle::evaluate(&module, "benchMain"), 180.0);
 }

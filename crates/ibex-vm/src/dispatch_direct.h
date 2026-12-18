@@ -1,5 +1,5 @@
 /* @ref LLP 0001#8 — only a local, callable closure can use the regular
- * frame entry for Function.prototype.call. Keep other targets on their own path. */
+ * frame entry for forwarded calls. Keep other targets on their own path. */
 IBEX_ALWAYS_INLINE uint32_t forwarded_closure_id(const VmState *vm, uint64_t target) {
     if ((target & PTAG_MASK) != PTAG_OBJECT) return UINT32_MAX;
     const uint8_t *cl = vm->cage_base + (uint32_t)target;
@@ -10,6 +10,18 @@ IBEX_ALWAYS_INLINE uint32_t forwarded_closure_id(const VmState *vm, uint64_t tar
     if (mod != vm->cur_module_id || id >= vm->num_funcs
         || (vm->funcs[id].flags & FUNC_FLAG_CLASS_CTOR)) return UINT32_MAX;
     return id;
+}
+
+/* @ref LLP 0001#8 — charge a forwarded guest entry identically on the first and later calls. */
+IBEX_ALWAYS_INLINE int verify_forward_target(VmState *vm, uint64_t target, CallFrame *fp,
+                                              const uint8_t *ip, uint32_t budget) {
+    uint32_t id = forwarded_closure_id(vm, target);
+    if (id == UINT32_MAX || vm->funcs[id].code) return 1;
+    /* A retry here would evaluate the callee or its property getter again. */
+    vm->cur_ip = ip;
+    vm->fp = fp;
+    vm->fuel_budget_left = budget;
+    return ibex_slow_verify_fn(vm, id) != NULL;
 }
 
 /* @ref LLP 0007.019#2.2 — the constructor needs the live prototype offset.
@@ -47,8 +59,14 @@ enum {
     INIT_FORWARD = 1, INIT_FIELDS, INIT_DIRECT, INIT_NESTED, INIT_ARGUMENT_FOLD, READ_PROBE,
     INIT_RECORD_UPDATES, INIT_MIXED, INIT_SUPER_PREFIX, APPEND_WRAPPER, APPEND_CALLS,
     INIT_PARENT_CALL, RETURN_APPEND, UNARY_PREDICATE, PRIMITIVE_WRITER,
-    FIELD_ARRAY_READ = 17, FORWARD_ARRAY_READ, FIELD_CHOICE, FIELD_EQ, FIELD_NE
+    FIELD_ARRAY_READ = 17, FORWARD_ARRAY_READ, FIELD_CHOICE, FIELD_EQ, FIELD_NE, FIELD_NOT, FIELD_PUSH,
+    FIELD_LT, FIELD_GT, ARG_SELECT
 };
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+uint32_t ibex_try_field_read(VmState *, uint8_t *, const FuncExecMeta *, uint32_t,
+    uint64_t, uint32_t, uint64_t, uint32_t, const CallFrame *, const uint64_t *, uint64_t *);
+#endif
 
 #ifdef __x86_64__
 #if defined(__unix__) || defined(__APPLE__)
@@ -90,6 +108,16 @@ IBEX_ALWAYS_INLINE uint32_t ibex_init_direct(
     if (!shape) return 0;
     for (uint32_t i = 0; i < argc; ++i) {
         uint64_t v = args[i];
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        /* @ref LLP 0007.019#2.2 — check links before numbers in two-field
+         * records. Include the alignment bits in both pointer tests. */
+        if (argc == 2u) {
+            uint64_t tag = v & (PTAG_MASK | STAG_MASK);
+            if (tag == PTAG_OBJECT) { values[i] = (uint32_t)v | STAG_OBJECT; continue; }
+            if (v == ETAG_NULL) { values[i] = SV_NULL; continue; }
+            if (tag == PTAG_STRING) { values[i] = (uint32_t)v | STAG_STRING; continue; }
+        }
+#endif
         if ((v & PTAG_MASK) == PTAG_CELL || v == ETAG_EMPTY || !pack_sv_noalloc(v, &values[i])) return 0;
     }
     memcpy(inst + OFF_OBJ_SLOTS, values, argc * sizeof values[0]);

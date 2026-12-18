@@ -2,11 +2,13 @@
 export function init(host, handle) {
   const { modules } = handle._ctx;
   const states = new WeakMap();
+  const {setPrototypeOf} = Object;
+  const bufferPrototype = handle._ctx.Buffer.prototype;
   let api;
   // Read the buffer limit at first module use. Keep the constants table and
   // constructors out of startup for programs that do not use compression.
   Object.defineProperty(modules,"node:zlib",{enumerable:true,get() {
-    return api ??= setup(host,handle,states);
+    return api ??= setup(host,handle,states,raw => setPrototypeOf(raw,bufferPrototype));
   }});
   if (typeof ReadableStream === "function" && !globalThis.CompressionStream)
     webConstructors(modules,states);
@@ -45,7 +47,7 @@ function webConstructors(modules,states) {
   }
 }
 
-function setup(host,handle,states) {
+function setup(host,handle,states,asBuffer) {
   const { Buffer, modules, proc } = handle._ctx;
   const maxLength = modules["node:buffer"].kMaxLength;
   const { Transform } = modules["node:stream"];
@@ -137,6 +139,7 @@ function setup(host,handle,states) {
   }
   function binary(value,name) {
     if (name !== "options.dictionary" && typeof value === "string") return Buffer.from(value);
+    if (value instanceof Uint8Array && name === "data") return value;
     if (ArrayBuffer.isView(value)) {
       const {buffer,byteOffset,byteLength} = value;
       if (byteLength > buffer.byteLength - byteOffset)
@@ -243,17 +246,18 @@ function setup(host,handle,states) {
     if (state.id === undefined) open(engine,state);
     let out;
     try { out = host.zlibWrite(state.id,input,flush,state.size,limit); }
-    catch (err) {
-      if (err.code === "ERR_ZLIB_OUTPUT_LIMIT") throw bufferLimit(state.max);
-      if (err.code === "ERR_TRAILING_JUNK_AFTER_STREAM_END")
-        throw Object.assign(new TypeError(err.message),{code:err.code});
-      if (err.code === "ERR_BUFFER_TOO_LARGE")
-        throw Object.assign(new RangeError(err.message),{code:err.code});
-      throw Object.assign(new Error(err.message),{code:errorCode(err),errno:err.errno});
-    }
+    catch (err) { throw codecError(err,state.max); }
     engine.bytesWritten = out.written;
-    out.data = Buffer.from(out.data.buffer,out.data.byteOffset,out.data.byteLength);
+    out.data = asBuffer(out.data);
     return out;
+  }
+  function codecError(err,max) {
+    if (err.code === "ERR_ZLIB_OUTPUT_LIMIT") return bufferLimit(max);
+    if (err.code === "ERR_TRAILING_JUNK_AFTER_STREAM_END")
+      return Object.assign(new TypeError(err.message),{code:err.code});
+    if (err.code === "ERR_BUFFER_TOO_LARGE")
+      return Object.assign(new RangeError(err.message),{code:err.code});
+    return Object.assign(new Error(err.message),{code:errorCode(err),errno:err.errno});
   }
   function bufferLimit(max) {
     return Object.assign(new RangeError("Cannot create a Buffer larger than " + max + " bytes"),
@@ -442,7 +446,17 @@ function setup(host,handle,states) {
     zlib[name] = Codec;
     zlib["create" + name] = options => new Codec(options);
     const method = name[0].toLowerCase() + name.slice(1);
+    let defaults;
     zlib[method + "Sync"] = (input,options) => {
+      // @ref LLP 0019.003#52-http-client — an optionless sync call exposes
+      // neither an engine nor stream hooks. Keep explicit options observable.
+      if (options === undefined && host.zlibSync) {
+        const s = defaults ??= settings(mode,Object.create(null));
+        const data = binary(input,"buffer");
+        try {
+          return asBuffer(host.zlibSync(mode,s.window,s.level,s.mem,s.strategy,0,data,s.finish,s.size,s.max));
+        } catch (err) { throw codecError(err,s.max); }
+      }
       const engine = new Codec(options);
       return processSync(engine,binary(input,"buffer"),states.get(engine).finish);
     };

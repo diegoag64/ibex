@@ -245,8 +245,7 @@ impl CliHostHandle {
                     break;
                 };
                 progressed = true;
-                self.dispatch_event(vm, ev)?;
-                self.drain_jobs(vm)?;
+                self.dispatch_turn(vm, ev)?;
             }
 
             #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
@@ -310,8 +309,7 @@ impl CliHostHandle {
                 };
                 if let Some(ev) = ev {
                     self.idle_since.set(None);
-                    self.dispatch_event(vm, ev)?;
-                    self.drain_jobs(vm)?;
+                    self.dispatch_turn(vm, ev)?;
                 }
             }
         }
@@ -341,7 +339,7 @@ impl CliHostHandle {
         Ok(true)
     }
 
-    fn dispatch_event(&self, vm: &mut Vm, ev: HostEvent) -> Result<(), VmError> {
+    fn dispatch_turn(&self, vm: &mut Vm, ev: HostEvent) -> Result<(), VmError> {
         match ev {
             HostEvent::StdinChunk(bytes) => {
                 let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
@@ -403,8 +401,18 @@ impl CliHostHandle {
             }
             #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
             HostEvent::NativeWork(id) => node_api::complete(vm, id),
+            // @ref LLP 0019.003#4-scheduling — the preceding turn already
+            // drained jobs. A flush only releases the loop's liveness count.
+            #[cfg(feature = "net")]
+            HostEvent::HttpResponseFlushed => {
+                EVENT_LOOP.with_borrow_mut(|el| {
+                    el.in_flight_http_requests = el.in_flight_http_requests.saturating_sub(1);
+                });
+                return Ok(());
+            }
             HostEvent::Wake => Ok(()),
-        }
+        }?;
+        self.drain_jobs(vm)
     }
 
     /// Clone a sender for waking or posting events into this thread's `EventLoop`.
@@ -435,8 +443,7 @@ impl CliHostHandle {
         if !queued.is_empty() {
             progressed = true;
             for ev in queued {
-                self.dispatch_event(vm, ev)?;
-                self.drain_jobs(vm)?;
+                self.dispatch_turn(vm, ev)?;
             }
         }
         #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
@@ -446,8 +453,7 @@ impl CliHostHandle {
             && let Some(ev) = EVENT_LOOP.with(|el| el.borrow_mut().wait_next_bounded(max_wait))
         {
             progressed = true;
-            self.dispatch_event(vm, ev)?;
-            self.drain_jobs(vm)?;
+            self.dispatch_turn(vm, ev)?;
         }
 
         Ok(progressed)
@@ -558,7 +564,7 @@ fn attach_restored_cli_host_inner(
     if embedded.is_none() {
         vm.enable_rejection_events();
     }
-    let install_signals = !crate::capabilities::restricted()
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
         && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
         && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
@@ -846,7 +852,7 @@ fn install_cli_host_inner(
     } else {
         embedded
     };
-    let install_signals = !crate::capabilities::restricted()
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
         && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
         && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
@@ -1010,10 +1016,7 @@ fn install_cli_host_inner(
         ("osInfo", proc_ops::OP_OS_INFO),
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
-        ("bufferDecode", bytes::DECODE),
-        ("bufferCompare", bytes::COMPARE),
-        ("bufferFind", bytes::FIND),
-        ("bufferUtf8Length", bytes::UTF8_LENGTH),
+        ("pathComponents", strings::PATH_COMPONENTS),
         ("collectionKind", proc_ops::OP_COLLECTION),
         ("valueKind", proc_ops::OP_VALUE_KIND),
         ("isExternal", proc_ops::OP_IS_EXTERNAL),
@@ -1038,6 +1041,7 @@ fn install_cli_host_inner(
         ("childKill", child_ops::KILL),
         ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
+    ops.extend_from_slice(bytes::OPS);
     ops.extend_from_slice(fs_ops::OPS);
     if standalone {
         ops.push(("inspectHook", proc_ops::OP_INSPECT_HOOK));
@@ -1073,6 +1077,7 @@ fn install_cli_host_inner(
         ("zlibClose", zlib_ops::CLOSE),
         ("zlibParams", zlib_ops::PARAMS),
         ("zlibCrc32", zlib_ops::CRC32),
+        ("zlibSync", zlib_ops::SYNC),
     ]);
 
     #[cfg(feature = "crypto")]

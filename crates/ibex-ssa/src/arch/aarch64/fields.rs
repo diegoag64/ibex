@@ -6,6 +6,10 @@ pub(super) fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("IBEX_JIT_NO_ARM_FIELDS").is_none())
 }
 
+pub(crate) fn numeric_layouts() -> bool {
+    enabled() && std::env::var_os("IBEX_JIT_NO_POLY_NUMBERS").is_none()
+}
+
 impl Arm64Emitter<'_> {
     pub(super) fn numeric_field(&mut self, dst: ValId, obj: ValId, slot: u16, deopt: u32) {
         // @ref LLP 0032.001#2.1 — a nonnumber replays the original guarded read.
@@ -24,10 +28,15 @@ impl Arm64Emitter<'_> {
             _ => D_SCR0,
         };
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.add_x_uxtw(X_SCR0, X_CAGE, base);
+        let address = if matches!(self.hir.inst(obj).op, HirOp::GuardInlineSlots { .. }) {
+            base
+        } else {
+            a.add_x_uxtw(X_SCR0, X_CAGE, base);
+            X_SCR0
+        };
         a.ldr_w(
             X_SCR0,
-            X_SCR0,
+            address,
             (OBJ_OFF_SLOTS + usize::from(slot) * 4) as u32,
         );
         const { assert!(SV_TAG_MASK == 7) }
@@ -65,14 +74,37 @@ impl Arm64Emitter<'_> {
         }
     }
 
+    // @ref LLP 0032.002#2.3 — the snapshot retains only private own-slot pairs.
+    pub(super) fn inline_pair(&self, ic: u8) -> Option<crate::hir::InlinePair> {
+        let &(_, pair) = self.hir.inline_pairs.iter().find(|&&(site, _)| site == ic)?;
+        std::env::var_os("IBEX_JIT_NO_INLINE_PAIR").is_none().then_some(pair)
+    }
+
     pub(super) fn cached_field(&mut self, dst: ValId, obj: ValId, atom: u16, ic: u8, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
+        // @ref LLP 0032.002#2.3 — capture the live next property once.
+        // The iterator step checks the captured value before using it.
+        if self.iterators
+            && self.method_pic(ic)
+            && matches!(self.hir.inst(obj).op, HirOp::IterOpen { .. })
+        {
+            self.method(obj, atom, ic, miss);
+            self.store_gp(dst, 5);
+            return;
+        }
         // The helper remains authoritative on any miss. In particular,
         // a new layout or a replaced value can now require a getter.
         let done = self.buf.new_label();
-        if let Some(&(_, slots)) = self.hir.soft_reads.iter().find(|&&(v, _)| v == dst)
-            && std::env::var_os("IBEX_JIT_NO_SOFT_READ").is_none()
-        {
+        let slots = self.hir.soft_reads.iter().find(|&&(v, _)| v == dst)
+            .filter(|_| std::env::var_os("IBEX_JIT_NO_SOFT_READ").is_none())
+            .map(|&(_, slots)| slots)
+            .or_else(|| {
+                let [a, b] = self.inline_pair(ic)?;
+                #[cfg(test)]
+                EMITTED.set(EMITTED.get() | 32);
+                Some(crate::hir::InlineSlots([a, b, (0, 0), (0, 0)]))
+            });
+        if let Some(slots) = slots {
             let slow = self.buf.new_label();
             self.read_slots(obj, &slots, slow);
             Arm64Asm::new(&mut self.buf).b(done);
@@ -111,12 +143,16 @@ impl Arm64Emitter<'_> {
         }
     }
 
+    pub(super) fn method_pic(&self, ic: u8) -> bool {
+        cfg!(target_os = "macos")
+            && u16::from(ic) < self.hir.num_ics
+            && std::env::var_os("IBEX_JIT_NO_ARM_METHOD_PIC").is_none()
+    }
+
     // @ref LLP 0032.002#2.1 — only a live prototype data hit can skip the
     // helper. Both paths must check the actual closure before calling it.
     pub(super) fn method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
-        let direct = cfg!(target_os = "macos")
-            && u16::from(ic) < self.hir.num_ics
-            && std::env::var_os("IBEX_JIT_NO_ARM_METHOD_PIC").is_none();
+        let direct = self.method_pic(ic);
         let done = self.buf.new_label();
         if direct {
             let slow = self.buf.new_label();
@@ -134,6 +170,56 @@ impl Arm64Emitter<'_> {
             a.buf.set_section(Section::Hot);
         }
         a.buf.bind(done);
+    }
+
+    // @ref LLP 0032.002#2.3 — the first entry can warm after compilation.
+    // Accept only own data. Missing bindings can throw a ReferenceError.
+    #[cfg(target_os = "macos")]
+    pub(super) fn cached_global(&mut self, dst: ValId, ic: u8, deopt: u32) {
+        let miss = if self.result_branch {
+            self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP)
+        } else {
+            self.alloc_deopt_stub(deopt)
+        };
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | 8);
+        self.load_pic(4, ic);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        let bounds = a.buf.new_label();
+        a.ldr_w(2, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        a.cbz_w(2, miss);
+        a.add_x(2, X_CAGE, 2);
+        a.ldr_w(0, 2, 0);
+        a.ldrb_w(1, 2, 0);
+        a.cmp_w_imm(1, u32::from(CELL_OBJECT));
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(1, 2, 4);
+        a.ldr_w(3, 4, PIC_OFF_SHAPE_ID as u32);
+        a.cbz_w(3, miss);
+        a.cmp_w(1, 3);
+        a.b_cond(ArmCond::Ne, miss);
+        a.lsr_w_imm(0, 0, 16);
+        a.ldrb_w(1, 4, PIC_OFF_KIND_EPOCH as u32);
+        a.ldr_w(3, 4, PIC_OFF_SLOT as u32);
+        a.cmp_w_imm(1, C_PIC_OWN_INLINE);
+        a.b_cond(ArmCond::Eq, bounds);
+        a.cmp_w_imm(1, C_PIC_OWN_OVERFLOW);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(1, 4, PIC_OFF_AUX_U32 as u32);
+        a.cmp_w(0, 1);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(2, 2, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(2, miss);
+        a.add_x(2, X_CAGE, 2);
+        a.ldr_w(0, 2, SVA_OFF_LEN as u32);
+        a.buf.bind(bounds);
+        a.cmp_w(3, 0);
+        a.b_cond(ArmCond::Cs, miss);
+        const { assert!(OBJ_OFF_SLOTS == SVA_OFF_DATA) }
+        a.add_x_lsl(2, 2, 3, 2);
+        a.ldr_w(X_SCR0, 2, OBJ_OFF_SLOTS as u32);
+        self.emit_unpack_sv_scr0(None);
+        self.store_gp(dst, X_SCR0);
     }
 
     pub(super) fn probe_field(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
@@ -157,6 +243,24 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Ne, miss);
     }
 
+    // @ref LLP 0032.001#2.1 — the guarded base lives only across pure reads.
+    pub(super) fn slot_base(
+        &mut self,
+        dst: ValId,
+        obj: ValId,
+        slots: &crate::hir::InlineSlots,
+        last: u16,
+        deopt: u32,
+    ) {
+        let miss = self.alloc_deopt_stub(deopt);
+        self.load_gp(X_SCR0, obj);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        load_inline_slot(&mut a, slots.entries(), miss, Some(last));
+        self.store_gp(dst, X_SCR0);
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | 16);
+    }
+
     pub(super) fn inline_field(
         &mut self,
         dst: ValId,
@@ -174,30 +278,64 @@ impl Arm64Emitter<'_> {
     fn read_slots(&mut self, obj: ValId, slots: &crate::hir::InlineSlots, miss: Label) {
         self.load_gp(X_SCR0, obj);
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
-        a.b_cond(ArmCond::Ne, miss);
-        a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
-        a.ldr_w(X_SCR1, X_SCR0, 0);
-        a.mov_imm64(X_SCR2, 0xff);
-        a.and_w(X_SCR2, X_SCR1, X_SCR2);
-        a.cmp_w_imm(X_SCR2, u32::from(CELL_OBJECT));
-        a.b_cond(ArmCond::Ne, miss);
-        a.lsr_w_imm(X_SCR1, X_SCR1, 16);
-        a.ldr_w(X_SCR2, X_SCR0, 4);
-        let found = a.buf.new_label();
-        for &(shape, slot) in slots.entries() {
-            a.mov_imm64(X_TMP, u64::from(shape));
-            a.cmp_w(X_SCR2, X_TMP);
+        load_inline_slot(&mut a, slots.entries(), miss, None);
+        self.unpack_present(miss);
+    }
+}
+
+// @ref LLP 0032.002#2.3 — return the packed slot, or for a numeric group
+// return the object address shifted by the matched layout's displacement.
+// Check the highest accessed slot against this object's live capacity.
+fn load_inline_slot(a: &mut Arm64Asm<'_>, entries: &[(u32, u16)], miss: Label, last: Option<u16>) {
+    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
+    a.b_cond(ArmCond::Ne, miss);
+    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
+    a.ldrb_w(X_SCR3, X_SCR0, 0);
+    a.ldrh_w(X_SCR1, X_SCR0, 2);
+    a.ldr_w(X_SCR2, X_SCR0, 4);
+    a.cmp_w_imm(X_SCR3, u32::from(CELL_OBJECT));
+    a.b_cond(ArmCond::Ne, miss);
+    let Some(&(_, first)) = entries.first() else {
+        a.b(miss);
+        return;
+    };
+    let offset = OBJ_OFF_SLOTS as u32;
+    let shared = entries.iter().all(|&(_, slot)| slot == first);
+    let found = a.buf.new_label();
+    for (i, &(shape, slot)) in entries.iter().enumerate() {
+        if !shared {
             a.mov_imm64(X_SCR3, u64::from(slot));
+        }
+        a.cmp_w_const(X_SCR2, X_TMP, shape);
+        if i + 1 == entries.len() {
+            a.b_cond(ArmCond::Ne, miss);
+        } else {
             a.b_cond(ArmCond::Eq, found);
         }
-        a.b(miss);
-        a.buf.bind(found);
-        a.cmp_w(X_SCR3, X_SCR1);
+    }
+    a.buf.bind(found);
+    if shared {
+        let slot = u32::from(first);
+        a.cmp_w_const(X_SCR1, X_TMP, slot + u32::from(last.unwrap_or(0)));
+        a.b_cond(ArmCond::Ls, miss);
+        if last.is_none() {
+            a.ldr_w(X_SCR0, X_SCR0, offset + 4 * slot);
+        } else if slot != 0 {
+            a.add_x_offset(X_SCR0, X_SCR0, X_TMP, slot * 4);
+        }
+    } else {
+        if let Some(n) = last.filter(|&n| n != 0) {
+            a.mov_imm64(X_TMP, u64::from(n));
+            a.add_w(X_TMP, X_TMP, X_SCR3);
+            a.cmp_w(X_TMP, X_SCR1);
+        } else {
+            a.cmp_w(X_SCR3, X_SCR1);
+        }
         a.b_cond(ArmCond::Cs, miss);
         a.add_x_lsl(X_SCR0, X_SCR0, X_SCR3, 2);
-        a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_SLOTS as u32);
-        self.unpack_present(miss);
+        if last.is_none() {
+            a.ldr_w(X_SCR0, X_SCR0, offset);
+        }
     }
 }
 
@@ -339,5 +477,207 @@ fn live_method_cache_probes_every_entry_and_rechecks_overflow_and_epoch() {
         }
         pic.entries[index].kind_epoch ^= 1 << 8;
         assert_eq!(check(&cage, receiver, &pic), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn global_read_after_warmup_observes_replacement_getters_and_deletion() {
+    use super::packed::tests::run;
+    let src = r#"
+      function Link(k,t){this.k=k;this.t=t;}
+      var calls=0, reads=0;
+      function same(x,y){calls++;return x===y;}
+      function match(a,b){
+        if(!(a instanceof Link)) return compare(a,b);
+        if(!(b instanceof Link)) return false;
+        while(a!==null && b!==null){
+          if(!same(a.k,b.k)) return false;
+          a=a.t; b=b.t;
+        }
+        return a===b;
+      }
+      var x=new Link(1,null);
+      this.compare=same;
+      for(var i=0;i<32;i++) print(match(x,i),calls);
+      for(var i=0;i<48;i++) print(match(i,i),calls);
+      this.compare=function(x,y){calls++;return x+y;};
+      print(match(3,4),calls);
+      Object.defineProperty(this,'compare',{configurable:true,get:function(){
+        if(++reads===2) throw 42;
+        return same;
+      }});
+      print(match(5,6),calls,reads);
+      try{match(7,8);}catch(e){print(e,calls,reads);}
+      delete this.compare;
+      try{match(9,9);}catch(e){print(e.name,calls,reads);}
+    "#;
+    for step in [1, 13, 19, 53, u64::MAX] {
+        EMITTED.set(0);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && std::env::var_os("IBEX_JIT_NO_LIVE_GLOBAL").is_none() {
+        assert_ne!(EMITTED.get() & 8, 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn indexed_receiver_reads_follow_the_call_even_if_it_replaces_the_field() {
+    use super::packed::tests::run;
+    let src = r#"
+      var calls=0, reads=0;
+      function Item(key){this.key=key;}
+      Item.prototype.touch=function(){++calls;};
+      function select(i){
+        var v=this.items[i];
+        if(v==null) return v;
+        v.touch();
+        if(v.key>this.best.key) return v;
+        return this.best;
+      }
+      var item=new Item(3), state={items:[item,null],best:new Item(1),pick:select};
+      for(var i=0;i<80;i++) print(state.pick(i%2)?.key,calls);
+      Item.prototype.touch=function(){state.best=new Item(7); ++calls;};
+      print(state.pick(0).key,calls);
+      Object.defineProperty(state,"best",{get:function(){++reads;return new Item(9);}});
+      Item.prototype.touch=function(){if(++calls%2)throw 11;};
+      for(var j=0;j<20;j++){
+        try{print(state.pick(0).key,reads,calls);}catch(e){print(e,reads,calls);}
+      }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn shared_and_mixed_slots_check_the_live_capacity_and_full_shape() {
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let mut check = |entries: &[(u32, u16)], last: Option<u16>| {
+        let mut buf = CodeBuf::new();
+        let mut a = Arm64Asm::new(&mut buf);
+        let miss = a.buf.new_label();
+        let done = a.buf.new_label();
+        let saved = exit::SavedPairs::new(&[], 0);
+        saved.enter(&mut a, 0);
+        a.mov_x(X_CAGE, 0);
+        a.mov_x(X_SCR0, 1);
+        load_inline_slot(&mut a, entries, miss, last);
+        if let Some(n) = last {
+            a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_SLOTS as u32 + 4 * u32::from(n));
+        }
+        a.mov_x(0, X_SCR0);
+        a.b(done);
+        a.buf.bind(miss);
+        a.mov_x(0, X_ZR);
+        a.buf.bind(done);
+        saved.leave(&mut a, 0);
+        a.ret();
+        let code = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+        // SAFETY: the stub follows AAPCS64 and reads a synthetic object at byte 8.
+        // Allocate through the largest slot, including for the capacity miss.
+        let probe: unsafe extern "C" fn(*const u32, u64) -> u64 =
+            unsafe { core::mem::transmute(code) };
+        let start = 2 + OBJ_OFF_SLOTS / 4;
+        let mut cage = vec![0u32; start + 5001];
+        let read = |cage: &[u32]| unsafe { probe(cage.as_ptr(), VAL_PTAG_OBJECT | 8) };
+        for &(shape, slot) in entries {
+            let slot = usize::from(slot) + usize::from(last.unwrap_or(0));
+            cage[2] = u32::from(CELL_OBJECT) | (((slot + 1) as u32) << 16);
+            cage[3] = shape;
+            cage[start + slot] = 77;
+            assert_eq!(read(&cage), 77);
+            cage[2] -= 1 << 16;
+            assert_eq!(read(&cage), 0);
+            cage[start + slot] = 0;
+        }
+        cage[2] = u32::from(CELL_OBJECT) | (5001 << 16);
+        cage[3] = 0x2001;
+        cage[start..].fill(99);
+        assert_eq!(read(&cage), 0);
+        cage[2] = u32::from(CELL_CLOSURE) | (5001 << 16);
+        cage[3] = 1;
+        assert_eq!(read(&cage), 0);
+        assert_eq!(unsafe { probe(cage.as_ptr(), VAL_ETAG_NULL) }, 0);
+    };
+    check(&[], None);
+    check(&[(1, 0), (4095, 0), (4097, 0)], None);
+    check(&[(1, 3), (2, 1), (4096, 0), (4097, 5000)], None);
+    check(&[(4097, 5000)], None);
+    check(&[(1, 0), (4097, 0)], Some(5000));
+    check(&[(1, 2), (4097, 0)], Some(0));
+    check(&[(1, 3), (2, 1), (4096, 0), (4097, 4999)], Some(1));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn numeric_layouts_replay_changed_fields_once() {
+    use super::packed::tests::run;
+    let src = r#"
+        function total(rows) {
+            let sum=0;
+            for (let i=0;i<rows.length;i++) {
+                let v=rows[i];
+                sum+=v.x*v.y;
+            }
+            return sum;
+        }
+        let rows=[{x:2,y:1},{p:1,x:1.5,y:2},{p:2,q:3,x:4,y:2}];
+        let calls=0;
+        for (let i=0;i<48;i++) print(total(rows));
+        rows[1].y={valueOf(){++calls;return 5;}};
+        print(total(rows),calls);
+        Object.defineProperty(rows[1],"y",{get(){if(++calls===3)throw 31;return 7;}});
+        print(total(rows),calls);
+        try {total(rows);} catch(e) {print(e,calls);}
+    "#;
+    for step in [1, 13, 19, 53, u64::MAX] {
+        EMITTED.set(0);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if numeric_layouts() && std::env::var_os("IBEX_JIT_NO_NUMERIC_FIELDS").is_none() {
+        assert_ne!(EMITTED.get() & 16, 0);
+    }
+}
+
+// @ref LLP 0032.003#2.3 — visit every postorder link, including the last merge at each depth.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn recursive_pairs_keep_every_leaf_independent() {
+    use super::packed::tests::run;
+    let src = r#"
+        function make(n,x) {
+            // Keep the equality and branch separate so the tree selector sees both.
+            if (n==0) return {FIELDS};
+            return {left:make(n-1,x), right:make(n-1,x)};
+        }
+        function mark(t,n,i) {
+            if (n===0) {
+                print(t.data[0],t.text);
+                t.data[0]=i;
+                return i+1;
+            }
+            return mark(t.right,n-1,mark(t.left,n-1,i));
+        }
+        for (let i=0;i<8;i++) make(1,"warm");
+        for (let n=1;n<=5;n++) {
+            let t=make(n,"x"+n);
+            print(mark(t,n,1),JSON.stringify(t));
+        }
+    "#;
+    for fields in [
+        r#"data:[1,2,3],text:"<"+x+">""#,
+        r#"text:"<"+x+">",data:[1,2,3]"#,
+    ] {
+        let src = src.replace("FIELDS", fields);
+        for step in [63, 4096] {
+            assert_eq!(
+                run(&src, step, true),
+                run(&src, step, false),
+                "{fields}, step {step}"
+            );
+        }
     }
 }

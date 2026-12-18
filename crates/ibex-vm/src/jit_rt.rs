@@ -90,7 +90,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + 3 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+    + 6 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -243,10 +243,18 @@ pub enum JitHelperId {
     CompactPair,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     TryObjectTemplate,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    AppendMethod,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    NullishScan,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    AsciiScan,
 }
 
 #[cfg(feature = "jit")]
 pub(crate) mod regexp_scan;
+#[cfg(feature = "jit")]
+mod scans;
 #[cfg(feature = "jit")]
 mod string_fold;
 
@@ -392,7 +400,7 @@ pub type JitLifecycleHook = Box<dyn FnMut(&mut Vm, bool)>;
 ///
 /// @ref LLP 0029#32-explicit-deopt-trampoline-osr-entry-leaf-entry-fuel--jit_depth-fallback — ibex_jit_deopt_to_interp
 #[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "ssa-abi", unsafe(no_mangle))]
 pub unsafe extern "C" fn ibex_jit_deopt_to_interp(
     state: *mut VmState,
     fp: *mut CallFrame,
@@ -544,7 +552,7 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp_with_reason(
 /// - If a handler covers `throw_pc`: stores `vm->exception` into `fp->regs[h.exc_reg]`, resets
 ///   `vm->status = DISPATCH_OK`, and resumes `fp` in `dispatch.c` at `h.handler_pc`!
 #[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "ssa-abi", unsafe(no_mangle))]
 pub unsafe extern "C" fn ibex_jit_throw_to_interp(
     state: *mut VmState,
     fp: *mut CallFrame,
@@ -874,32 +882,6 @@ unsafe extern "C" {
         start: u32,
         out_val: *mut u64,
     ) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_try_iter_open_fast(vm: *mut VmState, cage: *mut u8, src: u64, out_iter: *mut u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_try_iter_close_fast(vm: *const VmState, cage: *const u8, iter: u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_filter_keys(vm: *mut VmState, regs: *mut u64, inputs: u64, outputs: u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_compare_prefix(vm: *mut VmState, regs: *mut u64, args: u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_coll_lookup(
-        vm: *mut VmState,
-        cage: *mut u8,
-        recv: u64,
-        args: *const u64,
-        bid_argc: u32,
-        out: *mut u64,
-    ) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_append_strings(
-        vm: *mut VmState,
-        cage: *mut u8,
-        acc: u64,
-        slots: *const u32,
-        out: *mut u64,
-        count: u32,
-    ) -> u32;
     fn ibex_try_iter_next_raw(
         vm: *mut VmState,
         cage: *mut u8,
@@ -983,6 +965,16 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+// @ref LLP 0029#35-realistic-compilation-cap--strict-0-b-feature-gate — the table
+// would keep every compiled exit reachable in an interpreter-only shared library.
+pub(crate) fn initial_helper_table() -> *const *const core::ffi::c_void {
+    if cfg!(feature = "ssa-abi") {
+        jit_helper_table()
+    } else {
+        core::ptr::null()
+    }
+}
+
 /// Static immutable helper-pointer table bound into `VmState::jit_helpers` so compiled machine
 /// code calls runtime slow paths indirectly via `[vm + OFF_JIT_HELPERS]` (position-independent).
 pub fn jit_helper_table() -> *const *const core::ffi::c_void {
@@ -1057,17 +1049,17 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         #[cfg(feature = "jit")]
         SyncPtr(ibex_jit_deopt_to_interp_with_reason as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_try_iter_open_fast as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_try_iter_open_fast as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_try_iter_close_fast as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_try_iter_close_fast as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_filter_keys as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_filter_keys as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_compare_prefix as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_compare_prefix as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_coll_lookup as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_coll_lookup as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_append_strings as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_append_strings as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
         SyncPtr(ibex_try_await_promise_pending_fast as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
@@ -1105,6 +1097,12 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_jit_pair_site as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(ibex_aot_try_new_object_buf as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_append_method as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_nullish_scan as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(string_fold::ascii_scan as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }
@@ -1142,6 +1140,8 @@ pub fn ensure_jit_root_stack(vm: &mut Vm) {
             vec![Value::UNDEFINED; DEFAULT_JIT_ROOT_STACK_LEN].into_boxed_slice();
         let base = stack.as_mut_ptr() as *mut u64;
         let end = unsafe { base.add(stack.len()) };
+        // An embedder can also enter the SSA runtime explicitly through the Rust API.
+        vm.state.jit_helpers = jit_helper_table();
         vm.state.jit_root_sp = base;
         vm.state.jit_root_end = end;
         vm.roots.jit_root_stack = stack;

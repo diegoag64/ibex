@@ -1063,6 +1063,12 @@ pub struct VmState {
     pub no_regexp_route: u32,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     pub(crate) literals: LiteralCache,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) forward_index: u8,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) direct_view: u8,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) compiled_fields: u8,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub numeric_powers: NumericPowers,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]

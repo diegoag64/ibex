@@ -123,6 +123,8 @@ An expanded call can use its property name or a nearby callee load to predict a 
 
 At a verified `charCodeAt(index++)` loop, the C11 emitter can batch the branch that tests for an ASCII code unit and increments a counter or writes the character to a fixed byte array. Recheck the live string method, numeric cursors, storage and bounds before processing a run. A callback, non-ASCII code unit, shared or resizable storage, or insufficient fuel takes the ordinary path. Only the two updated cursors may escape the skipped instructions. Charge the intervening backedges and return to the original comparison before any refill.
 
+For a byte decoder that appends ASCII values to a JavaScript array, the emitter may append up to 16 values in one native push. Verify the numeric cursors, fixed unsigned byte view, accessible bounds, current push method, and numeric flush threshold. Stop before the first non-ASCII byte or an iteration that would flush. The ordinary latch handles the final check, and the skipped taken backedges consume their usual fuel. Require distinct persistent operands and dead temporary results at the latch.
+
 ### Byte edit distance rows
 
 For a unit-cost edit-distance row, the AOT compiler traces the three operands of `Math.min` to the diagonal, upper and left matrix entries. It checks the character comparison, the destination, the conditional running minimum and the unit column increment. All temporary expressions must belong to that calculation and be dead at the next header, including along exception paths. The matcher accepts register copies and repeated index calculations.
@@ -132,6 +134,10 @@ The chunk requires a fixed writable Uint8Array, in-bounds integral row and colum
 ### Enumerable record comparisons
 
 AOT can count differences between two records when the bytecode collects both key lists, compares corresponding values by strict equality, then counts keys missing from the second record. Both loops may skip the same literal key. The compiler checks data flow, exits and live registers before omitting the temporary arrays. The runtime checks the live enumeration builtin, ordinary data-field reads, an identical shape and its cached enumerable own string keys. The cache holds at most 16 keys. A successful scan commits the numeric counter and charges the original taken backedges. A guard miss, low nursery headroom, GC stress or a fuel boundary resumes the ordinary instructions with the original counter, so enumeration hooks, getters, exceptions and pauses occur in order.
+
+### Captured string appends
+
+A compiled indexed loop can pass consecutive packed array elements to a method that appends its string argument to a captured string. Resolve an own data-property cache entry and check the live closure, module, installed entry and upvalue cell. Each successful call and backedge costs two ticks. Stop before a fuel boundary, a missing element, a coercion or an allocation that needs the collector. Publish the completed prefix with the ordinary write barrier and resume at the original loop header. The skipped scratch registers must be dead at that header.
 
 ### Indexed buffer walks
 
@@ -143,9 +149,13 @@ Prefix results become visible together at the original loop header. The compiler
 
 ### Indexed array loops
 
+An indexed loop can advance past consecutive iterations whose active path reads an own null state and an own nullish entry, produces undefined and compares it to a non-undefined sentinel before incrementing. Prove that the index is the only live register changed on this path and that it takes one backedge per element. Recheck the length of the ordinary bound array and both tagged backing stores on entry. Stop at a hole, descriptor, callback or budget boundary. The original header rechecks the next index, including after a callback that mutates a captured array.
+
 [Forward branches in numeric array loops](../crates/ibex-aot/src/loop_opt_indexed.rs) may select data-dependent keys. Guard live numeric inputs, immutable captured numbers and rooted packed double or fixed Float64 storage. Check each key by unsigned round trip and effective length. Preserve access order across aliases. A leading unit increment may share its exact first sum and the minimum effective length across accesses until the corresponding copy is overwritten. Reject other writes to the carried cursor.
 
 Allow one store and no fallible operation after it. Commit live header values and charge one backedge together, reserving the last fuel unit for ordinary code. A miss or exit replays only the uncommitted iteration from the original header. Use the existing two-attempt limit for consecutive misses.
+
+A read-only interval search may test two adjacent packed-double entries and narrow integer endpoints by a signed midpoint. Guard the effective length for both accesses and require distinct live inputs with dead intermediate registers at the backedge and exit. Preserve negative zero by leaving it to ordinary code. Publish both endpoints after each chunk and leave the last fuel unit for the original backward branch. A successful interval match takes the original early exit.
 
 ### Literal initialization and string addition
 
@@ -217,6 +227,14 @@ A failed guard resumes ordinary AOT at the failing instruction. Earlier
 writes remain committed. Clear cached receiver headers before entering the
 copy, since a miss may skip their producers. Debit each completed backedge
 and leave the final fuel unit to ordinary code for pause and refill.
+
+### Spread calls to JavaScript closures
+
+For a spread call lowered to the three-argument Reflect.apply builtin, resume the interpreter at the call when its target is a JavaScript closure. This records the caller’s continuation and uses the interpreter’s fuel charge for the forwarded target. A dynamic call to the native `apply` method or `Reflect.apply` uses the original call site to forward a local guest closure. A packed argument list can enter the same frame as an interpreted call, retaining its destination, post-call PC and resumable entry charge.
+
+For a native `String.fromCharCode` target, compiled `Reflect.apply` can use the VM’s dense Latin-1 argument handler. Check the actual unbound builtin, the ordinary array prototype and argument budget. The VM validates dense storage and character values before allocating the string. Charge the argument count only after success. Leave getters, sparse arrays, coercions, collection and fuel boundaries to the ordinary call. Keep the bound-target predicate compatible with its instrumented guest profile. Clang assigned different profile hashes to implicit and explicit nonzero tests in this handler.
+
+For finite grants, an expanded dynamic call to a bound function also uses the compact call helper. It publishes the bound target’s frame before charging entry fuel, so a pause resumes with the original receiver, bound arguments and return site.
 
 ### Super constructor calls
 

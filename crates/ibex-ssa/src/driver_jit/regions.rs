@@ -32,6 +32,27 @@ pub(super) fn try_loop_region(
         if meta.flags & special != 0 || m.funcs[index].code.is_null() {
             return None;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(scan) = sampled_pc
+            .and_then(|pc| crate::arch::aarch64::regexp::key_filter(id, code, pc))
+        {
+            let prefix = crate::arch::aarch64::regexp::prefix(id, code);
+            return publish_regions(vm, module, id, vec![prefix, Some(scan)], started);
+        }
+        #[cfg(target_os = "macos")]
+        if crate::arch::leaf::ordinary_frame(&meta)
+            && let Some(pc) = sampled_pc
+            && let Some(scan) = crate::arch::aarch64::regexp::append(vm, module, id, code, pc)
+        {
+            return publish_regions(vm, module, id, vec![None, Some(scan)], started);
+        }
+        #[cfg(target_os = "macos")]
+        if meta.exc_count == 0
+            && let Some(scan) =
+                crate::arch::aarch64::regexp::nullish(id, code, sampled_pc, meta.num_regs)
+        {
+            return publish_regions(vm, module, id, vec![None, Some(scan)], started);
+        }
         let regions = crate::arch::regexp_scan::select(
             code,
             sampled_pc,

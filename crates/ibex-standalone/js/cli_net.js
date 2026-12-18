@@ -725,7 +725,10 @@ export function init(host, handle) {
       return this;
     }
     _touch() {
-      if (this._timer) clearTimeout(this._timer);
+      if (this._timer) {
+        clearTimeout(this._timer);
+        this._timer = undefined;
+      }
       if (this.timeout && !this.destroyed)
         this._timer = setTimeout(() => this.emit("timeout"), this.timeout).unref();
     }

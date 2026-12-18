@@ -1,0 +1,2450 @@
+{
+  "date": "2026-12-18",
+  "source": "a803f777daa37e1f1f7ce843fdcc36472c924f24",
+  "compilerSha256": "8ff2788ecaff33e0385f82bd46bdb75d501f3cb36ca941360c6095640ce03a2e",
+  "ibcSha256": {
+    "async-sse-pipeline": "800830aeb91fd754c3e20cb34bc50c40c1d756302cbf8d124016a999e4f2d017",
+    "css-linter-postcss": "828545e87b1cdeb4515517e19719201bed0d6763f4e5abc0ad3cc25e3a3458b6",
+    "edge-api-hono": "961b3310ae1e906c76909a40c5727e20353cdb1dee6063491b4191015e5d3a90",
+    "exact3-shop-page": "b10aab5193402d61330fdfc74474f2d72b1cae1af6ea1f9653b7599f8725b647",
+    "graphql-engine": "adaf336064d9c371034124241e2402478b33e81736e8440e70f146aff7e5f0c3",
+    "prettier-format-js": "057327c31c4ee2386401f56003457ca85933320261639e2d9b7d7d290b297b4c",
+    "protocols-msgpack-xml-csv": "497ca6e2c83a8f87c152985072220a0ec9ed2b875c9db7b77c53b112c3fd8008",
+    "react-dom-ssr": "63f75e4eabf9eb6ce77190ad1a9046915716ff0fe88a97cf2f7436fa1dbeec24",
+    "react-tsx-native": "a91b1eee1f548477b25004595a896d7c6324c0ff8a5ec7069e8afeafbf340653",
+    "search-etl-minisearch": "5f5463b28884dd272f85510e46d3eeb6a4fc5180cd563f869c0e02fb95fb7c14",
+    "server-access-log": "c4d872ee056169860ad814f17c380f14c31d10ca1c69a4ec809a2156eba5596e",
+    "server-position-feed": "d08286507b553d76382eab445da82fead2a110fa4cb0e335fd43318a89b137ba",
+    "spatial-delaunay-rbush": "593f7e2659a9b552a709c7b620449ef6c0cd6685f9869158ac50fd5c26eef528"
+  },
+  "binaries": {
+    "interpreter": {
+      "sha256": "a208a9577b4c4afa17b5fe94fd0fc41e37418b0ae917246c3639a9fe15e37622",
+      "strippedBytes": 3833696
+    },
+    "jit": {
+      "sha256": "e765f29910d39330779f0fede3201e6994a70bfd5157c9d4aa78e68c60ec5c3e",
+      "strippedBytes": 4857592
+    }
+  },
+  "columns": [
+    "round",
+    "application",
+    "engine",
+    "positionInPair",
+    "elapsedMs",
+    "reportedMs",
+    "fuel",
+    "cpuMs",
+    "peakRssKiB"
+  ],
+  "statistics": "Median paired change in percent from interpreter to experimental JIT. The next two numbers bound the central 95% of 4000 bootstrap samples of the 18 rounds with Python Random(6062).",
+  "devices": {
+    "Pixel 5": {
+      "androidVersion": 14,
+      "batteryCelsiusBeforeRound": [
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.8,
+        23.6,
+        23.6
+      ],
+      "summary": {
+        "totalElapsedMs": {
+          "medians": [
+            1433.267,
+            1314.5
+          ],
+          "change": [
+            -6.867,
+            -9.871,
+            -5.036
+          ]
+        },
+        "totalCpuMs": {
+          "medians": [
+            1410.048,
+            1293.675
+          ],
+          "change": [
+            -6.824,
+            -9.912,
+            -5.136
+          ]
+        },
+        "geometricMeanElapsedChange": [
+          -4.793,
+          -10.249,
+          -3.563
+        ],
+        "meanPeakRssKiB": {
+          "medians": [
+            12313.077,
+            13183.538
+          ],
+          "change": [
+            7.039,
+            6.845,
+            7.169
+          ]
+        },
+        "shellPilotElapsedChange": [
+          -6.179,
+          -7.352,
+          -5.082
+        ],
+        "excludingSearchAndSpatialMs": {
+          "medians": [
+            1064.683,
+            1074.272
+          ],
+          "change": [
+            2.543,
+            -0.914,
+            4.932
+          ]
+        }
+      },
+      "byApplication": {
+        "async-sse-pipeline": {
+          "elapsedMs": {
+            "medians": [
+              32.719,
+              32.005
+            ],
+            "change": [
+              -3.109,
+              -7.306,
+              2.341
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              16.5,
+              16.0
+            ],
+            "change": [
+              -5.719,
+              -6.066,
+              0.0
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              31.428,
+              30.833
+            ],
+            "change": [
+              -2.499,
+              -6.406,
+              1.95
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              10852.0,
+              11218.0
+            ],
+            "change": [
+              2.867,
+              2.186,
+              3.468
+            ]
+          }
+        },
+        "css-linter-postcss": {
+          "elapsedMs": {
+            "medians": [
+              95.922,
+              99.652
+            ],
+            "change": [
+              6.087,
+              -0.657,
+              10.451
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              81.0,
+              85.0
+            ],
+            "change": [
+              5.625,
+              -0.562,
+              11.557
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              94.395,
+              97.804
+            ],
+            "change": [
+              6.085,
+              -0.753,
+              10.745
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              13228.0,
+              14400.0
+            ],
+            "change": [
+              8.76,
+              8.393,
+              9.116
+            ]
+          }
+        },
+        "edge-api-hono": {
+          "elapsedMs": {
+            "medians": [
+              29.466,
+              29.423
+            ],
+            "change": [
+              -0.17,
+              -8.311,
+              7.085
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              16.0,
+              17.0
+            ],
+            "change": [
+              -2.778,
+              -6.25,
+              6.25
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              28.276,
+              28.218
+            ],
+            "change": [
+              0.343,
+              -8.197,
+              7.095
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              9630.0,
+              10038.0
+            ],
+            "change": [
+              4.239,
+              3.516,
+              4.621
+            ]
+          }
+        },
+        "exact3-shop-page": {
+          "elapsedMs": {
+            "medians": [
+              21.04,
+              22.256
+            ],
+            "change": [
+              4.21,
+              -5.456,
+              14.532
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              1.08,
+              1.136
+            ],
+            "change": [
+              6.451,
+              0.293,
+              11.612
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              19.877,
+              20.978
+            ],
+            "change": [
+              4.547,
+              -5.201,
+              13.266
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              9614.0,
+              10210.0
+            ],
+            "change": [
+              5.808,
+              5.432,
+              7.008
+            ]
+          }
+        },
+        "graphql-engine": {
+          "elapsedMs": {
+            "medians": [
+              135.285,
+              148.631
+            ],
+            "change": [
+              8.971,
+              1.017,
+              12.199
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              109.0,
+              121.5
+            ],
+            "change": [
+              8.695,
+              2.379,
+              13.889
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              133.166,
+              146.882
+            ],
+            "change": [
+              8.994,
+              0.93,
+              12.171
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              12730.0,
+              13900.0
+            ],
+            "change": [
+              9.13,
+              8.587,
+              9.465
+            ]
+          }
+        },
+        "prettier-format-js": {
+          "elapsedMs": {
+            "medians": [
+              293.628,
+              301.836
+            ],
+            "change": [
+              4.733,
+              -1.886,
+              12.159
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              259.5,
+              267.5
+            ],
+            "change": [
+              4.121,
+              -2.21,
+              13.25
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              291.025,
+              299.121
+            ],
+            "change": [
+              4.759,
+              -2.011,
+              12.215
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              16366.0,
+              17416.0
+            ],
+            "change": [
+              6.552,
+              6.256,
+              6.751
+            ]
+          }
+        },
+        "protocols-msgpack-xml-csv": {
+          "elapsedMs": {
+            "medians": [
+              186.614,
+              171.113
+            ],
+            "change": [
+              -6.504,
+              -12.05,
+              0.444
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              169.5,
+              152.0
+            ],
+            "change": [
+              -7.926,
+              -12.685,
+              1.262
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              184.307,
+              169.156
+            ],
+            "change": [
+              -6.407,
+              -12.219,
+              0.587
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              13986.0,
+              15130.0
+            ],
+            "change": [
+              8.137,
+              7.546,
+              9.153
+            ]
+          }
+        },
+        "react-dom-ssr": {
+          "elapsedMs": {
+            "medians": [
+              109.616,
+              112.894
+            ],
+            "change": [
+              2.099,
+              -0.049,
+              11.451
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              90.5,
+              91.0
+            ],
+            "change": [
+              0.556,
+              -1.087,
+              13.953
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              108.06,
+              111.078
+            ],
+            "change": [
+              2.047,
+              -0.314,
+              11.653
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              13494.0,
+              14274.0
+            ],
+            "change": [
+              5.779,
+              4.809,
+              6.29
+            ]
+          }
+        },
+        "react-tsx-native": {
+          "elapsedMs": {
+            "medians": [
+              51.175,
+              52.44
+            ],
+            "change": [
+              2.886,
+              -3.348,
+              13.781
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              38.5,
+              39.5
+            ],
+            "change": [
+              2.632,
+              -2.5,
+              15.053
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              49.646,
+              50.944
+            ],
+            "change": [
+              3.05,
+              -3.274,
+              14.201
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              13110.0,
+              13932.0
+            ],
+            "change": [
+              6.18,
+              5.775,
+              6.782
+            ]
+          }
+        },
+        "search-etl-minisearch": {
+          "elapsedMs": {
+            "medians": [
+              217.476,
+              153.001
+            ],
+            "change": [
+              -29.722,
+              -36.142,
+              -28.899
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              203.5,
+              139.5
+            ],
+            "change": [
+              -31.45,
+              -39.815,
+              -30.958
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              215.615,
+              151.308
+            ],
+            "change": [
+              -29.898,
+              -36.445,
+              -29.035
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              13856.0,
+              14980.0
+            ],
+            "change": [
+              8.494,
+              7.731,
+              9.066
+            ]
+          }
+        },
+        "server-access-log": {
+          "elapsedMs": {
+            "medians": [
+              36.819,
+              36.209
+            ],
+            "change": [
+              -1.825,
+              -7.344,
+              2.67
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              2.191,
+              2.096
+            ],
+            "change": [
+              -2.737,
+              -6.489,
+              3.294
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              35.261,
+              34.935
+            ],
+            "change": [
+              -2.291,
+              -7.958,
+              3.575
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              11076.0,
+              11380.0
+            ],
+            "change": [
+              3.132,
+              2.101,
+              3.829
+            ]
+          }
+        },
+        "server-position-feed": {
+          "elapsedMs": {
+            "medians": [
+              49.713,
+              48.365
+            ],
+            "change": [
+              -4.833,
+              -19.487,
+              2.707
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              3.606,
+              3.529
+            ],
+            "change": [
+              -5.552,
+              -16.188,
+              2.612
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              48.466,
+              46.739
+            ],
+            "change": [
+              -4.739,
+              -19.83,
+              3.502
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              12094.0,
+              12878.0
+            ],
+            "change": [
+              6.634,
+              5.956,
+              7.709
+            ]
+          }
+        },
+        "spatial-delaunay-rbush": {
+          "elapsedMs": {
+            "medians": [
+              133.013,
+              89.035
+            ],
+            "change": [
+              -33.664,
+              -36.429,
+              -29.212
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              123.0,
+              77.5
+            ],
+            "change": [
+              -37.382,
+              -39.358,
+              -31.634
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              131.408,
+              87.361
+            ],
+            "change": [
+              -34.094,
+              -36.86,
+              -29.383
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              10050.0,
+              11552.0
+            ],
+            "change": [
+              14.941,
+              14.496,
+              15.747
+            ]
+          }
+        }
+      },
+      "samples": [
+        [0, "exact3-shop-page", "jit", 0, 60.225475, 3.4065562499999995, 17558, 58.953, 10240],
+        [0, "exact3-shop-page", "interpreter", 1, 21.870575, 1.101002625, 17558, 20.538, 9684],
+        [0, "graphql-engine", "jit", 0, 147.690692, 123, 1009942, 146.038, 13916],
+        [0, "graphql-engine", "interpreter", 1, 143.914494, 116, 1009942, 142.049, 12756],
+        [0, "search-etl-minisearch", "interpreter", 0, 217.538407, 203, 1358037, 215.284, 13772],
+        [0, "search-etl-minisearch", "jit", 1, 153.73788, 140, 1358037, 151.999, 15208],
+        [0, "css-linter-postcss", "jit", 0, 98.195896, 83, 467729, 96.488, 14408],
+        [0, "css-linter-postcss", "interpreter", 1, 90.090581, 78, 467729, 88.622, 13252],
+        [0, "react-tsx-native", "interpreter", 0, 53.578182, 40, 221192, 52.138, 13128],
+        [0, "react-tsx-native", "jit", 1, 52.329588, 40, 221192, 50.845, 13904],
+        [0, "edge-api-hono", "interpreter", 0, 25.848544, 14, 64046, 24.258, 9684],
+        [0, "edge-api-hono", "jit", 1, 47.796567, 24, 64046, 45.457, 10036],
+        [0, "react-dom-ssr", "interpreter", 0, 107.642458, 90, 588347, 105.951, 13484],
+        [0, "react-dom-ssr", "jit", 1, 107.051937, 89, 588347, 104.908, 14144],
+        [0, "async-sse-pipeline", "interpreter", 0, 28.31594, 14, 89819, 27.158, 10828],
+        [0, "async-sse-pipeline", "jit", 1, 32.317659, 16, 89819, 30.944, 11204],
+        [0, "spatial-delaunay-rbush", "jit", 0, 89.103706, 78, 888601, 87.553, 11692],
+        [0, "spatial-delaunay-rbush", "interpreter", 1, 127.956523, 116, 888601, 126.225, 9956],
+        [0, "server-position-feed", "interpreter", 0, 48.482973, 3.6164001250000006, 175790, 47.268, 12308],
+        [0, "server-position-feed", "jit", 1, 44.395005, 3.3195119999999996, 175790, 43.067, 12828],
+        [0, "prettier-format-js", "jit", 0, 295.323206, 267, 2425756, 292.785, 17504],
+        [0, "prettier-format-js", "interpreter", 1, 304.62529, 273, 2425756, 302.183, 16220],
+        [0, "protocols-msgpack-xml-csv", "jit", 0, 166.193194, 150, 2064667, 163.964, 15032],
+        [0, "protocols-msgpack-xml-csv", "interpreter", 1, 192.003717, 173, 2064667, 189.755, 14048],
+        [0, "server-access-log", "jit", 0, 38.7649, 2.1981642499999996, 701656, 37.43, 11372],
+        [0, "server-access-log", "interpreter", 1, 32.715263, 1.9979820000000001, 701656, 31.159, 11068],
+        [1, "css-linter-postcss", "interpreter", 0, 391.150872, 352, 467729, 382.74, 13164],
+        [1, "css-linter-postcss", "jit", 1, 90.204593, 78, 467729, 88.644, 14496],
+        [1, "prettier-format-js", "interpreter", 0, 282.697788, 250, 2425756, 280.403, 16336],
+        [1, "prettier-format-js", "jit", 1, 320.887948, 289, 2425756, 318.409, 17400],
+        [1, "exact3-shop-page", "interpreter", 0, 20.958596, 1.05943375, 17558, 19.804, 9604],
+        [1, "exact3-shop-page", "jit", 1, 22.305055, 1.11695325, 17558, 20.914, 10128],
+        [1, "spatial-delaunay-rbush", "interpreter", 0, 128.379075, 117, 888601, 126.676, 10024],
+        [1, "spatial-delaunay-rbush", "jit", 1, 95.569906, 82, 888601, 93.916, 11664],
+        [1, "async-sse-pipeline", "jit", 0, 27.494378, 14, 89819, 26.079, 11040],
+        [1, "async-sse-pipeline", "interpreter", 1, 35.030837, 16, 89819, 33.763, 10860],
+        [1, "react-tsx-native", "jit", 0, 50.627766, 38, 221192, 49.302, 13796],
+        [1, "react-tsx-native", "interpreter", 1, 71.144173, 51, 221192, 68.882, 12988],
+        [1, "search-etl-minisearch", "jit", 0, 154.303609, 140, 1358037, 152.574, 15212],
+        [1, "search-etl-minisearch", "interpreter", 1, 211.460854, 200, 1358037, 209.605, 13856],
+        [1, "protocols-msgpack-xml-csv", "interpreter", 0, 191.529603, 171, 2064667, 189.556, 13916],
+        [1, "protocols-msgpack-xml-csv", "jit", 1, 171.452205, 152, 2064667, 169.493, 15256],
+        [1, "server-position-feed", "jit", 0, 50.882192, 3.568001625, 175790, 49.608, 12820],
+        [1, "server-position-feed", "interpreter", 1, 53.833026, 4.077324624999999, 175790, 51.916, 11908],
+        [1, "server-access-log", "interpreter", 0, 39.680786, 2.483235875, 701656, 37.972, 10984],
+        [1, "server-access-log", "jit", 1, 36.23568, 2.0766278750000002, 701656, 34.882, 11380],
+        [1, "graphql-engine", "interpreter", 0, 142.359806, 116, 1009942, 140.591, 12720],
+        [1, "graphql-engine", "jit", 1, 141.003243, 114, 1009942, 139.225, 13896],
+        [1, "edge-api-hono", "jit", 0, 31.983441, 18, 64046, 30.695, 10020],
+        [1, "edge-api-hono", "interpreter", 1, 29.367346, 17, 64046, 28.136, 9716],
+        [1, "react-dom-ssr", "jit", 0, 119.450429, 98, 588347, 117.955, 14276],
+        [1, "react-dom-ssr", "interpreter", 1, 114.13298, 91, 588347, 112.545, 13632],
+        [2, "exact3-shop-page", "interpreter", 0, 61.480319, 3.3380797500000003, 17558, 58.212, 9508],
+        [2, "exact3-shop-page", "jit", 1, 19.064637, 0.9747332499999999, 17558, 17.993, 10316],
+        [2, "graphql-engine", "jit", 0, 134.003086, 112, 1009942, 132.569, 13980],
+        [2, "graphql-engine", "interpreter", 1, 144.181056, 116, 1009942, 142.543, 12736],
+        [2, "server-access-log", "interpreter", 0, 38.172452, 2.19932975, 701656, 37.098, 11212],
+        [2, "server-access-log", "jit", 1, 35.07667, 2.087109625, 701656, 33.875, 11360],
+        [2, "edge-api-hono", "jit", 0, 30.928076, 18, 64046, 29.761, 10116],
+        [2, "edge-api-hono", "interpreter", 1, 28.894221, 16, 64046, 27.706, 9680],
+        [2, "server-position-feed", "jit", 0, 50.339745, 3.573444375, 175790, 49.031, 13052],
+        [2, "server-position-feed", "interpreter", 1, 68.066777, 4.407279, 175790, 65.797, 11884],
+        [2, "react-dom-ssr", "interpreter", 0, 111.471782, 91, 588347, 109.936, 13412],
+        [2, "react-dom-ssr", "jit", 1, 112.696886, 91, 588347, 110.828, 14464],
+        [2, "react-tsx-native", "interpreter", 0, 53.492869, 40, 221192, 52.046, 12988],
+        [2, "react-tsx-native", "jit", 1, 52.207037, 39, 221192, 50.71, 14008],
+        [2, "prettier-format-js", "jit", 0, 329.908939, 291, 2425756, 326.337, 17428],
+        [2, "prettier-format-js", "interpreter", 1, 286.671747, 251, 2425756, 284.089, 16408],
+        [2, "spatial-delaunay-rbush", "jit", 0, 94.015843, 82, 888601, 92.602, 11548],
+        [2, "spatial-delaunay-rbush", "interpreter", 1, 130.601211, 118, 888601, 128.843, 10080],
+        [2, "protocols-msgpack-xml-csv", "interpreter", 0, 189.064185, 170, 2064667, 186.908, 13908],
+        [2, "protocols-msgpack-xml-csv", "jit", 1, 161.973558, 146, 2064667, 160.007, 15172],
+        [2, "css-linter-postcss", "jit", 0, 101.957093, 85, 467729, 100.552, 14384],
+        [2, "css-linter-postcss", "interpreter", 1, 95.434176, 80, 467729, 93.865, 13016],
+        [2, "async-sse-pipeline", "jit", 0, 33.57542, 16, 89819, 32.162, 11256],
+        [2, "async-sse-pipeline", "interpreter", 1, 32.963909, 16, 89819, 31.856, 10776],
+        [2, "search-etl-minisearch", "jit", 0, 144.027462, 130, 1358037, 142.353, 14980],
+        [2, "search-etl-minisearch", "interpreter", 1, 233.264815, 219, 1358037, 231.553, 13872],
+        [3, "server-position-feed", "interpreter", 0, 147.956004, 11.958920374999998, 175790, 146.225, 11924],
+        [3, "server-position-feed", "jit", 1, 44.575838, 3.3123636249999997, 175790, 43.35, 12868],
+        [3, "exact3-shop-page", "jit", 0, 23.684638, 1.19431, 17558, 22.621, 10136],
+        [3, "exact3-shop-page", "interpreter", 1, 20.616929, 1.074205875, 17558, 19.536, 9616],
+        [3, "graphql-engine", "interpreter", 0, 143.483868, 116, 1009942, 141.703, 12704],
+        [3, "graphql-engine", "jit", 1, 524.117292, 452, 1009942, 518.248, 13868],
+        [3, "react-dom-ssr", "jit", 0, 112.291886, 91, 588347, 110.579, 14340],
+        [3, "react-dom-ssr", "interpreter", 1, 111.788605, 92, 588347, 110.187, 13588],
+        [3, "prettier-format-js", "interpreter", 0, 307.622322, 271, 2425756, 305.016, 16456],
+        [3, "prettier-format-js", "jit", 1, 299.827999, 265, 2425756, 297.174, 17364],
+        [3, "protocols-msgpack-xml-csv", "jit", 0, 184.494289, 162, 2064667, 182.274, 15120],
+        [3, "protocols-msgpack-xml-csv", "interpreter", 1, 190.478925, 171, 2064667, 188.209, 14060],
+        [3, "search-etl-minisearch", "interpreter", 0, 217.967573, 204, 1358037, 215.885, 13896],
+        [3, "search-etl-minisearch", "jit", 1, 153.912516, 140, 1358037, 152.235, 15168],
+        [3, "spatial-delaunay-rbush", "interpreter", 0, 137.604962, 125, 888601, 135.918, 10104],
+        [3, "spatial-delaunay-rbush", "jit", 1, 88.692978, 76, 888601, 87.059, 11612],
+        [3, "edge-api-hono", "interpreter", 0, 32.030367, 18, 64046, 30.772, 9712],
+        [3, "edge-api-hono", "jit", 1, 29.537816, 17, 64046, 28.323, 10004],
+        [3, "async-sse-pipeline", "interpreter", 0, 32.943805, 16, 89819, 31.682, 10960],
+        [3, "async-sse-pipeline", "jit", 1, 32.00391, 16, 89819, 30.806, 11332],
+        [3, "css-linter-postcss", "interpreter", 0, 99.744125, 83, 467729, 98.085, 13132],
+        [3, "css-linter-postcss", "jit", 1, 97.939124, 82, 467729, 96.235, 14288],
+        [3, "react-tsx-native", "jit", 0, 54.184953, 41, 221192, 52.714, 13932],
+        [3, "react-tsx-native", "interpreter", 1, 47.653911, 35, 221192, 46.189, 13044],
+        [3, "server-access-log", "jit", 0, 37.796618, 2.170709875, 701656, 36.479, 11372],
+        [3, "server-access-log", "interpreter", 1, 38.345941, 2.2156447499999996, 701656, 37.135, 11264],
+        [4, "spatial-delaunay-rbush", "jit", 0, 83.094383, 72, 888601, 81.25, 11592],
+        [4, "spatial-delaunay-rbush", "interpreter", 1, 122.346366, 112, 888601, 120.463, 10072],
+        [4, "react-tsx-native", "jit", 0, 48.819849, 38, 221192, 47.503, 13872],
+        [4, "react-tsx-native", "interpreter", 1, 55.538027, 43, 221192, 54.143, 13040],
+        [4, "graphql-engine", "interpreter", 0, 133.569805, 108, 1009942, 132.415, 12632],
+        [4, "graphql-engine", "jit", 1, 151.107358, 123, 1009942, 149.222, 13824],
+        [4, "search-etl-minisearch", "jit", 0, 139.879597, 128, 1358037, 138.094, 15032],
+        [4, "search-etl-minisearch", "interpreter", 1, 227.609554, 216, 1358037, 225.86, 13964],
+        [4, "server-position-feed", "interpreter", 0, 43.457973, 3.2242321250000003, 175790, 41.849, 12008],
+        [4, "server-position-feed", "jit", 1, 44.27714, 3.31679075, 175790, 43.082, 12788],
+        [4, "async-sse-pipeline", "interpreter", 0, 31.551149, 16, 89819, 30.216, 10920],
+        [4, "async-sse-pipeline", "jit", 1, 29.305472, 15, 89819, 28.145, 11216],
+        [4, "exact3-shop-page", "interpreter", 0, 35.14016, 1.69936875, 17558, 33.171, 9724],
+        [4, "exact3-shop-page", "jit", 1, 21.912034, 1.124023625, 17558, 20.101, 10200],
+        [4, "edge-api-hono", "jit", 0, 28.743128, 16, 64046, 27.386, 10020],
+        [4, "edge-api-hono", "interpreter", 1, 28.147399, 17, 64046, 27.037, 9592],
+        [4, "protocols-msgpack-xml-csv", "interpreter", 0, 177.611997, 158, 2064667, 175.447, 14036],
+        [4, "protocols-msgpack-xml-csv", "jit", 1, 177.797153, 160, 2064667, 175.851, 15056],
+        [4, "server-access-log", "jit", 0, 34.718858, 2.059264625, 701656, 33.436, 11364],
+        [4, "server-access-log", "interpreter", 1, 35.505941, 2.1978387500000003, 701656, 34.405, 11132],
+        [4, "react-dom-ssr", "jit", 0, 111.622303, 91, 588347, 109.896, 14400],
+        [4, "react-dom-ssr", "interpreter", 1, 110.407302, 91, 588347, 108.818, 13408],
+        [4, "prettier-format-js", "jit", 0, 299.772634, 265, 2425756, 297.141, 17392],
+        [4, "prettier-format-js", "interpreter", 1, 290.571019, 257, 2425756, 287.869, 16308],
+        [4, "css-linter-postcss", "jit", 0, 100.9435, 87, 467729, 99.424, 14512],
+        [4, "css-linter-postcss", "interpreter", 1, 92.875114, 79, 467729, 91.283, 13196],
+        [5, "exact3-shop-page", "jit", 0, 22.73443, 1.1933725, 17558, 22.116, 10156],
+        [5, "exact3-shop-page", "interpreter", 1, 19.778752, 0.8639062499999999, 17558, 17.202, 9604],
+        [5, "protocols-msgpack-xml-csv", "jit", 0, 169.206059, 150, 2064667, 166.91, 15036],
+        [5, "protocols-msgpack-xml-csv", "interpreter", 1, 192.389811, 173, 2064667, 190.184, 13980],
+        [5, "graphql-engine", "jit", 0, 150.525484, 122, 1009942, 148.67, 13916],
+        [5, "graphql-engine", "interpreter", 1, 506.750206, 439, 1009942, 501.078, 12720],
+        [5, "async-sse-pipeline", "jit", 0, 31.021201, 16, 89819, 29.755, 11108],
+        [5, "async-sse-pipeline", "interpreter", 1, 31.52266, 17, 89819, 30.384, 10828],
+        [5, "spatial-delaunay-rbush", "interpreter", 0, 128.627357, 116, 888601, 126.976, 10032],
+        [5, "spatial-delaunay-rbush", "jit", 1, 94.364436, 82, 888601, 92.796, 11480],
+        [5, "server-position-feed", "jit", 0, 47.124745, 3.3937828750000003, 175790, 45.679, 12772],
+        [5, "server-position-feed", "interpreter", 1, 47.361307, 3.591217875, 175790, 46.047, 12120],
+        [5, "search-etl-minisearch", "interpreter", 0, 217.413042, 203, 1358037, 215.584, 13756],
+        [5, "search-etl-minisearch", "jit", 1, 153.641317, 140, 1358037, 151.859, 14940],
+        [5, "css-linter-postcss", "interpreter", 0, 92.646259, 78, 467729, 91.003, 13320],
+        [5, "css-linter-postcss", "jit", 1, 103.618344, 87, 467729, 101.926, 14444],
+        [5, "edge-api-hono", "interpreter", 0, 30.793753, 16, 64046, 29.481, 9608],
+        [5, "edge-api-hono", "jit", 1, 27.270055, 15, 64046, 25.924, 10052],
+        [5, "prettier-format-js", "interpreter", 0, 284.61581, 249, 2425756, 282.115, 16408],
+        [5, "prettier-format-js", "jit", 1, 302.716489, 268, 2425756, 300.084, 17548],
+        [5, "react-dom-ssr", "interpreter", 0, 112.102772, 91, 588347, 110.52, 13560],
+        [5, "react-dom-ssr", "jit", 1, 113.075688, 91, 588347, 111.324, 14360],
+        [5, "server-access-log", "interpreter", 0, 62.340788, 2.289173375, 701656, 60.78, 10944],
+        [5, "server-access-log", "jit", 1, 33.336305, 1.954674625, 701656, 31.88, 11484],
+        [5, "react-tsx-native", "interpreter", 0, 52.178078, 39, 221192, 50.74, 12992],
+        [5, "react-tsx-native", "jit", 1, 50.995161, 39, 221192, 49.632, 13824],
+        [6, "spatial-delaunay-rbush", "interpreter", 0, 196.18528, 169, 888601, 193.526, 10112],
+        [6, "spatial-delaunay-rbush", "jit", 1, 92.896103, 81, 888601, 91.352, 11548],
+        [6, "server-position-feed", "interpreter", 0, 50.303235, 3.59591175, 175790, 49.078, 11960],
+        [6, "server-position-feed", "jit", 1, 40.500525, 3.0600848750000003, 175790, 39.346, 12888],
+        [6, "react-dom-ssr", "jit", 0, 112.711939, 91, 588347, 110.42, 14288],
+        [6, "react-dom-ssr", "interpreter", 1, 114.303866, 92, 588347, 112.651, 13416],
+        [6, "search-etl-minisearch", "interpreter", 0, 214.636845, 201, 1358037, 212.664, 13928],
+        [6, "search-etl-minisearch", "jit", 1, 152.360015, 139, 1358037, 150.756, 14960],
+        [6, "prettier-format-js", "jit", 0, 298.236697, 264, 2425756, 295.49, 17544],
+        [6, "prettier-format-js", "interpreter", 1, 307.563624, 272, 2425756, 304.94, 16496],
+        [6, "protocols-msgpack-xml-csv", "interpreter", 0, 177.564549, 158, 2064667, 175.457, 14060],
+        [6, "protocols-msgpack-xml-csv", "jit", 1, 178.665279, 161, 2064667, 176.582, 15116],
+        [6, "graphql-engine", "interpreter", 0, 135.384649, 110, 1009942, 133.134, 12696],
+        [6, "graphql-engine", "jit", 1, 149.57038, 122, 1009942, 147.726, 13904],
+        [6, "edge-api-hono", "interpreter", 0, 29.779899, 16, 64046, 28.475, 9608],
+        [6, "edge-api-hono", "jit", 1, 27.462451, 15, 64046, 26.075, 10016],
+        [6, "exact3-shop-page", "interpreter", 0, 23.797242, 1.176237125, 17558, 22.436, 9660],
+        [6, "exact3-shop-page", "jit", 1, 22.49896, 1.13974625, 17558, 21.269, 10120],
+        [6, "react-tsx-native", "interpreter", 0, 49.38688, 36, 221192, 48.288, 13232],
+        [6, "react-tsx-native", "jit", 1, 53.763495, 41, 221192, 52.269, 13884],
+        [6, "css-linter-postcss", "interpreter", 0, 113.62949, 89, 467729, 111.036, 13208],
+        [6, "css-linter-postcss", "jit", 1, 103.926156, 88, 467729, 102.359, 14328],
+        [6, "server-access-log", "jit", 0, 36.413024, 2.07765, 701656, 35.06, 11416],
+        [6, "server-access-log", "interpreter", 1, 38.876098, 2.2595966250000004, 701656, 37.615, 11028],
+        [6, "async-sse-pipeline", "jit", 0, 32.003701, 16, 89819, 30.761, 11308],
+        [6, "async-sse-pipeline", "interpreter", 1, 34.596723, 18, 89819, 32.71, 11084],
+        [7, "async-sse-pipeline", "interpreter", 0, 103.507041, 61, 89819, 101.787, 10852],
+        [7, "async-sse-pipeline", "jit", 1, 28.834326, 14, 89819, 27.473, 11180],
+        [7, "css-linter-postcss", "jit", 0, 100.020479, 86, 467729, 98.592, 14292],
+        [7, "css-linter-postcss", "interpreter", 1, 100.51126, 84, 467729, 98.769, 13208],
+        [7, "graphql-engine", "jit", 0, 136.753659, 113, 1009942, 135.257, 13804],
+        [7, "graphql-engine", "interpreter", 1, 133.993034, 108, 1009942, 132.3, 12848],
+        [7, "exact3-shop-page", "jit", 0, 22.206721, 1.1593035, 17558, 21.042, 10224],
+        [7, "exact3-shop-page", "interpreter", 1, 23.596148, 1.190918, 17558, 22.397, 9576],
+        [7, "spatial-delaunay-rbush", "jit", 0, 87.169592, 76, 888601, 85.601, 11608],
+        [7, "spatial-delaunay-rbush", "interpreter", 1, 136.99517, 126, 888601, 135.435, 10128],
+        [7, "server-position-feed", "jit", 0, 47.066151, 3.4238219999999995, 175790, 45.736, 12948],
+        [7, "server-position-feed", "interpreter", 1, 49.122141, 3.621237250000001, 175790, 47.854, 12124],
+        [7, "server-access-log", "interpreter", 0, 35.324014, 2.089251625, 701656, 34.145, 11144],
+        [7, "server-access-log", "jit", 1, 36.920472, 2.18972675, 701656, 35.734, 11380],
+        [7, "protocols-msgpack-xml-csv", "jit", 0, 166.607413, 149, 2064667, 164.651, 15176],
+        [7, "protocols-msgpack-xml-csv", "interpreter", 1, 190.220748, 170, 2064667, 188.207, 14052],
+        [7, "react-dom-ssr", "interpreter", 0, 106.747354, 85, 588347, 105.057, 13564],
+        [7, "react-dom-ssr", "jit", 1, 122.079648, 99, 588347, 120.292, 14424],
+        [7, "prettier-format-js", "interpreter", 0, 284.890288, 251, 2425756, 282.308, 16332],
+        [7, "prettier-format-js", "jit", 1, 322.416595, 287, 2425756, 319.824, 17516],
+        [7, "react-tsx-native", "jit", 0, 52.177818, 39, 221192, 50.662, 13972],
+        [7, "react-tsx-native", "interpreter", 1, 72.515215, 50, 221192, 70.215, 13164],
+        [7, "search-etl-minisearch", "jit", 0, 151.447463, 139, 1358037, 149.766, 14944],
+        [7, "search-etl-minisearch", "interpreter", 1, 216.990073, 203, 1358037, 215.196, 13856],
+        [7, "edge-api-hono", "jit", 0, 32.085263, 18, 64046, 30.774, 10032],
+        [7, "edge-api-hono", "interpreter", 1, 29.564273, 17, 64046, 28.416, 9628],
+        [8, "spatial-delaunay-rbush", "jit", 0, 312.948729, 284, 888601, 309.308, 11560],
+        [8, "spatial-delaunay-rbush", "interpreter", 1, 444.616086, 418, 888601, 438.17, 9724],
+        [8, "css-linter-postcss", "jit", 0, 104.161417, 88, 467729, 102.391, 14364],
+        [8, "css-linter-postcss", "interpreter", 1, 86.375946, 74, 467729, 84.735, 13308],
+        [8, "react-dom-ssr", "interpreter", 0, 108.825271, 90, 588347, 107.302, 13552],
+        [8, "react-dom-ssr", "jit", 1, 112.195585, 91, 588347, 110.632, 14144],
+        [8, "graphql-engine", "jit", 0, 151.119755, 124, 1009942, 149.301, 13940],
+        [8, "graphql-engine", "interpreter", 1, 133.905065, 108, 1009942, 132.171, 12724],
+        [8, "search-etl-minisearch", "jit", 0, 154.408974, 141, 1358037, 152.781, 15000],
+        [8, "search-etl-minisearch", "interpreter", 1, 216.814032, 203, 1358037, 214.903, 13840],
+        [8, "exact3-shop-page", "interpreter", 0, 20.363022, 1.0776953749999998, 17558, 19.216, 9492],
+        [8, "exact3-shop-page", "jit", 1, 24.148649, 1.2212631250000001, 17558, 22.992, 10528],
+        [8, "react-tsx-native", "interpreter", 0, 49.707401, 38, 221192, 48.316, 13220],
+        [8, "react-tsx-native", "jit", 1, 53.703703, 40, 221192, 52.363, 13872],
+        [8, "prettier-format-js", "interpreter", 0, 283.970133, 250, 2425756, 281.64, 16352],
+        [8, "prettier-format-js", "jit", 1, 322.89748, 287, 2425756, 320.427, 17404],
+        [8, "protocols-msgpack-xml-csv", "interpreter", 0, 177.615747, 160, 2064667, 175.273, 13864],
+        [8, "protocols-msgpack-xml-csv", "jit", 1, 187.818717, 165, 2064667, 185.416, 15164],
+        [8, "server-access-log", "interpreter", 0, 36.25167, 2.088554875, 701656, 34.901, 11100],
+        [8, "server-access-log", "jit", 1, 37.159066, 2.220814, 701656, 36.056, 11368],
+        [8, "async-sse-pipeline", "interpreter", 0, 30.099274, 16, 89819, 28.911, 10852],
+        [8, "async-sse-pipeline", "jit", 1, 34.727556, 18, 89819, 33.506, 11220],
+        [8, "edge-api-hono", "jit", 0, 28.158544, 15, 64046, 26.919, 10128],
+        [8, "edge-api-hono", "interpreter", 1, 28.945159, 16, 64046, 27.548, 9596],
+        [8, "server-position-feed", "jit", 0, 50.55313, 3.542005624999999, 175790, 49.291, 13060],
+        [8, "server-position-feed", "interpreter", 1, 68.344643, 4.436803875000001, 175790, 66.31, 12188],
+        [9, "css-linter-postcss", "interpreter", 0, 94.252561, 80, 467729, 92.356, 13288],
+        [9, "css-linter-postcss", "jit", 1, 99.28402, 84, 467729, 97.017, 14496],
+        [9, "graphql-engine", "interpreter", 0, 130.176419, 107, 1009942, 128.388, 12840],
+        [9, "graphql-engine", "jit", 1, 149.711838, 121, 1009942, 147.912, 13884],
+        [9, "async-sse-pipeline", "jit", 0, 30.538857, 17, 89819, 29.285, 11244],
+        [9, "async-sse-pipeline", "interpreter", 1, 33.460264, 17, 89819, 32.356, 10724],
+        [9, "react-dom-ssr", "jit", 0, 111.222147, 91, 588347, 109.608, 14040],
+        [9, "react-dom-ssr", "interpreter", 1, 114.772824, 92, 588347, 113.082, 13484],
+        [9, "prettier-format-js", "jit", 0, 299.800134, 265, 2425756, 297.26, 17404],
+        [9, "prettier-format-js", "interpreter", 1, 296.684926, 262, 2425756, 294.181, 16388],
+        [9, "server-position-feed", "interpreter", 0, 47.654952, 3.4576501250000002, 175790, 46.242, 11892],
+        [9, "server-position-feed", "jit", 1, 68.503966, 4.461563, 175790, 67.038, 12928],
+        [9, "exact3-shop-page", "jit", 0, 36.836098, 1.7847853749999998, 17558, 34.504, 10220],
+        [9, "exact3-shop-page", "interpreter", 1, 36.511045, 1.68570975, 17558, 34.235, 9516],
+        [9, "spatial-delaunay-rbush", "interpreter", 0, 128.599908, 116, 888601, 126.823, 9972],
+        [9, "spatial-delaunay-rbush", "jit", 1, 94.113186, 82, 888601, 92.594, 11468],
+        [9, "server-access-log", "jit", 0, 36.182347, 2.0833139999999997, 701656, 34.989, 11452],
+        [9, "server-access-log", "interpreter", 1, 33.59542, 1.9788218749999995, 701656, 32.356, 11244],
+        [9, "edge-api-hono", "interpreter", 0, 47.183598, 24, 64046, 44.981, 9712],
+        [9, "edge-api-hono", "jit", 1, 30.644482, 17, 64046, 29.274, 9984],
+        [9, "search-etl-minisearch", "interpreter", 0, 233.554346, 219, 1358037, 231.598, 13788],
+        [9, "search-etl-minisearch", "jit", 1, 153.949078, 140, 1358037, 152.251, 15192],
+        [9, "protocols-msgpack-xml-csv", "jit", 0, 169.025277, 150, 2064667, 167.155, 15272],
+        [9, "protocols-msgpack-xml-csv", "interpreter", 1, 193.431478, 170, 2064667, 191.153, 14112],
+        [9, "react-tsx-native", "jit", 0, 52.550214, 39, 221192, 51.044, 13932],
+        [9, "react-tsx-native", "interpreter", 1, 44.305629, 33, 221192, 42.873, 13152],
+        [10, "server-position-feed", "interpreter", 0, 44.833181, 3.353646125, 175790, 43.588, 11948],
+        [10, "server-position-feed", "jit", 1, 53.965735, 3.5861266249999995, 175790, 51.276, 12900],
+        [10, "react-tsx-native", "jit", 0, 61.225266, 45, 221192, 59.15, 13912],
+        [10, "react-tsx-native", "interpreter", 1, 45.832609, 36, 221192, 44.554, 13292],
+        [10, "async-sse-pipeline", "jit", 0, 33.693754, 17, 89819, 32.519, 11148],
+        [10, "async-sse-pipeline", "interpreter", 1, 28.339326, 15, 89819, 27.243, 10892],
+        [10, "react-dom-ssr", "interpreter", 0, 102.471937, 84, 588347, 100.955, 13396],
+        [10, "react-dom-ssr", "jit", 1, 116.887512, 98, 588347, 114.788, 14232],
+        [10, "graphql-engine", "interpreter", 0, 131.419545, 108, 1009942, 129.575, 12692],
+        [10, "graphql-engine", "jit", 1, 141.789598, 115, 1009942, 139.778, 13724],
+        [10, "spatial-delaunay-rbush", "interpreter", 0, 134.897045, 124, 888601, 133.335, 9980],
+        [10, "spatial-delaunay-rbush", "jit", 1, 85.675529, 75, 888601, 84.101, 11556],
+        [10, "edge-api-hono", "interpreter", 0, 31.238441, 18, 64046, 29.551, 9560],
+        [10, "edge-api-hono", "jit", 1, 26.353232, 14, 64046, 25.092, 10096],
+        [10, "server-access-log", "jit", 0, 34.009066, 2.0470379999999997, 701656, 32.668, 11360],
+        [10, "server-access-log", "interpreter", 1, 34.03042, 2.0257683749999997, 701656, 32.424, 11164],
+        [10, "exact3-shop-page", "interpreter", 0, 19.736721, 1.0101042500000001, 17558, 18.62, 9672],
+        [10, "exact3-shop-page", "jit", 1, 20.130731, 1.0428451250000002, 17558, 18.741, 10348],
+        [10, "protocols-msgpack-xml-csv", "jit", 0, 176.885069, 160, 2064667, 174.825, 15080],
+        [10, "protocols-msgpack-xml-csv", "interpreter", 1, 175.231632, 158, 2064667, 173.081, 13956],
+        [10, "css-linter-postcss", "interpreter", 0, 96.615739, 82, 467729, 95.003, 13076],
+        [10, "css-linter-postcss", "jit", 1, 96.143864, 82, 467729, 94.461, 14392],
+        [10, "prettier-format-js", "interpreter", 0, 304.326697, 271, 2425756, 302.006, 16360],
+        [10, "prettier-format-js", "jit", 1, 298.67753, 265, 2425756, 296.01, 17452],
+        [10, "search-etl-minisearch", "jit", 0, 151.861838, 139, 1358037, 150.232, 14904],
+        [10, "search-etl-minisearch", "interpreter", 1, 217.121897, 203, 1358037, 215.348, 13860],
+        [11, "css-linter-postcss", "jit", 0, 129.556003, 95, 467729, 127.438, 14484],
+        [11, "css-linter-postcss", "interpreter", 1, 98.773603, 83, 467729, 97.175, 13368],
+        [11, "prettier-format-js", "jit", 0, 300.024718, 265, 2425756, 297.387, 17392],
+        [11, "prettier-format-js", "interpreter", 1, 301.740186, 272, 2425756, 299.276, 16368],
+        [11, "exact3-shop-page", "jit", 0, 18.499897, 0.9533594999999999, 17558, 17.148, 10176],
+        [11, "exact3-shop-page", "interpreter", 1, 21.122346, 1.08195975, 17558, 19.951, 9612],
+        [11, "react-dom-ssr", "jit", 0, 116.674647, 98, 588347, 114.594, 14256],
+        [11, "react-dom-ssr", "interpreter", 1, 106.359126, 86, 588347, 104.699, 13416],
+        [11, "protocols-msgpack-xml-csv", "interpreter", 0, 188.728873, 170, 2064667, 185.958, 13972],
+        [11, "protocols-msgpack-xml-csv", "jit", 1, 170.774757, 152, 2064667, 168.819, 15260],
+        [11, "edge-api-hono", "jit", 0, 29.308076, 17, 64046, 28.112, 10144],
+        [11, "edge-api-hono", "interpreter", 1, 27.863128, 16, 64046, 26.329, 9604],
+        [11, "search-etl-minisearch", "interpreter", 0, 234.817263, 220, 1358037, 232.817, 13868],
+        [11, "search-etl-minisearch", "jit", 1, 145.718817, 131, 1358037, 143.799, 14936],
+        [11, "spatial-delaunay-rbush", "jit", 0, 91.580113, 81, 888601, 90.207, 11484],
+        [11, "spatial-delaunay-rbush", "interpreter", 1, 127.301628, 116, 888601, 125.32, 10112],
+        [11, "server-access-log", "interpreter", 0, 38.328597, 2.238978125, 701656, 37.15, 10960],
+        [11, "server-access-log", "jit", 1, 33.925629, 2.1039195, 701656, 32.742, 11380],
+        [11, "react-tsx-native", "interpreter", 0, 52.134015, 40, 221192, 50.773, 13084],
+        [11, "react-tsx-native", "jit", 1, 50.233599, 39, 221192, 48.752, 13968],
+        [11, "async-sse-pipeline", "interpreter", 0, 32.206565, 17, 89819, 31.01, 10856],
+        [11, "async-sse-pipeline", "jit", 1, 31.806149, 16, 89819, 30.544, 11232],
+        [11, "graphql-engine", "jit", 0, 149.870796, 123, 1009942, 148.065, 13860],
+        [11, "graphql-engine", "interpreter", 1, 135.18491, 108, 1009942, 133.197, 12764],
+        [11, "server-position-feed", "jit", 0, 50.701463, 3.532012125, 175790, 49.275, 12896],
+        [11, "server-position-feed", "interpreter", 1, 67.790579, 4.467865, 175790, 65.816, 12108],
+        [12, "spatial-delaunay-rbush", "jit", 0, 80.514487, 71, 888601, 79.162, 11516],
+        [12, "spatial-delaunay-rbush", "interpreter", 1, 125.605273, 116, 888601, 123.866, 10104],
+        [12, "server-access-log", "jit", 0, 37.92891, 2.2437111250000004, 701656, 36.71, 11640],
+        [12, "server-access-log", "interpreter", 1, 35.984535, 2.1721682499999995, 701656, 34.418, 11028],
+        [12, "react-dom-ssr", "interpreter", 0, 113.449647, 92, 588347, 111.831, 13408],
+        [12, "react-dom-ssr", "jit", 1, 112.393449, 91, 588347, 110.638, 14196],
+        [12, "async-sse-pipeline", "jit", 0, 32.624222, 17, 89819, 31.236, 11012],
+        [12, "async-sse-pipeline", "interpreter", 1, 34.708649, 18, 89819, 32.921, 10852],
+        [12, "exact3-shop-page", "interpreter", 0, 22.751825, 1.1257618749999998, 17558, 21.27, 9576],
+        [12, "exact3-shop-page", "jit", 1, 21.175002, 1.1316341250000002, 17558, 19.999, 10164],
+        [12, "graphql-engine", "jit", 0, 141.357515, 115, 1009942, 139.294, 13932],
+        [12, "graphql-engine", "interpreter", 1, 146.089181, 116, 1009942, 144.139, 12724],
+        [12, "search-etl-minisearch", "interpreter", 0, 216.169918, 203, 1358037, 214.227, 13900],
+        [12, "search-etl-minisearch", "jit", 1, 154.007411, 140, 1358037, 152.188, 15148],
+        [12, "edge-api-hono", "interpreter", 0, 29.888232, 16, 64046, 28.567, 9796],
+        [12, "edge-api-hono", "jit", 1, 32.019326, 18, 64046, 30.237, 10076],
+        [12, "server-position-feed", "jit", 0, 48.243077, 3.4002607499999997, 175790, 46.625, 12992],
+        [12, "server-position-feed", "interpreter", 1, 42.568858, 3.090045875, 175790, 41.013, 12200],
+        [12, "react-tsx-native", "jit", 0, 55.37985, 40, 221192, 53.944, 13824],
+        [12, "react-tsx-native", "interpreter", 1, 49.305005, 37, 221192, 47.925, 13220],
+        [12, "css-linter-postcss", "interpreter", 0, 98.152719, 84, 467729, 96.572, 13392],
+        [12, "css-linter-postcss", "jit", 1, 97.341625, 81, 467729, 95.528, 14428],
+        [12, "protocols-msgpack-xml-csv", "jit", 0, 179.555852, 161, 2064667, 177.529, 15084],
+        [12, "protocols-msgpack-xml-csv", "interpreter", 1, 179.076267, 159, 2064667, 176.587, 13992],
+        [12, "prettier-format-js", "interpreter", 0, 307.216229, 272, 2425756, 304.689, 16364],
+        [12, "prettier-format-js", "jit", 1, 300.955342, 266, 2425756, 298.158, 17376],
+        [13, "graphql-engine", "interpreter", 0, 140.262931, 116, 1009942, 137.897, 12784],
+        [13, "graphql-engine", "jit", 1, 150.277932, 123, 1009942, 148.421, 13828],
+        [13, "protocols-msgpack-xml-csv", "interpreter", 0, 191.051217, 172, 2064667, 188.828, 14092],
+        [13, "protocols-msgpack-xml-csv", "jit", 1, 167.762829, 149, 2064667, 165.756, 15120],
+        [13, "async-sse-pipeline", "interpreter", 0, 49.216255, 22, 89819, 47.526, 10932],
+        [13, "async-sse-pipeline", "jit", 1, 34.237399, 18, 89819, 32.975, 11048],
+        [13, "edge-api-hono", "jit", 0, 26.938441, 15, 64046, 25.745, 10104],
+        [13, "edge-api-hono", "interpreter", 1, 29.943909, 16, 64046, 28.591, 9572],
+        [13, "prettier-format-js", "jit", 0, 321.028052, 286, 2425756, 318.149, 17556],
+        [13, "prettier-format-js", "interpreter", 1, 288.833102, 255, 2425756, 286.258, 16436],
+        [13, "exact3-shop-page", "jit", 0, 24.346825, 1.23849625, 17558, 23.139, 10188],
+        [13, "exact3-shop-page", "interpreter", 1, 20.5937, 1.04320325, 17558, 18.819, 9648],
+        [13, "css-linter-postcss", "jit", 0, 103.859073, 88, 467729, 102.092, 14328],
+        [13, "css-linter-postcss", "interpreter", 1, 92.576572, 77, 467729, 90.747, 13128],
+        [13, "react-dom-ssr", "jit", 0, 117.778345, 98, 588347, 116.068, 14272],
+        [13, "react-dom-ssr", "interpreter", 1, 105.870531, 85, 588347, 104.21, 13524],
+        [13, "server-position-feed", "interpreter", 0, 50.529484, 3.619987375, 175790, 49.225, 12080],
+        [13, "server-position-feed", "jit", 1, 48.487713, 3.65081425, 175790, 46.748, 12736],
+        [13, "server-access-log", "interpreter", 0, 37.524952, 2.223828375, 701656, 36.258, 11084],
+        [13, "server-access-log", "jit", 1, 35.056514, 2.147174625, 701656, 33.438, 11508],
+        [13, "search-etl-minisearch", "jit", 0, 160.390068, 145, 1358037, 157.947, 14980],
+        [13, "search-etl-minisearch", "interpreter", 1, 215.755334, 203, 1358037, 213.924, 13760],
+        [13, "react-tsx-native", "interpreter", 0, 51.376724, 39, 221192, 50.063, 13196],
+        [13, "react-tsx-native", "jit", 1, 72.849851, 52, 221192, 70.573, 13940],
+        [13, "spatial-delaunay-rbush", "interpreter", 0, 142.943087, 131, 888601, 140.518, 10056],
+        [13, "spatial-delaunay-rbush", "jit", 1, 88.965321, 76, 888601, 87.136, 11560],
+        [14, "prettier-format-js", "interpreter", 0, 304.37503, 273, 2425756, 301.998, 16268],
+        [14, "prettier-format-js", "jit", 1, 323.545761, 287, 2425756, 321.016, 17356],
+        [14, "search-etl-minisearch", "jit", 0, 144.679754, 130, 1358037, 142.911, 15156],
+        [14, "search-etl-minisearch", "interpreter", 1, 226.565596, 216, 1358037, 224.863, 13856],
+        [14, "graphql-engine", "interpreter", 0, 127.843346, 105, 1009942, 126.555, 12632],
+        [14, "graphql-engine", "jit", 1, 144.840015, 121, 1009942, 143.18, 13844],
+        [14, "spatial-delaunay-rbush", "jit", 0, 82.824644, 71, 888601, 81.323, 11500],
+        [14, "spatial-delaunay-rbush", "interpreter", 1, 135.700534, 125, 888601, 134.009, 10044],
+        [14, "css-linter-postcss", "interpreter", 0, 88.53579, 75, 467729, 86.903, 13248],
+        [14, "css-linter-postcss", "jit", 1, 97.760219, 85, 467729, 96.22, 14428],
+        [14, "exact3-shop-page", "interpreter", 0, 19.6412, 0.949694125, 17558, 18.284, 9620],
+        [14, "exact3-shop-page", "jit", 1, 20.032919, 1.030501375, 17558, 18.922, 10296],
+        [14, "async-sse-pipeline", "jit", 0, 31.106514, 16, 89819, 29.778, 11248],
+        [14, "async-sse-pipeline", "interpreter", 1, 32.190003, 17, 89819, 30.458, 10808],
+        [14, "protocols-msgpack-xml-csv", "interpreter", 0, 176.738299, 157, 2064667, 174.451, 13836],
+        [14, "protocols-msgpack-xml-csv", "jit", 1, 179.561841, 160, 2064667, 177.639, 15156],
+        [14, "server-position-feed", "interpreter", 0, 48.321723, 3.427851874999999, 175790, 46.895, 12168],
+        [14, "server-position-feed", "jit", 1, 50.708808, 3.8021553749999994, 175790, 48.982, 12844],
+        [14, "edge-api-hono", "interpreter", 0, 29.360628, 16, 64046, 28.111, 9632],
+        [14, "edge-api-hono", "jit", 1, 31.478597, 17, 64046, 30.298, 10008],
+        [14, "react-dom-ssr", "interpreter", 0, 105.06975, 85, 588347, 103.614, 13600],
+        [14, "react-dom-ssr", "jit", 1, 119.736418, 97, 588347, 118.02, 14212],
+        [14, "react-tsx-native", "interpreter", 0, 48.425577, 37, 221192, 46.877, 13172],
+        [14, "react-tsx-native", "jit", 1, 55.437558, 43, 221192, 53.569, 13952],
+        [14, "server-access-log", "jit", 0, 34.887399, 2.0867579999999997, 701656, 33.795, 11360],
+        [14, "server-access-log", "interpreter", 1, 37.531983, 2.252109625, 701656, 36.376, 10944],
+        [15, "exact3-shop-page", "jit", 0, 19.307607, 0.9852084999999999, 17558, 17.861, 10164],
+        [15, "exact3-shop-page", "interpreter", 1, 17.650418, 0.87931, 17558, 16.587, 9732],
+        [15, "server-access-log", "interpreter", 0, 37.38667, 2.184961125, 701656, 35.622, 11112],
+        [15, "server-access-log", "jit", 1, 37.647399, 2.20252625, 701656, 36.511, 11396],
+        [15, "edge-api-hono", "jit", 0, 26.082919, 14, 64046, 25.104, 10040],
+        [15, "edge-api-hono", "interpreter", 1, 28.612242, 16, 64046, 27.277, 9764],
+        [15, "search-etl-minisearch", "interpreter", 0, 227.754762, 216, 1358037, 225.606, 13716],
+        [15, "search-etl-minisearch", "jit", 1, 138.601159, 127, 1358037, 136.813, 14912],
+        [15, "react-tsx-native", "jit", 0, 54.031568, 41, 221192, 52.664, 14044],
+        [15, "react-tsx-native", "interpreter", 1, 47.455942, 36, 221192, 46.038, 12952],
+        [15, "spatial-delaunay-rbush", "interpreter", 0, 131.889492, 122, 888601, 130.228, 10128],
+        [15, "spatial-delaunay-rbush", "jit", 1, 88.709332, 77, 888601, 87.169, 11388],
+        [15, "prettier-format-js", "jit", 0, 322.464616, 287, 2425756, 319.934, 17468],
+        [15, "prettier-format-js", "interpreter", 1, 288.369716, 254, 2425756, 285.982, 16388],
+        [15, "react-dom-ssr", "jit", 0, 119.321262, 97, 588347, 117.718, 14348],
+        [15, "react-dom-ssr", "interpreter", 1, 106.866677, 86, 588347, 105.173, 13424],
+        [15, "css-linter-postcss", "jit", 0, 103.500114, 87, 467729, 101.872, 14308],
+        [15, "css-linter-postcss", "interpreter", 1, 93.679645, 77, 467729, 91.968, 13244],
+        [15, "server-position-feed", "jit", 0, 49.972036, 3.5331318749999996, 175790, 48.748, 12784],
+        [15, "server-position-feed", "interpreter", 1, 67.689642, 4.410046, 175790, 65.634, 12020],
+        [15, "graphql-engine", "jit", 0, 150.020223, 123, 1009942, 148.26, 13912],
+        [15, "graphql-engine", "interpreter", 1, 134.496888, 108, 1009942, 132.79, 12752],
+        [15, "protocols-msgpack-xml-csv", "jit", 0, 183.001998, 161, 2064667, 180.956, 15296],
+        [15, "protocols-msgpack-xml-csv", "interpreter", 1, 178.28559, 159, 2064667, 176.189, 14024],
+        [15, "async-sse-pipeline", "interpreter", 0, 33.856826, 16, 89819, 32.651, 10792],
+        [15, "async-sse-pipeline", "jit", 1, 32.006357, 16, 89819, 30.859, 11236],
+        [16, "exact3-shop-page", "jit", 0, 20.782918, 1.032767125, 17558, 19.394, 10220],
+        [16, "exact3-shop-page", "interpreter", 1, 18.201252, 0.9349544999999999, 17558, 17.513, 9740],
+        [16, "react-tsx-native", "interpreter", 0, 50.974015, 38, 221192, 49.229, 13092],
+        [16, "react-tsx-native", "jit", 1, 49.418546, 38, 221192, 48.173, 14052],
+        [16, "server-access-log", "interpreter", 0, 35.967764, 2.1075522499999995, 701656, 34.773, 10936],
+        [16, "server-access-log", "jit", 1, 31.72917, 1.9611785, 701656, 30.807, 11556],
+        [16, "async-sse-pipeline", "jit", 0, 32.052971, 16, 89819, 30.933, 11040],
+        [16, "async-sse-pipeline", "interpreter", 1, 31.171879, 17, 89819, 30.05, 10828],
+        [16, "server-position-feed", "jit", 0, 47.578129, 3.38244175, 175790, 46.374, 12784],
+        [16, "server-position-feed", "interpreter", 1, 50.387453, 3.58334025, 175790, 49.078, 12240],
+        [16, "search-etl-minisearch", "jit", 0, 144.383348, 131, 1358037, 142.649, 14884],
+        [16, "search-etl-minisearch", "interpreter", 1, 233.098929, 219, 1358037, 231.246, 13812],
+        [16, "edge-api-hono", "jit", 0, 28.977659, 16, 64046, 27.505, 9952],
+        [16, "edge-api-hono", "interpreter", 1, 29.240472, 16, 64046, 27.48, 9548],
+        [16, "prettier-format-js", "interpreter", 0, 284.137581, 250, 2425756, 281.7, 16484],
+        [16, "prettier-format-js", "jit", 1, 322.742793, 288, 2425756, 320.202, 17364],
+        [16, "react-dom-ssr", "interpreter", 0, 105.436729, 86, 588347, 103.606, 13588],
+        [16, "react-dom-ssr", "jit", 1, 118.560168, 98, 588347, 116.9, 14360],
+        [16, "spatial-delaunay-rbush", "jit", 0, 87.740737, 76, 888601, 86.018, 11524],
+        [16, "spatial-delaunay-rbush", "interpreter", 1, 134.136264, 124, 888601, 132.588, 9960],
+        [16, "css-linter-postcss", "jit", 0, 97.091155, 82, 467729, 95.411, 14496],
+        [16, "css-linter-postcss", "interpreter", 1, 96.409645, 82, 467729, 94.925, 13324],
+        [16, "protocols-msgpack-xml-csv", "interpreter", 0, 176.93731, 159, 2064667, 174.812, 13864],
+        [16, "protocols-msgpack-xml-csv", "jit", 1, 170.755277, 151, 2064667, 168.522, 15040],
+        [16, "graphql-engine", "jit", 0, 147.313348, 119, 1009942, 145.341, 13992],
+        [16, "graphql-engine", "interpreter", 1, 133.859024, 107, 1009942, 131.992, 12952],
+        [17, "protocols-msgpack-xml-csv", "jit", 0, 163.054131, 147, 2064667, 160.695, 15140],
+        [17, "protocols-msgpack-xml-csv", "interpreter", 1, 184.499029, 169, 2064667, 182.656, 13840],
+        [17, "server-access-log", "jit", 0, 106.473343, 6.9096231249999995, 701656, 103.856, 11416],
+        [17, "server-access-log", "interpreter", 1, 34.275055, 1.985468875, 701656, 32.772, 10972],
+        [17, "graphql-engine", "interpreter", 0, 141.256577, 116, 1009942, 139.637, 12780],
+        [17, "graphql-engine", "jit", 1, 140.422566, 114, 1009942, 138.314, 13940],
+        [17, "prettier-format-js", "jit", 0, 300.004093, 265, 2425756, 297.25, 17524],
+        [17, "prettier-format-js", "interpreter", 1, 305.864406, 272, 2425756, 303.427, 16288],
+        [17, "server-position-feed", "interpreter", 0, 46.281359, 3.4445316249999998, 175790, 44.908, 12132],
+        [17, "server-position-feed", "jit", 1, 47.914901, 3.5255667500000003, 175790, 46.73, 12952],
+        [17, "react-tsx-native", "jit", 0, 51.207036, 39, 221192, 49.79, 14008],
+        [17, "react-tsx-native", "interpreter", 1, 56.266464, 43, 221192, 54.162, 13032],
+        [17, "exact3-shop-page", "interpreter", 0, 21.325159, 1.142819125, 17558, 20.196, 9568],
+        [17, "exact3-shop-page", "jit", 1, 23.384117, 1.2230925, 17558, 22.254, 10364],
+        [17, "react-dom-ssr", "jit", 0, 112.445949, 91, 588347, 110.832, 14048],
+        [17, "react-dom-ssr", "interpreter", 1, 116.843657, 93, 588347, 115.025, 13504],
+        [17, "async-sse-pipeline", "interpreter", 0, 32.494066, 16, 89819, 31.174, 10960],
+        [17, "async-sse-pipeline", "jit", 1, 34.547139, 18, 89819, 33.207, 11244],
+        [17, "spatial-delaunay-rbush", "interpreter", 0, 150.366942, 132, 888601, 148.0, 9984],
+        [17, "spatial-delaunay-rbush", "jit", 1, 94.048603, 82, 888601, 92.536, 11668],
+        [17, "edge-api-hono", "interpreter", 0, 31.651201, 16, 64046, 30.391, 9668],
+        [17, "edge-api-hono", "jit", 1, 31.828337, 17, 64046, 30.572, 10116],
+        [17, "search-etl-minisearch", "interpreter", 0, 217.361376, 204, 1358037, 215.647, 13848],
+        [17, "search-etl-minisearch", "jit", 1, 155.679443, 141, 1358037, 153.814, 14900],
+        [17, "css-linter-postcss", "interpreter", 0, 99.418343, 83, 467729, 97.852, 13212],
+        [17, "css-linter-postcss", "jit", 1, 98.17376, 82, 467729, 96.936, 14336]
+      ]
+    },
+    "Pixel 10a": {
+      "androidVersion": 16,
+      "batteryCelsiusBeforeRound": [
+        40.1,
+        40.1,
+        40.1,
+        40.1,
+        40.1,
+        40.1,
+        40.1,
+        40.1,
+        40.1,
+        40.1,
+        40.4,
+        40.4,
+        40.4,
+        40.4,
+        40.4,
+        40.4,
+        40.4,
+        40.4
+      ],
+      "summary": {
+        "totalElapsedMs": {
+          "medians": [
+            2976.19,
+            2827.859
+          ],
+          "change": [
+            -3.27,
+            -7.316,
+            -1.242
+          ]
+        },
+        "totalCpuMs": {
+          "medians": [
+            2789.715,
+            2615.052
+          ],
+          "change": [
+            -5.651,
+            -8.302,
+            -0.666
+          ]
+        },
+        "geometricMeanElapsedChange": [
+          -2.252,
+          -7.3,
+          6.894
+        ],
+        "meanPeakRssKiB": {
+          "medians": [
+            13062.615,
+            13930.0
+          ],
+          "change": [
+            6.591,
+            6.439,
+            6.761
+          ]
+        },
+        "shellPilotElapsedChange": [
+          -3.942,
+          -6.826,
+          -1.625
+        ],
+        "excludingSearchAndSpatialMs": {
+          "medians": [
+            2255.621,
+            2298.403
+          ],
+          "change": [
+            3.384,
+            -0.876,
+            6.599
+          ]
+        }
+      },
+      "byApplication": {
+        "async-sse-pipeline": {
+          "elapsedMs": {
+            "medians": [
+              94.929,
+              97.955
+            ],
+            "change": [
+              9.216,
+              -2.111,
+              22.301
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              36.0,
+              37.0
+            ],
+            "change": [
+              2.778,
+              -1.19,
+              13.405
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              90.525,
+              92.65
+            ],
+            "change": [
+              10.546,
+              -0.373,
+              21.611
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              11590.0,
+              11848.0
+            ],
+            "change": [
+              2.348,
+              1.719,
+              3.055
+            ]
+          }
+        },
+        "css-linter-postcss": {
+          "elapsedMs": {
+            "medians": [
+              213.204,
+              226.914
+            ],
+            "change": [
+              6.311,
+              2.525,
+              11.279
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              155.0,
+              166.0
+            ],
+            "change": [
+              7.444,
+              3.685,
+              11.629
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              201.121,
+              221.365
+            ],
+            "change": [
+              7.368,
+              5.458,
+              13.59
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              13996.0,
+              15070.0
+            ],
+            "change": [
+              7.776,
+              7.239,
+              8.326
+            ]
+          }
+        },
+        "edge-api-hono": {
+          "elapsedMs": {
+            "medians": [
+              92.041,
+              92.405
+            ],
+            "change": [
+              1.762,
+              -15.165,
+              28.533
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              39.0,
+              39.5
+            ],
+            "change": [
+              1.282,
+              -16.176,
+              52.5
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              87.93,
+              83.007
+            ],
+            "change": [
+              -1.638,
+              -13.327,
+              11.878
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              10418.0,
+              10800.0
+            ],
+            "change": [
+              3.58,
+              3.118,
+              4.444
+            ]
+          }
+        },
+        "exact3-shop-page": {
+          "elapsedMs": {
+            "medians": [
+              66.079,
+              74.868
+            ],
+            "change": [
+              1.156,
+              -2.654,
+              35.668
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              2.801,
+              2.952
+            ],
+            "change": [
+              1.191,
+              -7.104,
+              39.755
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              62.274,
+              71.439
+            ],
+            "change": [
+              1.673,
+              -4.064,
+              26.892
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              10288.0,
+              10926.0
+            ],
+            "change": [
+              6.065,
+              5.566,
+              6.488
+            ]
+          }
+        },
+        "graphql-engine": {
+          "elapsedMs": {
+            "medians": [
+              299.199,
+              303.76
+            ],
+            "change": [
+              2.998,
+              -1.626,
+              8.415
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              224.0,
+              218.0
+            ],
+            "change": [
+              -1.112,
+              -2.655,
+              9.515
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              284.433,
+              298.048
+            ],
+            "change": [
+              1.522,
+              -0.883,
+              8.57
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              13626.0,
+              14702.0
+            ],
+            "change": [
+              7.84,
+              7.46,
+              8.284
+            ]
+          }
+        },
+        "prettier-format-js": {
+          "elapsedMs": {
+            "medians": [
+              548.068,
+              598.557
+            ],
+            "change": [
+              4.418,
+              -12.522,
+              32.871
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              438.5,
+              520.5
+            ],
+            "change": [
+              8.645,
+              -10.052,
+              40.077
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              495.603,
+              483.452
+            ],
+            "change": [
+              -0.35,
+              -12.389,
+              18.089
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              16952.0,
+              18006.0
+            ],
+            "change": [
+              6.041,
+              5.616,
+              6.57
+            ]
+          }
+        },
+        "protocols-msgpack-xml-csv": {
+          "elapsedMs": {
+            "medians": [
+              357.651,
+              343.401
+            ],
+            "change": [
+              -4.943,
+              -7.032,
+              -3.258
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              300.5,
+              290.5
+            ],
+            "change": [
+              -6.027,
+              -12.102,
+              0.475
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              339.517,
+              332.25
+            ],
+            "change": [
+              -2.058,
+              -7.389,
+              5.042
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              14710.0,
+              15810.0
+            ],
+            "change": [
+              7.759,
+              7.279,
+              8.243
+            ]
+          }
+        },
+        "react-dom-ssr": {
+          "elapsedMs": {
+            "medians": [
+              257.141,
+              266.887
+            ],
+            "change": [
+              2.187,
+              -2.974,
+              11.185
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              183.5,
+              198.0
+            ],
+            "change": [
+              7.153,
+              2.671,
+              9.773
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              246.965,
+              257.424
+            ],
+            "change": [
+              4.983,
+              -1.635,
+              7.66
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              14300.0,
+              15148.0
+            ],
+            "change": [
+              6.017,
+              5.691,
+              6.774
+            ]
+          }
+        },
+        "react-tsx-native": {
+          "elapsedMs": {
+            "medians": [
+              134.979,
+              138.232
+            ],
+            "change": [
+              1.307,
+              -9.764,
+              3.479
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              81.0,
+              83.5
+            ],
+            "change": [
+              2.462,
+              -8.073,
+              6.478
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              126.759,
+              133.431
+            ],
+            "change": [
+              1.813,
+              -9.574,
+              6.149
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              13912.0,
+              14756.0
+            ],
+            "change": [
+              6.229,
+              5.23,
+              6.745
+            ]
+          }
+        },
+        "search-etl-minisearch": {
+          "elapsedMs": {
+            "medians": [
+              404.591,
+              325.175
+            ],
+            "change": [
+              -19.139,
+              -31.91,
+              -16.132
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              344.0,
+              265.0
+            ],
+            "change": [
+              -22.457,
+              -33.879,
+              -18.925
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              389.266,
+              297.747
+            ],
+            "change": [
+              -22.243,
+              -31.636,
+              -16.967
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              14542.0,
+              15860.0
+            ],
+            "change": [
+              9.001,
+              8.512,
+              9.496
+            ]
+          }
+        },
+        "server-access-log": {
+          "elapsedMs": {
+            "medians": [
+              100.876,
+              101.141
+            ],
+            "change": [
+              0.212,
+              -2.826,
+              20.035
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              4.339,
+              4.272
+            ],
+            "change": [
+              -0.55,
+              -2.538,
+              20.799
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              96.994,
+              97.363
+            ],
+            "change": [
+              -0.141,
+              -1.936,
+              16.727
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              11876.0,
+              12122.0
+            ],
+            "change": [
+              2.623,
+              1.749,
+              3.066
+            ]
+          }
+        },
+        "server-position-feed": {
+          "elapsedMs": {
+            "medians": [
+              129.596,
+              132.804
+            ],
+            "change": [
+              6.122,
+              -2.145,
+              19.134
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              7.349,
+              7.339
+            ],
+            "change": [
+              -1.264,
+              -2.888,
+              1.888
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              123.369,
+              122.154
+            ],
+            "change": [
+              1.931,
+              -2.42,
+              17.011
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              12924.0,
+              13532.0
+            ],
+            "change": [
+              4.611,
+              4.28,
+              5.168
+            ]
+          }
+        },
+        "spatial-delaunay-rbush": {
+          "elapsedMs": {
+            "medians": [
+              291.785,
+              205.502
+            ],
+            "change": [
+              -27.25,
+              -31.99,
+              -25.373
+            ]
+          },
+          "reportedMs": {
+            "medians": [
+              244.0,
+              156.5
+            ],
+            "change": [
+              -33.892,
+              -37.613,
+              -30.953
+            ]
+          },
+          "cpuMs": {
+            "medians": [
+              285.418,
+              191.687
+            ],
+            "change": [
+              -27.967,
+              -33.434,
+              -24.505
+            ]
+          },
+          "peakRssKiB": {
+            "medians": [
+              10804.0,
+              12372.0
+            ],
+            "change": [
+              14.561,
+              14.344,
+              15.063
+            ]
+          }
+        }
+      },
+      "samples": [
+        [0, "async-sse-pipeline", "interpreter", 0, 97.610515, 37, 89819, 94.723, 11560],
+        [0, "async-sse-pipeline", "jit", 1, 54.579834, 26, 89819, 52.611, 11824],
+        [0, "protocols-msgpack-xml-csv", "jit", 0, 303.887126, 222, 2064667, 298.109, 15804],
+        [0, "protocols-msgpack-xml-csv", "interpreter", 1, 335.613647, 267, 2064667, 302.678, 14736],
+        [0, "prettier-format-js", "interpreter", 0, 519.881429, 415, 2425756, 511.571, 16948],
+        [0, "prettier-format-js", "jit", 1, 670.393718, 559, 2425756, 441.755, 18020],
+        [0, "react-tsx-native", "interpreter", 0, 127.944051, 74, 221192, 123.934, 13916],
+        [0, "react-tsx-native", "jit", 1, 113.571899, 74, 221192, 108.002, 14820],
+        [0, "css-linter-postcss", "jit", 0, 194.830567, 137, 467729, 188.481, 15068],
+        [0, "css-linter-postcss", "interpreter", 1, 240.388754, 178, 467729, 153.289, 14016],
+        [0, "edge-api-hono", "jit", 0, 60.430013, 31, 64046, 42.879, 10788],
+        [0, "edge-api-hono", "interpreter", 1, 92.669881, 39, 64046, 88.755, 10324],
+        [0, "search-etl-minisearch", "interpreter", 0, 365.221111, 304, 1358037, 359.707, 14404],
+        [0, "search-etl-minisearch", "jit", 1, 328.608398, 260, 1358037, 276.558, 15916],
+        [0, "graphql-engine", "jit", 0, 275.641927, 186, 1009942, 270.065, 14780],
+        [0, "graphql-engine", "interpreter", 1, 259.314209, 167, 1009942, 252.934, 13640],
+        [0, "server-access-log", "interpreter", 0, 51.732096, 2.8288066250000004, 701656, 49.662, 11872],
+        [0, "server-access-log", "jit", 1, 99.73352, 4.231867499999999, 701656, 96.033, 12152],
+        [0, "exact3-shop-page", "interpreter", 0, 72.53601, 2.7418975, 17558, 69.284, 10296],
+        [0, "exact3-shop-page", "jit", 1, 75.020508, 2.9897002500000003, 17558, 72.061, 10868],
+        [0, "react-dom-ssr", "interpreter", 0, 217.054281, 145, 588347, 212.296, 14144],
+        [0, "react-dom-ssr", "jit", 1, 236.95577, 161, 588347, 231.107, 15184],
+        [0, "server-position-feed", "interpreter", 0, 185.243775, 10.998179125, 175790, 133.651, 12956],
+        [0, "server-position-feed", "jit", 1, 78.57544, 4.95902, 175790, 76.187, 13516],
+        [0, "spatial-delaunay-rbush", "jit", 0, 184.043539, 134, 888601, 177.716, 12484],
+        [0, "spatial-delaunay-rbush", "interpreter", 1, 247.534424, 198, 888601, 242.733, 10700],
+        [1, "react-tsx-native", "jit", 0, 137.751099, 82, 221192, 129.964, 14812],
+        [1, "react-tsx-native", "interpreter", 1, 147.124349, 85, 221192, 142.201, 14164],
+        [1, "react-dom-ssr", "jit", 0, 210.352295, 161, 588347, 204.387, 15088],
+        [1, "react-dom-ssr", "interpreter", 1, 225.451294, 150, 588347, 220.356, 14220],
+        [1, "async-sse-pipeline", "jit", 0, 99.372355, 37, 89819, 94.163, 11852],
+        [1, "async-sse-pipeline", "interpreter", 1, 96.84843, 36, 89819, 93.433, 11572],
+        [1, "server-access-log", "jit", 0, 103.215047, 4.294387874999999, 701656, 98.549, 12160],
+        [1, "server-access-log", "interpreter", 1, 100.381266, 4.35558575, 701656, 96.87, 11880],
+        [1, "css-linter-postcss", "interpreter", 0, 206.741211, 146, 467729, 181.92, 13992],
+        [1, "css-linter-postcss", "jit", 1, 146.514486, 117, 467729, 143.175, 15104],
+        [1, "prettier-format-js", "jit", 0, 492.656494, 389, 2425756, 485.407, 17888],
+        [1, "prettier-format-js", "interpreter", 1, 503.211344, 432, 2425756, 416.25, 16956],
+        [1, "protocols-msgpack-xml-csv", "interpreter", 0, 301.249716, 235, 2064667, 295.378, 14536],
+        [1, "protocols-msgpack-xml-csv", "jit", 1, 288.094075, 229, 2064667, 271.331, 15892],
+        [1, "exact3-shop-page", "jit", 0, 93.801432, 4.12064625, 17558, 90.675, 10948],
+        [1, "exact3-shop-page", "interpreter", 1, 43.204183, 1.779830875, 17558, 37.194, 10276],
+        [1, "edge-api-hono", "interpreter", 0, 45.886678, 22, 64046, 44.114, 10332],
+        [1, "edge-api-hono", "jit", 1, 59.850627, 35, 64046, 42.236, 10848],
+        [1, "search-etl-minisearch", "jit", 0, 277.090373, 218, 1358037, 270.582, 15904],
+        [1, "search-etl-minisearch", "interpreter", 1, 396.430095, 327, 1358037, 377.464, 14616],
+        [1, "graphql-engine", "interpreter", 0, 259.590699, 173, 1009942, 254.634, 13720],
+        [1, "graphql-engine", "jit", 1, 300.135254, 207, 1009942, 259.115, 14712],
+        [1, "spatial-delaunay-rbush", "interpreter", 0, 248.689371, 199, 888601, 243.804, 10820],
+        [1, "spatial-delaunay-rbush", "jit", 1, 180.111938, 131, 888601, 175.816, 12396],
+        [1, "server-position-feed", "jit", 0, 123.723348, 6.54479475, 175790, 119.7, 13576],
+        [1, "server-position-feed", "interpreter", 1, 126.082275, 6.6800385, 175790, 122.038, 13024],
+        [2, "spatial-delaunay-rbush", "jit", 0, 204.603312, 147, 888601, 194.606, 12352],
+        [2, "spatial-delaunay-rbush", "interpreter", 1, 245.496826, 197, 888601, 241.046, 10792],
+        [2, "search-etl-minisearch", "interpreter", 0, 292.362794, 262, 1358037, 277.106, 14544],
+        [2, "search-etl-minisearch", "jit", 1, 288.218262, 220, 1358037, 282.461, 15788],
+        [2, "async-sse-pipeline", "jit", 0, 115.746175, 43, 89819, 112.067, 12060],
+        [2, "async-sse-pipeline", "interpreter", 1, 94.23055, 36, 89819, 88.02, 11648],
+        [2, "prettier-format-js", "jit", 0, 454.85791, 338, 2425756, 446.423, 17960],
+        [2, "prettier-format-js", "interpreter", 1, 642.024007, 569, 2425756, 373.379, 16868],
+        [2, "react-tsx-native", "interpreter", 0, 101.192505, 72, 221192, 98.103, 13864],
+        [2, "react-tsx-native", "jit", 1, 161.115316, 99, 221192, 139.954, 14796],
+        [2, "react-dom-ssr", "interpreter", 0, 246.658366, 165, 588347, 217.162, 14172],
+        [2, "react-dom-ssr", "jit", 1, 234.746256, 161, 588347, 229.681, 15100],
+        [2, "server-position-feed", "jit", 0, 131.154745, 6.51068625, 175790, 124.608, 13480],
+        [2, "server-position-feed", "interpreter", 1, 108.455892, 7.355366999999999, 175790, 90.626, 12880],
+        [2, "edge-api-hono", "interpreter", 0, 42.543254, 23, 64046, 40.595, 10496],
+        [2, "edge-api-hono", "jit", 1, 47.295858, 23, 64046, 45.417, 10708],
+        [2, "css-linter-postcss", "jit", 0, 206.210896, 159, 467729, 180.266, 15024],
+        [2, "css-linter-postcss", "interpreter", 1, 193.860677, 136, 467729, 188.966, 14052],
+        [2, "server-access-log", "jit", 0, 100.729044, 4.260874499999999, 701656, 97.015, 12140],
+        [2, "server-access-log", "interpreter", 1, 100.304891, 4.279062875, 701656, 96.965, 11796],
+        [2, "graphql-engine", "interpreter", 0, 286.232259, 199, 1009942, 276.391, 13664],
+        [2, "graphql-engine", "jit", 1, 281.807048, 193, 1009942, 275.835, 14692],
+        [2, "exact3-shop-page", "interpreter", 0, 36.193969, 1.6089579999999999, 17558, 34.388, 10292],
+        [2, "exact3-shop-page", "jit", 1, 52.047811, 2.786010749999999, 17558, 26.704, 11020],
+        [2, "protocols-msgpack-xml-csv", "interpreter", 0, 355.850504, 283, 2064667, 349.415, 14548],
+        [2, "protocols-msgpack-xml-csv", "jit", 1, 342.118449, 269, 2064667, 332.771, 15800],
+        [3, "server-position-feed", "interpreter", 0, 143.003174, 6.565506, 175790, 138.202, 13100],
+        [3, "server-position-feed", "jit", 1, 194.44576, 12.388839749999999, 175790, 137.554, 13600],
+        [3, "search-etl-minisearch", "jit", 0, 212.854695, 183, 1358037, 207.082, 15912],
+        [3, "search-etl-minisearch", "interpreter", 1, 405.728963, 350, 1358037, 398.333, 14448],
+        [3, "prettier-format-js", "interpreter", 0, 635.36731, 558, 2425756, 353.929, 16980],
+        [3, "prettier-format-js", "jit", 1, 488.935181, 381, 2425756, 481.496, 17880],
+        [3, "exact3-shop-page", "jit", 0, 39.597737, 1.9073129999999998, 17558, 37.849, 10860],
+        [3, "exact3-shop-page", "interpreter", 1, 41.501302, 2.15526325, 17558, 39.604, 10240],
+        [3, "server-access-log", "interpreter", 0, 101.538655, 4.377838125, 701656, 97.023, 11692],
+        [3, "server-access-log", "jit", 1, 98.554484, 4.297556500000001, 701656, 95.289, 12056],
+        [3, "react-dom-ssr", "jit", 0, 235.286459, 177, 588347, 229.85, 15164],
+        [3, "react-dom-ssr", "interpreter", 1, 257.989706, 177, 588347, 245.301, 14156],
+        [3, "edge-api-hono", "jit", 0, 109.062948, 56, 64046, 84.31, 10716],
+        [3, "edge-api-hono", "interpreter", 1, 50.001628, 24, 64046, 48.146, 10412],
+        [3, "async-sse-pipeline", "interpreter", 0, 53.974854, 27, 89819, 49.541, 11540],
+        [3, "async-sse-pipeline", "jit", 1, 94.523967, 37, 89819, 91.167, 11840],
+        [3, "spatial-delaunay-rbush", "interpreter", 0, 268.751058, 241, 888601, 242.708, 10968],
+        [3, "spatial-delaunay-rbush", "jit", 1, 193.733887, 143, 888601, 188.768, 12388],
+        [3, "graphql-engine", "jit", 0, 306.662964, 212, 1009942, 300.517, 14648],
+        [3, "graphql-engine", "interpreter", 1, 253.90031, 187, 1009942, 247.935, 13712],
+        [3, "protocols-msgpack-xml-csv", "jit", 0, 325.148316, 246, 2064667, 306.985, 15736],
+        [3, "protocols-msgpack-xml-csv", "interpreter", 1, 371.46814, 296, 2064667, 331.479, 14664],
+        [3, "react-tsx-native", "jit", 0, 134.743693, 79, 221192, 126.538, 14756],
+        [3, "react-tsx-native", "interpreter", 1, 150.174845, 89, 221192, 146.053, 13796],
+        [3, "css-linter-postcss", "interpreter", 0, 198.808716, 138, 467729, 193.687, 13812],
+        [3, "css-linter-postcss", "jit", 1, 224.036093, 157, 467729, 219.225, 15076],
+        [4, "server-access-log", "interpreter", 0, 142.348144, 6.860651750000001, 701656, 106.326, 11892],
+        [4, "server-access-log", "jit", 1, 58.87736, 3.054290875, 701656, 56.767, 12220],
+        [4, "server-position-feed", "jit", 0, 160.453003, 8.47318525, 175790, 118.405, 13596],
+        [4, "server-position-feed", "interpreter", 1, 129.097087, 6.948160875, 175790, 124.7, 12824],
+        [4, "react-dom-ssr", "jit", 0, 251.301554, 176, 588347, 245.464, 15184],
+        [4, "react-dom-ssr", "interpreter", 1, 252.764283, 164, 588347, 247.266, 14324],
+        [4, "spatial-delaunay-rbush", "jit", 0, 191.710937, 142, 888601, 186.649, 12364],
+        [4, "spatial-delaunay-rbush", "interpreter", 1, 263.039144, 216, 888601, 258.867, 10824],
+        [4, "exact3-shop-page", "jit", 0, 40.273641, 1.901743625, 17558, 38.539, 10940],
+        [4, "exact3-shop-page", "interpreter", 1, 39.159831, 1.9236958749999997, 17558, 37.197, 10356],
+        [4, "react-tsx-native", "jit", 0, 148.879517, 87, 221192, 144.611, 14676],
+        [4, "react-tsx-native", "interpreter", 1, 128.259563, 75, 221192, 124.436, 13984],
+        [4, "edge-api-hono", "jit", 0, 93.090617, 42, 64046, 89.021, 10824],
+        [4, "edge-api-hono", "interpreter", 1, 91.141968, 38, 64046, 87.856, 10476],
+        [4, "prettier-format-js", "jit", 0, 450.942872, 358, 2425756, 442.395, 18116],
+        [4, "prettier-format-js", "interpreter", 1, 459.157186, 339, 2425756, 444.041, 16940],
+        [4, "async-sse-pipeline", "jit", 0, 115.842367, 43, 89819, 111.795, 11848],
+        [4, "async-sse-pipeline", "interpreter", 1, 93.693644, 35, 89819, 83.893, 11580],
+        [4, "protocols-msgpack-xml-csv", "interpreter", 0, 352.715658, 284, 2064667, 346.551, 14776],
+        [4, "protocols-msgpack-xml-csv", "jit", 1, 326.437826, 251, 2064667, 304.58, 15720],
+        [4, "css-linter-postcss", "interpreter", 0, 198.975424, 137, 467729, 194.849, 13972],
+        [4, "css-linter-postcss", "jit", 1, 210.579386, 150, 467729, 206.33, 15188],
+        [4, "graphql-engine", "interpreter", 0, 286.073527, 196, 1009942, 275.455, 13576],
+        [4, "graphql-engine", "jit", 1, 305.655029, 211, 1009942, 299.873, 14764],
+        [4, "search-etl-minisearch", "interpreter", 0, 475.436972, 420, 1358037, 401.642, 14404],
+        [4, "search-etl-minisearch", "jit", 1, 299.760742, 239, 1358037, 292.437, 15760],
+        [5, "prettier-format-js", "interpreter", 0, 607.196899, 497, 2425756, 583.861, 16916],
+        [5, "prettier-format-js", "jit", 1, 455.186524, 351, 2425756, 445.017, 18040],
+        [5, "search-etl-minisearch", "jit", 0, 259.852946, 225, 1358037, 252.592, 15724],
+        [5, "search-etl-minisearch", "interpreter", 1, 397.036702, 339, 1358037, 388.345, 14616],
+        [5, "spatial-delaunay-rbush", "interpreter", 0, 172.235433, 149, 888601, 168.962, 10748],
+        [5, "spatial-delaunay-rbush", "jit", 1, 172.726278, 140, 888601, 168.681, 12336],
+        [5, "protocols-msgpack-xml-csv", "jit", 0, 336.291707, 264, 2064667, 330.932, 15780],
+        [5, "protocols-msgpack-xml-csv", "interpreter", 1, 296.493408, 247, 2064667, 291.611, 14564],
+        [5, "server-position-feed", "interpreter", 0, 78.678142, 5.0409546249999995, 175790, 76.055, 12768],
+        [5, "server-position-feed", "jit", 1, 80.739583, 5.286026, 175790, 78.444, 13504],
+        [5, "async-sse-pipeline", "interpreter", 0, 62.430583, 34, 89819, 44.87, 11616],
+        [5, "async-sse-pipeline", "jit", 1, 98.08785, 36, 89819, 91.635, 11772],
+        [5, "exact3-shop-page", "interpreter", 0, 77.677247, 3.004521749999999, 17558, 74.147, 10276],
+        [5, "exact3-shop-page", "jit", 1, 74.51001, 2.9561868749999993, 17558, 71.134, 10932],
+        [5, "css-linter-postcss", "jit", 0, 229.047078, 160, 467729, 223.387, 15116],
+        [5, "css-linter-postcss", "interpreter", 1, 196.270182, 136, 467729, 191.913, 13784],
+        [5, "graphql-engine", "jit", 0, 301.86499, 209, 1009942, 288.985, 14700],
+        [5, "graphql-engine", "interpreter", 1, 274.566569, 186, 1009942, 266.753, 13480],
+        [5, "react-tsx-native", "interpreter", 0, 129.92391, 76, 221192, 123.771, 13688],
+        [5, "react-tsx-native", "jit", 1, 133.839681, 80, 221192, 129.524, 14868],
+        [5, "react-dom-ssr", "interpreter", 0, 244.101848, 169, 588347, 237.819, 14304],
+        [5, "react-dom-ssr", "jit", 1, 276.324748, 200, 588347, 270.156, 15104],
+        [5, "server-access-log", "jit", 0, 149.79183, 7.2884165, 701656, 113.852, 12240],
+        [5, "server-access-log", "interpreter", 1, 61.318969, 3.315444875, 701656, 58.741, 11848],
+        [5, "edge-api-hono", "interpreter", 0, 50.110433, 24, 64046, 47.965, 10436],
+        [5, "edge-api-hono", "jit", 1, 92.130289, 39, 64046, 88.11, 10804],
+        [6, "server-position-feed", "jit", 0, 132.872966, 7.513229375, 175790, 129.133, 13668],
+        [6, "server-position-feed", "interpreter", 1, 196.838948, 14.050343875, 175790, 109.671, 12756],
+        [6, "server-access-log", "jit", 0, 68.327271, 3.772638875, 701656, 65.094, 12208],
+        [6, "server-access-log", "interpreter", 1, 68.687297, 3.7712249999999994, 701656, 66.321, 11844],
+        [6, "prettier-format-js", "interpreter", 0, 564.214274, 457, 2425756, 553.745, 16920],
+        [6, "prettier-format-js", "jit", 1, 700.533366, 563, 2425756, 551.919, 18220],
+        [6, "graphql-engine", "jit", 0, 309.348348, 220, 1009942, 300.736, 14820],
+        [6, "graphql-engine", "interpreter", 1, 281.26416, 226, 1009942, 276.399, 13608],
+        [6, "search-etl-minisearch", "interpreter", 0, 476.964397, 419, 1358037, 469.864, 14540],
+        [6, "search-etl-minisearch", "jit", 1, 337.362997, 276, 1358037, 303.057, 15844],
+        [6, "react-tsx-native", "interpreter", 0, 136.559978, 81, 221192, 131.644, 14020],
+        [6, "react-tsx-native", "jit", 1, 138.41455, 84, 221192, 133.571, 14752],
+        [6, "edge-api-hono", "interpreter", 0, 94.481445, 40, 64046, 91.15, 10568],
+        [6, "edge-api-hono", "jit", 1, 121.439738, 61, 64046, 102.13, 10728],
+        [6, "css-linter-postcss", "interpreter", 0, 233.186889, 164, 467729, 227.875, 13992],
+        [6, "css-linter-postcss", "jit", 1, 230.372355, 169, 467729, 222.934, 15036],
+        [6, "exact3-shop-page", "interpreter", 0, 92.236897, 4.044637, 17558, 88.645, 10272],
+        [6, "exact3-shop-page", "jit", 1, 75.369385, 2.906229625, 17558, 72.407, 10896],
+        [6, "spatial-delaunay-rbush", "interpreter", 0, 296.135579, 246, 888601, 286.145, 10712],
+        [6, "spatial-delaunay-rbush", "jit", 1, 207.089356, 157, 888601, 202.547, 12372],
+        [6, "protocols-msgpack-xml-csv", "jit", 0, 330.822103, 263, 2064667, 323.444, 15860],
+        [6, "protocols-msgpack-xml-csv", "interpreter", 1, 346.968424, 305, 2064667, 326.032, 14680],
+        [6, "async-sse-pipeline", "jit", 0, 94.492758, 36, 89819, 90.698, 11860],
+        [6, "async-sse-pipeline", "interpreter", 1, 92.772827, 36, 89819, 88.956, 11584],
+        [6, "react-dom-ssr", "jit", 0, 290.709961, 204, 588347, 284.718, 15052],
+        [6, "react-dom-ssr", "interpreter", 1, 243.766073, 188, 588347, 235.251, 14196],
+        [7, "graphql-engine", "interpreter", 0, 313.495728, 227, 1009942, 307.46, 13828],
+        [7, "graphql-engine", "jit", 1, 310.904053, 222, 1009942, 304.745, 14704],
+        [7, "spatial-delaunay-rbush", "jit", 0, 198.645711, 170, 888601, 124.572, 12348],
+        [7, "spatial-delaunay-rbush", "interpreter", 1, 300.568156, 251, 888601, 295.111, 10856],
+        [7, "exact3-shop-page", "jit", 0, 73.743083, 2.8424682499999996, 17558, 70.754, 10920],
+        [7, "exact3-shop-page", "interpreter", 1, 104.453002, 5.388712624999999, 17558, 88.777, 10368],
+        [7, "async-sse-pipeline", "interpreter", 0, 114.628215, 42, 89819, 110.136, 11608],
+        [7, "async-sse-pipeline", "jit", 1, 116.73645, 41, 89819, 95.543, 12208],
+        [7, "prettier-format-js", "jit", 0, 687.16097, 561, 2425756, 515.906, 17916],
+        [7, "prettier-format-js", "interpreter", 1, 477.143433, 373, 2425756, 465.943, 17068],
+        [7, "react-tsx-native", "jit", 0, 104.697428, 74, 221192, 101.86, 14784],
+        [7, "react-tsx-native", "interpreter", 1, 121.9198, 81, 221192, 115.845, 13928],
+        [7, "css-linter-postcss", "jit", 0, 227.438111, 166, 467729, 221.457, 15116],
+        [7, "css-linter-postcss", "interpreter", 1, 214.056274, 154, 467729, 209.311, 13992],
+        [7, "react-dom-ssr", "interpreter", 0, 261.392619, 186, 588347, 256.004, 14272],
+        [7, "react-dom-ssr", "jit", 1, 274.340291, 199, 588347, 268.452, 15044],
+        [7, "protocols-msgpack-xml-csv", "interpreter", 0, 417.199626, 343, 2064667, 338.886, 14696],
+        [7, "protocols-msgpack-xml-csv", "jit", 1, 392.558268, 318, 2064667, 375.912, 15856],
+        [7, "server-position-feed", "interpreter", 0, 134.71464, 7.567718500000001, 175790, 130.707, 12840],
+        [7, "server-position-feed", "jit", 1, 122.274048, 7.337270125000001, 175790, 118.248, 13484],
+        [7, "server-access-log", "interpreter", 0, 58.702474, 3.0438588749999997, 701656, 56.737, 11896],
+        [7, "server-access-log", "jit", 1, 73.596924, 4.035034124999999, 701656, 70.524, 12192],
+        [7, "search-etl-minisearch", "jit", 0, 344.043294, 276, 1358037, 337.978, 15752],
+        [7, "search-etl-minisearch", "interpreter", 1, 410.471599, 346, 1358037, 402.877, 14688],
+        [7, "edge-api-hono", "jit", 0, 52.209717, 23, 64046, 48.708, 10800],
+        [7, "edge-api-hono", "interpreter", 1, 101.422607, 41, 64046, 97.873, 10628],
+        [8, "css-linter-postcss", "interpreter", 0, 215.736776, 155, 467729, 208.943, 14048],
+        [8, "css-linter-postcss", "jit", 1, 226.389934, 166, 467729, 221.311, 15168],
+        [8, "spatial-delaunay-rbush", "interpreter", 0, 289.594157, 240, 888601, 285.142, 10824],
+        [8, "spatial-delaunay-rbush", "jit", 1, 227.694987, 169, 888601, 222.549, 12500],
+        [8, "protocols-msgpack-xml-csv", "interpreter", 0, 377.597168, 319, 2064667, 342.751, 14760],
+        [8, "protocols-msgpack-xml-csv", "jit", 1, 455.507406, 373, 2064667, 365.871, 15876],
+        [8, "exact3-shop-page", "interpreter", 0, 74.621501, 2.8132069999999993, 17558, 70.497, 10316],
+        [8, "exact3-shop-page", "jit", 1, 95.177531, 4.354059874999999, 17558, 92.095, 10888],
+        [8, "server-position-feed", "jit", 0, 154.328288, 7.4414774999999995, 175790, 150.583, 13484],
+        [8, "server-position-feed", "interpreter", 1, 131.523315, 7.442637125000001, 175790, 127.321, 12920],
+        [8, "async-sse-pipeline", "interpreter", 0, 79.467001, 37, 89819, 76.85, 11604],
+        [8, "async-sse-pipeline", "jit", 1, 95.980591, 37, 89819, 92.287, 11940],
+        [8, "prettier-format-js", "interpreter", 0, 478.686523, 374, 2425756, 470.58, 16864],
+        [8, "prettier-format-js", "jit", 1, 654.795818, 544, 2425756, 646.098, 17972],
+        [8, "edge-api-hono", "interpreter", 0, 93.427816, 41, 64046, 89.846, 10576],
+        [8, "edge-api-hono", "jit", 1, 85.571371, 41, 64046, 81.548, 10940],
+        [8, "graphql-engine", "jit", 0, 310.268514, 220, 1009942, 303.733, 14592],
+        [8, "graphql-engine", "interpreter", 1, 220.89384, 169, 1009942, 212.949, 13532],
+        [8, "search-etl-minisearch", "interpreter", 0, 432.839518, 369, 1358037, 427.258, 14492],
+        [8, "search-etl-minisearch", "jit", 1, 364.875366, 304, 1358037, 307.961, 15880],
+        [8, "server-access-log", "jit", 0, 101.37203, 4.246337875, 701656, 97.614, 12088],
+        [8, "server-access-log", "interpreter", 1, 101.370484, 4.388646499999999, 701656, 97.972, 11752],
+        [8, "react-dom-ssr", "jit", 0, 279.662272, 199, 588347, 273.535, 15084],
+        [8, "react-dom-ssr", "interpreter", 1, 263.039917, 189, 588347, 256.937, 14412],
+        [8, "react-tsx-native", "jit", 0, 139.401327, 83, 221192, 134.707, 14632],
+        [8, "react-tsx-native", "interpreter", 1, 137.673259, 82, 221192, 128.522, 13692],
+        [9, "async-sse-pipeline", "jit", 0, 115.871175, 43, 89819, 112.074, 11788],
+        [9, "async-sse-pipeline", "interpreter", 1, 95.156168, 36, 89819, 91.803, 11560],
+        [9, "graphql-engine", "interpreter", 0, 313.60551, 226, 1009942, 307.567, 13512],
+        [9, "graphql-engine", "jit", 1, 312.661417, 223, 1009942, 304.047, 14828],
+        [9, "exact3-shop-page", "jit", 0, 41.924602, 1.9345957500000002, 17558, 39.871, 10980],
+        [9, "exact3-shop-page", "interpreter", 1, 42.446574, 2.4545135, 17558, 32.768, 10316],
+        [9, "search-etl-minisearch", "jit", 0, 324.646118, 268, 1358037, 318.554, 15904],
+        [9, "search-etl-minisearch", "interpreter", 1, 389.084839, 334, 1358037, 380.433, 14504],
+        [9, "server-access-log", "interpreter", 0, 90.443075, 4.348607375, 701656, 87.726, 11976],
+        [9, "server-access-log", "jit", 1, 154.278686, 7.9647065, 701656, 114.633, 12136],
+        [9, "server-position-feed", "interpreter", 0, 77.196452, 4.91392525, 175790, 75.016, 13136],
+        [9, "server-position-feed", "jit", 1, 163.29012, 8.040471375, 175790, 118.069, 13548],
+        [9, "css-linter-postcss", "jit", 0, 228.683269, 166, 467729, 221.42, 15016],
+        [9, "css-linter-postcss", "interpreter", 1, 208.142904, 155, 467729, 199.766, 14088],
+        [9, "spatial-delaunay-rbush", "jit", 0, 295.843669, 245, 888601, 182.031, 12320],
+        [9, "spatial-delaunay-rbush", "interpreter", 1, 348.862711, 289, 888601, 207.129, 10752],
+        [9, "edge-api-hono", "jit", 0, 105.260661, 35, 64046, 81.703, 10800],
+        [9, "edge-api-hono", "interpreter", 1, 94.438069, 41, 64046, 88.373, 10312],
+        [9, "react-dom-ssr", "interpreter", 0, 267.224324, 193, 588347, 260.238, 14156],
+        [9, "react-dom-ssr", "jit", 1, 334.380005, 255, 588347, 273.519, 15192],
+        [9, "react-tsx-native", "interpreter", 0, 102.06189, 71, 221192, 75.641, 13888],
+        [9, "react-tsx-native", "jit", 1, 141.569865, 86, 221192, 134.762, 14808],
+        [9, "prettier-format-js", "jit", 0, 485.310425, 380, 2425756, 478.23, 18044],
+        [9, "prettier-format-js", "interpreter", 1, 648.720907, 521, 2425756, 619.226, 17028],
+        [9, "protocols-msgpack-xml-csv", "jit", 0, 381.009522, 297, 2064667, 360.952, 15728],
+        [9, "protocols-msgpack-xml-csv", "interpreter", 1, 405.770712, 327, 2064667, 400.114, 14756],
+        [10, "graphql-engine", "jit", 0, 180.700236, 129, 1009942, 177.835, 14700],
+        [10, "graphql-engine", "interpreter", 1, 400.381958, 310, 1009942, 311.421, 13676],
+        [10, "prettier-format-js", "interpreter", 0, 568.697754, 463, 2425756, 560.342, 17020],
+        [10, "prettier-format-js", "jit", 1, 484.507488, 416, 2425756, 405.824, 17948],
+        [10, "react-tsx-native", "interpreter", 0, 135.231568, 81, 221192, 130.618, 13948],
+        [10, "react-tsx-native", "jit", 1, 137.80603, 84, 221192, 133.443, 14752],
+        [10, "async-sse-pipeline", "interpreter", 0, 54.013793, 25, 89819, 51.774, 11632],
+        [10, "async-sse-pipeline", "jit", 1, 68.18636, 29, 89819, 60.112, 11828],
+        [10, "spatial-delaunay-rbush", "jit", 0, 171.725993, 144, 888601, 168.138, 12524],
+        [10, "spatial-delaunay-rbush", "interpreter", 1, 301.78536, 250, 888601, 293.808, 10808],
+        [10, "exact3-shop-page", "interpreter", 0, 60.634969, 3.0444336250000004, 17558, 56.023, 10376],
+        [10, "exact3-shop-page", "jit", 1, 73.694865, 2.9621125, 17558, 70.726, 10952],
+        [10, "edge-api-hono", "interpreter", 0, 122.837036, 64, 64046, 67.506, 10424],
+        [10, "edge-api-hono", "jit", 1, 57.859212, 30, 64046, 54.966, 10724],
+        [10, "server-access-log", "jit", 0, 71.690511, 3.63945, 701656, 64.236, 12068],
+        [10, "server-access-log", "interpreter", 1, 103.675537, 4.321487500000002, 701656, 100.201, 11952],
+        [10, "server-position-feed", "jit", 0, 132.734456, 7.341181499999999, 175790, 128.751, 13620],
+        [10, "server-position-feed", "interpreter", 1, 136.0236, 7.3423106250000005, 175790, 127.83, 12980],
+        [10, "react-dom-ssr", "interpreter", 0, 340.365519, 264, 588347, 260.03, 14400],
+        [10, "react-dom-ssr", "jit", 1, 265.790894, 217, 588347, 147.156, 15236],
+        [10, "search-etl-minisearch", "jit", 0, 325.704101, 269, 1358037, 319.009, 15828],
+        [10, "search-etl-minisearch", "interpreter", 1, 391.219564, 336, 1358037, 384.694, 14592],
+        [10, "css-linter-postcss", "jit", 0, 225.782959, 166, 467729, 221.077, 15072],
+        [10, "css-linter-postcss", "interpreter", 1, 270.658325, 210, 467729, 210.322, 14080],
+        [10, "protocols-msgpack-xml-csv", "interpreter", 0, 354.31836, 313, 2064667, 349.645, 14800],
+        [10, "protocols-msgpack-xml-csv", "jit", 1, 356.847575, 307, 2064667, 349.571, 16016],
+        [11, "prettier-format-js", "jit", 0, 744.204875, 598, 2425756, 564.045, 18040],
+        [11, "prettier-format-js", "interpreter", 1, 486.804973, 380, 2425756, 479.634, 17004],
+        [11, "react-dom-ssr", "jit", 0, 260.969279, 213, 588347, 254.038, 15352],
+        [11, "react-dom-ssr", "interpreter", 1, 263.227417, 187, 588347, 257.908, 14404],
+        [11, "edge-api-hono", "jit", 0, 108.844197, 50, 64046, 105.313, 10716],
+        [11, "edge-api-hono", "interpreter", 1, 116.788086, 41, 64046, 93.484, 10392],
+        [11, "protocols-msgpack-xml-csv", "jit", 0, 338.657553, 294, 2064667, 331.282, 15888],
+        [11, "protocols-msgpack-xml-csv", "interpreter", 1, 347.899902, 276, 2064667, 340.148, 14544],
+        [11, "graphql-engine", "interpreter", 0, 279.569011, 224, 1009942, 275.002, 13612],
+        [11, "graphql-engine", "jit", 1, 297.627808, 220, 1009942, 291.98, 14680],
+        [11, "server-position-feed", "interpreter", 0, 122.119547, 7.364466249999999, 175790, 118.047, 12912],
+        [11, "server-position-feed", "jit", 1, 133.87321, 7.4494375, 175790, 129.263, 13420],
+        [11, "spatial-delaunay-rbush", "interpreter", 0, 291.957885, 245, 888601, 286.127, 10784],
+        [11, "spatial-delaunay-rbush", "jit", 1, 212.011108, 174, 888601, 107.03, 12404],
+        [11, "css-linter-postcss", "interpreter", 0, 215.613648, 156, 467729, 209.171, 13764],
+        [11, "css-linter-postcss", "jit", 1, 261.628866, 193, 467729, 239.228, 15068],
+        [11, "exact3-shop-page", "jit", 0, 94.855224, 3.479410875, 17558, 83.65, 11016],
+        [11, "exact3-shop-page", "interpreter", 1, 52.975952, 2.789393125, 17558, 27.3, 10284],
+        [11, "search-etl-minisearch", "interpreter", 0, 474.698731, 389, 1358037, 428.254, 14392],
+        [11, "search-etl-minisearch", "jit", 1, 184.65332, 153, 1358037, 180.683, 15904],
+        [11, "async-sse-pipeline", "jit", 0, 60.512329, 29, 89819, 58.299, 11844],
+        [11, "async-sse-pipeline", "interpreter", 1, 93.289957, 36, 89819, 89.828, 11640],
+        [11, "react-tsx-native", "jit", 0, 138.048991, 85, 221192, 133.419, 14656],
+        [11, "react-tsx-native", "interpreter", 1, 152.124471, 92, 221192, 147.792, 14044],
+        [11, "server-access-log", "interpreter", 0, 123.101319, 4.383707625, 701656, 119.399, 11740],
+        [11, "server-access-log", "jit", 1, 102.698771, 4.340143875000001, 701656, 97.215, 12100],
+        [12, "server-access-log", "jit", 0, 100.910604, 4.170939125, 701656, 97.511, 12072],
+        [12, "server-access-log", "interpreter", 1, 101.625489, 4.446614624999999, 701656, 97.837, 11948],
+        [12, "exact3-shop-page", "interpreter", 0, 91.114095, 3.975713125, 17558, 87.613, 10256],
+        [12, "exact3-shop-page", "jit", 1, 75.222249, 2.9784291250000003, 17558, 71.566, 10892],
+        [12, "prettier-format-js", "jit", 0, 490.84611, 387, 2425756, 479.075, 17996],
+        [12, "prettier-format-js", "interpreter", 1, 546.84021, 427, 2425756, 539.083, 17020],
+        [12, "protocols-msgpack-xml-csv", "interpreter", 0, 359.451904, 279, 2064667, 353.571, 14724],
+        [12, "protocols-msgpack-xml-csv", "jit", 1, 340.641927, 287, 2064667, 320.556, 15812],
+        [12, "server-position-feed", "jit", 0, 154.642944, 7.43286125, 175790, 150.301, 13472],
+        [12, "server-position-feed", "interpreter", 1, 124.532634, 7.5980835, 175790, 119.113, 12884],
+        [12, "async-sse-pipeline", "jit", 0, 98.541301, 36, 89819, 95.02, 11800],
+        [12, "async-sse-pipeline", "interpreter", 1, 118.25883, 53, 89819, 90.124, 11684],
+        [12, "spatial-delaunay-rbush", "interpreter", 0, 329.272827, 274, 888601, 304.515, 10752],
+        [12, "spatial-delaunay-rbush", "jit", 1, 206.397949, 156, 888601, 201.517, 12376],
+        [12, "edge-api-hono", "interpreter", 0, 91.026082, 38, 64046, 87.735, 10456],
+        [12, "edge-api-hono", "jit", 1, 141.390218, 63, 64046, 97.275, 10836],
+        [12, "react-dom-ssr", "interpreter", 0, 233.02653, 188, 588347, 224.912, 14360],
+        [12, "react-dom-ssr", "jit", 1, 279.444132, 201, 588347, 270.007, 15076],
+        [12, "search-etl-minisearch", "interpreter", 0, 405.586385, 348, 1358037, 390.187, 14624],
+        [12, "search-etl-minisearch", "jit", 1, 326.767863, 267, 1358037, 321.248, 15860],
+        [12, "graphql-engine", "interpreter", 0, 312.166463, 225, 1009942, 306.09, 13800],
+        [12, "graphql-engine", "jit", 1, 289.853679, 216, 1009942, 260.553, 14700],
+        [12, "react-tsx-native", "jit", 0, 105.734212, 75, 221192, 101.758, 14820],
+        [12, "react-tsx-native", "interpreter", 1, 134.726644, 82, 221192, 129.963, 13940],
+        [12, "css-linter-postcss", "interpreter", 0, 228.861084, 162, 467729, 224.219, 13984],
+        [12, "css-linter-postcss", "jit", 1, 230.342367, 169, 467729, 225.008, 15068],
+        [13, "search-etl-minisearch", "jit", 0, 330.002441, 268, 1358037, 323.936, 15860],
+        [13, "search-etl-minisearch", "interpreter", 1, 406.633423, 342, 1358037, 399.794, 14500],
+        [13, "protocols-msgpack-xml-csv", "jit", 0, 345.519165, 302, 2064667, 340.504, 15868],
+        [13, "protocols-msgpack-xml-csv", "interpreter", 1, 396.026368, 324, 2064667, 390.531, 14656],
+        [13, "react-dom-ssr", "jit", 0, 272.582561, 197, 588347, 266.965, 15296],
+        [13, "react-dom-ssr", "interpreter", 1, 257.830485, 182, 588347, 252.451, 14288],
+        [13, "react-tsx-native", "interpreter", 0, 152.623616, 92, 221192, 147.991, 13908],
+        [13, "react-tsx-native", "jit", 1, 139.04244, 83, 221192, 134.046, 14668],
+        [13, "edge-api-hono", "jit", 0, 56.986694, 30, 64046, 54.633, 10876],
+        [13, "edge-api-hono", "interpreter", 1, 106.41744, 48, 64046, 102.799, 10344],
+        [13, "prettier-format-js", "interpreter", 0, 549.294882, 445, 2425756, 540.12, 17068],
+        [13, "prettier-format-js", "jit", 1, 576.279175, 497, 2425756, 465.937, 17976],
+        [13, "server-position-feed", "interpreter", 0, 131.66626, 7.493616749999999, 175790, 127.33, 12828],
+        [13, "server-position-feed", "jit", 1, 152.146688, 7.277206375, 175790, 148.054, 13640],
+        [13, "graphql-engine", "jit", 0, 189.798218, 131, 1009942, 179.821, 14724],
+        [13, "graphql-engine", "interpreter", 1, 330.066, 224, 1009942, 313.977, 13664],
+        [13, "exact3-shop-page", "jit", 0, 42.271281, 1.9814911250000002, 17558, 40.157, 11092],
+        [13, "exact3-shop-page", "interpreter", 1, 43.074463, 1.96387225, 17558, 41.001, 10304],
+        [13, "css-linter-postcss", "jit", 0, 226.223064, 169, 467729, 217.902, 15092],
+        [13, "css-linter-postcss", "interpreter", 1, 195.428711, 153, 467729, 191.15, 14000],
+        [13, "server-access-log", "interpreter", 0, 101.974081, 4.333496125, 701656, 98.443, 11908],
+        [13, "server-access-log", "jit", 1, 104.628988, 4.3042145000000005, 701656, 101.182, 12088],
+        [13, "async-sse-pipeline", "interpreter", 0, 117.339193, 44, 89819, 113.223, 11516],
+        [13, "async-sse-pipeline", "jit", 1, 84.175781, 38, 89819, 79.428, 12016],
+        [13, "spatial-delaunay-rbush", "jit", 0, 211.561605, 160, 888601, 203.743, 12344],
+        [13, "spatial-delaunay-rbush", "interpreter", 1, 375.325846, 320, 888601, 306.078, 10788],
+        [14, "search-etl-minisearch", "interpreter", 0, 403.595704, 346, 1358037, 367.072, 14640],
+        [14, "search-etl-minisearch", "jit", 1, 296.012737, 263, 1358037, 288.629, 15848],
+        [14, "css-linter-postcss", "jit", 0, 227.486654, 166, 467729, 222.178, 15012],
+        [14, "css-linter-postcss", "interpreter", 1, 217.894653, 153, 467729, 209.104, 14056],
+        [14, "prettier-format-js", "jit", 0, 688.800578, 583, 2425756, 679.044, 18032],
+        [14, "prettier-format-js", "interpreter", 1, 472.389811, 365, 2425756, 458.54, 16892],
+        [14, "react-tsx-native", "interpreter", 0, 76.676025, 50, 221192, 74.077, 13816],
+        [14, "react-tsx-native", "jit", 1, 78.505371, 52, 221192, 76.222, 14800],
+        [14, "server-position-feed", "jit", 0, 100.363159, 7.132115625, 175790, 97.261, 13444],
+        [14, "server-position-feed", "interpreter", 1, 130.094727, 7.306528749999998, 175790, 125.925, 12968],
+        [14, "graphql-engine", "interpreter", 0, 316.768921, 228, 1009942, 310.438, 13608],
+        [14, "graphql-engine", "jit", 1, 311.362549, 221, 1009942, 303.646, 14724],
+        [14, "react-dom-ssr", "jit", 0, 173.08374, 128, 588347, 168.35, 15292],
+        [14, "react-dom-ssr", "interpreter", 1, 262.408977, 185, 588347, 256.551, 14296],
+        [14, "async-sse-pipeline", "jit", 0, 94.958659, 37, 89819, 91.77, 11848],
+        [14, "async-sse-pipeline", "interpreter", 1, 97.006225, 36, 89819, 93.193, 11696],
+        [14, "protocols-msgpack-xml-csv", "interpreter", 0, 369.094686, 326, 2064667, 327.503, 14848],
+        [14, "protocols-msgpack-xml-csv", "jit", 1, 344.684001, 277, 2064667, 338.434, 15792],
+        [14, "spatial-delaunay-rbush", "interpreter", 0, 306.711589, 255, 888601, 301.183, 10824],
+        [14, "spatial-delaunay-rbush", "jit", 1, 229.734415, 172, 888601, 224.898, 12368],
+        [14, "edge-api-hono", "interpreter", 0, 91.412028, 39, 64046, 88.004, 10472],
+        [14, "edge-api-hono", "jit", 1, 92.678751, 40, 64046, 88.867, 10928],
+        [14, "exact3-shop-page", "interpreter", 0, 75.365398, 2.9040628749999997, 17558, 71.583, 10276],
+        [14, "exact3-shop-page", "jit", 1, 74.715454, 2.947179125, 17558, 71.396, 10848],
+        [14, "server-access-log", "interpreter", 0, 105.457234, 4.491144749999999, 701656, 100.688, 11776],
+        [14, "server-access-log", "jit", 1, 102.597005, 4.288330125000001, 701656, 98.652, 12172],
+        [15, "exact3-shop-page", "jit", 0, 75.752482, 2.9028117499999997, 17558, 72.568, 10972],
+        [15, "exact3-shop-page", "interpreter", 1, 37.613688, 1.7334595000000002, 17558, 35.872, 10256],
+        [15, "server-position-feed", "interpreter", 0, 78.10083, 5.0369262500000005, 175790, 75.795, 12928],
+        [15, "server-position-feed", "jit", 1, 78.373169, 4.7915090000000005, 175790, 76.305, 13488],
+        [15, "server-access-log", "jit", 0, 99.614054, 4.244359375, 701656, 95.247, 12100],
+        [15, "server-access-log", "interpreter", 1, 115.253825, 3.792114250000001, 701656, 111.805, 11892],
+        [15, "css-linter-postcss", "interpreter", 0, 212.352417, 175, 467729, 110.354, 14040],
+        [15, "css-linter-postcss", "jit", 1, 229.44751, 165, 467729, 224.346, 15068],
+        [15, "edge-api-hono", "jit", 0, 96.43689, 40, 64046, 89.564, 10716],
+        [15, "edge-api-hono", "interpreter", 1, 50.909871, 24, 64046, 48.941, 10260],
+        [15, "react-dom-ssr", "interpreter", 0, 278.85555, 190, 588347, 273.418, 14304],
+        [15, "react-dom-ssr", "jit", 1, 274.491252, 197, 588347, 268.58, 15132],
+        [15, "react-tsx-native", "jit", 0, 179.95813, 117, 221192, 132.807, 14604],
+        [15, "react-tsx-native", "interpreter", 1, 101.569051, 72, 221192, 98.172, 13952],
+        [15, "graphql-engine", "jit", 0, 300.814616, 241, 1009942, 296.222, 14708],
+        [15, "graphql-engine", "interpreter", 1, 326.61023, 235, 1009942, 292.466, 13592],
+        [15, "protocols-msgpack-xml-csv", "jit", 0, 379.528117, 306, 2064667, 372.815, 15732],
+        [15, "protocols-msgpack-xml-csv", "interpreter", 1, 396.826457, 323, 2064667, 391.314, 14772],
+        [15, "search-etl-minisearch", "jit", 0, 246.907674, 208, 1358037, 180.052, 15924],
+        [15, "search-etl-minisearch", "interpreter", 1, 479.542033, 420, 1358037, 469.869, 14560],
+        [15, "spatial-delaunay-rbush", "jit", 0, 204.605632, 157, 888601, 199.859, 12404],
+        [15, "spatial-delaunay-rbush", "interpreter", 1, 310.296672, 254, 888601, 303.984, 10828],
+        [15, "prettier-format-js", "interpreter", 0, 636.455566, 525, 2425756, 627.107, 16896],
+        [15, "prettier-format-js", "jit", 1, 760.630738, 612, 2425756, 570.727, 17908],
+        [15, "async-sse-pipeline", "interpreter", 0, 94.702393, 37, 89819, 90.926, 11556],
+        [15, "async-sse-pipeline", "jit", 1, 113.441325, 41, 89819, 110.148, 12032],
+        [16, "protocols-msgpack-xml-csv", "interpreter", 0, 230.187866, 191, 2064667, 226.696, 14752],
+        [16, "protocols-msgpack-xml-csv", "jit", 1, 384.591879, 301, 2064667, 379.134, 15944],
+        [16, "react-dom-ssr", "jit", 0, 267.983113, 206, 588347, 260.81, 15172],
+        [16, "react-dom-ssr", "interpreter", 1, 145.87557, 105, 588347, 142.132, 14340],
+        [16, "prettier-format-js", "jit", 0, 620.834555, 550, 2425756, 613.267, 18016],
+        [16, "prettier-format-js", "interpreter", 1, 404.535604, 333, 2425756, 369.867, 17020],
+        [16, "search-etl-minisearch", "jit", 0, 341.345012, 275, 1358037, 334.904, 15816],
+        [16, "search-etl-minisearch", "interpreter", 1, 395.282146, 335, 1358037, 384.287, 14520],
+        [16, "edge-api-hono", "jit", 0, 51.34668, 25, 64046, 49.503, 10724],
+        [16, "edge-api-hono", "interpreter", 1, 63.477295, 30, 64046, 57.157, 10304],
+        [16, "graphql-engine", "jit", 0, 348.038574, 245, 1009942, 341.101, 14676],
+        [16, "graphql-engine", "interpreter", 1, 322.979208, 232, 1009942, 293.365, 13576],
+        [16, "exact3-shop-page", "interpreter", 0, 75.523763, 2.8259176249999998, 17558, 72.114, 10376],
+        [16, "exact3-shop-page", "jit", 1, 75.121908, 2.9693908749999993, 17558, 71.482, 10884],
+        [16, "async-sse-pipeline", "jit", 0, 97.821818, 37, 89819, 93.014, 11776],
+        [16, "async-sse-pipeline", "interpreter", 1, 103.628133, 36, 89819, 91.472, 11596],
+        [16, "spatial-delaunay-rbush", "interpreter", 0, 291.611817, 243, 888601, 285.695, 10812],
+        [16, "spatial-delaunay-rbush", "jit", 1, 214.400065, 153, 888601, 196.01, 12304],
+        [16, "react-tsx-native", "jit", 0, 138.587484, 85, 221192, 134.558, 14756],
+        [16, "react-tsx-native", "interpreter", 1, 184.86792, 130, 221192, 124.996, 13756],
+        [16, "server-position-feed", "jit", 0, 101.428223, 7.084971124999999, 175790, 96.212, 13640],
+        [16, "server-position-feed", "interpreter", 1, 102.2677, 7.120839375000001, 175790, 99.11, 13000],
+        [16, "server-access-log", "interpreter", 0, 89.543376, 4.343867000000001, 701656, 86.526, 11900],
+        [16, "server-access-log", "jit", 1, 102.703329, 4.350875874999999, 701656, 98.262, 12064],
+        [16, "css-linter-postcss", "interpreter", 0, 217.293538, 155, 467729, 211.556, 14032],
+        [16, "css-linter-postcss", "jit", 1, 278.570963, 204, 467729, 235.592, 15036],
+        [17, "spatial-delaunay-rbush", "jit", 0, 209.794026, 158, 888601, 202.886, 12372],
+        [17, "spatial-delaunay-rbush", "interpreter", 1, 286.520224, 238, 888601, 281.928, 10800],
+        [17, "exact3-shop-page", "jit", 0, 102.841797, 5.071304375, 17558, 87.397, 10816],
+        [17, "exact3-shop-page", "interpreter", 1, 71.522299, 2.8948262500000004, 17558, 68.525, 10236],
+        [17, "protocols-msgpack-xml-csv", "jit", 0, 374.017985, 302, 2064667, 331.73, 15808],
+        [17, "protocols-msgpack-xml-csv", "interpreter", 1, 429.698975, 384, 2064667, 228.035, 14688],
+        [17, "server-position-feed", "interpreter", 0, 132.980591, 7.4597575, 175790, 127.721, 12948],
+        [17, "server-position-feed", "jit", 1, 156.717, 7.6553141249999985, 175790, 146.728, 13648],
+        [17, "edge-api-hono", "interpreter", 0, 108.688925, 51, 64046, 105.171, 10360],
+        [17, "edge-api-hono", "jit", 1, 96.494466, 43, 64046, 91.223, 10840],
+        [17, "async-sse-pipeline", "interpreter", 0, 97.56075, 37, 89819, 94.28, 11572],
+        [17, "async-sse-pipeline", "jit", 1, 113.00061, 41, 89819, 109.044, 11944],
+        [17, "search-etl-minisearch", "interpreter", 0, 308.061442, 245, 1358037, 300.893, 14568],
+        [17, "search-etl-minisearch", "jit", 1, 335.539103, 274, 1358037, 329.374, 15884],
+        [17, "react-dom-ssr", "interpreter", 0, 256.451091, 181, 588347, 246.665, 14392],
+        [17, "react-dom-ssr", "jit", 1, 253.582764, 184, 588347, 246.511, 15116],
+        [17, "prettier-format-js", "interpreter", 0, 643.161215, 539, 2425756, 622.103, 16948],
+        [17, "prettier-format-js", "jit", 1, 668.394613, 547, 2425756, 566.646, 18104],
+        [17, "react-tsx-native", "interpreter", 0, 152.728597, 91, 221192, 148.551, 13896],
+        [17, "react-tsx-native", "jit", 1, 158.7535, 98, 221192, 149.627, 14624],
+        [17, "graphql-engine", "interpreter", 0, 312.324707, 223, 1009942, 297.348, 13668],
+        [17, "graphql-engine", "jit", 1, 308.752604, 221, 1009942, 300.903, 14684],
+        [17, "server-access-log", "jit", 0, 101.45638, 4.282572374999998, 701656, 97.866, 12108],
+        [17, "server-access-log", "interpreter", 1, 61.775838, 2.994751, 701656, 59.488, 11708],
+        [17, "css-linter-postcss", "jit", 0, 225.194336, 166, 467729, 219.656, 15124],
+        [17, "css-linter-postcss", "interpreter", 1, 208.271566, 156, 467729, 202.477, 13924]
+      ]
+    }
+  },
+  "probeCompiledFunctionsAndBytes": {
+    "async-sse-pipeline": [
+      0,
+      0
+    ],
+    "css-linter-postcss": [
+      5,
+      65536
+    ],
+    "edge-api-hono": [
+      0,
+      0
+    ],
+    "exact3-shop-page": [
+      0,
+      0
+    ],
+    "graphql-engine": [
+      2,
+      65536
+    ],
+    "prettier-format-js": [
+      17,
+      131072
+    ],
+    "protocols-msgpack-xml-csv": [
+      10,
+      65536
+    ],
+    "react-dom-ssr": [
+      0,
+      0
+    ],
+    "react-tsx-native": [
+      0,
+      0
+    ],
+    "search-etl-minisearch": [
+      4,
+      65536
+    ],
+    "server-access-log": [
+      0,
+      0
+    ],
+    "server-position-feed": [
+      1,
+      65536
+    ],
+    "spatial-delaunay-rbush": [
+      25,
+      196608
+    ]
+  },
+  "fuelAndChecksum": {
+    "async-sse-pipeline": [
+      89819,
+      "streams=16 text=20040 tc=256 ok=256 chk=899424"
+    ],
+    "css-linter-postcss": [
+      467729,
+      "len=104428 imp=108 vend=150 hex=628 dup=0 unused=3"
+    ],
+    "edge-api-hono": [
+      64046,
+      "ok=300 err=60 bytes=136355 db=140"
+    ],
+    "exact3-shop-page": [
+      17558,
+      "1834000098"
+    ],
+    "graphql-engine": [
+      1009942,
+      "nodes=684 err=0 bytes=216600"
+    ],
+    "prettier-format-js": [
+      2425756,
+      "len=17270 lines=705 head=export async function handle_0(r"
+    ],
+    "protocols-msgpack-xml-csv": [
+      2064667,
+      "mp=262356/18000 xml=350/51373/90655 csv=350/90655"
+    ],
+    "react-dom-ssr": [
+      588347,
+      "ssr=127286 static=273841 tick=25"
+    ],
+    "react-tsx-native": [
+      221192,
+      "patches=3258 html=79050 snap=205 tick=25"
+    ],
+    "search-etl-minisearch": [
+      1358037,
+      "hits=19800 bytes=66756 facets=data=60,infra=30,lang=60,security=120,web=90"
+    ],
+    "server-access-log": [
+      701656,
+      "306537848"
+    ],
+    "server-position-feed": [
+      175790,
+      "-994722320"
+    ],
+    "spatial-delaunay-rbush": [
+      888601,
+      "tri=8976 hull=22 near=1346504 verts=6896 hits=11025"
+    ]
+  }
+}

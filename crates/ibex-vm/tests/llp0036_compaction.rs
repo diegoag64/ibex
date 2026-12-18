@@ -26,6 +26,97 @@ fn run_js_with_cap(src: &str, max_heap_mb: usize, gc_stress: bool) -> String {
 }
 
 #[test]
+fn cached_map_calls_follow_live_methods_and_reinserted_entries() {
+    // @ref LLP 0032.003#2.3 — keep the same call sites across all mutations.
+    let src = r#"
+        function read(m, k) { return m.has(k) ? m.get(k) : "absent"; }
+        const m = new Map([[0, "old"]]);
+        const out = [read(m, 0), read(m, 1)];
+        for (const k of m.keys()) {
+            m.delete(k);
+            m.set(k, "new");
+            out.push(read(m, k));
+            break;
+        }
+        const get = Map.prototype.get;
+        Map.prototype.get = Map.prototype.has;
+        out.push(read(m, 0));
+        Map.prototype.get = function(k) { return "changed"; };
+        out.push(read(m, 0));
+        Map.prototype.get = get;
+        out.push(read(m, 0));
+        let hits = 0;
+        Object.defineProperty(m, "get", {get() { ++hits; return () => "own"; }});
+        out.push(read(m, 0), hits);
+        m.has = () => false;
+        out.push(read(m, 0), hits);
+        return out.join(",");
+    "#;
+    for stress in [false, true] {
+        assert_eq!(
+            run_js_with_cap(src, 16, stress),
+            "old,absent,new,true,changed,new,own,1,absent,1"
+        );
+    }
+}
+
+#[test]
+fn cached_map_numbers_keep_same_value_zero_after_slot_misses() {
+    // @ref LLP 0032.003#2.3 — the last iterator slot can belong to another map.
+    let src = r#"
+        function read(m, k) { return m.has(k) ? m.get(k) : "absent"; }
+        const m = new Map([[99, "small"], [-0, "zero"], [NaN, "nan"]]);
+        const out = [read(m, 99), read(m, 0), read(m, -0), read(m, NaN), read(m, 1)];
+        for (let i = 127; i >= 1; --i) m.set(i * 3, i);
+        for (let i = 1; i < 128; i += 2) m.delete(i * 3);
+        const other = new Map([[6, "other"], [3, "missing"]]);
+        for (const k of other.keys()) out.push(read(m, k));
+        m.set(3, "again");
+        m.set(268435455, "last");
+        m.set(268435456, "boxed");
+        m.set(1.5, "fraction");
+        out.push(read(m, 3), read(m, 0), read(m, -0), read(m, NaN),
+                 read(m, 268435455), read(m, 268435456), read(m, 1.5));
+        m.clear();
+        out.push(read(m, 3), read(m, 6), read(m, 0));
+        return out.join(",");
+    "#;
+    for stress in [false, true] {
+        assert_eq!(
+            run_js_with_cap(src, 16, stress),
+            "small,zero,zero,nan,absent,2,absent,again,zero,zero,nan,last,boxed,fraction,absent,absent,absent"
+        );
+    }
+}
+
+#[test]
+fn cached_map_keys_rechecks_the_slot_and_keeps_a_live_cursor() {
+    // @ref LLP 0032.004#2.2 — a warm call must observe changes to both the method and map.
+    let src = r#"
+        function open(m) { return m.keys(); }
+        const m = new Map([[1, 10], [2, 20]]);
+        for (let i = 0; i < 10; ++i) open(m);
+        const it = open(m);
+        const out = [it.next().value];
+        m.clear();
+        m.set(3, 30);
+        out.push(it.next().value, it.next().done);
+        const keys = Map.prototype.keys;
+        Map.prototype.keys = Map.prototype.values;
+        out.push(open(m).next().value);
+        Map.prototype.keys = keys;
+        out.push(open(m).next().value);
+        let hits = 0;
+        Object.defineProperty(m, "keys", {get() { ++hits; return () => "own"; }});
+        out.push(open(m), hits);
+        return out.join(",");
+    "#;
+    for stress in [false, true] {
+        assert_eq!(run_js_with_cap(src, 16, stress), "1,3,true,30,3,own,1");
+    }
+}
+
+#[test]
 fn llp0036_lru_churn_bounded_under_8mib_cap() {
     // Test 1: Canonical JS LRU eviction idiom `map.delete(map.keys().next().value)` & Set equivalent.
     // On baseline 748be3f, 60_000 cycles leaks O(N) entries and OOMs under 8 MiB!

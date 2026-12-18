@@ -349,18 +349,25 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             let insts = ibex_bc::decode::decode_all(code).ok()?;
             let failed = m.jit_despec_pcs.get(fn_id as usize)?;
             let recompiling = !failed.is_empty();
-            // @ref LLP 0032.003#2.3 — only close over verified sibling calls on a warm global.
+            // @ref LLP 0032.003#2.3 — check complete entry paths before building SSA.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if !recompiling && matches!(insts.first()?.op, ibex_bc::decode::DecodedOp::LoadZero(_)) {
+            if !recompiling && (matches!(insts.first()?.op, ibex_bc::decode::DecodedOp::LoadZero(_))
+                || crate::arch::ascii::candidate(&insts))
+            {
                 let started = env_stats.then(std::time::Instant::now);
-                if let Some(bytes) = crate::arch::record::arm::emit(vm, mod_id, fn_id, &insts) {
+                let (kind, entry) = if matches!(insts[0].op, ibex_bc::decode::DecodedOp::LoadZero(_)) {
+                    ("record tree", crate::arch::record::arm::emit(vm, mod_id, fn_id, &insts))
+                } else {
+                    ("ASCII scan", crate::arch::ascii::emit(&view, &meta, &insts))
+                };
+                if let Some(bytes) = entry {
                     let eng = vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?;
                     let entry = eng.publish_with_heap(&mut vm.heap, &bytes)?;
                     if let Some(t) = started {
                         eprintln!("[ibex-jit-stats] compiled mod={mod_id} fn#{fn_id} us={} hot={}B far=0B roots=0 despec=[]", t.elapsed().as_micros(), bytes.len());
                     }
                     if env_trace {
-                        eprintln!("[ibex-jit] record tree mod={mod_id} fn#{fn_id} bytes={}", bytes.len());
+                        eprintln!("[ibex-jit] {kind} mod={mod_id} fn#{fn_id} bytes={}", bytes.len());
                     }
                     return Some(entry);
                 }

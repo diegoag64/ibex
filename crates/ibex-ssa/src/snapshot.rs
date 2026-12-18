@@ -268,7 +268,9 @@ impl FeedbackSnapshot {
             if slot_idx < 256 && pic.entries.iter().all(|e| e.shape_id == 0) {
                 snap.empty_ics.insert(slot_idx as u8);
             }
-            if cfg!(all(unix, feature = "jit", target_arch = "x86_64"))
+            if cfg!(all(unix, feature = "jit", any(
+                target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")
+            )))
                 && slot_idx < 256 && pic.entries[1].shape_id != 0
                 && let Some(pair) = inline_pair(vm, pic)
             {

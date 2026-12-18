@@ -136,7 +136,10 @@ fn build(
     }
 
     let backing_bytes = sv_array_size(len);
-    let bytes = backing_bytes + leaves * size_of::<ArrayCell>() + (2 * leaves - 1) * object_size(2);
+    // A subtree with k leaves has k arrays and 2k - 1 records. Count
+    // one parent per leaf, then subtract the missing parent of the root.
+    const STRIDE: usize = size_of::<ArrayCell>() + 2 * size_of::<Pair>();
+    let bytes = backing_bytes + leaves * STRIDE - size_of::<Pair>();
     let arg = Value(unsafe { *frame.regs.add(1) });
     let reserved = super::reserve_batch::<true>(
         vm,
@@ -178,55 +181,69 @@ fn build(
         );
     }
     let mut next = storage.raw() + backing_bytes as u32;
-    let mut pending = [SmallValue::EMPTY; LEVELS + 1];
     let proto = vm.state.object_proto;
-    let pair = |next: &mut u32, shape, slots| {
-        let ptr = HeapPtr32::new(*next);
-        unsafe {
-            fresh(ptr, size_of::<Pair>()).cast::<Pair>().write(Pair {
-                object: ObjectCell {
-                    header: CellHeader::new(CellKind::Object, 0, 2, shape),
-                    overflow: HeapPtr32::NULL,
-                    proto,
-                },
-                slots,
-            });
-        }
-        *next += object_size(2) as u32;
-        SmallValue::from_object(ptr)
-    };
-    for n in 1..=leaves {
-        let array = HeapPtr32::new(next);
-        unsafe {
-            fresh(array, size_of::<ArrayCell>())
-                .cast::<ArrayCell>()
-                .write(ArrayCell {
-                    header: CellHeader::new(
-                        CellKind::Array,
-                        0,
-                        ElementsKind::SharedSmis as u16,
-                        len,
-                    ),
-                    proto: vm.state.array_proto,
-                    storage,
-                    props: HeapPtr32::NULL,
-                    shape_id: vm.state.empty_shape_id,
+    // @ref LLP 0032.003#2.3 — keep the cursor in a register across sibling writes.
+    let pair = {
+        #[cfg_attr(all(target_arch = "aarch64", target_os = "macos"), inline(always))]
+        |next: &mut u32, shape, slots| {
+            let ptr = HeapPtr32::new(*next);
+            unsafe {
+                fresh(ptr, size_of::<Pair>()).cast::<Pair>().write(Pair {
+                    object: ObjectCell {
+                        header: CellHeader::new(CellKind::Object, 0, 2, shape),
+                        overflow: HeapPtr32::NULL,
+                        proto,
+                    },
+                    slots,
                 });
+            }
+            *next += object_size(2) as u32;
+            SmallValue::from_object(ptr)
         }
-        next += size_of::<ArrayCell>() as u32;
-        let value = SmallValue::from_object(array);
-        let slots = if flags & STRING_FIRST == 0 {
-            [value, text]
-        } else {
-            [text, value]
-        };
-        let mut node = pair(&mut next, leaf, slots);
-        // Each trailing zero closes a subtree with the last pending left child.
-        let level = n.trailing_zeros() as usize;
-        for &left in &pending[..level] {
+    };
+    let write_leaf = {
+        #[cfg_attr(all(target_arch = "aarch64", target_os = "macos"), inline(always))]
+        |next: &mut u32| {
+            let array = HeapPtr32::new(*next);
+            unsafe {
+                fresh(array, size_of::<ArrayCell>())
+                    .cast::<ArrayCell>()
+                    .write(ArrayCell {
+                        header: CellHeader::new(
+                            CellKind::Array,
+                            0,
+                            ElementsKind::SharedSmis as u16,
+                            len,
+                        ),
+                        proto: vm.state.array_proto,
+                        storage,
+                        props: HeapPtr32::NULL,
+                        shape_id: vm.state.empty_shape_id,
+                    });
+            }
+            *next += size_of::<ArrayCell>() as u32;
+            let value = SmallValue::from_object(array);
+            let slots = if flags & STRING_FIRST == 0 {
+                [value, text]
+            } else {
+                [text, value]
+            };
+            pair(next, leaf, slots)
+        }
+    };
+    for n in 1..=leaves / 2 {
+        let left = write_leaf(&mut next);
+        let right = write_leaf(&mut next);
+        let mut node = pair(&mut next, parent, [left, right]);
+        // Each trailing zero closes a subtree. Its left sibling's root
+        // ends where the right subtree began. Its start is therefore
+        // k * STRIDE behind the cursor for a right subtree of k leaves.
+        let mut span = 2 * STRIDE as u32;
+        for _ in 0..n.trailing_zeros() {
+            let left = SmallValue::from_object(HeapPtr32::new(next - span));
             node = pair(&mut next, parent, [left, node]);
+            span *= 2;
         }
-        pending[level] = node;
     }
     debug_assert_eq!(next - storage.raw(), bytes as u32);
     vm.state.nursery_ptr = vm.heap.nursery_ptr;

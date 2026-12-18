@@ -1197,6 +1197,12 @@ int32_t ibex_aot_enter_interp_prepared(VmState *vm, CallFrame *nxt, FuncExecMeta
 }
 
 extern int ibex_begin_proxy_call(VmState *vm, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v, const uint64_t *call_args, uint32_t call_argc, CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_res);
+extern int ibex_try_fn_call_fast(
+    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ret_ip, uint8_t dst, uint64_t target,
+    const uint64_t *call_args, uint32_t call_argc, int is_apply,
+    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
+);
 extern int ibex_try_bound_fn_fast(
     VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
     const uint8_t *ret_ip, uint8_t dst, const uint8_t *nf,
