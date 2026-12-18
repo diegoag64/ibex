@@ -44,7 +44,7 @@ An on-device launcher timed each fresh process from before `fork` through `wait4
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.919× on Pixel 10a, 1.993× on Pixel 5, 2.003× on M6 macOS, 1.941× on iOS Simulator on M6. 8 apps reached 1.67× on all four targets by point estimate and 7 at the lower 95% bound. 5 apps consistently cleared that lower-bound threshold across the recent full-suite comparisons. [Current package results](#full-rust-profiles-for-the-arm64-application-packages)
+Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.919× on Pixel 10a, 1.993× on Pixel 5, 2.003× on M6 macOS, 1.941× on iOS Simulator on M6. 8 apps reached 1.67× on all four targets by point estimate and 7 at the lower 95% bound. 5 apps consistently cleared that lower-bound threshold across the recent full-suite comparisons. [Current package results](#link-time-optimization-for-jit-less-android-app-packages)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -849,6 +849,40 @@ The phone and all original and retained binary and bytecode hashes matched the p
 | Suite geometric mean | 1.652× | 1.833× (1.810–1.858) |
 
 Both compiler variants matched Node on the scored and training inputs of all 13 apps. Deferring loads changed five React DOM functions and left the other 12 apps’ bytecode identical. Direct placement changed nine React DOM functions and one Prettier function. The Prettier function had zero calls on both inputs. A separate fixture checked getter order and exceptions, mutations to a shared captured binding and return values. It matched the preceding compiler’s fuel and pause counts at five grants with GC stress on and off. [Compiler changes, package manifests, semantic checks and paired timings](timings-jitless-render-property-prefix.tar.gz)
+
+### Link-time optimization for JIT-less Android app packages
+
+We rebuilt five application packages from `2ddf6fdf` on both Pixels. Each application used the same selected guest functions as its incumbent. We let Clang optimize the guest together with one, eleven or all twelve C runtime modules. The Rust machine code, compiler version, JavaScript inputs and fuel settings were fixed across the new builds.
+
+A direct link with the existing separate guest and C profiles failed because LLVM found conflicting profile summaries. We gave all the C units one profile per package. It preserves the function counters from the previous training inputs. Both native controls used that same profile. One used the Android NDK’s LLD 21. The other and all three LTO builds used LLD 23.1.6.
+
+The table gives throughput relative to the incumbent in the 24-round screen. LTO candidates also had to gain at least 2% with a lower 95% bound above parity against both matched native controls.
+
+| Phone | Application | Linker only | Guest and AOT helpers | Guest and helper modules | Guest and all C modules |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | Exact shop page | 0.953× | 0.943× | 0.987× | 0.988× |
+| Pixel 10a | GraphQL | 0.945× | 0.947× | 1.052× | 0.890× |
+| Pixel 10a | MessagePack/XML/CSV | 0.992× | 0.966× | 0.970× | 0.970× |
+| Pixel 10a | PostCSS | 0.992× | 0.981× | 0.987× | 0.982× |
+| Pixel 10a | Prettier | 0.991× | 0.991× | 0.985× | 1.003× |
+| Pixel 5 | Exact shop page | 0.994× | 0.989× | 1.013× | 1.008× |
+| Pixel 5 | GraphQL | 0.992× | 0.986× | 0.983× | 0.973× |
+| Pixel 5 | MessagePack/XML/CSV | 0.974× | 0.996× | 0.969× | 0.990× |
+| Pixel 5 | PostCSS | 0.972× | 0.948× | 0.954× | 0.941× |
+| Pixel 5 | Prettier | 0.995× | 0.997× | 0.998× | 0.996× |
+
+Linking PostCSS with its AOT helpers left the number of direct guest calls and branches to `ibex_aot_store_slot` unchanged at 605 on Pixel 10a and 79 on Pixel 5. These are static call sites. Across the ten phone and application combinations, compiling every C module together grew the executable code section by 1.8–3.2% compared with the linker-only control.
+
+No combination passed the initial selection criteria. Both phones retained their preceding packages.
+
+| Target | New package choices | 13-app geometric mean vs. original | Apps ≥1.67× | Lower 95% limit ≥1.67× |
+| --- | --- | ---: | ---: | ---: |
+| Pixel 10a | None | 1.919× (1.893–1.940) | 10/13 | 9/13 |
+| Pixel 5 | None | 1.993× (1.981–2.007) | 9/13 | 8/13 |
+| M6 macOS | Carried forward | 2.003× (1.992–2.013) | 13/13 | 11/13 |
+| iOS Simulator on M6 | Carried forward | 1.941× (1.922–1.960) | 13/13 | 10/13 |
+
+The study recorded 1,440 timed launches and 300 on-device checks across two inputs and three fuel grants. The archive includes paired timings, confidence intervals, hashes, disassembly counts, link recipes and the combined profiles. [Android LTO measurements and reproduction instructions](timings-jitless-android-guest-lto.tar.gz)
 
 ### Full Rust profiles for the ARM64 application packages
 
