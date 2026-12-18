@@ -437,6 +437,8 @@ fn read_header_pairs(vm: &mut Vm, val: Value) -> Result<Vec<(String, String)>, V
     };
     let r = vm.push_root(val);
     let n = array_len(vm, ptr);
+    // A sparse input can have a large length and very few actual fields.
+    out.reserve(n.min(32));
     for i in 0..n {
         let pair = array_get(vm, vm.root_at(r).as_ptr().unwrap(), i);
         let Some(pp) = pair.as_ptr().filter(|_| pair.is_object()) else {
@@ -497,22 +499,12 @@ fn simple_response(status: StatusCode, body: &'static str) -> hyper::Response<Hy
 
 fn build_hyper_response(out: OutboundResponse, node_http: bool) -> hyper::Response<HyperRespBody> {
     let mut b = hyper::Response::builder().status(out.status);
-    let mut names = Vec::new();
+    let mut names = Vec::with_capacity(if node_http { out.headers.len() } else { 0 });
     if let Some(reason) = out.reason {
         b = b.extension(reason);
     }
     for (k, v) in out.headers {
-        // @ref LLP 0019.003#5-http-server — Hyper expects a bare decimal length.
-        let v = if node_http && k.eq_ignore_ascii_case("content-length") {
-            v.trim_matches([' ', '\t'])
-        } else { v.as_str() };
-        // Node strings carry one Latin-1 code point per wire byte.
-        let value = if node_http && !v.is_ascii() {
-            let bytes: Result<Vec<u8>, _> = v.chars().map(u8::try_from).collect();
-            bytes.ok().and_then(|b| HeaderValue::from_bytes(&b).ok())
-        } else {
-            HeaderValue::from_str(v).ok()
-        };
+        let value = response::field_value(&k, v, node_http);
         if let (Ok(hn), Some(hv)) = (HeaderName::from_bytes(k.as_bytes()), value) {
             if node_http { names.push(k); }
             b = b.header(hn, hv);
