@@ -47,6 +47,29 @@ impl Arm64Emitter<'_> {
         }
         self.load_gp(5, val);
         check_target(&mut Arm64Asm::new(&mut self.buf), id, miss);
+        // @ref LLP 0032.003#2.1 — the predicate omits a frame only if it would fit.
+        #[cfg(target_os = "macos")]
+        if let Some(&(_, regs)) = self.hir.type_frames.iter().find(|&&(target, _)| target == id) {
+            let mut a = Arm64Asm::new(&mut self.buf);
+            for off in [VM_OFF_AOT_DEPTH, VM_OFF_JIT_DEPTH] {
+                a.ldr_w(X_SCR1, X_VM, off as u32);
+                a.cmp_w_imm(X_SCR1, C_AOT_MAX_DEPTH);
+                a.b_cond(ArmCond::Cs, miss);
+            }
+            a.add_x_imm(X_SCR0, X_FP, SIZE_CALL_FRAME as u32);
+            a.ldr_x(X_SCR1, X_VM, VM_OFF_FRAMES_END as u32);
+            a.cmp_x(X_SCR0, X_SCR1);
+            a.b_cond(ArmCond::Cs, miss);
+            a.ldrh_w(X_SCR2, X_FP, FP_OFF_NUM_REGS as u32);
+            a.ldr_x(X_SCR0, X_FP, FP_OFF_REGS as u32);
+            a.add_x_lsl(X_SCR0, X_SCR0, X_SCR2, 3);
+            a.add_x_imm(X_SCR0, X_SCR0, 8 * u32::from(regs));
+            a.ldr_x(X_SCR1, X_VM, VM_OFF_REG_STACK_END as u32);
+            a.cmp_x(X_SCR0, X_SCR1);
+            a.b_cond(ArmCond::Hi, miss);
+            #[cfg(test)]
+            TYPE_LEAF.set(true);
+        }
     }
 
     pub(super) fn guest_call(&mut self, inst: &crate::hir::HirInst, deopt: u32) {
@@ -456,6 +479,8 @@ thread_local! {
     pub(super) static METHOD_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static ENTRY_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static CALL_ARITIES: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+    #[cfg(target_os = "macos")]
+    pub(super) static TYPE_LEAF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[test]

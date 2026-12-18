@@ -1335,7 +1335,7 @@ pub(crate) fn static_receiver(
 }
 
 #[cfg(feature = "jit")]
-fn static_target(vm: &Vm, module: u32, global: u32, member: Option<u32>) -> Option<(ibex_value::Value, u32)> {
+pub(crate) fn static_target(vm: &Vm, module: u32, global: u32, member: Option<u32>) -> Option<(ibex_value::Value, u32)> {
     use ibex_heap::{CellHeader, CellKind, ClosureCell};
     use ibex_value::HeapPtr32;
     let m = vm.modules.get(module as usize)?;

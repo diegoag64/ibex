@@ -943,8 +943,6 @@ pub fn build_hir(
                         Some(IcHint::MonoOwnInline { shape_id, slot }) if shape_id != 0 => {
                             let obj = hir.emit(bb, pc, ValueType { shape_id, ..ValueType::TAGGED_OBJECT },
                                 HirOp::GuardObjShape { val: to, shape_id, min_inline_cap: slot + 1, deopt });
-                            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-                            hir.own_store_pcs.push(pc);
                             HirOp::StoreObjSlot { obj, slot, val: tv, deopt }
                         }
                         Some(IcHint::MonoOwnOverflow { shape_id, ov_slot }) if shape_id != 0 => {
@@ -954,6 +952,8 @@ pub fn build_hir(
                         }
                         _ => HirOp::PutById { obj: to, val: tv, atom, ic, deopt },
                     };
+                    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+                    if !matches!(store, HirOp::PutById { .. }) { hir.own_store_pcs.push(pc); }
                     hir.emit(bb, pc, ValueType::VOID, store);
                 }
                 DecodedOp::GetGlobalById { dst, atom, ic } => {

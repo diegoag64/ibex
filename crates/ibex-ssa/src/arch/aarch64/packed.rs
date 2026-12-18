@@ -1027,6 +1027,44 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn type_predicate_preserves_rebinding_overflow_stores_and_fuel() {
+        let src = r#"
+          function numeric(x) { return typeof x === "number"; }
+          function save(wide, v, k) {
+            for (var i=0; i<3; ++i) {
+              if (numeric(v)) k=(k*7+1)|0;
+              else k=(k*5-1)|0;
+              wide.tail=k;
+            }
+            return k;
+          }
+          var obj={}, calls=0;
+          for (var i=0; i<32; ++i) obj["p"+i]=i;
+          obj.tail=0;
+          for (var j=0; j<80; ++j) save(obj,j%2?j:"3",j);
+          print(obj.tail,save(obj,NaN,4),save(obj,null,4));
+          Object.defineProperty(obj,"tail",{set(v){calls++;}});
+          print(save(obj,3,7),calls);
+          numeric=function(x){calls++;return x===null;};
+          print(save(obj,null,5),save(obj,1,6),calls);
+        "#;
+        for step in [1, 7, 19, 53, u64::MAX] {
+            call::TYPE_LEAF.set(false);
+            slot::RECORD_STORES.set(0);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+        }
+        if std::env::var_os("IBEX_JIT_NO_ARM_TYPE_LEAF").is_none()
+            && std::env::var_os("IBEX_JIT_NO_ARM_CLOSURE").is_none()
+        {
+            assert!(call::TYPE_LEAF.get());
+            if slot::enabled() {
+                assert_ne!(slot::RECORD_STORES.get() & 2, 0);
+            }
+        }
+    }
+
     #[test]
     fn caller_does_not_pay_again_for_a_method_that_writes_a_field() {
         let src = r#"

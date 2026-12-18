@@ -326,7 +326,6 @@ impl<'a> Arm64Asm<'a> {
         }
     }
 
-    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     pub fn ldrh_w(&mut self, rt: u32, rn: u32, byte_off: u32) {
         debug_assert!(byte_off < 8192 && byte_off & 1 == 0);
         self.ins(0x7940_0000 | ((byte_off >> 1) << 10) | (rn << 5) | rt);

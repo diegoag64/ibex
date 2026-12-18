@@ -569,6 +569,11 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 }
                 return None;
             }
+            // @ref LLP 0032.003#2.1 — only sample callers already selected for SSA.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if !recompiling && meta.exc_count == 0 && static_leaves.is_none() {
+                static_leaves = Some(crate::build_inline::type_predicates(vm, mod_id, &insts));
+            }
             if recompiling {
                 recompile_body = insts;
             }

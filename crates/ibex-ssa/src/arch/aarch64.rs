@@ -52,6 +52,7 @@ mod distance;
 mod exit;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod slot;
+mod type_test;
 mod typed;
 mod math;
 
@@ -1017,7 +1018,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.cached_store(*obj, *atom, *ic, *val, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-            HirOp::StoreObjOverflowSlot { obj, ov_slot, val, deopt } if self.direct_stores => {
+            HirOp::StoreObjOverflowSlot { obj, ov_slot, val, deopt } if self.can_store_field(*deopt) => {
                 self.store_overflow(*obj, *ov_slot, *val, *deopt);
             }
             HirOp::LoadCell(cell) => {
@@ -1305,48 +1306,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.emit_call_helper(JitHelperId::SlowTypeof);
                 self.store_gp(dst, 0);
             }
-            HirOp::TaggedIsTypeOf { val, tag } => {
-                use ibex_bc::spec::*;
-                let negate = (*tag & TYPEOF_TAG_NEGATE) != 0;
-                let base_tag = *tag & !TYPEOF_TAG_NEGATE;
-                self.load_gp(X_SCR0, *val);
-                let mut a = Arm64Asm::new(&mut self.buf);
-                match base_tag {
-                    TYPEOF_TAG_NUMBER => {
-                        a.mov_imm64(X_SCR1, VAL_FIRST_TAG_BITS);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Cs } else { ArmCond::Cc });
-                    }
-                    TYPEOF_TAG_UNDEFINED => {
-                        a.mov_imm64(X_SCR1, VAL_ETAG_UNDEFINED);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    TYPEOF_TAG_BOOLEAN => {
-                        a.mov_imm64(X_SCR1, !1u64);
-                        a.and_x(X_SCR0, X_SCR0, X_SCR1);
-                        a.mov_imm64(X_SCR1, VAL_ETAG_FALSE);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    TYPEOF_TAG_STRING => {
-                        a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                        a.and_x(X_SCR0, X_SCR0, X_SCR1);
-                        a.mov_imm64(X_SCR1, VAL_PTAG_STRING);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    TYPEOF_TAG_IS_OBJECT => {
-                        a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                        a.and_x(X_SCR0, X_SCR0, X_SCR1);
-                        a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    _ => a.mov_imm64(X_SCR0, u64::from(negate)),
-                }
-                self.store_gp(dst, X_SCR0);
-            }
+            HirOp::TaggedIsTypeOf { val, tag } => self.type_test(dst, *val, *tag),
             HirOp::TaggedStrictEq { a: va, b: vb } | HirOp::TaggedStrictNeq { a: va, b: vb } => {
                 let is_neq = matches!(inst.op, HirOp::TaggedStrictNeq { .. });
                 self.load_gp(1, *va);

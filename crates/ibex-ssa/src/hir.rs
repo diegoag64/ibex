@@ -638,6 +638,9 @@ pub struct HirFunction {
     /// @ref LLP 0032.001#2.3 — caller writes that can retry at their own bytecode PC.
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     pub(crate) own_store_pcs: Vec<u32>,
+    /// @ref LLP 0032.003#2.1 — function ID and register count of each omitted predicate frame.
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) type_frames: Vec<(u32, u16)>,
     /// Top-level own reads with an unambiguous inline cache and property name.
     pub poly_atoms: std::collections::HashMap<ValId, u16>,
     /// Verified String.prototype.slice loads and their prototype epochs.
@@ -679,6 +682,8 @@ impl HirFunction {
             power_calls: Vec::new(),
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             own_store_pcs: Vec::new(),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            type_frames: Vec::new(),
             string_slices: Vec::new(),
             regexp_tests: Vec::new(),
             last_index_atom: None,
