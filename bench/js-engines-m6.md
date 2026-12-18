@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, the macOS ARM64 JIT used **7.31% less CPU for fixed-work Richards** and **0.67% less across the 13 applications**. The timed V8-v7 score fell under variable load. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 7 of 13 whole-process timings. [Results and controls](#predicate-walks-and-call-frames-on-macos-arm64)
+
 On December 18, 2026, the macOS ARM64 JIT used **3.02% less CPU for MiniSearch** and **0.50% less across the 13 applications**. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 8 of 13 whole-process timings. [Results and controls](#map-key-iterators-and-string-prefixes-on-macos-arm64)
 
 On December 18, 2026, the macOS ARM64 JIT used **1.72% less CPU for fixed-work Splay**. DeltaBlue’s change against the control was inconclusive. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 3 of 13 in-app timings and 7 of 13 whole-process timings. [Results and controls](#field-methods-called-from-compiled-code-on-macos-arm64)
@@ -5176,3 +5178,91 @@ All three minis built byte-identical executables. Six additional programs produc
 In a separate profile on E, we repeated the MiniSearch body 180 times in one process with a build that retained symbols. A two-second sample recorded 581 top frames in `ibex_dispatch_enter`, 76 in `ibex_pic_get_obj_non_obj_ool`, 64 in `ibex_jit_coll_lookup` and 56 in `ibex_jit_filter_keys`. These counts omit anonymous JIT frames and do not measure end-to-end speed.
 
 [Raw data](results-js-engines-m6-jit.json) under `arm64MapPrefixes` include engine hashes, inputs, paired samples, pilot results, operation counts and correctness checks.
+
+## Predicate walks and call frames on macOS ARM64
+
+**December 18, 2026.** [This revision](https://github.com/expo/ibex/commit/7e23f806a5592db717feb5c1f2c6c6cb02bbdfec) pairs adjacent stores when it enters a compiled function. On a loop that compares one integer field with two globals, the JIT can keep both checked values while following links. The original code handles changes to the object layout, unexpected values and fuel refills. See LLP 0032.002 and LLP 0032.003 §2.2.
+
+On fixed-work Richards the full change used 7.31% less CPU. Disabling only the walk isolates a paired difference of −5.655% (−6.068% to −5.279%). On E the walk added 336 bytes to the hot code of function 31, with identical output and 104,262,006 fuel units. A discarded version skipped the first block on fallback. It caused nine deoptimizations of that function and increased CPU time by 38.9% in its pilot.
+
+### CPU time against the control
+
+Minis D, E and F each ran 27 application rounds followed by 12 more. Both batches included six rounds of all eight fixed workloads. Each round shuffled workloads and rotated the three configurations over groups of three. [The control](https://github.com/expo/ibex/commit/984e3f66fa4e402a702bc38df5288d1bfb90912e) used the same compiler and bytecode as the candidate. The second comparison sets `IBEX_JIT_NO_PACKED_WALK=1` on the candidate and leaves paired stores and the two join passes enabled. Lower is better. Each cell gives the median paired change with a 95% bootstrap interval from 4,000 resamples. Totals sum CPU times within each round before comparison.
+
+| Workload | Paired rounds | Change against control | Change against walk disabled |
+| --- | ---: | ---: | ---: |
+| PostCSS | 117 | −0.439% (−0.824% to −0.237%) | −0.164% (−0.430% to +0.286%) |
+| Prettier | 117 | −0.662% (−0.804% to −0.324%) | −0.077% (−0.176% to +0.054%) |
+| GraphQL | 117 | −0.536% (−0.776% to −0.192%) | −0.164% (−0.590% to +0.234%) |
+| React server rendering | 117 | −0.922% (−1.086% to −0.594%) | −0.128% (−0.466% to +0.063%) |
+| MiniSearch | 117 | −0.527% (−0.756% to −0.252%) | −0.064% (−0.207% to +0.077%) |
+| Protocol parsing | 117 | −0.519% (−0.676% to −0.314%) | −0.020% (−0.254% to +0.480%) |
+| Position feed | 117 | −1.017% (−1.419% to −0.358%) | −0.233% (−0.605% to +0.326%) |
+| All 13 applications | 117 | −0.670% (−0.778% to −0.521%) | −0.151% (−0.258% to −0.030%) |
+| Richards | 36 | −7.314% (−8.075% to −6.920%) | −5.655% (−6.068% to −5.279%) |
+| Crypto | 36 | −0.270% (−1.132% to +0.171%) | +0.107% (−0.895% to +0.513%) |
+| DeltaBlue | 36 | −0.691% (−1.106% to −0.500%) | +0.057% (−0.602% to +0.386%) |
+| EarleyBoyer | 36 | −2.443% (−3.679% to −1.793%) | −0.490% (−1.251% to +0.041%) |
+| RayTrace | 36 | +0.370% (−0.351% to +1.281%) | +0.072% (−1.675% to +0.632%) |
+| NavierStokes | 36 | +0.260% (−0.074% to +1.190%) | −0.256% (−0.622% to +0.135%) |
+| RegExp | 36 | −0.571% (−1.144% to −0.274%) | −0.288% (−0.785% to −0.086%) |
+| Splay | 36 | +0.580% (−0.465% to +1.329%) | −0.305% (−0.902% to +0.937%) |
+| All eight fixed workloads | 36 | −1.832% (−2.543% to −1.491%) | −1.329% (−1.845% to −0.890%) |
+
+### Timed suite
+
+Each mini ran three paired rotations before and three after the application and fixed-work measurements. Higher scores are better. The combined 18 rounds gave a score change of −7.314% (−11.302% to −0.281%). The one-minute load average peaked at 9.52. The timing data include all rotations, including the busy intervals. The lower timed scores warrant a repeat on idle hardware before drawing a conclusion about throughput.
+
+| V8-v7 score | Change against control | Change against walk disabled |
+| --- | ---: | ---: |
+| Richards | −4.321% (−16.618% to +6.169%) | −8.523% (−25.162% to +5.799%) |
+| DeltaBlue | −3.034% (−12.282% to −1.568%) | −6.022% (−24.270% to −1.005%) |
+| Crypto | −7.610% (−15.476% to −1.187%) | −7.717% (−24.561% to +1.261%) |
+| RayTrace | −9.959% (−25.580% to −4.504%) | −3.242% (−25.488% to +1.576%) |
+| EarleyBoyer | −5.786% (−19.937% to −0.475%) | −4.322% (−8.029% to −0.720%) |
+| RegExp | −1.314% (−5.464% to +0.821%) | −0.808% (−4.445% to +3.295%) |
+| Splay | −1.146% (−15.650% to +1.730%) | −1.862% (−7.599% to +2.251%) |
+| NavierStokes | −4.107% (−9.217% to −0.648%) | +0.973% (−5.940% to +3.393%) |
+| Score | −7.314% (−11.302% to −0.281%) | −2.986% (−13.761% to +2.522%) |
+
+### Engine comparisons
+
+Ibex led Bun 1.4.5 and Node v26.15.1 on **2 of 8 V8-v7 workloads** (RegExp and NavierStokes). Scores are medians of nine runs of the original timed suite, with three engine orders per mini. Higher scores win. The CPU column compares the candidate with the control on separate fixed workloads.
+
+| V8-v7 | Ibex JIT | Bun | Node | Fixed CPU change |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 10,986 | 101,479 | 88,467 | −7.314% |
+| DeltaBlue | 14,381 | 152,713 | 206,275 | −0.691% |
+| Crypto | 42,653 | 165,525 | 116,077 | −0.270% |
+| RayTrace | 36,037 | 342,319 | 222,293 | +0.370% |
+| EarleyBoyer | 31,229 | 169,945 | 209,645 | −2.443% |
+| RegExp | **50,651** | 42,774 | 28,514 | −0.571% |
+| Splay | 49,995 | 65,144 | 48,373 | +0.580% |
+| NavierStokes | **120,946** | 72,199 | 84,588 | +0.260% |
+| Score | 34,866 | 113,037 | 103,824 | — |
+
+Ibex led on **4 of 13 in-app timings** and **7 of 13 whole-process timings**. Times are medians of host medians in milliseconds. Each host took 48 samples per standalone application and 36 per additional application. The standalone in-app timers use whole milliseconds. Bold marks a strict lead over both other engines. Ties are excluded.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4.5 | 9 | **8.4047** | 9.8004 | 28.9436 | −0.760% |
+| react-dom-ssr | 16 | 9 | 13 | 19.5058 | 18.351 | 35.7803 | −0.922% |
+| edge-api-hono | **2** | 3 | 3 | **4.3081** | 8.6871 | 22.9101 | −0.948% |
+| graphql-engine | 21 | 15 | 15 | **25.196** | 26.5921 | 40.1439 | −0.536% |
+| search-etl-minisearch | 19 | 15 | 20 | 21.3721 | 21.1994 | 41.9406 | −0.527% |
+| css-linter-postcss | 13 | 7 | 7.5 | 15.7953 | 13.5827 | 29.1307 | −0.439% |
+| prettier-format-js | 55 | 33.5 | 33.5 | 61.5378 | 46.6983 | 62.7975 | −0.662% |
+| async-sse-pipeline | 3 | 2 | 3 | **4.7659** | 7.1123 | 22.4344 | −0.352% |
+| protocols-msgpack-xml-csv | 37 | 19 | 20 | 41.5113 | 28.4245 | 47.6594 | −0.519% |
+| spatial-delaunay-rbush | 20 | 12.5 | 15 | 22.8765 | 19.775 | 39.9751 | −0.544% |
+| exact3-shop-page | **0.171** | 0.21 | 0.304 | **5.814** | 10.458 | 29.453 | −0.797% |
+| server-access-log | **0.357** | 0.446 | 0.725 | **7.91** | 12.526 | 33.359 | −0.987% |
+| server-position-feed | **0.604** | 0.718 | 0.774 | **10.62** | 15.734 | 34.55 | −1.017% |
+
+### Verification
+
+All three hosts produced byte-identical executables. F initially reused a C archive from a pilot. We excluded that executable, rebuilt the VM and restarted the full run on F. Each of the 5,427 timed runs against the control and the variant with the walk disabled used the same compiler, bytecode, expected output and fuel as its counterparts.
+
+Eight additional programs produced 583 lines matching Bun and Node. Interpreter, control JIT, candidate and walk-disabled runs agreed on status, output and fuel for all 240 boundary comparisons. The new pause test compares each interpreter pause to the JIT under the same collection settings. All 197 ARM64 SSA and 253 VM unit tests passed with and without GC stress. All 878 Linux x86-64 SSA and 252 VM tests passed. E also ran the Lean differential tests, conformance, real libraries and Test262 core.
+
+[Raw data](results-js-engines-m6-jit.json) under `arm64PredicateWalks` include engine hashes, inputs, paired samples, host load, pilot results and correctness checks.
