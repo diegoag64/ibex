@@ -36,3 +36,5 @@ Against the original `0ec54732` control, protocols still used 0.385% more CPU (+
 [Null and undefined array entries](https://github.com/expo/ibex/commit/71638e60ccaa6caad91209af4187faeab0203277) changed CPU time against `c22aedd4` by −0.117% (−0.267% to −0.069%) for protocol parsing and −0.493% (−0.794% to −0.246%) for the position feed in 78 paired rounds. See `arm64NullishScans` in [the measurements](../bench/results-js-engines-m6-jit.json).
 
 [Compiled field calls](https://github.com/expo/ibex/commit/30179a2500dd4378cec859bb186d8d21530d216b) changed CPU time against `b0c93c72` by −0.082% (−0.332% to +0.145%) for protocol parsing and −0.619% (−1.069% to −0.256%) for the position feed in 78 paired rounds. See `arm64CompiledFields` in [the measurements](../bench/results-js-engines-m6-jit.json).
+
+[The iterator and prefix change](https://github.com/expo/ibex/commit/9cd4dd8a4890984d2c48486bd0455c975624599d) changed CPU time against `6e4059f1` by +0.106% (−0.031% to +0.288%) for protocol parsing and +0.126% (−0.051% to +0.291%) for the position feed in 78 paired rounds. See `arm64MapPrefixes` in [the measurements](../bench/results-js-engines-m6-jit.json).
