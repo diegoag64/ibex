@@ -93,6 +93,14 @@ export function init(host, handle) {
     read(size) {
       // Prefetch fills the queue without taking ownership from a later
       // consumer. An application read, including read(0), does take it.
+      // @ref LLP 0019.003#5-http-server — resume and readable both poll
+      // after EOF. Keep the calls observable, but schedule end only once.
+      // A listener can unshift bytes between polls and restore normal reads.
+      if (this._dumped && this._eof && !this.readableLength && (size === undefined || size === 0)) {
+        if (size === undefined) this._emittedReadable = false;
+        if (!this._endScheduled && !this.readableEnded) this._scheduleEnd();
+        return null;
+      }
       if (!this._readingMore && !this._dumped) this._consuming = true;
       return super.read(size);
     }
@@ -168,9 +176,7 @@ export function init(host, handle) {
   // replaced this one while an earlier response waited for output.
   function clearIncoming() {
     const parser = this.socket?.parser;
-    if (parser?.incoming !== this) return;
-    if (this.readableEnded) parser.incoming = null;
-    else this.once("end", clearIncoming);
+    if (parser?.incoming === this) parser.incoming = null;
   }
 
   function initIncoming(socket) {
@@ -775,7 +781,9 @@ export function init(host, handle) {
       });
       if (this._id !== undefined) {
         this.socket = null;
-        clearIncoming.call(this.req);
+        const req = this.req;
+        if (req.readableEnded) clearIncoming.call(req);
+        else if (req.socket?.parser?.incoming === req) req.on("end", clearIncoming);
       }
       this.emit("finish");
     }
@@ -1017,10 +1025,11 @@ export function init(host, handle) {
       this._pendingHead = null;
       // Give an already resumed upload its first read before publishing an
       // early response. A paused reader remains in control of its demand.
-      if (!this.req.complete && this.req.readableFlowing) this.req.read(0);
-      else if (this._endBytes !== undefined && this.req._uploadId !== undefined &&
-          !this.req.complete && !this.req._consuming && !this.req.headers.expect &&
-          this.req.readableHighWaterMark > 0) this.req._requestRead();
+      if (!this.req.complete && this.req._uploadId !== undefined) {
+        if (this.req.readableFlowing) this.req.read(0);
+        else if (this._endBytes !== undefined && !this.req._consuming &&
+            !this.req.headers.expect && this.req.readableHighWaterMark > 0) this.req._requestRead();
+      }
       if (this._lastAllowed) this._transport._exhausted = true;
       // The first end() can commit a short prefix before the implicit
       // head reveals its declared length. A second end() may complete it.

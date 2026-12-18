@@ -52,6 +52,7 @@ export function init(host, handle) {
     if (!enabled) {
       activate(current);
       enabled = true;
+      ctx.captureTick = captureTick;
     }
   }
   function invoke(frame, fn, receiver, args, hostEvent = false) {
@@ -59,6 +60,7 @@ export function init(host, handle) {
     if (saved !== frame) activate(frame);
     try {
       ctx.resumeDomain?.(saved);
+      if (receiver === undefined && !args.length) return fn();
       return Reflect.apply(fn, receiver, args);
     } catch (err) {
       // Network callbacks may have entered a new request domain. Deliver
@@ -287,12 +289,11 @@ export function init(host, handle) {
       finally { deferDestroy(resource.asyncId()); }
     };
   }
-  ctx.captureTick = (fn,args) => {
-    if (!enabled) return;
+  function captureTick(fn,args) {
     const owner = {callback:fn,args:args.length ? args : undefined};
     const resource = new AsyncResource("TickObject",undefined,wrap,owner);
-    return {fn:captureTask(ctx.turn(fn),resource,args),args:null};
-  };
+    return {fn:captureTask(ctx.turn(fn,!args.length),resource,args),args:null};
+  }
   // A host installed into an already locked VM keeps its frozen binding.
   if (Object.getOwnPropertyDescriptor(globalThis,"queueMicrotask")?.writable) {
     const enqueue = globalThis.queueMicrotask;
