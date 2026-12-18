@@ -2630,3 +2630,58 @@ The two phones ran 2,172 timed launches and checked 24 release executions across
 #### Coverage of the newly merged typed AOT tier
 
 The compiler at `e0fd5a94` recompiled the five Android workloads still below target on either phone, using each phone’s retained function selections. It emitted typed function graphs for 0/5 scored Pixel 10a packages and 0/5 scored Pixel 5 packages. The larger inputs produced graphs for 0/5 and 0/5 respectively. All 20 device/input combinations reproduced the previous guest C and bytecode byte for byte. With unrestricted AOT selection, the compiler emitted graphs for 3/5 scored workloads. The compiler’s method-graph control produced 4 typed functions. This checks emitted code. The runtime comparisons above use their recorded source revision. The archive includes compiler, input, selection and generated-code hashes.
+
+### Typed AOT and ordinary AOT on the Android Prettier workload
+
+A compiler built from the typed-tier merge generated typed bodies for 364 Prettier functions under unrestricted selection. Six functions could enter the typed tier directly. Three ran on the separate training input. Both phones tested the same three function selections around those entries, and each selection ran with typed and ordinary AOT. A seventh package increased the retry delay after repeated early exits from the typed tier. Each package trained its own guest profile on the larger input before timing the scored formatter.
+
+| Package | Pixel 10a vs. retained | Pixel 5 vs. retained |
+| --- | ---: | ---: |
+| 34 functions, ordinary | 0.994× (0.992–0.995) | 0.977× (0.968–0.986) |
+| 34 functions, typed | 0.989× (0.988–0.991) | 0.986× (0.977–0.996) |
+| 43 functions, ordinary | 0.989× (0.988–0.991) | 0.985× (0.977–0.993) |
+| 43 functions, typed | 0.994× (0.993–0.996) | 0.984× (0.974–0.995) |
+| 78 functions, ordinary | 0.985× (0.983–0.986) | 0.969× (0.958–0.979) |
+| 78 functions, typed | 0.988× (0.987–0.990) | 0.982× (0.973–0.991) |
+| 43 functions, typed with a longer retry delay | 0.987× (0.985–0.988) | 0.980× (0.971–0.989) |
+
+| Matched comparison | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| Typed / ordinary, 34 functions | 0.995× (0.994–0.997) | 1.009× (1.000–1.019) |
+| Typed / ordinary, 43 functions | 1.005× (1.003–1.006) | 0.999× (0.991–1.008) |
+| Typed / ordinary, 78 functions | 1.003× (1.002–1.005) | 1.014× (1.003–1.025) |
+| Longer / stock retry delay, 43 functions | 0.992× (0.991–0.994) | 0.996× (0.986–1.005) |
+
+Pixel 10a added 86–196 KiB to the linked executable by enabling the typed tier across the three matched selections.
+
+Pixel 5 added 86–196 KiB to the linked executable by enabling the typed tier across the three matched selections.
+
+Values are paired throughput ratios with 95% bootstrap intervals. Each phone ran six balanced rotations through all eligible packages plus original Ibex, its retained package and a fresh rebuild of the retained guest linked to the measured runtime. The fastest candidate needed a gain of at least 2% over both retained and rebuilt controls, with both lower bounds above parity, to enter a separate 64-round repeat. A candidate that passed again advanced to an 18-round comparison across all 13 workloads.
+
+Pixel 10a retained its preceding formatter package. No candidate cleared both thresholds in its 60-round screen.
+
+Pixel 5 retained its preceding formatter package. No candidate cleared both thresholds in its 60-round screen.
+
+| Scored formatter controls | Retained vs. original Ibex | Rebuilt vs. retained |
+| --- | ---: | ---: |
+| Pixel 10a | 1.675× (1.673–1.677) | 0.993× (0.992–0.995) |
+| Pixel 5 | 1.648× (1.636–1.659) | 0.999× (0.991–1.007) |
+
+These controls ran in the same 60 rounds as the candidates. The four-target scorecard uses the most recent qualifying full-suite run for each phone.
+
+| Input and retry policy | Calls to the three entry functions | Attempts to run typed code | Exits to ordinary code | Normal typed returns |
+| --- | ---: | ---: | ---: | ---: |
+| Scored, stock | 7,040 | 440 | 440 | 0 |
+| Scored, longer retry delay | 7,040 | 35 | 35 | 0 |
+| Alternate, stock | 53,724 | 3,357 | 3,357 | 0 |
+| Alternate, longer retry delay | 53,724 | 219 | 219 | 0 |
+
+These counts come from separate diagnostic builds and agreed on both phones. On the scored input, 438 of the 440 exits with the stock retry delay occurred at the same bytecode instruction in two entry functions. Both called closure function 1843. The compiler generated ordinary native code for that closure. Even with unrestricted function selection, the closure was absent from the table of targets the typed call could enter.
+
+The compiler accepted function 1843 as a closure candidate. It stopped generating a typed body at bytecode offset 16, which reads the third argument’s `backwards` property after checking for null or undefined. Both traced caller sites pass two arguments, so their calls skip that read. A separate ARM64 macOS run counted 28,145 ordinary entries to function 1843 on the scored input. 21,750 supplied two arguments, and 6,395 reached the property read. The code generator must also account for the three-argument callers.
+
+On the larger formatter input, Pixel 10a reached 1.044× (0.998–1.111) against the rebuilt control with 43 functions, typed with a longer retry delay and Pixel 5 reached 0.990× (0.988–0.993) against the rebuilt control with 34 functions, typed. These are the fastest observed packages on the guest-profile training input. Package selection used the scored input.
+
+Across both phones the study recorded 1,712 timed launches, 102 release checks of results, fuel and suspensions, 14 training launches, and 18 diagnostic launches. The benchmark used engine source at 4a62b1c2. The archive includes the ordinary and experimental compiler patches, release profiles and image hashes, generated-code comparison, instructions to rebuild the packages and samples for every timing round. [Rebuild recipe and measurements](timings-jitless-android-typed-prettier.tar.gz)
+
+Across both physical phones, native M6 and iOS Simulator, 8/13 workloads reach 1.67× original JIT-less Ibex by point estimate. 7/13 clear that mark at all four lower confidence bounds, and 5/13 also have prior independent confirmation.
