@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.652× on Pixel 10a, 1.959× on Pixel 5, 1.932× on macOS M6, 1.907× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets, including at the lower 95% bound for 5. [Current results by application](#postcss-position-lookups-on-native-macos-and-ios-simulator)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.652× on Pixel 10a, 1.959× on Pixel 5, 1.956× on macOS M6, 1.907× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets, including at the lower 95% bound for 5. [Current results by application](#closure-captures-in-postcss-and-react-dom)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -643,6 +643,53 @@ Each Apple target then ran all 13 applications for 18 balanced rounds. PostCSS w
 | `spatial-delaunay-rbush` | 1.696× | 1.751× | 1.826× | 1.803× |
 | Suite geometric mean | 1.652× | 1.959× | 1.932× | 1.907× |
 | Applications ≥1.67× | 5/13 | 9/13 | 10/13 | 11/13 |
+
+### Closure captures in PostCSS and React DOM
+
+The PostCSS tokenizer loaded 40 captured values on entry. Over 32 launches of the selected packages, the function accounted for 10.6% of sampled cycles on Pixel 10a and 10.2% on Pixel 5. We sampled separate binaries built with source-line information because that flag changed instruction scheduling. The entry loads accounted for 4.2% and 4.6% of total cycles in those diagnostic builds. Both sets of binaries used the default heap and reproduced the result sequence and fuel.
+
+We tested two C11 decoders against the guarded PostCSS packages. One decoded groups of four matching integer, object or cell tags inline. The other used the same decoding in a shared loop for functions whose registers occupy contiguous frame slots. Each used the ordinary decoder for unsupported groups. The 18-round screens did not qualify either change.
+
+The frontend experiment propagated captured numeric literals from function-scoped `var` declarations when the initializer was in an unconditional, side-effect-free prefix and the binding had one declaration and no writes. The existing initialization analysis checked for early reads and dynamic scope. This reduced the tokenizer entry from 40 captures to 21. Only PostCSS changed its scored bytecode among the 13 original apps. The compiler produced the same results as the preceding compiler on all scored and training inputs. The 24-round phone screen compared the new and preceding frontend on a matched toolchain and against the selected package.
+
+| Phone throughput ratio (95% interval) | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| Inline grouped decoder / selected | 0.993× (0.988–0.997) | 0.957× (0.937–0.978) |
+| Shared decoder / selected | 0.995× (0.991–0.999) | 1.028× (0.978–1.100) |
+| Propagated literals / matched frontend | 1.039× (1.015–1.063) | 1.012× (0.992–1.032) |
+| Propagated literals / selected | 1.015× (0.982–1.046) | 1.006× (0.989–1.023) |
+
+The 49-function package used a different C11 emitter on Pixel 10a and both Apple targets. The same frontend change was applied to that emitter. The control compiler reproduced the selected training and scored C byte-for-byte. Both inputs used the same C basename for profile generation and use. All 49 guest function hashes matched the independent training profile on all three targets. The physical phone, native Mac and simulator each checked their native and bytecode packages on both inputs with unlimited fuel and grants of 100,003 and 200,000,000 units before timing.
+
+| 49-function package vs. preceding selection | 24-round screen | Fresh 42-round confirmation | Selected |
+| --- | ---: | ---: | ---: |
+| Pixel 10a | 1.017× (1.011–1.023) | Screen ended | No |
+| macOS M6 | 1.032× (1.027–1.037) | 1.032× (1.028–1.035) | Yes |
+| iOS Simulator on M6 | 0.999× (0.957–1.043) | Screen ended | No |
+
+A further 42 paired rounds on Pixel 10a measured 1.020× (1.017–1.024) against its preceding package. A second native Mac, mini E, measured 1.032× (1.028–1.036) in 42 rounds. That mini’s independent 18-round suite put PostCSS at 1.910× (1.884–1.926) relative to original Ibex. The primary package decisions use the initial screen and confirmation rule.
+
+Each target adopting the package ran all 13 apps in 18 fresh, balanced rounds. The other columns use the most recent full suite on those devices.
+
+| Application vs. original Ibex | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.292× | 1.686× | 1.783× | 1.786× |
+| `server-access-log` | 1.767× | 3.327× | 2.442× | 2.451× |
+| `server-position-feed` | 1.449× | 2.181× | 2.144× | 2.095× |
+| `react-tsx-native` | 1.569× | 2.011× | 1.947× | 1.795× |
+| `edge-api-hono` | 1.737× | 2.107× | 1.919× | 1.975× |
+| `graphql-engine` | 1.549× | 1.522× | 1.602× | 1.594× |
+| `react-dom-ssr` | 1.617× | 1.707× | 1.750× | 1.729× |
+| `search-etl-minisearch` | 2.027× | 2.057× | 2.052× | 1.984× |
+| `css-linter-postcss` | 1.447× | 1.437× | 1.903× | 1.816× |
+| `prettier-format-js` | 1.636× | 1.574× | 1.714× | 1.696× |
+| `async-sse-pipeline` | 2.522× | 3.907× | 3.154× | 2.781× |
+| `protocols-msgpack-xml-csv` | 1.468× | 1.460× | 1.617× | 1.609× |
+| `spatial-delaunay-rbush` | 1.696× | 1.751× | 1.845× | 1.803× |
+| Suite geometric mean | 1.652× | 1.959× | 1.956× | 1.907× |
+| Applications ≥1.67× | 5/13 | 9/13 | 11/13 | 11/13 |
+
+React DOM server rendering remained below 1.67× on Pixel 10a. Across 32 launches per phone, interpreter dispatch accounted for 57.0% of all sampled cycles on Pixel 10a and 58.1% on Pixel 5. The capture-loading opcode (`GetUpvals`) accounted for 6.5% and 5.3%, respectively. The debug object matched the release dispatch instructions and relocations. Separate diagnostic builds counted over five million four-value groups per phone in one run, with identical counts on repetition. On both phones about 71% of the groups contained only object or cell pointers, and 27% contained symbols or host capability IDs, optionally mixed with those pointers. Every one of the 95,031 groups per phone that missed the four-lane paths contained a string pointer. We extended the four-value path to accept these strings and swapped only the dispatch object in the selected runtime. The new dispatch function matched the training profile’s hash and all 2,244 counters. Outputs, fuel use and pause counts agreed at all three grants. Across 24 paired rounds, throughput relative to the selected runtime was 0.979× (0.935–1.005) on Pixel 10a and 1.010× (0.993–1.028) on Pixel 5. Both phones kept the preceding runtime. [Paired timings, profiles, compiler changes and validation](profiles-jitless-arm64-capture-loads.tar.gz)
 
 ### Bound GraphQL calls and PostCSS position lookups on Android
 
