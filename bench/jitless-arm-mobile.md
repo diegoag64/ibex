@@ -2,6 +2,46 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Android interpreter and experimental JIT on December 18
+
+Keep the interpreter for the Exact mobile runtime. Across 13 applications the experimental JIT reduced total elapsed time on both phones. MiniSearch and Delaunay/RBush accounted for the gain. Excluding those two in a follow-up calculation, the remaining 11 together showed no clear improvement on either phone. The Exact shop page, native React TSX and React server rendering each compiled zero functions in the diagnostic runs.
+
+The stripped interpreter runner occupied 3,833,696 bytes. The JIT runner occupied 4,857,592 bytes, an increase of 1,023,896 bytes. Mean peak resident memory per process rose about 870 KiB. These are command-line measurements. The experiment does not measure APK size, frame times or a long-lived Exact session.
+
+| JIT relative to interpreter | Pixel 5, Android 14 | Pixel 10a, Android 16 |
+|---|---:|---:|
+| Total elapsed time | −6.9% (−9.9 to −5.0) | −3.3% (−7.3 to −1.2) |
+| Total CPU time | −6.8% (−9.9 to −5.1) | −5.7% (−8.3 to −0.7) |
+| Mean peak resident memory | +7.0% (+6.8 to +7.2) | +6.6% (+6.4 to +6.8) |
+| Elapsed time, equal weight per application | −4.8% (−10.2 to −3.6) | −2.3% (−7.3 to +6.9) |
+| Total elapsed time excluding MiniSearch and Delaunay/RBush | +2.5% (−0.9 to +4.9) | +3.4% (−0.9 to +6.6) |
+
+Each number is the median paired change over 18 rounds on one device. Parentheses give the central 95% interval from 4,000 bootstrap resamples of the rounds. For totals, sum the times for each engine within a round before taking the ratio. Equal weighting uses the geometric mean of the application ratios. Negative time changes favor the JIT. The application rows below use elapsed time.
+
+| Application | Compiled functions | Pixel 5 | Pixel 10a |
+|---|---:|---:|---:|
+| `async-sse-pipeline` | 0 | -3.1% (-7.3 to +2.3) | +9.2% (-2.1 to +22.3) |
+| `css-linter-postcss` | 5 | +6.1% (-0.7 to +10.5) | +6.3% (+2.5 to +11.3) |
+| `edge-api-hono` | 0 | -0.2% (-8.3 to +7.1) | +1.8% (-15.2 to +28.5) |
+| `exact3-shop-page` | 0 | +4.2% (-5.5 to +14.5) | +1.2% (-2.7 to +35.7) |
+| `graphql-engine` | 2 | +9.0% (+1.0 to +12.2) | +3.0% (-1.6 to +8.4) |
+| `prettier-format-js` | 17 | +4.7% (-1.9 to +12.2) | +4.4% (-12.5 to +32.9) |
+| `protocols-msgpack-xml-csv` | 10 | -6.5% (-12.1 to +0.4) | -4.9% (-7.0 to -3.3) |
+| `react-dom-ssr` | 0 | +2.1% (−0.05 to +11.5) | +2.2% (-3.0 to +11.2) |
+| `react-tsx-native` | 0 | +2.9% (-3.3 to +13.8) | +1.3% (-9.8 to +3.5) |
+| `search-etl-minisearch` | 4 | -29.7% (-36.1 to -28.9) | -19.1% (-31.9 to -16.1) |
+| `server-access-log` | 0 | -1.8% (-7.3 to +2.7) | +0.2% (-2.8 to +20.0) |
+| `server-position-feed` | 1 | -4.8% (-19.5 to +2.7) | +6.1% (-2.1 to +19.1) |
+| `spatial-delaunay-rbush` | 25 | -33.7% (-36.4 to -29.2) | -27.2% (-32.0 to -25.4) |
+
+Both runners used [the same VM revision](https://github.com/expo/ibex/commit/a803f777daa37e1f1f7ce843fdcc36472c924f24), Rust 1.100.1, NDK r29, API 26 and a 16 KiB maximum linker page size. Build `ibex-cli` with `--bin ibex3 --target aarch64-linux-android --release --locked --no-default-features --features ibex-vm/web-apis`. For the experimental build, add the `jit` feature, include Android in the JIT installation target check and select the Linux anonymous mapping flags in `driver_jit/os_mem.rs`. Those two temporary target changes stayed outside the shipped engine. The stock Android target skips JIT installation even when compiled with the feature.
+
+Each phone first ran an untimed pair per application with `--jit-stats` on the JIT side. The probes counted 64 compilations across seven applications. Timed runs used `--print-fuel` on both sides, `--jit` on the JIT side and `--no-lockdown` only for Hono. All 936 timed processes used the [same application bytecode as the M6 series](results-js-engines-m6-jit.json) and matched the reference checksums and paired fuel counts. Each round shuffled the applications. Each pair of rounds randomized engine order per application and then reversed it.
+
+An on-device launcher timed each fresh process from before `fork` through `wait4` using `CLOCK_MONOTONIC`. It recorded child user plus system CPU time and peak resident memory. An earlier shell-timed pilot over 18 separate rounds measured −6.2% and −3.9% total elapsed time respectively. The tables use only the native timer. Battery temperatures ranged from 23.6 to 23.8 °C on the Pixel 5 and 40.1 to 40.4 °C on the Pixel 10a. Compare modes within each phone. Temperature and scheduler variation limit conclusions about small differences.
+
+[Per-launch data, hashes and paired estimates](results-android-jit-trial.json)
+
 ## JIT-less ARM64 throughput against the 1.67× target
 
 Across 13 JIT-less applications, throughput relative to original Ibex measured 1.652× on Pixel 10a, 1.959× on Pixel 5, 1.956× on macOS M6, 1.907× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets, including at the lower 95% bound for 5. [Current results by application](#closure-captures-in-postcss-and-react-dom)
