@@ -641,3 +641,42 @@ fn numeric_layouts_replay_changed_fields_once() {
         assert_ne!(EMITTED.get() & 16, 0);
     }
 }
+
+// @ref LLP 0032.003#2.3 — visit every postorder link, including the last merge at each depth.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn recursive_pairs_keep_every_leaf_independent() {
+    use super::packed::tests::run;
+    let src = r#"
+        function make(n,x) {
+            if (n===0) return {FIELDS};
+            return {left:make(n-1,x), right:make(n-1,x)};
+        }
+        function mark(t,n,i) {
+            if (n===0) {
+                print(t.data[0],t.text);
+                t.data[0]=i;
+                return i+1;
+            }
+            return mark(t.right,n-1,mark(t.left,n-1,i));
+        }
+        for (let i=0;i<8;i++) make(1,"warm");
+        for (let n=1;n<=5;n++) {
+            let t=make(n,"x"+n);
+            print(mark(t,n,1),JSON.stringify(t));
+        }
+    "#;
+    for fields in [
+        r#"data:[1,2,3],text:"<"+x+">""#,
+        r#"text:"<"+x+">",data:[1,2,3]"#,
+    ] {
+        let src = src.replace("FIELDS", fields);
+        for step in [63, 4096] {
+            assert_eq!(
+                run(&src, step, true),
+                run(&src, step, false),
+                "{fields}, step {step}"
+            );
+        }
+    }
+}
