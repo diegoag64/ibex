@@ -729,6 +729,17 @@ Each phone repeated all five workloads for 42 balanced rounds with the JIT disab
 
 The table gives paired throughput ratios and 95% bootstrap intervals. For the dashboard, the median JavaScript update took 73.4 ms in Hermes and 29.7 ms in Ibex on Pixel 10a, 68.0 ms in Hermes and 28.6 ms in Ibex on Pixel 5. The Pixel 10a ran at Android thermal status 1 with battery readings of 37.0–37.9 °C. Its earlier run had status 0 at 23.5–24.4 °C. Compare engines within the same round. The change in absolute times across sessions includes this difference in device conditions. The Pixel 5 stayed at status 0. The timers cover warmed JavaScript execution. Native presentation, networking and application startup are outside the timed interval. [Per-round samples, bytecode and package hashes](timings-exact-hermes-android-dec18.tar.gz)
 
+#### Android comparison on the Exact Vim reducer
+
+We ran the TypeScript `step` function from Exact’s Vim app through both JIT-less bytecode interpreters. A 53-key trace covers navigation, insertion, visual selection, editing and command entry. Each call receives the previous call’s state and a line from a fixed buffer fixture. The real Rust host owns the buffer and undo history. The benchmark times the warmed reducer, its trace loop and a small result checksum. Keyboard delivery, host marshaling, buffer edits and presentation are outside the timer. [Vim reducer source](https://github.com/expo/exact3/blob/6af62003e042e6ef7ee85559199fc510be8125cb/apps/vim/app.ts)
+
+| Physical phone | Hermes µs/key | Ibex µs/key | Paired throughput vs. Hermes (95% interval) |
+| --- | ---: | ---: | ---: |
+| Pixel 10a | 1.56 | 1.24 | 1.27× (1.22–1.31) |
+| Pixel 5 | 3.68 | 1.05 | 2.76× (2.33–3.23) |
+
+Each phone ran 42 paired rounds with each engine first 21 times. Each timed process ran 101,760 key updates. Both engines checked the full trace digest and the batch checksums against Node. Ibex used its default JIT-less release bytecode interpreter at `4dc8a127`. Hermes used Exact’s MinSizeRel Android release and optimized HBC 99. Android reported thermal status 1 on Pixel 10a and status 0 on Pixel 5 throughout the run. The per-key columns are medians, and the throughput column is the geometric mean of the within-round ratios. [Trace, engine hashes, Node oracle and paired samples](timings-exact-vim-hermes-android.tar.gz)
+
 ### Closure captures in PostCSS and React DOM
 
 The PostCSS tokenizer loaded 40 captured values on entry. Over 32 launches of the selected packages, the function accounted for 10.6% of sampled cycles on Pixel 10a and 10.2% on Pixel 5. We sampled separate binaries built with source-line information because that flag changed instruction scheduling. The entry loads accounted for 4.2% and 4.6% of total cycles in those diagnostic builds. Both sets of binaries used the default heap and reproduced the result sequence and fuel.
