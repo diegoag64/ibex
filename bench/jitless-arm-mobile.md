@@ -44,7 +44,7 @@ An on-device launcher timed each fresh process from before `fork` through `wait4
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.652× on Pixel 10a, 1.959× on Pixel 5, 1.956× on macOS M6, 1.907× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets, including at the lower 95% bound for 5. [Current results by application](#closure-captures-in-postcss-and-react-dom)
+Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.888× on Pixel 10a, 1.964× on Pixel 5, 1.960× on M6 macOS, 1.912× on iOS Simulator on M6. 8 applications reached 1.67× on all four targets by point estimate, with 7 reaching it at the lower 95% bound. Five apps cleared that lower-bound threshold in this study and both preceding full-suite comparisons. [Current results by application](#native-utf-8-decoding-on-the-unchanged-protocol-application)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -1542,6 +1542,44 @@ Each diagnostic changed only the bundled JavaScript. The first moved frequently 
 | TextDecoder for value strings over eight bytes | 0.976× (0.973–0.979) | 0.945× (0.926–0.971) |
 
 Frequency ordering gained 0.3% on Pixel 10a and showed no clear gain on Pixel 5. Routing every nonempty value string through the fallback decoder cut throughput by 7–8% on both phones. The scorecard uses the unchanged protocol application. [Phase samples, tag counts, source diffs and paired timings](results-jitless-protocol-decode.json) · [Unmodified inputs, native selections and guest profiles](profiles-jitless-arm64-protocol-masks.tar.gz)
+
+### Native UTF-8 decoding on the unchanged protocol application
+
+The scored input pushed 366,372 ASCII bytes through the decoder’s ordinary array in the instrumented run, including warmup. A 24-round screen on each phone found gains below 1% over the incumbent from comparing cached keys in bulk. Adding the UTF-8 decoder to the native function selection reduced throughput on both phones. Batching up to 16 ASCII pushes recovered part of that cost. The combined change also specialized the spread call to `String.fromCharCode`. All timings below use the unchanged JavaScript.
+
+Each target compared six packages in 60 balanced rounds. The table gives throughput ratios and paired 95% intervals. The matched package uses the production compiler change applied to the historical release. A candidate had to gain at least 2% over the incumbent, with its lower bound above parity. The optimized compiler also had to clear its toolchain control. The highest eligible package entered an independent 18-round suite covering all 13 apps. The package was retained when its protocol gain over the incumbent remained above parity at the lower bound.
+
+| Target | Current compiler vs. incumbent, 60 rounds | Historical compiler with change vs. incumbent, 60 rounds | Selected toolchain | Independent suite vs. incumbent on protocol | Selected protocol vs. original Ibex |
+| --- | ---: | ---: | --- | ---: | ---: |
+| Pixel 10a | 1.064× (1.062–1.066) | 1.051× (1.049–1.054) | Current | 1.063× (1.060–1.066) | 1.588× (1.584–1.593) |
+| Pixel 5 | 1.042× (1.033–1.051) | 1.041× (1.032–1.050) | Current | 1.036× (1.014–1.059) | 1.507× (1.474–1.544) |
+| M6 macOS | 1.056× (1.041–1.070) | 1.063× (1.052–1.074) | Historical | 1.051× (1.028–1.070) | 1.682× (1.636–1.719) |
+| iOS Simulator on M6 | 1.058× (1.044–1.072) | 1.015× (0.991–1.035) | Current | 1.052× (1.030–1.072) | 1.709× (1.671–1.754) |
+
+Original Ibex is the JIT-less interpreter at `e4126815`. The current runtime in this comparison was built at `7e23f806`. The historical runtime was built at `285a52aa`. The target-specific function lists and guest profiles were prepared before launch. The release and test builds matched Node’s checked result sequence. Ordinary and optimized builds on the same toolchain matched one another’s deterministic fuel and pause count in forced-pause tests. A separate proxy-index fixture reproduced a one-unit bytecode/AOT difference with both the preceding and new emitters. [Existing proxy fuel issue](../issues/20261212-proxy-index-reads-change-fuel-under.md)
+
+All four targets retained the new protocol package. This table uses their independent 13-app runs. App rows show point estimates relative to original Ibex. The last two rows count point estimates and lower 95% bounds.
+
+| Application vs. original Ibex | Pixel 10a | Pixel 5 | M6 macOS | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.657× | 1.654× | 1.695× | 1.671× |
+| `server-access-log` | 2.334× | 3.192× | 2.518× | 2.402× |
+| `server-position-feed` | 1.697× | 2.159× | 2.181× | 2.120× |
+| `react-tsx-native` | 1.869× | 2.003× | 1.943× | 1.762× |
+| `edge-api-hono` | 2.118× | 2.123× | 1.932× | 1.902× |
+| `graphql-engine` | 1.597× | 1.536× | 1.599× | 1.607× |
+| `react-dom-ssr` | 1.745× | 1.737× | 1.752× | 1.731× |
+| `search-etl-minisearch` | 2.078× | 2.073× | 2.056× | 2.025× |
+| `css-linter-postcss` | 1.603× | 1.446× | 1.925× | 1.865× |
+| `prettier-format-js` | 1.640× | 1.577× | 1.675× | 1.708× |
+| `async-sse-pipeline` | 3.519× | 3.977× | 3.125× | 2.875× |
+| `protocols-msgpack-xml-csv` | 1.588× | 1.507× | 1.682× | 1.709× |
+| `spatial-delaunay-rbush` | 1.757× | 1.770× | 1.843× | 1.820× |
+| 13-app geometric mean | 1.888× (1.862–1.913) | 1.964× (1.952–1.976) | 1.960× (1.938–1.974) | 1.912× (1.884–1.941) |
+| Applications ≥1.67× | 8/13 | 8/13 | 12/13 | 12/13 |
+| Applications with lower bound ≥1.67× | 7/13 | 8/13 | 9/13 | 10/13 |
+
+8 applications reached the target by point estimate on all four platforms. The lower 95% bound reached the target on every platform for 7. Across the earlier and current measurements, 5 apps cleared the threshold at the lower bound in both. Only the protocol package changed. For the other 12 apps, the binary and bytecode hashes matched the preceding packages, so movements in their ratios reflect timing variation. Both Android phones used the default scheduler. The Apple mobile timings used iOS Simulator on an M6 Mac. [Paired timings, profiles, per-target selections and reproduction instructions](timings-jitless-protocol-native-decode.tar.gz)
 
 ### Reproducing the protocol packages
 
