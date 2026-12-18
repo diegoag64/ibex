@@ -1096,9 +1096,9 @@ pub(super) fn emit_direct_call(
             let _ = writeln!(out, "              uint64_t _na[{argc}] = {{ {} }};", nvals.join(", "));
             "_na"
         };
-        // @ref LLP 0004#decimal-builtin-calls — the native function cell has already been resolved.
-        if let Some((builtin, call)) = decimal_call(ctx, inst_idx) {
-            let _ = write!(out, "              if (_nbid == {builtin} && {call}) {{ r{dst} = _nret; _called = 1; }} else ");
+        // @ref LLP 0004#named-native-calls — predict the operation after resolving its live callee.
+        if let Some((builtin, call)) = named_native_call(ctx, inst_idx) {
+            let _ = write!(out, "              if (_nbid == {builtin} && !rd_u32(_cl + OFF_NF_BOUND_CAP) && {call}) {{ r{dst} = _nret; _called = 1; }} else ");
         }
         let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         if argc == 2 {
