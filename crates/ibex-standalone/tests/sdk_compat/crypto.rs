@@ -582,6 +582,12 @@ assert.ok(buf.subarray(-8).equals(Buffer.alloc(8, 77)));
 assert.ok(!buf.subarray(-72,-8).equals(Buffer.alloc(64, 77)));
 assert.throws(() => timingSafeEqual(buf, view), {code:"ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH"});
 assert.throws(() => timingSafeEqual("", buf), {code:"ERR_INVALID_ARG_TYPE"});
+// Compare complete words and the short tail at different nonzero offsets.
+for (let n=0;n<18;n++) {
+  const a=Buffer.alloc(n+4,9).subarray(1,n+1), b=Buffer.alloc(n+6,9).subarray(3,n+3);
+  assert(timingSafeEqual(a,b));
+  for (let i=0;i<n;i++) { b[i]^=1; assert(!timingSafeEqual(a,b)); b[i]^=1; }
+}
 const mac = generateKeySync("hmac", {length:123});
 assert.equal(mac.symmetricKeySize, 15);
 const h = key => createHmac("sha256", key).update("sample").digest("hex");

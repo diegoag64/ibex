@@ -14,6 +14,20 @@ pub(super) const DECODE: u16 = 185;
 pub(super) const ENCODE: u16 = 186;
 pub(super) const VALID: u16 = 187;
 pub(super) const REPEAT: u16 = 188;
+pub(super) const SWAP: u16 = 190;
+pub(super) const FLOAT: u16 = 191;
+
+pub(super) const OPS: &[(&str, u16)] = &[
+    ("bufferRepeat", REPEAT),
+    ("bufferValid", VALID),
+    ("bufferEncode", ENCODE),
+    ("bufferDecode", DECODE),
+    ("bufferCompare", COMPARE),
+    ("bufferFind", FIND),
+    ("bufferUtf8Length", UTF8_LENGTH),
+    ("bufferSwap", SWAP),
+    ("bufferFloat", FLOAT),
+];
 
 struct Span {
     handle: u32,
@@ -89,15 +103,54 @@ pub(super) fn find(vm: &Vm, args: &[Value]) -> Option<Value> {
         return None;
     };
     let haystack = bytes(vm, haystack)?.get(..index(end)?)?;
-    let needle = bytes(vm, needle)?;
     let start = index(start)?;
-    let found = if reverse.as_bool()? {
+    let reverse = reverse.as_bool()?;
+    let found = if let Some(byte) = index(needle).and_then(|n| u8::try_from(n).ok()) {
+        if reverse {
+            memchr::memrchr(byte, haystack.get(..=start)?)
+        } else {
+            memchr::memchr(byte, haystack.get(start..)?).map(|i| start + i)
+        }
+    } else if reverse {
+        let needle = bytes(vm, needle)?;
         let end = start.checked_add(needle.len())?;
         memchr::memmem::rfind(haystack.get(..end)?, needle)
     } else {
-        memchr::memmem::find(haystack.get(start..)?, needle).map(|i| start + i)
+        memchr::memmem::find(haystack.get(start..)?, bytes(vm, needle)?).map(|i| start + i)
     };
     Some(Value::from_f64(found.map_or(-1.0, |i| i as f64)))
+}
+
+// @ref LLP 0019.003#32-binary-data — no intermediate DataView for a
+// numeric float operation. Fall back for coercions or shared memory.
+pub(super) fn float(vm: &mut Vm, args: &[Value]) -> Option<Value> {
+    let (&[view, offset, width, le], rest) = args.split_first_chunk::<4>()?;
+    let start = index(offset)?;
+    let range = start..start.checked_add(index(width)?)?;
+    let le = le.as_bool()?;
+    if let &[value] = rest {
+        let x = value.as_f64()?;
+        let dst = read_target(vm, view, range.end)?.get_mut(range)?;
+        match dst.len() {
+            4 => dst.copy_from_slice(&if le {
+                (x as f32).to_le_bytes()
+            } else {
+                (x as f32).to_be_bytes()
+            }),
+            8 => dst.copy_from_slice(&if le { x.to_le_bytes() } else { x.to_be_bytes() }),
+            _ => return None,
+        }
+        return Some(Value::TRUE);
+    }
+    let src = bytes(vm, view)?.get(range)?;
+    let x = match (src.len(), le) {
+        (4, true) => f32::from_le_bytes(src.try_into().ok()?) as f64,
+        (4, false) => f32::from_be_bytes(src.try_into().ok()?) as f64,
+        (8, true) => f64::from_le_bytes(src.try_into().ok()?),
+        (8, false) => f64::from_be_bytes(src.try_into().ok()?),
+        _ => return None,
+    };
+    Some(Value::from_f64(x))
 }
 
 pub(super) fn utf8_length(vm: &Vm, value: Value) -> Option<Value> {
@@ -166,6 +219,42 @@ pub(super) fn repeat(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
         n += count;
     }
     charge(vm, n)?;
+    Ok(Value::TRUE)
+}
+
+// @ref LLP 0019.003#32-binary-data — swap only whole words of a writable
+// unshared view. Byte arrays allow odd starting addresses.
+pub(super) fn swap(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let &[view, width, len] = args else {
+        return Ok(Value::FALSE);
+    };
+    let (Some(width @ (2 | 4 | 8)), Some(len)) = (index(width), index(len)) else {
+        return Ok(Value::FALSE);
+    };
+    if !len.is_multiple_of(width) || span(vm, view).map(|s| s.len) != Some(len) {
+        return Ok(Value::FALSE);
+    }
+    let Some(data) = read_target(vm, view, len) else {
+        return Ok(Value::FALSE);
+    };
+    match width {
+        2 => data
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .for_each(|word| word.reverse()),
+        4 => data
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|word| word.reverse()),
+        _ => data
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .for_each(|word| word.reverse()),
+    }
+    charge(vm, len)?;
     Ok(Value::TRUE)
 }
 
@@ -279,10 +368,10 @@ fn hex(data: &[u8]) -> Text {
     Text::Ascii(hex_simd::encode_to_string(data, hex_simd::AsciiCase::Lower).into_bytes())
 }
 
-// @ref LLP 0019.003#32-binary-data — shared hash inputs cannot be borrowed
+// @ref LLP 0019.003#32-binary-data — shared byte inputs cannot be borrowed
 // as Rust slices. Read only the view's bytes using the VM's atomic copy.
-#[cfg(feature = "crypto")]
-pub(super) fn copy_digest_input(vm: &mut Vm, view: Value) -> Result<Vec<u8>, Value> {
+#[cfg(any(feature = "crypto", feature = "zlib"))]
+pub(super) fn copy_input(vm: &mut Vm, view: Value) -> Result<Vec<u8>, Value> {
     #[cfg(feature = "workers")]
     if let Some(s) = span(vm, view)
         && vm.heap.ept.is_shared_buffer(s.handle)
@@ -304,10 +393,10 @@ pub(super) fn hex_digest(vm: &mut Vm, data: &[u8]) -> Result<Value, Value> {
 }
 
 pub(super) fn encode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    let &[view, mode] = args else {
+    let &[view, mode, start, end] = args else {
         return Ok(Value::UNDEFINED);
     };
-    let Some(data) = bytes(vm, view) else {
+    let Some(data) = bytes(vm, view).and_then(|b| b.get(index(start)?..index(end)?)) else {
         return Ok(Value::UNDEFINED);
     };
     let len = data.len();

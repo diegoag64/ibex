@@ -651,6 +651,84 @@ fn check_both(script: &str) {
     }
 }
 
+// @ref LLP 0019.003#32-binary-data — offsets, word access and aliasing survive moving GC.
+#[test]
+fn binary_ranges_and_swaps_respect_view_boundaries() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+import {StringDecoder} from 'node:string_decoder'
+const outer = Buffer.alloc(18,0xff)
+const b = outer.subarray(1,17)
+b.constructor = {[Symbol.species](){throw Error('unexpected species')}}
+const alias = b.slice(-16.75,Infinity)
+assert.equal(alias.buffer,outer.buffer)
+alias.writeUInt32LE(0x89abcdef,1)
+assert.equal(b.readInt32BE(1),-271733879)
+assert.equal(b.readUInt32LE(1),0x89abcdef)
+b.writeIntBE(-129,1,3)
+assert.equal(alias.readIntBE(1,3),-129)
+assert.equal(b.writeDoubleBE(-0,5),13)
+assert(Object.is(alias.readDoubleBE(5),-0))
+alias.writeFloatLE({valueOf:()=>-1.5},9)
+assert.equal(b.readFloatLE(9),-1.5)
+assert.throws(()=>b.writeDoubleLE(1,9),{code:"ERR_OUT_OF_RANGE"})
+for (const n of [16,32,64]) {
+  for(let i=0;i<b.length;i++) b[i]=i
+  assert.equal(b['swap'+n](),b)
+  for(let i=0;i<b.length;i++) assert.equal(b[i],i^(n/8-1))
+}
+assert.throws(()=>b.slice(1).swap16(),{code:"ERR_INVALID_BUFFER_SIZE"})
+assert.equal(b.indexOf(0xff),-1)
+assert.equal(b.lastIndexOf(256),7)
+assert.equal(outer[0],255)
+assert.equal(outer[17],255)
+const copy = Buffer.from([1,2,3,4,5])
+assert.equal(copy.subarray(0,4).copy(copy,1),4)
+assert.deepEqual([...copy],[1,1,2,3,4])
+const dec = new StringDecoder()
+assert.equal(dec.write(new Uint8Array([65,0xe2,0x82])),'A')
+assert.equal(dec.end(new Uint8Array([0xac])),'€')
+const gone = Buffer.alloc(8)
+structuredClone(gone.buffer,{transfer:[gone.buffer]})
+assert.throws(()=>gone.readDoubleLE(),{code:"ERR_BUFFER_OUT_OF_BOUNDS"})
+assert.equal(gone.swap64(),gone)
+console.log('ok')
+"#);
+}
+
+// @ref LLP 0019.003#47-node-and-web-streams — same stream state for new, super and call.
+#[test]
+fn stream_receivers_and_reentrant_writes() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+import {PassThrough,Transform,Writable,Duplex,Readable,setDefaultHighWaterMark} from 'node:stream'
+import {inherits} from 'node:util'
+function Legacy() { PassThrough.call(this,{highWaterMark:7}) }
+inherits(Legacy,PassThrough)
+class Modern extends Transform { _transform(data,enc,done){ done(null,data) } }
+for (const C of [Readable,Writable,Duplex,Transform,PassThrough]) assert(new C(null) instanceof C)
+setDefaultHighWaterMark(false,123)
+const legacy=new Legacy(),modern=new Modern()
+assert(legacy instanceof Writable && modern instanceof Duplex)
+assert.equal(legacy.writableHighWaterMark,7)
+assert.equal(modern.readableHighWaterMark,123)
+for (const s of [legacy,modern]) { s.write('x'); assert.equal(s.read().toString(),'x'); s.end() }
+const seen=[]
+const out=new Writable({write(b,enc,done){
+  seen.push(b.toString())
+  if (seen.length===1) { this.write('second'); assert.equal(this.writableLength,11) }
+  done()
+}})
+out.write('first')
+assert.deepEqual(seen,['first','second'])
+const vec=new Writable({writev(chunks,done){chunks.length=0;done()}})
+vec.cork()
+vec.write('a',()=>seen.push('a'))
+vec.write('b',()=>seen.push('b'))
+vec.end(()=>{assert.deepEqual(seen,['first','second','a','b']);console.log('ok')})
+"#);
+}
+
 // @ref LLP 0019.003#32-binary-data — only small copies and unsafe allocations share storage.
 #[test]
 fn buffer_pool_ownership_and_inspection() {
@@ -818,6 +896,14 @@ assert.equal(gunzipSync(gzipSync(view)).toString('hex'), bytes.toString('hex'));
 for (const make of [() => createHash('sha256'), () => createHmac('sha256','abc')])
   assert.equal(make().update(view).digest('hex'), make().update(bytes).digest('hex'));
 assert.ok(timingSafeEqual(bytes, view));
+const src=Buffer.alloc(65539,71);
+const gz=gzipSync(src);
+assert(Buffer.isBuffer(gz));
+assert(gunzipSync(gz).equals(src));
+assert(gunzipSync(gz,{chunkSize:128,maxOutputLength:src.length}).equals(src));
+assert.throws(()=>gunzipSync(gz,{maxOutputLength:src.length-1}),{code:"ERR_BUFFER_TOO_LARGE"});
+const multi=Buffer.concat([gzipSync(src.subarray(0,16384)),gzipSync(src.subarray(16384))]);
+assert(gunzipSync(multi).equals(src));
 console.log('ok');
 "#).unwrap();
     assert_eq!(run_node_fixture(&dir, "view.cjs", &[]), "ok\n");

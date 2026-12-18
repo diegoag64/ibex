@@ -1017,13 +1017,6 @@ fn install_cli_host_inner(
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
         ("pathComponents", strings::PATH_COMPONENTS),
-        ("bufferRepeat", bytes::REPEAT),
-        ("bufferValid", bytes::VALID),
-        ("bufferEncode", bytes::ENCODE),
-        ("bufferDecode", bytes::DECODE),
-        ("bufferCompare", bytes::COMPARE),
-        ("bufferFind", bytes::FIND),
-        ("bufferUtf8Length", bytes::UTF8_LENGTH),
         ("collectionKind", proc_ops::OP_COLLECTION),
         ("valueKind", proc_ops::OP_VALUE_KIND),
         ("isExternal", proc_ops::OP_IS_EXTERNAL),
@@ -1048,6 +1041,7 @@ fn install_cli_host_inner(
         ("childKill", child_ops::KILL),
         ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
+    ops.extend_from_slice(bytes::OPS);
     ops.extend_from_slice(fs_ops::OPS);
     if standalone {
         ops.push(("inspectHook", proc_ops::OP_INSPECT_HOOK));
@@ -1083,6 +1077,7 @@ fn install_cli_host_inner(
         ("zlibClose", zlib_ops::CLOSE),
         ("zlibParams", zlib_ops::PARAMS),
         ("zlibCrc32", zlib_ops::CRC32),
+        ("zlibSync", zlib_ops::SYNC),
     ]);
 
     #[cfg(feature = "crypto")]

@@ -137,7 +137,8 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   }
 
   function encodingName(enc) {
-    if (enc === "utf8" || enc === "hex" || enc === "base64") return enc;
+    if (enc === "utf8" || enc === "hex" || enc === "base64" || enc === "ascii"
+        || enc === "latin1" || enc === "utf16le" || enc === "base64url") return enc;
     const e = String(enc).toLowerCase();
     if (e === "utf8" || e === "utf-8") return "utf8";
     if (e === "utf16le" || e === "utf-16le" || e === "ucs2" || e === "ucs-2") return "utf16le";
@@ -332,7 +333,8 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     of(...bytes) { return copyArray(bytes); },
     alloc: function alloc(size, fill, encoding) {
       const out = new FastBuffer(sizeOf(size));
-      if (fill !== undefined) out.fill(fill, 0, out.length, encoding);
+      // @ref LLP 0019.003#32-binary-data — new VM storage is already zeroed.
+      if (fill !== undefined && fill !== 0) out.fill(fill, 0, out.length, encoding);
       return out;
     },
 
@@ -401,14 +403,14 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       if (s >= this.length) return "";
       const e = end === undefined ? this.length : Math.min(this.length, Math.trunc(+end) || 0);
       if (e <= s) return "";
-      const slice = s === 0 && e === this.length ? this : this.subarray(s, e);
       const enc = requireEncoding(encoding);
       // @ref LLP 0019.003#32-binary-data — use the exact byte view. Keep
       // the typed codecs for shared storage and hosts without the bridge.
       if (host?.bufferEncode) {
-        const result = host.bufferEncode(slice,codecMode(enc));
+        const result = host.bufferEncode(this,codecMode(enc),s,e);
         if (result !== undefined) return result;
       }
+      const slice = s === 0 && e === this.length ? this : this.subarray(s, e);
       if (enc === "hex") return encodeHex(slice);
       if (enc === "base64") return encodeBase64(slice);
       if (enc === "base64url") return encodeBase64Url(slice);
@@ -439,6 +441,16 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     // @ref LLP 0019.003#32-binary-data — copy byte ranges even when the
     // target is a wider typed array or the views overlap in one buffer.
     copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.byteLength) {
+      // Full byte copies need no additional views. The intrinsic handles
+      // overlap and does its own bounds check before touching either span.
+      if (sourceStart === 0 && Number.isInteger(targetStart) && targetStart >= 0 &&
+          viewTag.call(this) === "Uint8Array" && viewTag.call(target) === "Uint8Array") {
+        const n = viewLength.call(this);
+        if (n && sourceEnd === n && n <= viewLength.call(target) - targetStart) {
+          setBytes.call(target,this,targetStart);
+          return n;
+        }
+      }
       checkView(this, "source");
       checkView(target, "target");
       const dest = copyOffset(targetStart), start = copyOffset(sourceStart), end = copyOffset(sourceEnd);
@@ -521,8 +533,12 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       return this.subarray(start, end);
     }
     subarray(start, end) {
-      const sub = super.subarray(start, end);
-      return new FastBuffer(sub.buffer, sub.byteOffset, sub.byteLength);
+      // @ref LLP 0019.003#32-binary-data — Buffer slices share the same
+      // storage without invoking a caller-supplied Symbol.species.
+      const len = viewLength.call(this);
+      const from = start === undefined ? 0 : sliceOffset(start,len);
+      const to = end === undefined ? len : sliceOffset(end,len);
+      return new FastBuffer(viewBuffer.call(this),viewOffset.call(this) + from,Math.max(0,to - from));
     }
     includes(val, byteOffset, encoding) {
       return findBytes(this,val,byteOffset,encoding,false) !== -1;
@@ -580,9 +596,14 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   Buffer.prototype.lastIndexOf = function lastIndexOf(value, byteOffset, encoding) {
     return findBytes(this,value,byteOffset,encoding,true);
   };
+  function sliceOffset(value,len) {
+    const n = Math.trunc(+value) || 0;
+    return n < 0 ? Math.max(0,len + n) : Math.min(len,n);
+  }
   function swapBytes(buf,width) {
     if (buf.length % width) throw Object.assign(
       new RangeError("Buffer size must be a multiple of " + width * 8 + "-bits"),{code:"ERR_INVALID_BUFFER_SIZE"});
+    if (host?.bufferSwap?.(buf,width,buf.length)) return buf;
     for (let i = 0; i < buf.length; i += width) {
       for (let a = i, b = i + width - 1; a < b; a++,b--) {
         const tmp = buf[a];
@@ -609,8 +630,11 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     if (pos < 0) pos += length;
     if (typeof value === "number") {
       if (!end || (reverse ? pos < 0 : pos >= end)) return -1;
-      if (reverse) return Uint8Array.prototype.lastIndexOf.call(buf,value & 255,Math.min(end - 1,pos));
-      const at = Uint8Array.prototype.indexOf.call(buf,value & 255,Math.max(0,pos));
+      const start = reverse ? Math.min(end - 1,pos) : Math.max(0,pos);
+      const found = host?.bufferFind?.(buf,value & 255,start,end,reverse);
+      if (found !== undefined) return found;
+      if (reverse) return Uint8Array.prototype.lastIndexOf.call(buf,value & 255,start);
+      const at = Uint8Array.prototype.indexOf.call(buf,value & 255,start);
       return at < end ? at : -1;
     }
     const enc = typeof encoding === "string" ? encoding : undefined;
@@ -664,9 +688,11 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   }
   const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
   const {copyWithin} = typedArray;
+  const setBytes = Uint8Array.prototype.set;
   const viewTag = Object.getOwnPropertyDescriptor(typedArray,Symbol.toStringTag).get;
   const viewLength = Object.getOwnPropertyDescriptor(typedArray,"length").get;
   const viewBuffer = Object.getOwnPropertyDescriptor(typedArray,"buffer").get;
+  const viewOffset = Object.getOwnPropertyDescriptor(typedArray,"byteOffset").get;
   // @ref LLP 0019.003#32-binary-data — the decoder borrows ordinary
   // bytes. Copy just this view with atomic reads for shared storage.
   function decoderBytes(view) {
@@ -742,7 +768,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   function bufferIndex(key, n, low, high) {
     if (typeof n !== "number")
       throw Object.assign(new TypeError('The "' + key + '" argument must be of type number'), {code:"ERR_INVALID_ARG_TYPE"});
-    if (Number.isNaN(n) || (Number.isFinite(n) && !Number.isInteger(n))) bufferRange(key, "an integer", n);
+    if (!Number.isInteger(n) && (Number.isNaN(n) || Number.isFinite(n))) bufferRange(key, "an integer", n);
     if (high < 0)
       throw Object.assign(new RangeError("Attempt to access memory outside buffer bounds"), {code:"ERR_BUFFER_OUT_OF_BOUNDS"});
     if (n < low || n > high) bufferRange(key, ">= " + low + " and <= " + high, n);
@@ -758,28 +784,47 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   }
   function integerMethods(width, signed, le) {
     const name = (signed ? "Int" : "UInt") + (width ? width * 8 : "") + (width === 1 ? "" : le ? "LE" : "BE");
-    function check(buf, offset, n) {
-      if (!width) bufferIndex("byteLength", n, 1, 6);
-      bufferIndex("offset", offset, 0, buf.length - n);
-    }
+    const limit = 2 ** (8 * width - (signed ? 1 : 0));
     bufferMethods(name, function(offset, size) {
       const n = width || size;
       if (width && offset === undefined) offset = 0;
-      check(this, offset, n);
+      if (!width) bufferIndex("byteLength", n, 1, 6);
+      bufferIndex("offset", offset, 0, this.length - n);
+      // Bitwise operations keep the low 32 bits. Wider fields need arithmetic.
+      if (n === 1) return signed ? this[offset] << 24 >> 24 : this[offset];
+      if (n === 2) {
+        const x = le ? this[offset] | this[offset+1] << 8 : this[offset] << 8 | this[offset+1];
+        return signed ? x << 16 >> 16 : x;
+      }
+      if (n === 4) {
+        const x = le ? this[offset] | this[offset+1] << 8 | this[offset+2] << 16 | this[offset+3] << 24
+          : this[offset] << 24 | this[offset+1] << 16 | this[offset+2] << 8 | this[offset+3];
+        return signed ? x : x >>> 0;
+      }
       let x = 0;
       for (let i = 0; i < n; i++) x = x * 256 + this[offset + (le ? n - i - 1 : i)];
       return signed && x >= 2 ** (8 * n - 1) ? x - 2 ** (8 * n) : x;
     }, function(value, offset, size) {
       const n = width || size;
       if (width && offset === undefined) offset = 0;
-      check(this, offset, n);
+      if (!width) bufferIndex("byteLength", n, 1, 6);
+      bufferIndex("offset", offset, 0, this.length - n);
       const bits = 8 * n - (signed ? 1 : 0);
-      const high = 2 ** bits, low = signed ? -high : 0;
+      const high = width ? limit : 2 ** bits, low = signed ? -high : 0;
       let x = +value;
       if (x < low || x > high - 1) {
         const range = n <= 4 ? ">= " + low + " and <= " + (high - 1)
           : (signed ? ">= -(2 ** " + bits + ")" : ">= 0") + " and < 2 ** " + bits;
         bufferRange("value", range, x);
+      }
+      if (n <= 4) {
+        let pos = le ? offset : offset + n - 1;
+        const step = le ? 1 : -1;
+        this[pos] = x & 255;
+        if (n >= 2) this[pos += step] = x >>> 8 & 255;
+        if (n >= 3) this[pos += step] = x >>> 16 & 255;
+        if (n === 4) this[pos + step] = x >>> 24;
+        return offset + n;
       }
       x = Math.trunc(x);
       for (let i = 0; i < n; i++) {
@@ -790,21 +835,28 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     });
   }
   function viewMethods(name, type, n, le) {
-    function view(buf, offset) {
-      bufferIndex("offset", offset, 0, buf.length - n);
+    const get = "get" + type, set = "set" + type;
+    const big = name.startsWith("Big");
+    function view(buf) {
       return new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
     }
     bufferMethods(name + (le ? "LE" : "BE"), function(offset = 0) {
-      return view(this, offset)["get" + type](offset, le);
+      bufferIndex("offset", offset, 0, this.length - n);
+      if (!big) {
+        const value = host?.bufferFloat?.(this,offset,n,le);
+        if (value !== undefined) return value;
+      }
+      return view(this)[get](offset, le);
     }, function(value, offset = 0) {
-      if (name.startsWith("Big")) {
+      if (big) {
         if (typeof value !== "bigint") throw new TypeError("Expected a BigInt");
         if (name === "BigInt64" && (value < -9223372036854775808n || value > 9223372036854775807n))
           bufferRange("value", ">= -(2n ** 63n) and < 2n ** 63n", value);
         if (name === "BigUInt64" && (value < 0n || value > 18446744073709551615n))
           bufferRange("value", ">= 0n and < 2n ** 64n", value);
       }
-      view(this, offset)["set" + type](offset, value, le);
+      bufferIndex("offset", offset, 0, this.length - n);
+      if (big || !host?.bufferFloat?.(this,offset,n,le,value)) view(this)[set](offset,value,le);
       return offset + n;
     });
   }
@@ -898,5 +950,5 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     Blob: globalThis.Blob, File: globalThis.File,
   };
   Object.defineProperty(bufferMod,"constants",{value:bufferConstants,enumerable:true});
-  return { bufferMod, normEnc, toUtf8Bytes, attach };
+  return { bufferMod, normEnc, toUtf8Bytes, encodeString, attach };
 }

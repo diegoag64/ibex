@@ -13,6 +13,8 @@ pub(super) fn dispatch_cli_host(
     }
     match op {
         strings::PATH_COMPONENTS => strings::path_components(vm, args),
+        bytes::FLOAT => Ok(bytes::float(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::SWAP => bytes::swap(vm, args),
         bytes::REPEAT => bytes::repeat(vm, args),
         bytes::VALID => bytes::valid(vm, args),
         bytes::ENCODE => bytes::encode(vm, args),

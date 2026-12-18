@@ -83,10 +83,6 @@ export function init(host, handle) {
     "retry-after", "server", "user-agent"]);
 
   class IncomingImpl extends Readable {
-    constructor(socket) {
-      super();
-      initIncoming.call(this,socket);
-    }
     get connection() { return this.socket; }
     set connection(socket) { this.socket = socket; }
     get readableEncoding() { return this._encoding; }
@@ -198,12 +194,10 @@ export function init(host, handle) {
     this.readableHighWaterMark = socket?.readableHighWaterMark ?? this.readableHighWaterMark;
   }
   function IncomingMessage(socket) {
-    if (new.target === IncomingMessage || !new.target && this instanceof IncomingMessage) {
-      Readable.call(this);
-      initIncoming.call(this,socket);
-      return this;
-    }
-    return Reflect.construct(IncomingImpl, [socket], new.target || IncomingMessage);
+    if (!new.target && !(this instanceof IncomingMessage)) return new IncomingMessage(socket);
+    ctx.setupReadable(this);
+    initIncoming.call(this,socket);
+    return this;
   }
   Object.setPrototypeOf(IncomingMessage, Readable);
   IncomingMessage.prototype = IncomingImpl.prototype;
@@ -371,8 +365,10 @@ export function init(host, handle) {
 
   const bodyLength = Symbol("bodyLength");
   const sentComplete = Symbol("sentComplete");
-  function initOutgoing(msg) {
-    Object.defineProperty(msg,"writable",{value:true, writable:true, configurable:true, enumerable:true});
+  const writable = {value:true, writable:true, configurable:true, enumerable:true};
+  function initOutgoing(msg, options) {
+    ctx.setupWritable(msg,options);
+    Object.defineProperty(msg,"writable",writable);
     // Writable already initialized the completion and backpressure flags.
     msg.headersSent = false;
     msg._header = null;
@@ -388,10 +384,6 @@ export function init(host, handle) {
     msg._endCallbacks = [];
   }
   class OutgoingImpl extends Writable {
-    constructor(options) {
-      super(options);
-      initOutgoing(this);
-    }
     get finished() { return this.writableEnded; }
     // @ref LLP 0019.003#5-http-server — compare encoded bytes. Reject
     // a failed write before charging it so the caller can finish correctly.
@@ -822,12 +814,9 @@ export function init(host, handle) {
   }
 
   function OutgoingMessage(options) {
-    if (!new.target && this instanceof OutgoingMessage) {
-      Writable.call(this, options);
-      initOutgoing(this);
-      return this;
-    }
-    return Reflect.construct(OutgoingImpl, [options], new.target || OutgoingMessage);
+    if (!new.target && !(this instanceof OutgoingMessage)) return new OutgoingMessage(options);
+    initOutgoing(this,options);
+    return this;
   }
   Object.setPrototypeOf(OutgoingMessage, Writable);
   OutgoingMessage.prototype = OutgoingImpl.prototype;
@@ -846,10 +835,6 @@ export function init(host, handle) {
     [EventEmitter.captureRejectionSymbol](err) {
       this.socket?.destroy(err);
       this.destroy();
-    }
-    constructor(req, options) {
-      super({highWaterMark: options?.highWaterMark});
-      initResponse(this, req, options);
     }
     assignSocket(socket) {
       if (this.socket || socket._httpMessage) throw error("ERR_HTTP_SOCKET_ASSIGNED", "Socket already assigned");
@@ -1086,12 +1071,10 @@ export function init(host, handle) {
 
   // @ref LLP 0019.003#5-http-server — support util.inherits subclasses that initialize in place.
   function ServerResponse(req, options) {
-    if (new.target === ServerResponse || !new.target && this instanceof ServerResponse) {
-      OutgoingMessage.call(this, {highWaterMark: options?.highWaterMark});
-      initResponse(this, req, options);
-      return this;
-    }
-    return Reflect.construct(ServerResponseImpl, [req, options], new.target || ServerResponse);
+    if (!new.target && !(this instanceof ServerResponse)) return new ServerResponse(req,options);
+    initOutgoing(this,{highWaterMark:options?.highWaterMark});
+    initResponse(this,req,options);
+    return this;
   }
   Object.setPrototypeOf(ServerResponse, OutgoingMessage);
   ServerResponse.prototype = ServerResponseImpl.prototype;
