@@ -2466,3 +2466,28 @@ SIMCTL_CHILD_LLVM_PROFILE_FILE="$RAW_DIR/run-$$-%m.profraw" xcrun simctl spawn "
 Merge the C counters with Xcode's `llvm-profdata` and the Rust counters with the tool from the Rust sysroot. Set `IBEX_PGO_USE` to the merged C profile. For the final Rust build use `-Cprofile-use=<Rust profile> -Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0`. The combined variant sets `CC_aarch64_apple_ios_sim` to the upstream Clang 23 wrapper, passing the same dispatch-only layout options as Android. The Apple target and SDK come from Cargo's C build, so omit both Android target and sysroot options from that wrapper.
 
 For an iPhone device build, change the Cargo target to `aarch64-apple-ios`, use its corresponding C compiler and Rust flags environment variables, and set `IPHONEOS_DEPLOYMENT_TARGET=16.0`. The supplied device binary uses the simulator-trained profiles. Signing, installation and timing on physical hardware are separate steps.
+
+### Feedback from named property reads on Android
+
+At `4dc8a127` we sampled both physical Pixels to find how much time the selected packages spent loading named properties such as `product.priceRange`. The shop page had the greatest concentration. About one in ten sampled user CPU cycles landed inside its generated receiver checks, cache probes and inline decoders. The samples include startup and warmup. The percentages below count source lines resolved inside the generated functions. Pixel 5’s retained Prettier package runs bytecode, so its property reads are outside this count.
+
+We used a separate JavaScript input to learn which instruction sites repeatedly read the same inline slot from the first cache entry. We tested three changes to those sites. Trim handles the first entry directly, layout guards a predicted slot and tag also guards its predicted value representation. Each miss uses the ordinary lookup or decoding path. Throughput below is relative to the incumbent in 25 balanced rounds. The percentages come from the scored-input profiles.
+
+| Device | Application | Cycles at read sites | Eligible sites / total in candidate | Trim | Layout | Tag |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Pixel 10a | Exact shop page | 10.5% | 25 / 32 | 0.988× | 1.015× | 1.013× |
+| Pixel 10a | PostCSS | 2.3% | 46 / 316 | 0.984× | 0.995× | 1.010× |
+| Pixel 10a | GraphQL | 2.4% | 56 / 114 | 0.916× | 0.920× | 0.935× |
+| Pixel 10a | MessagePack/XML/CSV | 3.8% | 83 / 183 | 0.976× | 0.977× | 0.990× |
+| Pixel 10a | Prettier | 1.2% | 43 / 184 | 1.040× | 1.021× | 0.982× |
+| Pixel 5 | Exact shop page | 9.8% | 25 / 32 | 1.035× | 1.065× | 1.056× |
+| Pixel 5 | PostCSS | 0.9% | 3 / 59 | 0.975× | 0.982× | 0.970× |
+| Pixel 5 | GraphQL | 2.2% | 17 / 40 | 0.954× | 0.971× | 0.959× |
+| Pixel 5 | MessagePack/XML/CSV | 3.9% | 53 / 125 | 0.983× | 0.993× | 0.987× |
+| Pixel 5 | Prettier | 0.0% | 43 / 184 | 0.981× | 0.985× | 0.974× |
+
+For Pixel 5 Prettier we compared each candidate with both the bytecode incumbent and a matched AOT control using the Pixel 10a guest function list. Each other matched control uses the preceding selection for its phone. Each candidate had to gain at least 2% with its lower paired 95% bound above parity against both controls, first in the screen and again in an independent repeat. Adoption also required a gain over the incumbent at the lower bound in a fresh 13-application run.
+
+All ten device and application combinations fell short of the two-control screen. The preceding packages retain their scores.
+
+The study recorded 1,250 timed launches, 240 output and fuel checks, 216 sampled launches and 10 separate training launches. Another 60 on-device checks exercised different layouts, getters, exceptions and value tags with and without GC stress. Across the two Pixels, native M6 and iOS Simulator, 8/13 clear 1.67× original Ibex on all four point estimates and 7/13 clear it at all four lower 95% bounds. [Profiles, site predictions, build recipe, correctness checks and paired timings](timings-jitless-android-read-feedback.tar.gz)
