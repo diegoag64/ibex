@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, the macOS ARM64 JIT used **3.11% less CPU for MiniSearch** and **1.36% less for fixed-work Splay**. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 8 of 13 whole-process timings. [Results and controls](#shared-field-offsets-and-map-calls-on-macos-arm64)
+
 On December 18, 2026, the macOS ARM64 JIT used **7.31% less CPU for fixed-work Richards** and **0.67% less across the 13 applications**. The timed V8-v7 score fell under variable load. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 7 of 13 whole-process timings. [Results and controls](#predicate-walks-and-call-frames-on-macos-arm64)
 
 On December 18, 2026, the macOS ARM64 JIT used **3.02% less CPU for MiniSearch** and **0.50% less across the 13 applications**. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 8 of 13 whole-process timings. [Results and controls](#map-key-iterators-and-string-prefixes-on-macos-arm64)
@@ -5266,3 +5268,59 @@ All three hosts produced byte-identical executables. F initially reused a C arch
 Eight additional programs produced 583 lines matching Bun and Node. Interpreter, control JIT, candidate and walk-disabled runs agreed on status, output and fuel for all 240 boundary comparisons. The new pause test compares each interpreter pause to the JIT under the same collection settings. All 197 ARM64 SSA and 253 VM unit tests passed with and without GC stress. All 878 Linux x86-64 SSA and 252 VM tests passed. E also ran the Lean differential tests, conformance, real libraries and Test262 core.
 
 [Raw data](results-js-engines-m6-jit.json) under `arm64PredicateWalks` include engine hashes, inputs, paired samples, host load, pilot results and correctness checks.
+
+## Shared field offsets and Map calls on macOS ARM64
+
+**December 18, 2026.** In [`04f5f3f1`](https://github.com/expo/ibex/commit/04f5f3f142eb3c926a422dc8591ded486cff52cc), the ARM64 JIT can use a fixed field offset when all observed shapes agree on the slot. Each such read checks the receiver, shape and actual capacity. For one-argument Map calls on macOS ARM64, dispatch checks the receiver type first, verifies the prototype lookup and reloads the function before calling the native lookup helper. The interpreter-only mobile builds are unchanged.
+
+Against [`0cafe7ef`](https://github.com/expo/ibex/commit/0cafe7ef042c6fa07a8f5707d6da9b6d27810d7b), MiniSearch used 3.11% less CPU and fixed-work Splay used 1.36% less. Across 13 applications the change was −0.633% (−0.871% to −0.473%). The eight fixed V8 workloads together changed by −0.104% (−0.346% to +0.374%).
+
+### Paired runs and peer comparisons
+
+Minis D, E and F ran the same release builds. Each host ran 24 application rounds and six fixed-work rounds, then a second batch of 18 and six after the timed suites. Within a round, each workload ran once on each binary with identical bytecode. We shuffled workloads, randomized binary order for each workload and reversed it in the next round. The CPU columns report median paired changes in child CPU time with 95% bootstrap intervals across host-round pairs. We summed each round before computing total changes. These intervals are exploratory and do not adjust for multiple comparisons.
+
+Ibex beat Bun 1.4.5 and Node v26.15.1 on **2 of 8 timed V8-v7 tests**. Each score is the median of nine runs of the original suite, with three engine orders per mini. Higher wins. For the last column, each mini separately ran four alternating pairs of the control and candidate on the full timed suite. The paired score change was +0.475% (−2.590% to +3.988%). Intervals for every timed row include zero. One-minute load averages reached 10.4 across the measurements.
+
+| V8-v7 | Ibex JIT | Bun | Node | Fixed CPU change, 36 pairs | Timed score change, 12 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Richards | 10,343 | 93,056 | 89,526 | −0.844% (−1.490% to −0.212%) | +3.068% (−5.679% to +8.559%) |
+| DeltaBlue | 13,878 | 139,423 | 219,545 | −0.101% (−0.843% to +0.455%) | −1.391% (−6.098% to +7.333%) |
+| Crypto | 40,362 | 148,529 | 116,918 | −0.718% (−1.549% to +0.051%) | −1.063% (−9.945% to +15.962%) |
+| RayTrace | 35,297 | 289,262 | 244,196 | +0.024% (−0.686% to +1.530%) | −3.770% (−15.508% to +16.158%) |
+| EarleyBoyer | 30,643 | 162,699 | 167,435 | −0.066% (−0.265% to +0.670%) | −1.485% (−6.757% to +8.270%) |
+| RegExp | **49,235** | 41,317 | 26,911 | +0.840% (−0.142% to +2.351%) | −1.103% (−4.856% to +1.950%) |
+| Splay | 47,493 | 62,238 | 45,806 | −1.362% (−2.177% to −0.233%) | +5.399% (−3.944% to +19.697%) |
+| NavierStokes | **116,049** | 68,116 | 83,317 | −1.083% (−2.186% to −0.714%) | +2.397% (−9.788% to +17.765%) |
+| Score | 33,844 | 102,951 | 102,855 | — | +0.475% (−2.590% to +3.988%) |
+
+Ibex led on **4 of 13 in-app timings** and **8 of 13 whole-process timings**. Times are medians of host medians in milliseconds. Lower wins. Each host took 48 samples per standalone application and 36 per additional application. Whole-process time includes startup. The paired CPU comparison uses separate runs. MiniSearch and async SSE tied Bun on median in-app time. On each of those two workloads Bun won on two hosts and tied on one. Ibex won both on whole-process time on all three hosts. Ibex led Bun on the position feed by 0.002 ms in the aggregate even though Bun was faster on two hosts. Treat close outcomes as sensitive to sampling and host load.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | CPU change, 126 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 9 | 6 | 12 | **11.1963** | 12.5135 | 35.3364 | −0.207% (−0.880% to +0.719%) |
+| react-dom-ssr | 18 | 11 | 14 | 23.3734 | 22.3135 | 41.3669 | −0.239% (−0.563% to +0.477%) |
+| edge-api-hono | **3** | 4 | 4 | **6.1471** | 10.7123 | 27.7935 | −1.157% (−2.247% to −0.042%) |
+| graphql-engine | 23 | 18.5 | 20 | **28.656** | 31.9491 | 50.111 | −0.443% (−0.967% to +0.373%) |
+| search-etl-minisearch | 21 | 21 | 26 | **23.6364** | 27.7875 | 51.4502 | −3.106% (−3.704% to −2.586%) |
+| css-linter-postcss | 15 | 8 | 9 | 18.4895 | 16.146 | 34.1437 | −0.523% (−0.901% to −0.018%) |
+| prettier-format-js | 58 | 38 | 37.5 | 66.5464 | 53.2306 | 69.1341 | −0.247% (−1.027% to +0.316%) |
+| async-sse-pipeline | 3 | 3 | 4 | **6.8442** | 10.1444 | 29.3546 | +1.251% (+0.198% to +2.351%) |
+| protocols-msgpack-xml-csv | 34 | 18 | 20 | 39.9319 | 27.2025 | 47.5177 | −0.561% (−1.289% to +0.295%) |
+| spatial-delaunay-rbush | 21 | 14 | 17 | 24.2095 | 22.5062 | 44.8837 | +0.044% (−0.388% to +0.771%) |
+| exact3-shop-page | **0.157** | 0.161 | 0.235 | **4.448** | 8.01 | 23.51 | +0.523% (−1.674% to +2.931%) |
+| server-access-log | **0.335** | 0.354 | 0.555 | **7.174** | 10.973 | 29.521 | −0.083% (−1.033% to +0.417%) |
+| server-position-feed | **0.583** | 0.585 | 0.698 | **9.331** | 13.426 | 30.998 | −0.395% (−0.728% to +0.443%) |
+
+### What changed in the hot paths
+
+On F, the first compilation of Splay function 38 shrank from 5,424 to 5,120 bytes of hot code. Both executions charged 8,197,471 fuel units. In a separate instrumented MiniSearch run the shortcut completed 343,163 calls. Seven applications used this shortcut. The async pipeline and the spatial app recorded no hits. We excluded this instrumented build from all timed comparisons.
+
+The async pipeline changed by +1.251% (+0.198% to +2.351%) in the main comparison and the spatial app by +0.044% (−0.388% to +0.771%). A separate 96-round follow-up on F compared both with MiniSearch. Changes were +0.105% (−1.956% to +3.407%) for async, +0.877% (−0.361% to +2.837%) for spatial and −3.676% (−6.114% to −1.672%) for MiniSearch. Only the MiniSearch interval excluded zero in that follow-up.
+
+A trial shortening the checks for writes on E showed no clear improvement in total application CPU time and increased spatial CPU time. We kept the original write path.
+
+### Verification
+
+All three minis produced identical binaries. All 3,852 measured executions in the two fixed-work and application batches matched the control’s output and fuel. Five additional programs produced 657 lines matching Bun and Node. The interpreter, control JIT, candidate and candidate with field specialization disabled agreed on output, status and fuel in 150 checks. The new tests cover shape IDs and slots beyond the immediate range, capacity misses, Map reinsertion, method replacement and shadowing. All 198 ARM64 compiler tests and 18 collection tests passed on D. On Linux x86-64, 878 compiler tests and the same 18 collection tests passed.
+
+[Raw measurements](results-js-engines-m6-jit.json) under `arm64SharedFieldOffsets` include binary and input hashes, pilot summaries, host load, timing pairs and correctness results.
