@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, the ARM64 JIT used **22.52% less CPU on spatial** and **12.23% less on NavierStokes**. CPU time changed by −2.12% for the 13 applications and −0.10% across all eight fixed inputs. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 applications by execution time.
+
 On December 18, 2026, the macOS ARM64 JIT used **38.61% less CPU on Splay** and its median Splay score rose **45.92%**. CPU time changed by −1.495% across all eight fixed inputs and −0.13% across 13 applications. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Results and repeats](#recursive-records-on-two-m6-minis)
 
 On December 18, 2026, the macOS ARM64 JIT used **15.20% less CPU on Splay** and its median Splay score rose **18.36%**. CPU time changed by −0.51% across all eight fixed inputs and −0.10% across 13 applications. Ibex beat both peers on 2/8 V8-v7 tests and 4/13 application execution times. [Results and repeats](#repeated-literals-on-two-m6-minis)
@@ -3666,3 +3668,92 @@ In diagnostic runs, Splay gained one compiled function with 48 bytes of machine 
 The [data](results-js-engines-m6-jit.json) under `arm64RecordTrees` include hashes, samples, load and test counts. The control was 4,444,016 bytes and the new binary was 4,460,544 bytes. Both minis passed VM and compiler tests with and without GC stress. Linux x86-64 on 450b passed both suites and Clippy.
 
 Ibex matched Node and Bun on 3,600 generated output lines and on a separate 240-line test of recursive trees, coercion, array mutation and global rebinding on both minis. For each of these two programs, each mini also tested 19 fuel budgets and one deadline. Both JIT builds matched the interpreter on exit status, output and fuel spent when reported.
+
+## ARM64 arithmetic and closure guards on three M6 minis
+
+**December 18, 2026.** [The change](https://github.com/expo/ibex/commit/0bb4877c827e515928944aa2f4dd8d7c23b80f21) checks a closure’s module and function before continuing through an inlined call. It also computes remainders for small nonnegative dividends with positive integer constant divisors and gives floating-point arithmetic results priority in the register allocator. In the spatial workload the geometry loop exited compiled code nine times at the call to its numerical predicate on [the control](https://github.com/expo/ibex/commit/15e8ba9ce18525f2b344f9343ae2558348118c0a). We observed no exits there on the new build. Both spent 888,601 fuel and produced the same triangulation and query checks.
+
+### Change against main on the same inputs
+
+Minis D, E and F ran 48 pairs per application and eight pairs per fixed input. A second run added the new executable with all three changes disabled, rotating the order over 36 rounds per application and six per fixed input. Each launch used the same bytecode as its control. All checks and fuel totals matched. After the peer comparison, E’s one-minute load reached 84.71. The tables use all three minis for the first run and peer scores, then D and F for later timings. This gives 216 pairs per application and 36 per fixed input. Including E in the second run changes the estimated spatial CPU reduction from 22.52% to 22.53%.
+
+Values are median changes in process CPU time with 95% bootstrap intervals over 4,000 resamples of complete rounds. Each total compares the sum of times in a round with the control sum for that round. Negative values mean less CPU time. The last column compares settings in the same executable during the second run.
+
+| Workload | Paired run | Both runs | Enabled vs disabled |
+| --- | ---: | ---: | ---: |
+| All applications | −2.02% (−2.07% to −1.99%) | −2.12% (−2.17% to −2.085%) | −2.07% (−2.16% to −2.01%) |
+| Spatial | −22.425% (−22.525% to −22.37%) | −22.52% (−22.60% to −22.425%) | −22.48% (−22.725% to −22.37%) |
+| All eight fixed inputs | −0.11% (−0.28% to +0.010%) | −0.10% (−0.23% to +0.010%) | −0.595% (−0.70% to −0.29%) |
+| NavierStokes | −12.00% (−12.54% to −11.47%) | −12.23% (−12.52% to −11.60%) | −12.11% (−12.43% to −12.01%) |
+| RayTrace | −0.80% (−1.06% to −0.64%) | −0.79% (−1.00% to −0.64%) | −0.69% (−1.305% to −0.32%) |
+| Richards | +1.105% (+0.50% to +1.57%) | +1.38% (+1.02% to +1.59%) | −0.073% (−0.32% to +0.19%) |
+| EarleyBoyer | +0.36% (+0.23% to +0.42%) | +0.39% (+0.33% to +0.43%) | −0.054% (−0.22% to +0.14%) |
+| Splay | +0.53% (+0.13% to +1.01%) | +0.60% (+0.19% to +1.10%) | +0.30% (−0.49% to +1.23%) |
+
+In a separate run, each comparison below disables one change in the same executable. D and F each rotated through five configurations over 40 spatial rounds and 20 NavierStokes rounds. The other two optimizations stayed enabled.
+
+| Enabled vs one change disabled | Spatial CPU | NavierStokes CPU |
+| --- | ---: | ---: |
+| Constant remainder | −28.43% (−28.60% to −28.17%) | −0.32% (−0.41% to −0.028%) |
+| Closure guard | −13.64% (−13.97% to −13.31%) | −0.21% (−0.39% to −0.078%) |
+| Arithmetic register priority | −2.72% (−3.04% to −2.60%) | −12.44% (−12.655% to −12.18%) |
+
+The [regression notes](../issues/20261218-richards-and-earleyboyer-use-more-cpu.md) cover the smaller increases. In a separate 12-round repeat on one mini per fixed workload, Richards changed by +1.575%, EarleyBoyer by +0.30%, DeltaBlue by −0.16% and Splay by +1.33%.
+
+### Peer comparison with the ARM64 arithmetic changes
+
+Each mini ran V8-v7 three times per engine, rotating the launch order. Higher scores are better. The table gives the median of nine scores for each row. Applications use the median of the three per-host medians, with 48 samples per standalone application and 36 per server or shop application. Bun 1.4.5 and Node 26.15.1 ran the same JavaScript. The CPU column compares Ibex with its control across both runs, using fixed inputs for V8-v7 and the same application bytecode for each pair.
+
+| V8-v7 | Ibex JIT | Bun | Node | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 9,299 | 103,325 | 90,062 | +1.38% |
+| DeltaBlue | 13,660 | 155,562 | 231,082 | +0.27% |
+| Crypto | 43,874 | 168,693 | 121,155 | +0.17% |
+| RayTrace | 34,483 | 351,347 | 244,048 | −0.79% |
+| EarleyBoyer | 25,237 | 176,589 | 205,854 | +0.39% |
+| RegExp | **50,651** | 44,503 | 28,696 | −0.25% |
+| Splay | 49,318 | 71,652 | 48,895 | +0.60% |
+| NavierStokes | **122,133** | 76,350 | 89,040 | −12.23% |
+| Score | 33,192 | 119,197 | 106,739 | — |
+
+### Application timings with the ARM64 arithmetic changes
+
+Execution and whole-process wall time are in milliseconds. Lower is faster. Bold Ibex values beat both peers. Ibex loads precompiled bytecode. The wall times exclude the work of compiling that bytecode.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | Ibex CPU Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.1562** | 9.8518 | 28.2024 | −0.62% |
+| react-dom-ssr | 16 | 9 | 12 | 20.0811 | 17.9199 | 34.8694 | −0.14% |
+| edge-api-hono | **2** | 3 | 3 | **4.229** | 8.3417 | 21.827 | −0.38% |
+| graphql-engine | 21 | 14 | 14 | 25.3688 | 24.9737 | 39.0323 | +0.10% |
+| search-etl-minisearch | 22 | 15 | 19 | 23.9769 | 20.5217 | 39.3676 | +0.28% |
+| css-linter-postcss | 15 | 7 | 7 | 17.138 | 13.2203 | 28.1697 | −0.074% |
+| prettier-format-js | 52 | 30 | 28 | 57.9543 | 41.8678 | 54.7436 | −0.21% |
+| async-sse-pipeline | 3 | 2 | 3 | **4.6372** | 7.2008 | 22.0388 | −0.45% |
+| protocols-msgpack-xml-csv | 28 | 12 | 14.5 | 31.1964 | 19.6984 | 35.8255 | −0.047% |
+| spatial-delaunay-rbush | 14 | 9 | 11 | 16.2046 | 14.7033 | 30.0341 | −22.52% |
+| exact3-shop-page | **0.153** | 0.157 | 0.233 | **4.174** | 7.936 | 22.686 | −0.21% |
+| server-access-log | **0.326** | 0.338 | 0.532 | **6.417** | 10.041 | 26.063 | −0.335% |
+| server-position-feed | **0.528** | 0.537 | 0.612 | **8.202** | 11.833 | 26.682 | −0.037% |
+
+Ibex beat both peers on 6/13 whole-process application timings. A separate 72-sample repeat with a different engine order produced these execution times in milliseconds.
+
+| Application | Ibex JIT | Bun | Node |
+| --- | ---: | ---: | ---: |
+| exact3-shop-page | 0.152 | 0.159 | 0.231 |
+| server-access-log | 0.325 | 0.337 | 0.539 |
+| server-position-feed | 0.527 | 0.537 | 0.612 |
+
+Node’s Splay scores split into two groups. Four runs exceeded 115,000 and five were below 49,000. The median alone gives little evidence about the relative speed of Ibex and Node on Splay. Bun beat Ibex in every round.
+
+| Mini | Ibex Splay | Bun Splay | Node Splay |
+| --- | ---: | ---: | ---: |
+| D | 48,520 / 49,514 / 49,392 | 73,562 / 71,623 / 71,652 | 115,147 / 115,293 / 48,781 |
+| E | 48,675 / 49,237 / 49,652 | 69,610 / 71,794 / 70,679 | 48,560 / 48,666 / 47,297 |
+| F | 49,001 / 50,174 / 49,318 | 74,271 / 70,742 / 71,826 | 115,717 / 48,895 / 115,513 |
+
+### Verification of arithmetic and call exits
+
+The JIT and interpreter agreed with Node and Bun on 24,576 numeric and callback outputs and 5,400 additional outputs covering object and method changes. We also compared status, output and fuel at 19 fuel budgets and one deadline per program per mini. Native tests cover mismatched modules and function IDs, negative zero, fractional dividends, subnormals, infinities and the unsigned 32-bit boundary.
+
+The [data](results-js-engines-m6-jit.json) under `arm64SpatialArithmetic` include the samples, hashes, checks and test counts. Use `quietRepeat` for the estimates above. The raw data also retain the runs on E. The highest one-minute load sampled every six seconds during the initial pairing and peer runs was 2.86 on a 12-core mini. The ARM64 tests included 176 SSA and 249 VM cases with and without GC stress. The x86-64 build passed 878 SSA tests and 249 VM tests with the JIT enabled. Both targets passed Clippy.
