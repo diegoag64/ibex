@@ -79,6 +79,8 @@ pub(super) enum Output {
     Path(String),
     File(Descriptor),
     Stat(fs::Metadata, bool),
+    #[cfg(target_os = "macos")]
+    ScopedStat(libc::stat, bool),
     StatFs([u64; 8], bool),
     AssetStat(u64, bool),
     Names(Vec<String>),
@@ -448,11 +450,24 @@ impl Operation<'_> {
             WriteFile(bytes, flags, mode) => {
                 self::Descriptor::Disk(p.open(path, flags, mode)?).run(FileOp::WriteAll(bytes))
             }
+            #[cfg(target_os = "macos")]
+            Exists | Stat { .. } => match p.metadata(path) {
+                Ok(st) => Ok(match self {
+                    Stat { big, .. } => Output::ScopedStat(st, big),
+                    _ => Output::Exists(true),
+                }),
+                Err(e) if matches!(self, Exists) && e.kind() == io::ErrorKind::NotFound => {
+                    Ok(Output::Exists(false))
+                }
+                Err(e) => Err(e),
+            },
+            #[cfg(not(target_os = "macos"))]
             Exists => match read() {
                 Ok(_) => Ok(Output::Exists(true)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Output::Exists(false)),
                 Err(e) => Err(e),
             },
+            #[cfg(not(target_os = "macos"))]
             Stat { big, .. } => Ok(Output::Stat(read()?.metadata()?, big)),
             Access(0 | 4) => read().map(|_| Output::Done),
             // @ref LLP 0019.004#4-what-a-grant-buys — check W_OK and R_OK | W_OK

@@ -312,6 +312,7 @@ export function init(host, handle) {
     syncJobs ??= new FinalizationRegistry(id => notify("destroy",id));
     syncJobs.register(owner,resource.asyncId());
   };
+  ctx.asyncTracking = () => enabled;
   ctx.captureCallback = (fn, type, repeat = false, owner) => {
     if (!enabled) return fn;
     const resource = owner ? new AsyncResource(type,undefined,wrap,owner) : new AsyncResource(type);

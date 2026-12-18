@@ -187,7 +187,7 @@ export function init(host, handle) {
     this.readableHighWaterMark = socket?.readableHighWaterMark ?? this.readableHighWaterMark;
   }
   function IncomingMessage(socket) {
-    if (!new.target && this instanceof IncomingMessage) {
+    if (new.target === IncomingMessage || !new.target && this instanceof IncomingMessage) {
       Readable.call(this);
       initIncoming.call(this,socket);
       return this;
@@ -610,7 +610,7 @@ export function init(host, handle) {
       // A rejected write can beat the transport's disconnect event.
       // Use the same teardown so an active upload sees the reset once.
       if (ack === false) return ctx.httpClientClosed(this._id);
-      this.socket?._touch();
+      if (this.socket?.timeout) this.socket._touch();
       if (ack === true) {
         const held = this._corkedHead;
         if (held) {
@@ -762,7 +762,7 @@ export function init(host, handle) {
     _emitFinish() {
       this.writableFinished = true;
       this.writableNeedDrain = false;
-      for (const cb of this._endCallbacks.splice(0)) cb.call(this,null);
+      if (this._endCallbacks.length) for (const cb of this._endCallbacks.splice(0)) cb.call(this,null);
       if (this._server) this.req._dump();
       if (this._server && finished.hasSubscribers) finished.publish({
         request:this.req, response:this, server:this._server, socket:this.req.socket,
@@ -1055,7 +1055,7 @@ export function init(host, handle) {
 
   // @ref LLP 0019.003#5-http-server — support util.inherits subclasses that initialize in place.
   function ServerResponse(req, options) {
-    if (!new.target && this instanceof ServerResponse) {
+    if (new.target === ServerResponse || !new.target && this instanceof ServerResponse) {
       OutgoingMessage.call(this, {highWaterMark: options?.highWaterMark});
       initResponse(this, req, options);
       return this;

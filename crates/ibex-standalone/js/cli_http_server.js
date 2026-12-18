@@ -559,7 +559,7 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
       }
       const {keepAliveTimeout: ms, keepAliveTimeoutBuffer: buffer} = this.server;
       if (Number.isFinite(ms) && ms > 0)
-        this.setTimeout(ms + (Number.isFinite(buffer) && buffer >= 0 ? buffer : 1000));
+        armIdle(this, ms + (Number.isFinite(buffer) && buffer >= 0 ? buffer : 1000));
     }
     get pending() { return this.destroyed; }
     setEncoding(encoding) {
@@ -612,6 +612,31 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
     }
   };
   const HttpSocket = httpSocket(ctx.SocketImpl || EventEmitter);
+  // @ref LLP 0019.003#5-http-server — park the keep-alive alarm while
+  // dispatching the next request. A busy socket gets one wakeup per idle
+  // interval instead of a new timer resource on every response.
+  const socketTimeout = HttpSocket.prototype.setTimeout;
+  function armIdle(socket, ms) {
+    if (socket.destroyed || socket.setTimeout !== socketTimeout || ctx.asyncTracking?.() ||
+        !Number.isInteger(ms) || ms > 0x7fffffff ||
+        socket._timer && (socket._timer !== socket._idleAlarm || ms !== socket._idleInterval)) {
+      socket.setTimeout(ms);
+      return;
+    }
+    socket.timeout = ms;
+    socket._idleDeadline = host.hrTimeNs() / 1e6 + ms;
+    if (socket._timer) return;
+    socket._idleInterval = ms;
+    function checkIdle() {
+      if (socket.destroyed || socket._timer !== socket._idleAlarm) return;
+      socket._timer = socket._idleAlarm = undefined;
+      if (!socket._idleDeadline) return;
+      const left = Math.ceil(socket._idleDeadline - host.hrTimeNs() / 1e6);
+      if (left > 0) socket._timer = socket._idleAlarm = setTimeout(checkIdle, left).unref();
+      else socket.emit("timeout");
+    }
+    socket._timer = socket._idleAlarm = setTimeout(checkIdle, ms).unref();
+  }
   directWrites.add(HttpSocket.prototype.write);
 
   // @ref LLP 0019.003#5-http-server — a parser error ends HTTP ownership.
@@ -1097,8 +1122,12 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           if (socket) {
             // Reset an idle keep-alive timer, but preserve the active
             // response's timeout when more requests arrive behind it.
-            if (socket._requests && !socket._response) socket.setTimeout(this.timeout);
-            else socket._touch();
+            if (socket._requests && !socket._response) {
+              if (this.timeout === 0 && socket._timer && socket._timer === socket._idleAlarm &&
+                  socket.setTimeout === socketTimeout) {
+                socket.timeout = socket._idleDeadline = 0;
+              } else socket.setTimeout(this.timeout);
+            } else socket._touch();
             socket._requests = (socket._requests || 0) + 1;
             socket._httpPrefixLengths = undefined;
           }
@@ -1109,9 +1138,9 @@ function installNodeHttp(host, ctx, listen, onHttpClientClosed) {
           req.httpVersion = "1." + minor;
           req.method = method;
           const tunnel = method === "CONNECT";
-          req.url = tunnel ? url : url.slice(url.indexOf("/", url.indexOf("://") + 3));
+          req.url = url;
           req.joinDuplicateHeaders = this.joinDuplicateHeaders;
-          for (const pair of pairs) req._addHeaderLines(pair);
+          req._addHeaderLines(pairs);
           if (body === undefined) startUpload(req, state, id);
           else if (this._optimizeEmptyRequests && !body?.length && !tunnel &&
               !req.headers.upgrade && req.headers["content-length"] === undefined &&

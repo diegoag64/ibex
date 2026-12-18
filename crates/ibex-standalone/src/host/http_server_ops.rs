@@ -112,6 +112,7 @@ pub enum HttpServerEvent {
         req_id: u64,
         minor: u8,
         method: String,
+        node_http: bool,
         url: String,
         headers: Vec<(String, String)>,
         streaming: bool,
@@ -677,13 +678,15 @@ async fn handle_hyper_request(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let path_norm = if path_and_query.starts_with('/') {
-        path_and_query.to_string()
+    // @ref LLP 0019.003#5-http-server — validation above applies to both
+    // APIs. Only Web Request needs a reconstructed absolute URL.
+    let url = if cfg.node_http {
+        tunnel.unwrap_or_else(|| path_and_query.to_owned())
     } else {
-        format!("/{path_and_query}")
+        let scheme = if cfg.tls.is_some() { "https" } else { "http" };
+        let slash = if path_and_query.starts_with('/') { "" } else { "/" };
+        format!("{scheme}://{host_authority}{slash}{path_and_query}")
     };
-    let scheme = if cfg.tls.is_some() { "https" } else { "http" };
-    let full_url = tunnel.unwrap_or_else(|| format!("{scheme}://{host_authority}{path_norm}"));
 
     let headers = if let Some(fields) = req.extensions_mut().remove::<pipeline::WireFields>() {
         fields.0
@@ -769,7 +772,8 @@ async fn handle_hyper_request(
             req_id,
             minor,
             method,
-            url: full_url,
+            node_http: cfg.node_http,
+            url,
             headers,
             body,
             _body_permits: body_permits,
@@ -1366,6 +1370,7 @@ pub fn handle_http_server_event(
             req_id,
             minor,
             method,
+            node_http,
             url,
             headers,
             body,
@@ -1387,23 +1392,8 @@ pub fn handle_http_server_event(
             let h_m = scope.root(Value::from_string(m_s));
             let u_s = scope.vm().alloc_str(&url).map_err(|_| VmError::OutOfMemory)?;
             let h_u = scope.root(Value::from_string(u_s));
-            let hdr_arr = alloc_array(scope.vm(), headers.len(), ElementsKind::PackedValues)
-                .map_err(|_| VmError::OutOfMemory)?;
-            let h_hdrs = scope.root(Value::from_object(hdr_arr));
-            for (k, v) in &headers {
-                let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
-                    .map_err(|_| VmError::OutOfMemory)?;
-                let h_pair = scope.root(Value::from_object(pair));
-                let ks = scope.vm().alloc_str(k).map_err(|_| VmError::OutOfMemory)?;
-                let pp = scope.get_ptr(h_pair);
-                let _ = array_push(scope.vm(), pp, Value::from_string(ks));
-                let vs = scope.vm().alloc_str(v).map_err(|_| VmError::OutOfMemory)?;
-                let pp = scope.get_ptr(h_pair);
-                let _ = array_push(scope.vm(), pp, Value::from_string(vs));
-                let pv = scope.get(h_pair);
-                let hp = scope.get_ptr(h_hdrs);
-                let _ = array_push(scope.vm(), hp, pv);
-            }
+            let headers = connection::request_headers(scope.vm(), headers, node_http)?;
+            let h_hdrs = scope.root(headers);
             let body_v = match body {
                 None if streaming => Value::UNDEFINED,
                 Some(b) => super::alloc_u8_array(scope.vm(), b).map_err(|_| VmError::OutOfMemory)?,

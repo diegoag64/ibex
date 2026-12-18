@@ -627,3 +627,56 @@ console.log("ok");
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
 }
+
+// @ref LLP 0019.003#5-http-server — an alarm from an earlier reply
+// must never time out a later request while its handler is active.
+#[test]
+fn keep_alive_deadline_restarts_after_a_slow_second_response() {
+    check_http_client(
+        "idle_reuse.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {connect} from 'node:net';
+import {once} from 'node:events';
+const guard = setTimeout(() => process.exit(2),8000);
+let first, count = 0, sent = false;
+const server = createServer({keepAliveTimeout:120,keepAliveTimeoutBuffer:0},(req,res) => {
+  assert.equal(req.headers['x-pair'],'a, b');
+  assert.deepEqual(req.headersDistinct['x-pair'],['a','b']);
+  assert.deepEqual(req.rawHeaders.slice(-4),['X-Pair','a','x-pair','b']);
+  if (++count === 1) {
+    first = req.socket;
+    res.end('first');
+  } else {
+    assert.equal(req.socket,first);
+    assert.equal(req.socket.timeout,0);
+    assert.equal(req.url,'/slow?x=%2F');
+    setTimeout(() => { sent = true; res.end('second'); },250);
+  }
+});
+server.on('timeout',socket => {
+  assert(sent);
+  assert.equal(socket,first);
+  socket.destroy();
+});
+server.listen(0,'127.0.0.1');
+await once(server,'listening');
+const socket = connect(server.address().port,'127.0.0.1');
+const send = url => socket.write('GET '+url+' HTTP/1.1\r\nHost: localhost\r\nX-Pair: a\r\nx-pair: b\r\n\r\n');
+let wire = '', next = false;
+socket.on('data',chunk => {
+  wire += chunk.toString();
+  if (!next && wire.includes('first')) { next = true; send('/slow?x=%2F'); }
+});
+send('/');
+await once(socket,'close');
+assert.equal(count,2);
+assert(wire.endsWith('second'));
+server.close();
+clearTimeout(guard);
+console.log('ok');
+"#,
+        "ok\n",
+    );
+}
