@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.658× on Pixel 10a, 1.945× on Pixel 5, 1.928× on macOS M6, 1.871× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-the-prettier-study)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.652× on Pixel 10a, 1.959× on Pixel 5, 1.928× on macOS M6, and 1.871× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-the-android-lookup-study)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -611,6 +611,70 @@ A second native M6 mini repeated the primary 18-round suite independently. Its g
 ### CPU samples of PostCSS and GraphQL on the two phones
 
 The same sampling harness ran each retained package 32 times per phone and verified its output and fuel. In PostCSS, tokenization (nextToken) and source-position lookup (fromOffset) together accounted for 17.6% of sampled cycles on Pixel 10a and 15.2% on Pixel 5. In GraphQL, interpreter dispatch accounted for 51.1% and 51.3%, respectively. These profiles identify different places to investigate for the two workloads.
+
+### Bound GraphQL calls and PostCSS position lookups on Android
+
+We tested two changes on the original bundled JavaScript inputs under ordinary Android scheduling. Throughput ratios use balanced rotations of native packages on the same phone. Parentheses give 95% intervals from 4,000 bootstrap samples of paired rounds. A new package needed at least 2% higher throughput than the retained one, with the lower bound above parity in screening and fresh confirmation. Adding native visitors or the lookup also had to beat the matched build.
+
+GraphQL’s `getFields` calls a bound function to initialize its field map. With an expanded C11 call, a finite grant consumed ten fewer fuel units than in the interpreter. The difference first appeared at that call. The fix routes finite bound calls through the existing resumable helper. Both phones then matched the interpreter on the full result sequence and **8,076,836 fuel units with 80 pauses** at a grant of 100,003. They also matched using unlimited fuel and a single 200,000,000-unit grant. The 48-iteration training input matched on the build host at 64,187,492 units.
+
+The repaired packages added GraphQL’s `leave` and `enter` visitors (1130 and 1166), bringing the native function counts to 31 on Pixel 10a and 21 on Pixel 5. The matched control included `getFields` and used the repaired runtime. Compiling `Executor` (733) still added one fuel unit, so it stayed interpreted. The screen used 16 rounds.
+
+| GraphQL throughput | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| Both visitors / original Ibex | 1.496× (1.487–1.506) | 1.468× (1.438–1.497) |
+| Both visitors / retained package | 0.974× (0.965–0.982) | 0.976× (0.956–0.996) |
+| Both visitors / matched control | 0.988× (0.981–0.996) | 0.984× (0.962–1.007) |
+
+PostCSS’s `fromOffset` binary search repeatedly checked the same array storage. The compiler guards a packed double array and checks both endpoints once. It uses integer midpoints, preserves negative zero on fallback, and reserves the last fuel unit for the original backward branch. All selected packages matched the result sequence, fuel and pauses on the scored and alternate sources at 64 MiB. A regression fixture also exercises sparse arrays, an indexed getter, fractional bounds and GC stress.
+
+The 24-round PostCSS screen compared original Ibex, the retained package, and each of two builds with and without the guard. The retained toolchains used `a5669094` with guest PGO on Pixel 10a and `f5069efc` at optimization level 2 on Pixel 5. Both rebuilt controls reproduced their retained Android `.text` sections byte-for-byte. The other two arms used the preceding C11 selections and the repaired runtime.
+
+| PostCSS throughput | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| Guard on repaired runtime / matched control | 1.039× (1.034–1.045) | 1.026× (1.007–1.046) |
+| Guard on repaired runtime / retained package | 1.028× (1.024–1.032) | 1.028× (1.010–1.047) |
+| Guard on retained toolchain / matched control | 1.030× (1.026–1.034) | 1.032× (1.012–1.053) |
+| Guard on retained toolchain / retained package | 1.030× (1.026–1.033) | 1.012× (0.996–1.029) |
+
+In 42 fresh confirmation rounds, the ratios against the retained package were as follows.
+
+| PostCSS confirmation | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| Guard on repaired runtime / retained package | 1.028× (1.025–1.031) | 1.045× (1.028–1.062) |
+| Guard on retained toolchain / retained package | 1.029× (1.025–1.033) | 1.027× (1.014–1.041) |
+
+Both phones kept their preceding GraphQL packages. Pixel 10a adopted the lookup in its 49-function PostCSS package on the preceding toolchain. Pixel 5 adopted the seven-function package with the lookup and the repaired runtime. A clean build of the updated compiler reproduced both measured Android images for the repaired-runtime lookup byte-for-byte. On Pixel 10a, the backported compiler also reproduced the preceding scored and training C sources apart from the guarded loop.
+
+Clang names file-local functions after the C source file. Pilot timings compiled training and scoring code under different filenames. The tables use corrected builds with matching profile names. For each profile-guided build, we verified the name and control-flow hash of every selected guest function against Android LLVM IR and recorded the target-specific helper mismatches. Rebuilt controls using earlier training counters reproduced every counter and control-flow hash after normalizing the filename. The independent input supplied all training counts.
+
+The archive includes both input sets, native function lists, guest profiles, the emitted lookup guard, target image hashes, return values, fuel and pauses, and per-round timings. To reproduce the guarded comparison, insert the archived block after the loop-test label at PC 105 in the scored and training C for function 270. Use the same `guest.c` basename for both compilations and the target flags and runtime profiles from the preceding studies. The compiler checks the instruction sequence, register use and exits before emitting the guard. [Rust recognizer](../crates/ibex-aot/src/interval_search.rs) · [Measurements and reproduction inputs](profiles-jitless-arm64-bound-calls.tar.gz) · [Target flags](profiles-jitless-arm64-type-branches.tar.gz) · [Runtime profiles](profiles-jitless-arm-symbol-captures.tar.gz)
+
+### All 13 applications after the Android lookup study
+
+Each Pixel ran 18 fresh full-suite rounds with its selected PostCSS package. The Apple columns use the last four-platform study. Each number compares the selected JIT-less package with original Ibex on that device.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.292× | 1.686× | 1.761× | 1.666× |
+| `server-access-log` | 1.767× | 3.327× | 2.512× | 2.409× |
+| `server-position-feed` | 1.449× | 2.181× | 2.129× | 1.953× |
+| `react-tsx-native` | 1.569× | 2.011× | 1.940× | 1.760× |
+| `edge-api-hono` | 1.737× | 2.107× | 1.900× | 1.967× |
+| `graphql-engine` | 1.549× | 1.522× | 1.604× | 1.605× |
+| `react-dom-ssr` | 1.617× | 1.707× | 1.758× | 1.734× |
+| `search-etl-minisearch` | 2.027× | 2.057× | 2.048× | 2.006× |
+| `css-linter-postcss` | 1.447× | 1.437× | 1.624× | 1.616× |
+| `prettier-format-js` | 1.636× | 1.574× | 1.692× | 1.700× |
+| `async-sse-pipeline` | 2.522× | 3.907× | 3.094× | 2.850× |
+| `protocols-msgpack-xml-csv` | 1.468× | 1.460× | 1.625× | 1.624× |
+| `spatial-delaunay-rbush` | 1.696× | 1.751× | 1.835× | 1.792× |
+| Geometric mean | 1.652× | 1.959× | 1.928× | 1.871× |
+| Applications ≥1.67× | 5/13 | 9/13 | 10/13 | 9/13 |
+
+Five applications reached 1.67× on all four targets. For each of those five, the lower 95% confidence bound also cleared 1.67× on every target. [Full-suite timings and intervals](profiles-jitless-arm64-bound-calls.tar.gz)
+
+The same 18 rounds also compared the updated suite with the preceding packages. The suite throughput ratios were 0.998× (0.989–1.007) on Pixel 10a and 1.003× (0.997–1.009) on Pixel 5. PostCSS was the only package that changed.
 
 ### Checking the larger formatter selection at the default heap limit
 
