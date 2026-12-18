@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.658× on Pixel 10a, 1.945× on Pixel 5, 1.925× on macOS M6, 1.872× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-the-prettier-study)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.658× on Pixel 10a, 1.945× on Pixel 5, 1.928× on macOS M6, 1.871× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-the-prettier-study)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -578,27 +578,65 @@ The initial 63 training candidates accounted for 85.5% of prior alternate-input 
 
 Targets adopting a wider list reran the full suite for 18 balanced rounds. Other targets retained their primary full-suite run.
 
+### Spread calls and cold function entries in Prettier
+
+Compiling 90 or 122 selected functions initially changed the fuel count on the alternate input. With 90 functions the program returned the expected formatter output but consumed 4,883 extra units. Two functions accounted for that difference. A spread call to a JavaScript closure added 4,884. Verifying another target ahead of its first forwarded call removed one. A seven-call example returned 28 in both modes and reduced the first discrepancy to 34 fuel units in compiled code versus 28 in the interpreter.
+
+At `aa2fd1f3` the compiler preserves the interpreter continuation at a spread call to a guest closure. The VM verifies cold forwarded callees after method lookup. On the one-iteration formatter input, interpreting, pre-verifying and compiling the second function all use 5,615,236 units.
+
+A separate discrepancy appeared only with a finite grant. A single native proxy trap forwarded a guest closure through the live Reflect.apply builtin. On the scored input, with a grant of 200,000,000 and zero pauses, compiling just this trap added 23,210 fuel units. The runtime now uses the call site to save the destination and post-call PC when forwarding a closure. The table gives the corrected release interpreter’s reference counts at the default 64 MiB heap. Each package qualified for timing only if it matched the full outputs, fuel and pause counts on both inputs with all three grants. The alternate input also ran with a 256 MiB heap and 100,003-unit grants.
+
+| Input | Unlimited fuel | 100,003-unit grants | Pauses at 100,003 | 200,000,000-unit grant |
+| --- | ---: | ---: | ---: | ---: |
+| Scored | 12,138,781 | 12,251,596 | 122 | 12,251,585 |
+| Training | 92,601,237 | 93,462,154 | 934 | 93,462,073 |
+
+Of the three timed lists, 89 passed all release validation cases.
+
+The 120-function build was excluded. training, 100003-unit grant, 64 MiB (out of memory).
+
+The 121-function build was excluded. training, 100003-unit grant, 64 MiB (out of memory).
+
+The diagnostic 122-function build also exhausted the default heap on the 33-pass alternate input with 100,003-unit grants. At 256 MiB it matched the interpreter at 93,462,141 fuel units and 934 pauses. The scored input used five passes.
+
+The first throughput comparisons held the study runtime at `110180f3`. The 120-function list omitted both initially affected entries and used the preceding emitter. Lists of 89 and 121 included the spread-call fix and omitted the cold entry. Each list used its own alternate-input LLVM profile. The pinned-runtime screenings and confirmations selected one candidate per target. The raw measurements include these intermediate unlimited-fuel runs.
+
+We then linked the same guest objects with the corrected release runtime on Android, macOS and iOS Simulator. The runtime used the existing general Clang and Rust profiles. We checked the three selections against the release interpreter with unlimited fuel and both finite grants before timing. Each target ran a fresh screen and confirmation against its preceding choice. Targets retaining a new package reran all 13 applications for 18 balanced rounds. The table uses the last full-suite run on each target.
+
+| Target | Native functions tested | Current vs. pinned runtime, same guest | Current vs. preceding choice | Adopted | Prettier vs. original |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pixel 10a | 89 | 0.990× (0.989–0.992) | 0.970× (0.968–0.972) | No | 1.637× (1.630–1.643) |
+| Pixel 5 | 89 | 1.002× (0.990–1.013) | 0.957× (0.939–0.980) | No | 1.564× (1.539–1.591) |
+| macOS M6 | 89 | 0.998× (0.996–1.000) | 1.026× (1.024–1.028) | Yes | 1.692× (1.682–1.711) |
+| iOS Simulator on M6 | 89 | 1.009× (1.004–1.014) | 1.035× (1.031–1.039) | Yes | 1.700× (1.692–1.713) |
+
+A second native M6 mini repeated the primary 18-round suite independently. Its geometric mean was 1.919× (1.874–1.944) relative to original Ibex. It measured Prettier at 1.644× (1.641–1.647) with the original local selection.
+
+### CPU samples of PostCSS and GraphQL on the two phones
+
+The same sampling harness ran each retained package 32 times per phone and verified its output and fuel. In PostCSS, tokenization (nextToken) and source-position lookup (fromOffset) together accounted for 17.6% of sampled cycles on Pixel 10a and 15.2% on Pixel 5. In GraphQL, interpreter dispatch accounted for 51.1% and 51.3%, respectively. These profiles identify different places to investigate for the two workloads.
+
 ### All 13 applications after the Prettier study
 
 Each platform ran 18 fresh balanced rounds with original Ibex, the preceding package and the selected package. Application counts use unrounded estimates.
 
 | Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
 | --- | ---: | ---: | ---: | ---: |
-| `exact3-shop-page` | 1.374× | 1.679× | 1.790× | 1.739× |
-| `server-access-log` | 1.725× | 3.279× | 2.536× | 2.337× |
-| `server-position-feed` | 1.408× | 2.198× | 2.112× | 2.046× |
-| `react-tsx-native` | 1.562× | 2.023× | 1.944× | 1.793× |
-| `edge-api-hono` | 1.814× | 2.141× | 1.877× | 1.971× |
-| `graphql-engine` | 1.542× | 1.513× | 1.590× | 1.605× |
-| `react-dom-ssr` | 1.616× | 1.677× | 1.765× | 1.736× |
-| `search-etl-minisearch` | 2.033× | 2.043× | 2.044× | 1.977× |
-| `css-linter-postcss` | 1.406× | 1.395× | 1.618× | 1.610× |
-| `prettier-format-js` | 1.637× | 1.564× | 1.634× | 1.637× |
-| `async-sse-pipeline` | 2.600× | 3.925× | 3.168× | 2.792× |
-| `protocols-msgpack-xml-csv` | 1.463× | 1.420× | 1.621× | 1.622× |
-| `spatial-delaunay-rbush` | 1.702× | 1.732× | 1.832× | 1.789× |
-| **Suite geometric mean** | 1.658× | 1.945× | 1.925× | 1.872× |
-| Applications ≥1.67× | 5/13 | 9/13 | 9/13 | 9/13 |
+| `exact3-shop-page` | 1.374× | 1.679× | 1.761× | 1.666× |
+| `server-access-log` | 1.725× | 3.279× | 2.512× | 2.409× |
+| `server-position-feed` | 1.408× | 2.198× | 2.129× | 1.953× |
+| `react-tsx-native` | 1.562× | 2.023× | 1.940× | 1.760× |
+| `edge-api-hono` | 1.814× | 2.141× | 1.900× | 1.967× |
+| `graphql-engine` | 1.542× | 1.513× | 1.604× | 1.605× |
+| `react-dom-ssr` | 1.616× | 1.677× | 1.758× | 1.734× |
+| `search-etl-minisearch` | 2.033× | 2.043× | 2.048× | 2.006× |
+| `css-linter-postcss` | 1.406× | 1.395× | 1.624× | 1.616× |
+| `prettier-format-js` | 1.637× | 1.564× | 1.692× | 1.700× |
+| `async-sse-pipeline` | 2.600× | 3.925× | 3.094× | 2.850× |
+| `protocols-msgpack-xml-csv` | 1.463× | 1.420× | 1.625× | 1.624× |
+| `spatial-delaunay-rbush` | 1.702× | 1.732× | 1.835× | 1.792× |
+| **Suite geometric mean** | 1.658× | 1.945× | 1.928× | 1.871× |
+| Applications ≥1.67× | 5/13 | 9/13 | 10/13 | 9/13 |
 
 5 of 13 applications reached 1.67× on all four targets by point estimate. For 4, each target’s lower 95% bound also reached 1.67×. The release compiler reproduced all 13 scored bytecode modules. Both compilers reproduced the scored and training guest C for each native package. The archive contains the inputs, function lists, guest profiles and platform flags. Compile each source with its recorded scored filename and link the profiled guest to its target’s JIT-less runtime archive. [Build inputs and profiles](profiles-jitless-arm64-type-branches.tar.gz) · [Timings and verification](results-jitless-arm-67-percent.json)
 
