@@ -722,6 +722,35 @@ Each target adopting the package ran all 13 apps in 18 fresh, balanced rounds. T
 
 React DOM server rendering remained below 1.67× on Pixel 10a. Across 32 launches per phone, interpreter dispatch accounted for 57.0% of all sampled cycles on Pixel 10a and 58.1% on Pixel 5. The capture-loading opcode (`GetUpvals`) accounted for 6.5% and 5.3%, respectively. The debug object matched the release dispatch instructions and relocations. Separate diagnostic builds counted over five million four-value groups per phone in one run, with identical counts on repetition. On both phones about 71% of the groups contained only object or cell pointers, and 27% contained symbols or host capability IDs, optionally mixed with those pointers. Every one of the 95,031 groups per phone that missed the four-lane paths contained a string pointer. We extended the four-value path to accept these strings and swapped only the dispatch object in the selected runtime. The new dispatch function matched the training profile’s hash and all 2,244 counters. Outputs, fuel use and pause counts agreed at all three grants. Across 24 paired rounds, throughput relative to the selected runtime was 0.979× (0.935–1.005) on Pixel 10a and 1.010× (0.993–1.028) on Pixel 5. Both phones kept the preceding runtime. [Paired timings, profiles, compiler changes and validation](profiles-jitless-arm64-capture-loads.tar.gz)
 
+### Branch-dependent closure captures in React DOM
+
+We tested four ways of loading closure values or initializing call frames in React DOM server rendering. Each Android build replaced one dispatch object in the retained runtime. The rebuilt control reproduced the executable code section byte-for-byte on both phones. The candidate dispatchers matched the training profile’s control-flow hash and all 2,244 counters. Each phone checked the result sequence, fuel and pauses at three grants before timing.
+
+| Throughput vs. preceding package (paired 95% interval) | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| Reuse decoded capture values | 0.978× (0.975–0.982) | 0.966× (0.949–0.984) |
+| Four-lane decoder | 1.003× (1.000–1.007) | 1.007× (0.986–1.029) |
+| Initialize frame slots in groups of four | 0.978× (0.956–0.993) | 0.990× (0.969–1.011) |
+| Out-of-line frame initialization | 0.993× (0.974–1.006) | 0.989× (0.972–1.007) |
+
+The cache reused 83.3% of captured values on Pixel 10a and 82.1% on Pixel 5. Comparing the stored values and restoring them cost more than decoding them again on this workload. Both phones retained their preceding runtime.
+
+A separate compiler experiment tested the entry conditions before loading captured values. On each branch it loaded the registers the rest of that path could read. It changed five interpreted functions in React DOM and one Prettier function. The latter had zero calls on both benchmark inputs. All 13 apps reproduced the reference results on scored and training inputs. On Pixel 10a the scored render loaded 22,990,995 captured values before the change and 15,523,947 after. The extra branches and shorter load runs increased total interpreter dispatches from 42,165,180 to 42,765,048.
+
+For each phone, selection required a throughput gain of at least 2% and a lower 95% bound above parity in both the screen and a fresh confirmation. One build used the current C emitter and trained its matched control and candidate separately on the alternate input. The other used the original selected C emitter and retained guest profile. Its control reproduced the original training and scored C exactly. All 26 selected native function bodies on Pixel 10a and all 17 on Pixel 5 were byte-identical after changing the compiler. The native packages and the bytecode reference agreed on both inputs with unlimited fuel and grants of 100,003 and 200,000,000 units.
+
+| Compiler experiment | Pixel 10a | Pixel 5 |
+| --- | ---: | ---: |
+| Current emitter / matched control, 24 rounds | 1.019× (1.016–1.022) | 1.038× (1.014–1.063) |
+| Current emitter / selected package, 24 rounds | 1.018× (1.014–1.024) | 1.021× (1.003–1.041) |
+| Current emitter / selected package, fresh 48 rounds | — | 1.033× (1.019–1.047) |
+| Original emitter / selected package, 24 rounds | 1.018× (1.012–1.024) | 1.030× (1.011–1.051) |
+| Original emitter / selected package, fresh 42 rounds | — | 1.014× (0.999–1.030) |
+
+In an independent 18-round run of all 13 apps on Pixel 5, React DOM measured 1.717× (1.677–1.761) relative to original Ibex. Its gain over the preceding native package in those same rounds was 1.027× (1.004–1.050). The suite geometric mean was 1.951× (1.932–1.968) relative to original Ibex and 0.996× (0.986–1.005) relative to the preceding packages. The latest complete runs put 5 of 13 apps at or above 1.67× on Pixel 10a, 8 on Pixel 5 and 11 on each Apple target. Five apps clear it on all four targets, including their lower confidence bounds.
+
+The shipping compiler reproduced the tested bytecode for both inputs of all 13 apps and all four current-emitter C outputs. A focused test of mutable captures and a catch handler returned the same value, fuel and pause counts at five grants with GC stress on and off. [Builds, compiler patch, profiles, opcode counts and paired measurements](timings-jitless-render-captures.tar.gz)
+
 ### Bound GraphQL calls and PostCSS position lookups on Android
 
 We tested two changes on the original bundled JavaScript inputs under ordinary Android scheduling. Throughput ratios use balanced rotations of native packages on the same phone. Parentheses give 95% intervals from 4,000 bootstrap samples of paired rounds. A new package needed at least 2% higher throughput than the retained one, with the lower bound above parity in screening and fresh confirmation. Adding native visitors or the lookup also had to beat the matched build.
