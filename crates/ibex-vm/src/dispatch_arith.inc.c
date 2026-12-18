@@ -25,7 +25,21 @@
     }
     OP_LABEL(OP_LOAD_UNDEF, load_undef) { regs[ip[1]] = ETAG_UNDEFINED; NEXT_AT(ip + OP_LEN_LOAD_UNDEF); }
     OP_LABEL(OP_LOAD_NULL, load_null) { regs[ip[1]] = ETAG_NULL; NEXT_AT(ip + OP_LEN_LOAD_NULL); }
-    OP_LABEL(OP_LOAD_TRUE, load_true) { regs[ip[1]] = ETAG_TRUE; NEXT_AT(ip + OP_LEN_LOAD_TRUE); }
+    OP_LABEL(OP_LOAD_TRUE, load_true) {
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        /* @ref LLP 0032.003#2.3 — the first iterator step owes no backedge tick. */
+        if (__builtin_expect(vm->jit_loops != NULL, 0) && fp->fn_id < vm->num_funcs &&
+            fp->mod_id == vm->cur_module_id && vm->jit_depth < IBEX_AOT_MAX_DEPTH) {
+            sh_u32 = fp->fn_id + vm->num_funcs;
+            const struct JitLoop *region = &vm->jit_loops[sh_u32];
+            if (region->entry && ip == vm->funcs[fp->fn_id].code + region->header)
+                goto L_try_jit_region;
+        }
+L_load_true_plain:
+#endif
+        regs[ip[1]] = ETAG_TRUE;
+        NEXT_AT(ip + OP_LEN_LOAD_TRUE);
+    }
     OP_LABEL(OP_LOAD_FALSE, load_false) { regs[ip[1]] = ETAG_FALSE; NEXT_AT(ip + OP_LEN_LOAD_FALSE); }
     OP_LABEL(OP_LOAD_ZERO, load_zero) { regs[ip[1]] = 0; NEXT_AT(ip + OP_LEN_LOAD_ZERO); }
     OP_LABEL(OP_LOAD_ONE, load_one) {

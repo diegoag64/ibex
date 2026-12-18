@@ -213,6 +213,10 @@ L_run_region:
                     /* Repeated entry guard misses retire this region. */
                     if (resume == loop->header) {
                         if (++loop->misses >= 8u) loop->entry = NULL;
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+                        /* A partial scan replays the store without re-entering the region. */
+                        if (*ip == OP_LOAD_TRUE) goto L_load_true_plain;
+#endif
                     } else {
                         loop->misses = 0u;
                     }
