@@ -317,6 +317,26 @@ sync = false;"#,
     check_node_entry(&entry, "scrypt ok\n");
 }
 
+// @ref LLP 0019.003#32-binary-data — consume only the shared view during update.
+#[cfg(feature = "workers")]
+#[test]
+fn hash_consumes_a_shared_slice_before_the_caller_reuses_it() {
+    super::check_source(
+        "digest.cjs",
+        r#"const assert = require('node:assert/strict');
+const {hash,createHash} = require('node:crypto');
+const input = new SharedArrayBuffer(5);
+new Uint8Array(input).set([0,97,98,99,255]);
+const expected = hash('sha256','abc');
+assert.equal(hash('sha256',new DataView(input,1,3)),expected);
+const h = createHash('sha256').update(Buffer.from(input,1,3));
+new Uint8Array(input).fill(0);
+assert.equal(h.digest('hex'),expected);
+console.log('shared');"#,
+        "shared\n",
+    );
+}
+
 // @ref LLP 0019.003#45-worker-threads — only the source worker profile
 // provides shared memory. Copy it before returning from scrypt().
 #[cfg(feature = "workers")]

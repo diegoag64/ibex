@@ -558,7 +558,10 @@ export function init(host, handle) {
       return len;
     }
     function inputBytes(data, enc) {
-      if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer,data.byteOffset,data.byteLength);
+      if (ArrayBuffer.isView(data)) {
+        if (data instanceof Uint8Array) return data;
+        return new Uint8Array(data.buffer,data.byteOffset,data.byteLength);
+      }
       if (typeof data !== "string") throw invalid("data", "string or an instance of Buffer, TypedArray, or DataView", data);
       if (typeof enc === "string" && enc.toLowerCase() === "hex" && data.length % 2)
         throw valueError("The argument 'encoding' is invalid for data of length " + data.length + ". Received 'hex'");
@@ -574,7 +577,9 @@ export function init(host, handle) {
       if (typeof enc !== "string") throw invalid("outputEncoding", "string", enc);
       if (enc && enc !== "buffer" && !Buffer.isEncoding(enc))
         throw valueError("The argument 'outputEncoding' is invalid. Received '" + enc + "'");
-      const result = asBuffer(host.cryptoHash(alg, inputBytes(data), digestLength(alg,options,true)));
+      const bytes = host.cryptoHash(alg, inputBytes(data), digestLength(alg,options,true), enc === "hex");
+      if (typeof bytes === "string") return bytes;
+      const result = asBuffer(bytes);
       return enc === "buffer" ? result : result.toString(enc || "utf8");
     }
 
@@ -586,12 +591,15 @@ export function init(host, handle) {
     function finalized() {
       return Object.assign(new Error("Digest already called"), {code:"ERR_CRYPTO_HASH_FINALIZED"});
     }
-    function close(stream, state, len) {
+    function close(stream, state, len, hex = false) {
       const id = state.id;
       state.id = undefined;
       cleanup?.unregister(stream);
       if (len === undefined) host.cryptoHashFinish(id);
-      else return asBuffer(host.cryptoHashFinish(id,len));
+      else {
+        const bytes = host.cryptoHashFinish(id,len,hex);
+        return typeof bytes === "string" ? bytes : asBuffer(bytes);
+      }
     }
     class DigestStream extends Transform {
       update(data, encoding) {
@@ -606,9 +614,10 @@ export function init(host, handle) {
         const state = states.get(this);
         if (state.done && !state.hmac) throw finalized();
         const enc = encoding && String(encoding);
-        const result = state.id !== undefined ? close(this,state,state.length) : state.result ?? Buffer.alloc(0);
+        const result = state.id !== undefined ? close(this,state,state.length,enc === "hex") : state.result ?? Buffer.alloc(0);
         state.done = true;
         state.result = undefined;
+        if (typeof result === "string") return result;
         return Buffer.isEncoding(enc) ? result.toString(enc) : result;
       }
       _transform(data, encoding, done) {

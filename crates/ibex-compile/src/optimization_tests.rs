@@ -293,6 +293,24 @@ fn fused_conditions_preserve_nan_and_short_circuit_order() {
 }
 
 #[test]
+fn loose_typeof_string_tests_use_the_same_branches_as_strict_tests() {
+    let source = "function f(x){if(typeof x=='string')return 1;if('function'!=(typeof x))return 2;return 3}";
+    let loose = compile(source);
+    let strict = compile(&source.replace("==", "===").replace("!=", "!=="));
+    assert_eq!(code(&loose, "f"), code(&strict, "f"));
+    assert_eq!(count(&code(&loose, "f"), Opcode::JTypeOf), 2);
+    let dynamic = compile("function f(x,obj){if(typeof x==obj)return 1;return 0;}");
+    assert_eq!(count(&code(&dynamic, "f"), Opcode::Eq), 1);
+    for (body, expected) in [
+        ("let n=0;if(typeof (++n)=='number' && 'number'!=(typeof false))n++;return n;", 2.0),
+        ("if(typeof missing=='undefined')return 1;return 0;", 1.0),
+        ("try{if(typeof a=='undefined')return 0;let a;}catch(e){return 1;}return 0;", 1.0),
+    ] {
+        assert_number(body, expected);
+    }
+}
+
+#[test]
 fn discarded_logical_expressions_use_conditional_branches() {
     let bytes =
         compile("function f(a,b){typeof a !== 'symbol' && typeof b !== 'function' && b();}");

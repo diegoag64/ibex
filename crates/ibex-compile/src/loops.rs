@@ -567,7 +567,19 @@ impl<'a> Lower<'_, '_, 'a> {
             }
         }
         if let Expression::BinaryExpression(test) = condition {
-            let op_str = test.operator.as_str();
+            // Both operands are primitive strings, so abstract equality needs no coercion.
+            // @ref LLP 0001#3.5 — use the existing typeof branch fusion for either spelling.
+            let typeof_and_literal = matches!(
+                (test.left.without_parentheses(), test.right.without_parentheses()),
+                (Expression::UnaryExpression(unary), Expression::StringLiteral(_))
+                    | (Expression::StringLiteral(_), Expression::UnaryExpression(unary))
+                    if unary.operator.as_str() == "typeof"
+            );
+            let op_str = match (test.operator.as_str(), typeof_and_literal) {
+                ("==", true) => "===",
+                ("!=", true) => "!==",
+                (op, _) => op,
+            };
             if matches!(op_str, "==" | "!=") {
                 let is_null_or_undef = |e: &Expression<'a>| -> bool {
                     match e.without_parentheses() {
@@ -603,7 +615,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
             }
             if matches!(op_str, "===" | "!==") {
-                let eq_branch = (test.operator.as_str() == "===") == when_true;
+                let eq_branch = (op_str == "===") == when_true;
                 let op_i8 = if eq_branch {
                     Opcode::JStrictEqI8
                 } else {
@@ -622,7 +634,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             let numeric = opt::is_number(&test.left, self.analysis, &self.numbers)
                 && opt::is_number(&test.right, self.analysis, &self.numbers);
-            let opcode = match test.operator.as_str() {
+            let opcode = match op_str {
                 "<" => Some(if numeric {
                     Opcode::JLessN
                 } else {
@@ -665,12 +677,12 @@ impl<'a> Lower<'_, '_, 'a> {
                         let b = self.expr(&test.right)?;
                         (a, b, None)
                     };
-                let regs = if matches!(test.operator.as_str(), ">" | ">=") {
+                let regs = if matches!(op_str, ">" | ">=") {
                     [b, a]
                 } else {
                     [a, b]
                 };
-                if when_true || matches!(test.operator.as_str(), "===" | "!==") {
+                if when_true || matches!(op_str, "===" | "!==") {
                     self.ir.branch(opcode, &regs, target);
                 } else {
                     // Reversing < to >= would change NaN behavior. Branch around the

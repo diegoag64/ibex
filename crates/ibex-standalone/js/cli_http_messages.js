@@ -5,6 +5,17 @@ export function init(host, handle) {
   const utcString = globalThis.Date.prototype.toUTCString;
   const ctx = handle._ctx;
   const {Date} = globalThis;
+  const now = Date.now;
+  let dateSecond, dateHeader;
+  function httpDate() {
+    const ms = now();
+    const second = Math.floor(ms / 1000);
+    if (second !== dateSecond) {
+      dateHeader = utcString.call(new Date(ms));
+      dateSecond = second;
+    }
+    return dateHeader;
+  }
   const {EventEmitter, Readable, Writable, Buffer, modules, proc} = ctx;
   const finished = modules["node:diagnostics_channel"].channel("http.server.response.finish");
   const error = (code, message, Type = Error) => Object.assign(new Type(message), {code});
@@ -82,6 +93,14 @@ export function init(host, handle) {
     read(size) {
       // Prefetch fills the queue without taking ownership from a later
       // consumer. An application read, including read(0), does take it.
+      // @ref LLP 0019.003#5-http-server — resume and readable both poll
+      // after EOF. Keep the calls observable, but schedule end only once.
+      // A listener can unshift bytes between polls and restore normal reads.
+      if (this._dumped && this._eof && !this.readableLength && (size === undefined || size === 0)) {
+        if (size === undefined) this._emittedReadable = false;
+        if (!this._endScheduled && !this.readableEnded) this._scheduleEnd();
+        return null;
+      }
       if (!this._readingMore && !this._dumped) this._consuming = true;
       return super.read(size);
     }
@@ -157,9 +176,7 @@ export function init(host, handle) {
   // replaced this one while an earlier response waited for output.
   function clearIncoming() {
     const parser = this.socket?.parser;
-    if (parser?.incoming !== this) return;
-    if (this.readableEnded) parser.incoming = null;
-    else this.once("end", clearIncoming);
+    if (parser?.incoming === this) parser.incoming = null;
   }
 
   function initIncoming(socket) {
@@ -176,7 +193,7 @@ export function init(host, handle) {
     this.readableHighWaterMark = socket?.readableHighWaterMark ?? this.readableHighWaterMark;
   }
   function IncomingMessage(socket) {
-    if (!new.target && this instanceof IncomingMessage) {
+    if (new.target === IncomingMessage || !new.target && this instanceof IncomingMessage) {
       Readable.call(this);
       initIncoming.call(this,socket);
       return this;
@@ -348,6 +365,7 @@ export function init(host, handle) {
   }
 
   const bodyLength = Symbol("bodyLength");
+  const sentComplete = Symbol("sentComplete");
   function initOutgoing(msg) {
     Object.defineProperty(msg,"writable",{value:true, writable:true, configurable:true, enumerable:true});
     msg.headersSent = msg.writableEnded = msg.writableFinished = false;
@@ -433,7 +451,9 @@ export function init(host, handle) {
     }
     getHeader(name) { return this._headers[headerKey(name)]; }
     _headerPairs(unique) {
-      return headerPairs(this.getHeaderNames().map(key => [this._names[key],this._headers[key]]),unique);
+      const keys = this.getHeaderNames();
+      if (!keys.length) return keys;
+      return headerPairs(keys.map(key => [this._names[key],this._headers[key]]),unique);
     }
     getHeaderNames() { return Object.keys(this._headers); }
     getRawHeaderNames() { return Object.values(this._names); }
@@ -597,7 +617,7 @@ export function init(host, handle) {
       // A rejected write can beat the transport's disconnect event.
       // Use the same teardown so an active upload sees the reset once.
       if (ack === false) return ctx.httpClientClosed(this._id);
-      this.socket?._touch();
+      if (this.socket?.timeout) this.socket._touch();
       if (ack === true) {
         const held = this._corkedHead;
         if (held) {
@@ -605,7 +625,11 @@ export function init(host, handle) {
           if (item.callback) held.callbacks.push(item.callback);
           // Empty writes can enqueue callbacks without using channel slots.
           if (held.callbacks.length >= 1024) this._releaseHead(true);
-        } else proc.nextTick(() => this._accepted(item));
+        } else if (!this[sentComplete] || item.callback || ctx.asyncTracking?.()) {
+          // A complete end() resets the charge synchronously in _finish.
+          // Preserve the tick for socket callbacks and async hook observers.
+          proc.nextTick(() => this._accepted(item));
+        }
         return;
       }
       this._blocked = this.writableNeedDrain = true;
@@ -722,7 +746,8 @@ export function init(host, handle) {
           writeWrapped(this,item,write);
           finishWrite = item.callback;
         } else if (tail) this._chargeSocket(tail.length);
-        host.httpSrvRespEnd(this._id, this.chunkedEncoding ? this._trailerPairs : undefined);
+        if (!this[sentComplete])
+          host.httpSrvRespEnd(this._id, this.chunkedEncoding ? this._trailerPairs : undefined);
         if (this._corkedHead) this._releaseHead(false);
         if (finishWrite) proc.nextTick(finishWrite);
         this.writableNeedDrain = false;
@@ -749,14 +774,16 @@ export function init(host, handle) {
     _emitFinish() {
       this.writableFinished = true;
       this.writableNeedDrain = false;
-      for (const cb of this._endCallbacks.splice(0)) cb.call(this,null);
+      if (this._endCallbacks.length) for (const cb of this._endCallbacks.splice(0)) cb.call(this,null);
       if (this._server) this.req._dump();
       if (this._server && finished.hasSubscribers) finished.publish({
         request:this.req, response:this, server:this._server, socket:this.req.socket,
       });
       if (this._id !== undefined) {
         this.socket = null;
-        clearIncoming.call(this.req);
+        const req = this.req;
+        if (req.readableEnded) clearIncoming.call(req);
+        else if (req.socket?.parser?.incoming === req) req.on("end", clearIncoming);
       }
       this.emit("finish");
     }
@@ -916,7 +943,7 @@ export function init(host, handle) {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
       }
       const pairs = this._headerPairs(this._server?._uniqueHeaders);
-      if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", utcString.call(new Date())]);
+      if (!this.hasHeader("date") && this.sendDate !== false) pairs.push(["Date", httpDate()]);
       this._hasBody = this.req.method !== "HEAD" && status !== 204 && status !== 304;
       const implicit = this._hasBody && !this.hasHeader("content-length") && !this.hasHeader("transfer-encoding");
       const knownLength = implicit && !this._removedLength && this._endBytes !== undefined && !this.hasHeader("trailer");
@@ -928,7 +955,7 @@ export function init(host, handle) {
         const requested = this.req.headers.connection;
         const close = this._closeDelimited || this._expectContinue && !this._sent100 ||
           this.req.httpVersionMinor === 0 && !/\bkeep-alive\b/i.test(requested) ||
-          /(?:^|,)\s*close\s*(?:,|$)/i.test(requested) ||
+          requested !== undefined && /(?:^|,)\s*close\s*(?:,|$)/i.test(requested) ||
           (status === 204 || status === 304) && /\bchunked\b/i.test(this.getHeader("transfer-encoding"));
         this._lastAllowed = !close && max > 0 && this._requestNumber >= max;
         pairs.push(["Connection", close || this._lastAllowed ? "close" : "keep-alive"]);
@@ -962,8 +989,13 @@ export function init(host, handle) {
       // invoking _implicitHeader. Keep the snapshot after Hyper takes the head.
       const framing = this.chunkedEncoding && !this.hasHeader("transfer-encoding")
         ? "Transfer-Encoding: chunked\r\n" : "";
-      this._header = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n" +
-        pairs.map(([k, v]) => k + ": " + v + "\r\n").join("") + framing + "\r\n";
+      const lines = new Array(pairs.length);
+      const block = "HTTP/1.1 " + status + " " + this.statusMessage + "\r\n";
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
+        lines[i] = pair[0] + ": " + pair[1] + "\r\n";
+      }
+      this._header = block + lines.join("") + framing + "\r\n";
       this.headersSent = true;
       return this;
     }
@@ -993,11 +1025,11 @@ export function init(host, handle) {
       this._pendingHead = null;
       // Give an already resumed upload its first read before publishing an
       // early response. A paused reader remains in control of its demand.
-      if (!this.req.complete && this.req.readableFlowing) this.req.read(0);
-      else if (this._endBytes !== undefined && this.req._uploadId !== undefined &&
-          !this.req.complete && !this.req._consuming && !this.req.headers.expect &&
-          this.req.readableHighWaterMark > 0) this.req._requestRead();
-      this.socket?._touch();
+      if (!this.req.complete && this.req._uploadId !== undefined) {
+        if (this.req.readableFlowing) this.req.read(0);
+        else if (this._endBytes !== undefined && !this.req._consuming &&
+            !this.req.headers.expect && this.req.readableHighWaterMark > 0) this.req._requestRead();
+      }
       if (this._lastAllowed) this._transport._exhausted = true;
       // The first end() can commit a short prefix before the implicit
       // head reveals its declared length. A second end() may complete it.
@@ -1010,10 +1042,12 @@ export function init(host, handle) {
         if (!this.writableEnded && this._endBytes === undefined)
           proc.nextTick(() => { if (this._corkedHead) this._releaseHead(true); });
       }
-      return host.httpSrvRespHead(this._id, status, message, pairs, this._hasBody,
+      const ack = host.httpSrvRespHead(this._id, status, message, pairs, this._hasBody,
         this._hasBody && first?.length ? first : undefined, complete,
         this._lastAllowed, this.chunkedEncoding, this._closeDelimited, this._expectContinue && !this._sent100,
         !!this._corkedHead);
+      if (complete && ack === true) this[sentComplete] = true;
+      return ack;
     }
     _complete() {
       this._finishPending = false;
@@ -1038,7 +1072,7 @@ export function init(host, handle) {
 
   // @ref LLP 0019.003#5-http-server — support util.inherits subclasses that initialize in place.
   function ServerResponse(req, options) {
-    if (!new.target && this instanceof ServerResponse) {
+    if (new.target === ServerResponse || !new.target && this instanceof ServerResponse) {
       OutgoingMessage.call(this, {highWaterMark: options?.highWaterMark});
       initResponse(this, req, options);
       return this;

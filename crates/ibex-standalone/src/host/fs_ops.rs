@@ -282,9 +282,100 @@ fn stat_value(
     big: bool,
     proto: Option<Value>,
 ) -> Result<Value, Value> {
-    use ibex_vm::bigint::{BigIntVal, alloc_bigint};
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    let fields = [
+        ("dev", meta.dev()),
+        ("mode", u64::from(meta.mode())),
+        ("nlink", meta.nlink()),
+        ("uid", u64::from(meta.uid())),
+        ("gid", u64::from(meta.gid())),
+        ("rdev", meta.rdev()),
+        ("blksize", meta.blksize()),
+        ("ino", meta.ino()),
+        ("size", meta.len()),
+        ("blocks", meta.blocks()),
+    ];
+    #[cfg(not(unix))]
+    let fields = [
+        ("size", meta.len()),
+        ("mode", if meta.is_dir() { 0o40755 } else { 0o100644 }),
+    ];
+    let time = |value: io::Result<std::time::SystemTime>| -> i128 {
+        let Ok(value) = value else { return 0 };
+        match value.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
+        }
+    };
+    #[cfg(unix)]
+    let changed = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    make_stat(
+        vm,
+        fields,
+        [
+            time(meta.accessed()),
+            time(meta.modified()),
+            #[cfg(unix)]
+            changed,
+            time(meta.created()),
+        ],
+        [meta.is_file(), meta.is_dir(), meta.file_type().is_symlink()],
+        big,
+        proto,
+    )
+}
+
+// @ref LLP 0019.003#41-file-io — consume the same no-follow observation
+// that the grant validated, including nanoseconds for BigIntStats.
+#[cfg(target_os = "macos")]
+fn scoped_stat(
+    vm: &mut Vm,
+    st: &libc::stat,
+    big: bool,
+    proto: Option<Value>,
+) -> Result<Value, Value> {
+    let time = |sec: i64, ns: i64| i128::from(sec) * 1_000_000_000 + i128::from(ns);
+    make_stat(
+        vm,
+        [
+            ("dev", st.st_dev as u64),
+            ("mode", u64::from(st.st_mode)),
+            ("nlink", u64::from(st.st_nlink)),
+            ("uid", u64::from(st.st_uid)),
+            ("gid", u64::from(st.st_gid)),
+            ("rdev", st.st_rdev as u64),
+            ("blksize", st.st_blksize as u64),
+            ("ino", st.st_ino),
+            ("size", st.st_size as u64),
+            ("blocks", st.st_blocks as u64),
+        ],
+        [
+            time(st.st_atime, st.st_atime_nsec),
+            time(st.st_mtime, st.st_mtime_nsec),
+            time(st.st_ctime, st.st_ctime_nsec),
+            time(st.st_birthtime, st.st_birthtime_nsec),
+        ],
+        [
+            st.st_mode & libc::S_IFMT == libc::S_IFREG,
+            st.st_mode & libc::S_IFMT == libc::S_IFDIR,
+            false,
+        ],
+        big,
+        proto,
+    )
+}
+
+fn make_stat(
+    vm: &mut Vm,
+    fields: impl IntoIterator<Item = (&'static str, u64)>,
+    times: impl IntoIterator<Item = i128>,
+    [file, dir, symlink]: [bool; 3],
+    big: bool,
+    proto: Option<Value>,
+) -> Result<Value, Value> {
+    use ibex_vm::bigint::{BigIntVal, alloc_bigint};
     // @ref LLP 0019.003#41-file-io — a synchronous numeric stat can build
     // the final Stats directly when all fields are available in Node order.
     let proto = proto
@@ -294,43 +385,17 @@ fn stat_value(
         .map_err(|_| throw_io(vm, "OOM"))?;
     let root = vm.push_root(Value::from_object(obj));
     let result = (|| -> Result<(), Value> {
-        #[cfg(unix)]
-        let fields = [
-            ("dev", meta.dev()),
-            ("mode", u64::from(meta.mode())),
-            ("nlink", meta.nlink()),
-            ("uid", u64::from(meta.uid())),
-            ("gid", u64::from(meta.gid())),
-            ("rdev", meta.rdev()),
-            ("blksize", meta.blksize()),
-            ("ino", meta.ino()),
-            ("size", meta.len()),
-            ("blocks", meta.blocks()),
-        ];
-        #[cfg(not(unix))]
-        let fields = [
-            ("size", meta.len()),
-            ("mode", if meta.is_dir() { 0o40755 } else { 0o100644 }),
-        ];
         stat_fields(vm, root, fields, big)?;
-        let time = |value: io::Result<std::time::SystemTime>| -> i128 {
-            let Ok(value) = value else { return 0 };
-            match value.duration_since(UNIX_EPOCH) {
-                Ok(d) => d.as_nanos() as i128,
-                Err(e) => -(e.duration().as_nanos() as i128),
-            }
-        };
-        for (ms_key, ns_key, ns) in [
-            ("atimeMs", "atimeNs", time(meta.accessed())),
-            ("mtimeMs", "mtimeNs", time(meta.modified())),
+        for ((ms_key, ns_key), ns) in [
+            ("atimeMs", "atimeNs"),
+            ("mtimeMs", "mtimeNs"),
             #[cfg(unix)]
-            (
-                "ctimeMs",
-                "ctimeNs",
-                i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-            ),
-            ("birthtimeMs", "birthtimeNs", time(meta.created())),
-        ] {
+            ("ctimeMs", "ctimeNs"),
+            ("birthtimeMs", "birthtimeNs"),
+        ]
+        .into_iter()
+        .zip(times)
+        {
             if big {
                 let seconds = BigIntVal::from_i64((ns / 1_000_000_000) as i64);
                 let exact = seconds
@@ -347,9 +412,9 @@ fn stat_value(
             return Ok(());
         }
         for (key, value) in [
-            ("isFile", meta.is_file()),
-            ("isDirectory", meta.is_dir()),
-            ("isSymlink", meta.file_type().is_symlink()),
+            ("isFile", file),
+            ("isDirectory", dir),
+            ("isSymlink", symlink),
         ] {
             set_prop(vm, root, key, Value::from_bool(value))?;
         }
@@ -710,6 +775,8 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
             Ok(Value::from_f64(id as f64))
         }
         Output::Stat(meta, big) => stat_value(vm, &meta, big, proto),
+        #[cfg(target_os = "macos")]
+        Output::ScopedStat(meta, big) => scoped_stat(vm, &meta, big, proto),
         Output::StatFs(fields, big) => {
             let names = [
                 "type", "bsize", "frsize", "blocks", "bfree", "bavail", "files", "ffree",
@@ -727,11 +794,7 @@ fn finish(vm: &mut Vm, result: Completion, proto: Option<Value>) -> Result<Value
         Output::Entries(entries, types) => dir_values(vm, entries, types, proto),
         Output::Path(s) => alloc_str_val(vm, &s),
         Output::Bytes(bytes, false) => alloc_u8_array(vm, bytes),
-        Output::Bytes(bytes, true) if bytes.is_ascii() => vm
-            .alloc_ascii_owned(bytes)
-            .map(Value::from_string)
-            .map_err(|_| throw_io(vm, "Out of memory allocating string")),
-        Output::Bytes(bytes, true) => alloc_str_val(vm, &String::from_utf8_lossy(&bytes)),
+        Output::Bytes(bytes, true) => super::bytes::file_text(vm, bytes),
     }
 }
 

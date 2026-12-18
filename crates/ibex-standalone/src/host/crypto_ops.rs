@@ -329,7 +329,7 @@ impl Engine {
         Value::from_f64(id as f64)
     }
 
-    fn finish(self, vm: &mut Vm, length: Value) -> Result<Value, Value> {
+    fn finish(self, vm: &mut Vm, length: Value, hex: bool) -> Result<Value, Value> {
         let len = length.as_f64().unwrap_or(-1.0);
         if !(0.0..=67_108_864.0).contains(&len) || len.fract() != 0.0 {
             return Err(throw_io(vm, "Invalid digest length"));
@@ -340,7 +340,13 @@ impl Engine {
             Self::Shake128(h) => h.finalize_boxed(len),
             Self::Shake256(h) => h.finalize_boxed(len),
         };
-        alloc_u8_array(vm, bytes.into_vec())
+        // @ref LLP 0019.003#32-binary-data — avoid a temporary guest buffer
+        // when the caller wants only the encoded digest.
+        if hex {
+            super::bytes::hex_digest(vm, &bytes)
+        } else {
+            alloc_u8_array(vm, bytes.into_vec())
+        }
     }
 }
 
@@ -408,12 +414,15 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             }
             let len = raw_len as usize;
             let mut buf = vec![0u8; len];
-            let result = vm.host_crypto_random_bytes(&mut buf).map_err(|_| "Cannot obtain random bytes");
+            let result = vm
+                .host_crypto_random_bytes(&mut buf)
+                .map_err(|_| "Cannot obtain random bytes");
             run_or_submit(vm, args.get(1).copied(), move || result.map(|_| buf))
         }
         OP_CRYPTO_RANDOM_UUID => {
             let mut b = [0u8; 16];
-            vm.host_crypto_random_bytes(&mut b).map_err(|e| throw_io(vm, &e))?;
+            vm.host_crypto_random_bytes(&mut b)
+                .map_err(|e| throw_io(vm, &e))?;
             let version = if args.first() == Some(&Value::TRUE) {
                 let ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -470,11 +479,19 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
             if op == OPEN {
                 return Ok(engine.store());
             }
-            let [data, length] = rest else {
+            let [data, length, ..] = rest else {
                 return Err(throw_io(vm, "Missing digest input"));
             };
-            engine.update(&extract_bytes(vm, *data)?);
-            engine.finish(vm, *length)
+            if let Some(bytes) = super::bytes::bytes(vm, *data) {
+                engine.update(bytes);
+            } else {
+                engine.update(&super::bytes::copy_digest_input(vm, *data)?);
+            }
+            engine.finish(
+                vm,
+                *length,
+                rest.get(2).and_then(|v| v.as_bool()) == Some(true),
+            )
         }
         UPDATE | COPY | FINISH => {
             let id = args.first().and_then(|v| v.as_f64()).unwrap_or_default() as u64;
@@ -492,11 +509,24 @@ pub fn dispatch_crypto(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Va
                 };
                 return state
                     .ok_or_else(|| throw_io(vm, "Digest already called"))?
-                    .finish(vm, *length);
+                    .finish(
+                        vm,
+                        *length,
+                        args.get(2).and_then(|v| v.as_bool()) == Some(true),
+                    );
             }
-            let bytes = extract_bytes(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))?;
+            // @ref LLP 0019.003#32-binary-data — update consumes the view
+            // synchronously. No input storage survives in the digest state.
+            let value = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+            let copy;
+            let bytes = if let Some(b) = super::bytes::bytes(vm, value) {
+                b
+            } else {
+                copy = super::bytes::copy_digest_input(vm, value)?;
+                &copy
+            };
             HASHES
-                .with_borrow_mut(|map| map.get_mut(&id).map(|h| h.update(&bytes)))
+                .with_borrow_mut(|map| map.get_mut(&id).map(|h| h.update(bytes)))
                 .ok_or_else(|| throw_io(vm, "Digest already called"))?;
             Ok(Value::UNDEFINED)
         }

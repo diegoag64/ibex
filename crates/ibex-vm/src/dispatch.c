@@ -1264,15 +1264,7 @@ L_call_native_slow: {
                     const uint64_t *fargs = (nbid == BID_REFLECT_APPLY) ? (slow_args + 1) : slow_args;
                     uint32_t fargc = (nbid == BID_REFLECT_APPLY) ? 2u : slow_argc;
                     CallFrame *fnxt = NULL; const uint8_t *fcode = NULL; uint64_t fres = ETAG_UNDEFINED;
-                    // @ref LLP 0001#8 — a cold .call must enter the same charged frame as a warm one.
-                    // Verify in place: retrying the opcode could repeat a getter.
-                    if (nbid == BID_FUNCTION_CALL) {
-                        uint32_t id = forwarded_closure_id(vm, ftgt);
-                        if (id != UINT32_MAX && !vm->funcs[id].code) {
-                            PREP_SLOW();
-                            if (!ibex_slow_verify_fn(vm, id)) return vm->status;
-                        }
-                    }
+                    if (!verify_forward_target(vm, ftgt, fp, ip, budget)) return vm->status;
                     int fk = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, ftgt, fargs, fargc, nbid != BID_FUNCTION_CALL, &fnxt, &fcode, &fres);
                     if (fk == 1) {
                         FuncExecMeta *ffm = &vm->funcs[fnxt->fn_id];

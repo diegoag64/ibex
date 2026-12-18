@@ -389,6 +389,16 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       if (e <= s) return "";
       const slice = s === 0 && e === this.length ? this : this.subarray(s, e);
       const enc = requireEncoding(encoding);
+      // @ref LLP 0019.003#32-binary-data — use the exact byte view. Keep
+      // the typed codecs for shared storage and hosts without the bridge.
+      if (host?.bufferEncode) {
+        const mode = enc === "utf8" ? 0 : enc === "hex" ? 1 :
+          enc === "base64" ? 2 : enc === "base64url" ? 3 : -1;
+        if (mode >= 0) {
+          const result = host.bufferEncode(slice,mode);
+          if (result !== undefined) return result;
+        }
+      }
       if (enc === "hex") return encodeHex(slice);
       if (enc === "base64") return encodeBase64(slice);
       if (enc === "base64url") return encodeBase64Url(slice);

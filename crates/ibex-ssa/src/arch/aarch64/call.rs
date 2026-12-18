@@ -136,6 +136,36 @@ impl Arm64Emitter<'_> {
     }
 
     pub(super) fn guest_call(&mut self, inst: &crate::hir::HirInst, deopt: u32) {
+        // @ref LLP 0032.002#2.4 — the global may have warmed after compilation.
+        // Probe without running getters. A replacement resumes at the call PC,
+        // with the evaluated receiver and argument still live.
+        #[cfg(target_os = "macos")]
+        if self.result_branch
+            && let HirOp::CallProp { obj, atom, ic, args, bc_pc, .. } = &inst.op
+            && let [arg] = args.as_slice()
+            && matches!(self.hir.inst(*obj).op, HirOp::GetGlobalById { .. })
+            && matches!(self.hir.inst(*arg).op, HirOp::BoxF64(_))
+            && *bc_pc == self.hir.deopts[deopt as usize].bc_pc
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+            && std::env::var_os("IBEX_JIT_NO_RESULT_GLOBAL").is_none()
+        {
+            let miss = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
+            self.method(*obj, *atom, *ic, miss);
+            self.guard_native(5, ibex_vm::builtin_ids::BuiltinId::MathSqrt as u32, miss);
+            self.load_gp(0, *arg);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            a.fmov_d_x(D_SCR0, 0);
+            a.fsqrt_d(D_SCR0, D_SCR0);
+            a.fmov_x_d(0, D_SCR0);
+            // Preserve -0 and canonicalize NaNs before returning to tagged code.
+            let num = a.buf.new_label();
+            a.fcmp_d(D_SCR0, D_SCR0);
+            a.b_cond(ArmCond::Eq, num);
+            a.mov_imm64(0, VAL_CANONICAL_NAN);
+            a.buf.bind(num);
+            self.store_gp(inst.val, 0);
+            return;
+        }
         // @ref LLP 0032.001#2.2 — calling out of an admitted loop is independent of its guards.
         let miss = if matches!(inst.op, HirOp::Call { .. })
             && (self.cold_calls || self.indexed_calls || self.iterators && iteration::calls())
@@ -583,6 +613,57 @@ thread_local! {
     pub(super) static CALL_ARITIES: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
     #[cfg(target_os = "macos")]
     pub(super) static TYPE_LEAF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn derived_record_keeps_saved_callees_and_resumes_after_effects() {
+    use super::packed::tests::run;
+    let src = r#"
+      var hits=0, reads=0, mode=0, builds=0;
+      function Point(x,y,z){ this.x=x;this.y=y;this.z=z; }
+      Point.prototype.score=function(b){return this.x*b.x+this.y*b.y+this.z*b.z;};
+      function Row(a,v){++builds;this.a=a;this.v=v;}
+      var ops={
+        add:function(v,b){ ++hits; return this===ops?v+b.x:-200; },
+        scale:function(a,t){
+          ++hits;
+          if(mode===1) ops.add=function(v,b){ ++hits;return v-b.x; };
+          if(mode===2) throw 91;
+          return a.y*t;
+        }
+      };
+      function make(a,b){
+        var k=-a.score(b);
+        var v=ops.add(ops.scale(a,2*k),b);
+        return new Row(a,v);
+      }
+      var left=new Point(3,5,7),right=new Point(2,-1,4);
+      for(var i=0;i<80;i++) print(make(left,right).v,hits,builds);
+      mode=1;
+      print(make(left,right).v,hits,builds);
+      mode=2;
+      try{make(left,right);}catch(e){print(e,hits,builds);}
+      mode=0;
+      Object.defineProperty(ops,"scale",{get:function(){++reads;return function(){++hits;return -0;};}});
+      Row=function(a,v){++builds;return {v:v*3};};
+      print(make(left,right).v,hits,reads,builds);
+      Object.defineProperty(ops,"add",{get:function(){++reads;throw 76;}});
+      try{make(left,right);}catch(e){print(e,hits,reads,builds);}
+    "#;
+    CALL_ARITIES.set(0);
+    CONSTRUCT_ARITIES.set(0);
+    for step in [1, 7, 19, 53, u64::MAX] {
+        let expected = run(src, step, false);
+        assert!(expected.0.contains("91"));
+        assert_eq!(run(src, step, true), expected, "step {step}");
+    }
+    if ["IBEX_JIT_NO_DERIVED_RECORD", "IBEX_JIT_NO_ARM_CALL", "IBEX_JIT_NO_ARM_COLD"]
+        .iter().all(|k| std::env::var_os(k).is_none())
+    {
+        assert_ne!(CALL_ARITIES.get() & (1 << 2), 0);
+        assert_ne!(CONSTRUCT_ARITIES.get() & (1 << 2), 0);
+    }
 }
 
 #[test]

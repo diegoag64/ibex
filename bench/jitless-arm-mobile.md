@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.639× on Pixel 10a, 1.940× on Pixel 5, 1.886× on macOS M6, 1.848× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-native-builtin-calls)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.658× on Pixel 10a, 1.945× on Pixel 5, 1.928× on macOS M6, 1.871× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-the-prettier-study)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -538,6 +538,163 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 ```
 
 The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
+
+## Prettier and loose typeof comparisons on ARM64
+
+Prettier’s document printer compares the result of `typeof` with string literals using `==` and `!=`. Both operands are strings, so the compiler can emit the same type-test branch as for strict equality. This eliminated 59 standalone `typeof` instructions from the scored formatter and nine from the MessagePack, XML and CSV application. Bytecode for the other 11 applications was identical. The alternate Prettier workload previously executed at least 8,486,787 `typeof` instructions in functions where the new compiler eliminated every such instruction. The count uses the earlier alternate-input opcode census.
+
+Each target compared the two compilers with a common JIT-less interpreter. Separate runs used inputs made of 23 JavaScript classes and 49 destructuring functions. The two independent renders used different print widths. Times cover complete formatting passes and every launch checked the complete result sequence and fuel. Ratios are throughput with the new bytecode divided by throughput with the preceding bytecode. Parentheses give paired 95% bootstrap intervals.
+
+| Target | Scored Prettier | Scored codecs | 23 classes | 49 destructuring functions |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | 1.014× (1.011–1.017) | 1.002× (0.999–1.006) | 1.003× (0.995–1.011) | 1.015× (1.011–1.018) |
+| Pixel 5 | 1.015× (0.997–1.031) | 0.993× (0.971–1.016) | 1.009× (0.987–1.032) | 1.033× (1.023–1.045) |
+| macOS M6 | 1.035× (1.013–1.078) | 0.994× (0.977–1.004) | 1.006× (1.002–1.011) | 1.013× (1.012–1.015) |
+| iOS Simulator on M6 | 1.004× (0.984–1.017) | 1.001× (0.994–1.010) | 1.021× (0.989–1.056) | 1.013× (1.007–1.020) |
+
+The function-selection study trained on a separate 37-block formatter input. Each target measured two randomized blocks of 64 complementary pairs among 62 eligible functions, then checked candidate lists and small changes to the leading list. Each fixed native package trained a fresh LLVM profile on the full alternate input. On the scored sources we compared each platform’s trained Prettier list and the earlier 24-function list on both compilers. The codec study retained each platform’s previous list. A new package needed at least 2% higher throughput with the lower 95% bound above parity in both screening and fresh confirmation. For the new compiler the same requirement applied against the matched build with the earlier compiler.
+
+| Target | Prettier vs. original | Prettier vs. preceding | Type branches with matched native functions¹ | Codecs vs. preceding |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | 1.639× (1.635–1.643) | 1.047× (1.044–1.050) | 1.014× (1.012–1.016) | 1.000× (1.000–1.000) |
+| Pixel 5 | 1.574× (1.561–1.586) | 1.000× (1.000–1.000) | 1.001× (0.991–1.012) | 1.000× (1.000–1.000) |
+| macOS M6 | 1.637× (1.634–1.641) | 1.114× (1.112–1.116) | 1.013× (1.012–1.015) | 1.000× (1.000–1.000) |
+| iOS Simulator on M6 | 1.606× (1.597–1.619) | 1.106× (1.105–1.108) | 1.012× (1.010–1.014) | 1.000× (1.000–1.000) |
+
+¹ The matched column compares the highest-scoring native list on the new compiler against the same list on the preceding compiler during confirmation. The other columns report the package retained for the full suite.
+
+On the Pixel 10a, 32 checked launches of the preceding native formatter put 34.8% of sampled cycles in the interpreter dispatcher and 4.7% in the compact register-call helper. The type-branch fixture matched Node across 1,224 evaluations and preserved the fuel count under ordinary execution and GC stress. It exercised both operand orders, undeclared names, temporal dead zones, coercion and throwing getters.
+
+### Wider native function lists for Prettier
+
+The initial 63 training candidates accounted for 85.5% of prior alternate-input bytecode dispatches. Extending consideration to the top 128 raised coverage to 93.8%. We combined the four locally selected lists and then added the next 33 and 65 ranked functions, producing lists of 57, 90 and 122 before eligibility checks. Each accepted package used the new compiler and its own alternate-input LLVM profile. A wider list needed a lower paired 95% bound above parity against the local choice in both screening and separate confirmation. It also needed a gain of at least 2% over the pre-study package or a lower bound at or above 1.67× original Ibex in both runs.
+
+| Target | Confirmed wider list vs. local | Final Prettier vs. original | Final Prettier vs. pre-study | Wider list adopted |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | 0.973× (0.972–0.974) | 1.639× (1.635–1.643) | 1.047× (1.044–1.050) | No |
+| Pixel 5 | 0.975× (0.965–0.986) | 1.574× (1.561–1.586) | 1.000× (1.000–1.000) | No |
+| macOS M6 | 1.001× (0.995–1.004) | 1.637× (1.634–1.641) | 1.114× (1.112–1.116) | No |
+| iOS Simulator on M6 | 1.025× (1.021–1.030) | 1.637× (1.632–1.642) | 1.139× (1.133–1.146) | Yes |
+
+Targets adopting a wider list reran the full suite for 18 balanced rounds. Other targets retained their primary full-suite run.
+
+### Spread calls and cold function entries in Prettier
+
+Compiling 90 or 122 selected functions initially changed the fuel count on the alternate input. With 90 functions the program returned the expected formatter output but consumed 4,883 extra units. Two functions accounted for that difference. A spread call to a JavaScript closure added 4,884. Verifying another target ahead of its first forwarded call removed one. A seven-call example returned 28 in both modes and reduced the first discrepancy to 34 fuel units in compiled code versus 28 in the interpreter.
+
+At `aa2fd1f3` the compiler preserves the interpreter continuation at a spread call to a guest closure. The VM verifies cold forwarded callees after method lookup. On the one-iteration formatter input, interpreting, pre-verifying and compiling the second function all use 5,615,236 units.
+
+A separate discrepancy appeared only with a finite grant. A single native proxy trap forwarded a guest closure through the live Reflect.apply builtin. On the scored input, with a grant of 200,000,000 and zero pauses, compiling just this trap added 23,210 fuel units. The runtime now uses the call site to save the destination and post-call PC when forwarding a closure. The table gives the corrected release interpreter’s reference counts at the default 64 MiB heap. Each package qualified for timing only if it matched the full outputs, fuel and pause counts on both inputs with all three grants. The alternate input also ran with a 256 MiB heap and 100,003-unit grants.
+
+| Input | Unlimited fuel | 100,003-unit grants | Pauses at 100,003 | 200,000,000-unit grant |
+| --- | ---: | ---: | ---: | ---: |
+| Scored | 12,138,781 | 12,251,596 | 122 | 12,251,585 |
+| Training | 92,601,237 | 93,462,154 | 934 | 93,462,073 |
+
+Only the 89-function list passed every release check. The 120- and 121-function packages both exhausted the 64 MiB heap on the alternate input with 100,003-unit grants.
+
+The diagnostic 122-function build also exhausted the default heap on the 33-pass alternate input with 100,003-unit grants. At 256 MiB it matched the interpreter at 93,462,141 fuel units and 934 pauses. The scored input used five passes.
+
+The first throughput comparisons held the study runtime at `110180f3`. The 120-function list omitted both initially affected entries and used the preceding emitter. Lists of 89 and 121 included the spread-call fix and omitted the cold entry. Each list used its own alternate-input LLVM profile. The pinned-runtime screenings and confirmations selected one candidate per target. The raw measurements include these intermediate unlimited-fuel runs.
+
+We then linked the same guest objects with the corrected release runtime on Android, macOS and iOS Simulator. The runtime used the existing general Clang and Rust profiles. We checked the three selections against the release interpreter with unlimited fuel and both finite grants before timing. Each target ran a fresh screen and confirmation against its preceding choice. Targets retaining a new package reran all 13 applications for 18 balanced rounds. The table uses the last full-suite run on each target.
+
+| Target | Native functions tested | Current vs. pinned runtime, same guest | Current vs. preceding choice | Adopted | Prettier vs. original |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pixel 10a | 89 | 0.990× (0.989–0.992) | 0.970× (0.968–0.972) | No | 1.637× (1.630–1.643) |
+| Pixel 5 | 89 | 1.002× (0.990–1.013) | 0.957× (0.939–0.980) | No | 1.564× (1.539–1.591) |
+| macOS M6 | 89 | 0.998× (0.996–1.000) | 1.026× (1.024–1.028) | Yes | 1.692× (1.682–1.711) |
+| iOS Simulator on M6 | 89 | 1.009× (1.004–1.014) | 1.035× (1.031–1.039) | Yes | 1.700× (1.692–1.713) |
+
+A second native M6 mini repeated the primary 18-round suite independently. Its geometric mean was 1.919× (1.874–1.944) relative to original Ibex. It measured Prettier at 1.644× (1.641–1.647) with the original local selection.
+
+### CPU samples of PostCSS and GraphQL on the two phones
+
+The same sampling harness ran each retained package 32 times per phone and verified its output and fuel. In PostCSS, tokenization (nextToken) and source-position lookup (fromOffset) together accounted for 17.6% of sampled cycles on Pixel 10a and 15.2% on Pixel 5. In GraphQL, interpreter dispatch accounted for 51.1% and 51.3%, respectively. These profiles identify different places to investigate for the two workloads.
+
+### Checking the larger formatter selection at the default heap limit
+
+On the 33-pass alternate input, we compared subsets of the 32 additional functions in the 121-function list against the 89-function list. Compiling function 2546 (`my`) reproduced the default-heap failure. Compiling the other 31 together succeeded. We used the corrected compiler to rebuild the instrumented training binary with those 120 functions. It includes the spread-call function 403 and omits 2546 and 2297. The earlier 120-function experiment omitted 403 and 2297 and included 2546.
+
+The independently rebuilt list finished all three finite-grant tests on the alternate input, including 93,462,154 fuel units and 934 pauses at 64 MiB. Its instrumented training binary exhausted the default heap with unlimited fuel. It was excluded before throughput timing. The qualified 89-function package passed both grant policies. The raw data preserve the function-table isolation and the independent rebuild.
+
+To reproduce the accepted 89-function package, extract its function IDs and guest LLVM profile from the formatter archive. Build the compiler and runtime at `aa2fd1f3`. Compile the scored input at the recorded filename and compile the alternate input from stdin with the same filename. Use the manifest’s target and floating-point flags when compiling the generated C with Clang 23. Link the JIT-less runtime with its general target profiles. The data record source, generated C, module, guest object, runtime and image hashes. [Formatter inputs, function lists and LLVM profiles](profiles-jitless-arm64-type-branches.tar.gz) · [General runtime profiles](profiles-jitless-arm-symbol-captures.tar.gz)
+
+### All 13 applications after the Prettier study
+
+Each platform ran 18 fresh balanced rounds with original Ibex, the preceding package and the selected package. Application counts use unrounded estimates.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.374× | 1.679× | 1.761× | 1.666× |
+| `server-access-log` | 1.725× | 3.279× | 2.512× | 2.409× |
+| `server-position-feed` | 1.408× | 2.198× | 2.129× | 1.953× |
+| `react-tsx-native` | 1.562× | 2.023× | 1.940× | 1.760× |
+| `edge-api-hono` | 1.814× | 2.141× | 1.900× | 1.967× |
+| `graphql-engine` | 1.542× | 1.513× | 1.604× | 1.605× |
+| `react-dom-ssr` | 1.616× | 1.677× | 1.758× | 1.734× |
+| `search-etl-minisearch` | 2.033× | 2.043× | 2.048× | 2.006× |
+| `css-linter-postcss` | 1.406× | 1.395× | 1.624× | 1.616× |
+| `prettier-format-js` | 1.637× | 1.564× | 1.692× | 1.700× |
+| `async-sse-pipeline` | 2.600× | 3.925× | 3.094× | 2.850× |
+| `protocols-msgpack-xml-csv` | 1.463× | 1.420× | 1.625× | 1.624× |
+| `spatial-delaunay-rbush` | 1.702× | 1.732× | 1.835× | 1.792× |
+| **Suite geometric mean** | 1.658× | 1.945× | 1.928× | 1.871× |
+| Applications ≥1.67× | 5/13 | 9/13 | 10/13 | 9/13 |
+
+5 of 13 applications reached 1.67× on all four targets by point estimate. For 4, each target’s lower 95% bound also reached 1.67×. The release compiler reproduced all 13 scored bytecode modules. Both compilers reproduced the scored and training guest C for each native package. The archive contains the inputs, function lists, guest profiles and platform flags. Compile each source with its recorded scored filename and link the profiled guest to its target’s JIT-less runtime archive. [Build inputs and profiles](profiles-jitless-arm64-type-branches.tar.gz) · [Timings and verification](results-jitless-arm-67-percent.json)
+
+## React DOM server rendering on ARM64
+
+On the alternate React DOM input, the server renderer called a method that appends a chunk to a captured string about six million times. The C11 compiler can append a prefix of a packed string array after checking the live method, capture, guest stack and fuel. A failed check resumes the ordinary loop at the first unfinished element. The scored React and React DOM sources are unchanged. The compiler found this loop only in React DOM among the preceding native selections for the 13 applications.
+
+Each target trained function selection on a shorter alternate render, using two randomized blocks of 64 complementary pairs. We then added the renderer and string sink to each trained list, rebuilt a matched pair with and without the loop optimization, and trained independent LLVM profiles. Forty fresh balanced five-way rounds compared the original interpreter, preceding package, both trained packages and a package containing only the two optimized functions. A further balanced comparison tested the preceding Apple function list on all targets. A transfer needed at least 2% higher throughput than the local winner, the preceding package and the same list on the earlier compiler, with all lower 95% bounds above parity. The selected-package columns use that confirmation for a transfer. Intervals are paired 95% bootstrap estimates.
+
+| Target | Selected vs. original | Selected vs. preceding | Loop vs. same trained selection | Selected functions |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | 1.602× (1.598–1.608) | 1.127× (1.123–1.131) | 1.068× (1.064–1.072) | 26 |
+| Pixel 5 | 1.680× (1.657–1.704) | 1.088× (1.071–1.107) | 1.075× (1.058–1.093) | 17 |
+| macOS M6 | 1.769× (1.764–1.773) | 1.146× (1.143–1.149) | 1.087× (1.083–1.090) | 39 |
+| iOS Simulator on M6 | 1.720× (1.674–1.753) | 1.120× (1.088–1.146) | 1.082× (1.049–1.106) | 44 |
+
+A second physical M6 mini independently trained a 43-function list. In 40 balanced rounds its optimized package measured 1.773× (1.755–1.785) against original Ibex and 1.095× (1.091–1.101) against the same functions on the preceding compiler. The second mini selected the independently trained list in the follow-up comparison. Its 18-round full-suite geometric mean was 1.908× (1.882–1.923), with 8 of 13 applications at or above 1.67×.
+
+Two more renders used an 83-incident dataset with a seven-row page and a 211-incident dataset with reversed actions. Each ran for 24 paired rounds with the two-function packages and their existing profiles. Every scored launch checked the full output sequence and fuel. The regression fixture also exercised changed method lookup, coercion, an indexed getter, multiple captures, stepped fuel grants and GC stress. A second fixture replaced the method during coercion, changed the source array length and appended mixed-width strings across a 256-element boundary. The two fixtures completed 424 checked host launches.
+
+| Held-out render | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| small-page | 1.051× (1.041–1.062) | 1.088× (1.067–1.110) | 1.068× (1.064–1.073) | 1.050× (1.011–1.090) |
+| reversed-actions | 1.045× (1.036–1.055) | 1.084× (1.059–1.109) | 1.063× (1.059–1.067) | 1.060× (1.005–1.120) |
+
+On Pixel 10a core 7, interpreter dispatch accounted for 56.8% of sampled cycles and the fast string addition helper accounted for 3.9%. The profile covered 32 checked launches of the locally trained package.
+
+On the Pixel 10a we also compiled the local optimized guest with Cortex-X4 scheduling at O3, at O2 and with loop unrolling disabled. Relative to the same guest with the existing flags, the three packages measured 1.002× (0.997–1.009), 0.995× (0.990–1.001), 0.994× (0.988–1.001) in 24 balanced rounds.
+
+### All 13 applications after the React DOM study
+
+Each target completed a separate 18-round full-suite run. Twelve applications reused their preceding packages byte for byte.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.310× | 1.694× | 1.658× | 1.790× |
+| `server-access-log` | 1.807× | 3.256× | 2.522× | 2.339× |
+| `server-position-feed` | 1.432× | 2.231× | 2.149× | 1.975× |
+| `react-tsx-native` | 1.590× | 2.003× | 1.945× | 1.765× |
+| `edge-api-hono` | 1.798× | 2.118× | 1.935× | 2.024× |
+| `graphql-engine` | 1.543× | 1.540× | 1.589× | 1.600× |
+| `react-dom-ssr` | 1.615× | 1.670× | 1.761× | 1.738× |
+| `search-etl-minisearch` | 2.025× | 2.056× | 2.043× | 1.997× |
+| `css-linter-postcss` | 1.409× | 1.414× | 1.608× | 1.630× |
+| `prettier-format-js` | 1.562× | 1.564× | 1.467× | 1.441× |
+| `async-sse-pipeline` | 2.527× | 3.864× | 3.164× | 2.845× |
+| `protocols-msgpack-xml-csv` | 1.472× | 1.440× | 1.604× | 1.614× |
+| `spatial-delaunay-rbush` | 1.701× | 1.751× | 1.830× | 1.800× |
+| **Suite geometric mean** | 1.652× | 1.951× | 1.901× | 1.860× |
+| Applications ≥1.67× | 5/13 | 8/13 | 8/13 | 9/13 |
+
+The 13-application run on Pixel 5 measured 1.66985× for React DOM (95% interval 1.645–1.696). The application counts use the unrounded estimate.
+
+5 of 13 applications reached 1.67× on all four targets by point estimate. For 5 applications, the lower limit of the per-target 95% interval also reached 1.67× on every target. The archive contains scored and alternate sources, function lists, LLVM profiles, runtime hashes and executable hashes. Apply each package’s selection.json to both sources at the recorded scored filename, compile the scored C guest with that package’s LLVM profile, and link the target’s JIT-less runtime archive from 110180f3. [Build inputs and profiles](profiles-jitless-arm64-captured-appends.tar.gz) · [Raw times and checks](results-jitless-arm-67-percent.json)
 
 ## Native builtin calls in the React TSX dashboard
 

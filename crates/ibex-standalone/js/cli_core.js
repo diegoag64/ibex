@@ -246,7 +246,7 @@ export function init(host, standalone, buffers, createEvents) {
       this.readableFlowing = !this._readableListening;
       if (!this._resumeScheduled) {
         this._resumeScheduled = true;
-        proc.nextTick(() => {
+        streamTick(() => {
           if (!this._reading) this.read(0);
           this._resumeScheduled = false;
           this.emit("resume");
@@ -264,7 +264,7 @@ export function init(host, standalone, buffers, createEvents) {
       if (!immediate && this._emittedReadable) return;
       this._emittedReadable = true;
       if (immediate) this._emitReadable();
-      else proc.nextTick(() => this._emitReadable());
+      else streamTick(() => this._emitReadable());
     }
     _emitReadable() {
       if (this.destroyed || this.errored) return;
@@ -279,7 +279,7 @@ export function init(host, standalone, buffers, createEvents) {
     _scheduleEnd() {
       if (this.readableEnded || this._endScheduled) return;
       this._endScheduled = true;
-      proc.nextTick(() => {
+      streamTick(() => {
         this._endScheduled = false;
         if (this.errored || this._closeEmitted || this.readableEnded || this.readableLength) return;
         this.readable = false;
@@ -580,7 +580,7 @@ export function init(host, standalone, buffers, createEvents) {
         s._onDestroyed = null;
         cb(error);
       }
-      proc.nextTick(() => {
+      streamTick(() => {
         if (error && !s._writeErrorEmitted) {
           s._writeErrorEmitted = true;
           s.emit("error", error);
@@ -1232,15 +1232,40 @@ export function init(host, standalone, buffers, createEvents) {
     if (exiting) return;
     // @ref LLP 0019.003#46-test-runner — report a thrown assertion while
     // the originating async context is still active, as for timers.
-    ticks.push({ fn:handle._ctx.captureTick?.(fn,args) || turn(fn), args });
+    // @ref LLP 0019.003#4-scheduling — most HTTP and stream ticks take no
+    // arguments. Keep the error boundary in the drain for these calls. A
+    // captured task must report a throw inside its own async context.
+    const captured = handle._ctx.captureTick?.(fn,args);
+    if (captured) ticks.push(captured);
+    else if (standalone && !args.length) ticks.push(fn);
+    else ticks.push({fn:turn(fn), args});
   };
+  const builtinTick = proc.nextTick;
+  // @ref LLP 0019.003#4-scheduling — internal stream callbacks have no
+  // arguments. Keep every tick in the same FIFO, including when the app
+  // replaces nextTick or enables context tracking in a stream listener.
+  function streamTick(fn) {
+    const enqueue = proc.nextTick;
+    if (enqueue === builtinTick && standalone && !exiting) {
+      ticks.push(handle._ctx.captureTick?.(fn,[]) || fn);
+    } else Reflect.apply(enqueue,proc,[fn]);
+  }
   function drainTicks(afterJobs = false) {
     // Destroy hooks can themselves schedule ticks and microtasks.
     if (!ticks.length && !(afterJobs && handle._ctx.flushAsyncDestroy?.())) return false;
     while (ticks.length !== 0) {
       const batch = ticks;
       ticks = [];
-      for (const { fn, args } of batch) fn(...args);
+      for (let i = 0; i < batch.length; i++) {
+        const tick = batch[i];
+        if (typeof tick === "function") {
+          try { tick(); } catch (err) { uncaught(err); }
+        } else {
+          const fn = tick.fn;
+          if (tick.args) fn(...tick.args);
+          else fn();
+        }
+      }
     }
     return true;
   }
@@ -1425,8 +1450,12 @@ export function init(host, standalone, buffers, createEvents) {
       ticks.push({fn:uncaught,args:[err,"unhandledRejection"]});
     }]);
   }
-  function turn(fn) {
+  function turn(fn, noArgs = false) {
     if (!standalone) return fn;
+    if (noArgs) return () => {
+      try { return fn(); }
+      catch (err) { uncaught(err); }
+    };
     return function (...args) {
       try { return Reflect.apply(fn,this,args); }
       catch (err) { uncaught(err); }

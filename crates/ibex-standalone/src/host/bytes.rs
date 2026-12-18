@@ -11,6 +11,7 @@ pub(super) const COMPARE: u16 = 182;
 pub(super) const FIND: u16 = 183;
 pub(super) const UTF8_LENGTH: u16 = 184;
 pub(super) const DECODE: u16 = 185;
+pub(super) const ENCODE: u16 = 186;
 
 struct Span {
     handle: u32,
@@ -39,7 +40,7 @@ fn span(vm: &Vm, view: Value) -> Option<Span> {
     })
 }
 
-fn bytes(vm: &Vm, view: Value) -> Option<&[u8]> {
+pub(super) fn bytes(vm: &Vm, view: Value) -> Option<&[u8]> {
     let s = span(vm, view)?;
     // SAFETY: the EPT checks the generation and byte range, excluding shared memory.
     // All views are immutable for the lifetime of the VM borrow.
@@ -125,7 +126,7 @@ pub(super) fn utf8_length(vm: &Vm, value: Value) -> Option<Value> {
 // @ref LLP 0019.003#32-binary-data — accept only the canonical subset here.
 // Hand all other inputs back to Node's forgiving decoder without a guest throw.
 pub(super) fn decode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    use data_encoding::{BASE64_NOPAD, BASE64URL_NOPAD, HEXLOWER_PERMISSIVE};
+    use base64_simd::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
     let &[s, hex, url] = args else {
         return Ok(Value::UNDEFINED);
     };
@@ -139,22 +140,128 @@ pub(super) fn decode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     }
     let units = raw.len() as u64 / 2048 * 8;
     let bytes = if hex.as_bool() == Some(true) {
-        HEXLOWER_PERMISSIVE.decode(raw)
+        hex_simd::decode_to_vec(raw).ok()
     } else {
         // Node stops at the first padding byte, even between two valid blocks.
         let end = memchr::memchr(b'=', raw).unwrap_or(raw.len());
         let codec = if url.as_bool() == Some(true) {
-            BASE64URL_NOPAD
+            URL_SAFE_NO_PAD
         } else {
-            BASE64_NOPAD
+            STANDARD_NO_PAD
         };
-        codec.decode(&raw[..end])
+        codec.decode_to_vec(&raw[..end]).ok()
     };
     if units != 0 && vm.charge_runtime_fuel(units).is_err() {
         return Err(Value::UNDEFINED);
     }
     match bytes {
-        Ok(bytes) => super::alloc_u8_array(vm, bytes),
-        Err(_) => Ok(Value::UNDEFINED),
+        Some(bytes) => super::alloc_u8_array(vm, bytes),
+        None => Ok(Value::UNDEFINED),
     }
+}
+
+// @ref LLP 0019.003#32-binary-data — Buffer and file reads preserve the BOM
+// and replace ill-formed sequences. Convert directly into VM string storage.
+enum Text {
+    Ascii(Vec<u8>),
+    Wide(Vec<u8>),
+}
+
+impl Text {
+    fn wide(input: &[u8]) -> Self {
+        // encoding_rs needs one extra unit. Keep the original byte allocation
+        // for the VM, including on hosts where u8 and u16 have different alignment.
+        let mut raw = vec![0u8; (input.len() + 1) * 2 + 1];
+        // SAFETY: every u16 bit pattern is valid. The aligned slice is exclusive
+        // until conversion ends. A one-byte prefix still leaves len + 1 units.
+        let (prefix, units, _) = unsafe { raw.align_to_mut::<u16>() };
+        let start = prefix.len();
+        let n = encoding_rs::mem::convert_utf8_to_utf16(input, units);
+        #[cfg(target_endian = "big")]
+        for unit in &mut units[..n] {
+            *unit = unit.to_le();
+        }
+        if start != 0 {
+            raw.copy_within(start..start + n * 2, 0);
+        }
+        raw.truncate(n * 2);
+        Self::Wide(raw)
+    }
+
+    fn charged(self, vm: &mut Vm, len: usize) -> Result<Value, Value> {
+        let units = len as u64 / 2048 * 8;
+        if units != 0 && vm.charge_runtime_fuel(units).is_err() {
+            return Err(Value::UNDEFINED);
+        }
+        self.finish(vm)
+    }
+
+    fn finish(self, vm: &mut Vm) -> Result<Value, Value> {
+        match self {
+            Self::Ascii(data) => vm.alloc_ascii_owned(data),
+            Self::Wide(data) => vm.alloc_utf16_raw(data),
+        }
+        .map(Value::from_string)
+        .map_err(|_| super::throw_io(vm, "Out of memory allocating string"))
+    }
+}
+
+pub(super) fn file_text(vm: &mut Vm, data: Vec<u8>) -> Result<Value, Value> {
+    if data.is_ascii() {
+        Text::Ascii(data).finish(vm)
+    } else {
+        Text::wide(&data).finish(vm)
+    }
+}
+
+fn hex(data: &[u8]) -> Text {
+    Text::Ascii(hex_simd::encode_to_string(data, hex_simd::AsciiCase::Lower).into_bytes())
+}
+
+// @ref LLP 0019.003#32-binary-data — shared hash inputs cannot be borrowed
+// as Rust slices. Read only the view's bytes using the VM's atomic copy.
+#[cfg(feature = "crypto")]
+pub(super) fn copy_digest_input(vm: &mut Vm, view: Value) -> Result<Vec<u8>, Value> {
+    #[cfg(feature = "workers")]
+    if let Some(s) = span(vm, view)
+        && vm.heap.ept.is_shared_buffer(s.handle)
+        && let Some((backing, offset, len)) =
+            ibex_vm::typed_array_shared::ta_shared_backing_and_range(vm, view.as_ptr().unwrap())
+        && (offset, len) == (s.offset, s.len)
+    {
+        let mut data = vec![0; len];
+        if backing.read_bytes_relaxed(offset, &mut data) {
+            return Ok(data);
+        }
+    }
+    super::extract_bytes(vm, view)
+}
+
+#[cfg(feature = "crypto")]
+pub(super) fn hex_digest(vm: &mut Vm, data: &[u8]) -> Result<Value, Value> {
+    hex(data).charged(vm, data.len())
+}
+
+pub(super) fn encode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let &[view, mode] = args else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(data) = bytes(vm, view) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let len = data.len();
+    // The result owns its bytes before charging fuel or allocating on the heap.
+    let text = match mode.as_f64() {
+        Some(0.0) if data.is_ascii() => Text::Ascii(data.to_vec()),
+        Some(0.0) => Text::wide(data),
+        Some(1.0) => hex(data),
+        Some(2.0) => Text::Ascii(base64_simd::STANDARD.encode_to_string(data).into_bytes()),
+        Some(3.0) => Text::Ascii(
+            base64_simd::URL_SAFE_NO_PAD
+                .encode_to_string(data)
+                .into_bytes(),
+        ),
+        _ => return Ok(Value::UNDEFINED),
+    };
+    text.charged(vm, len)
 }

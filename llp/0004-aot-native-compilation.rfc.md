@@ -133,6 +133,10 @@ The chunk requires a fixed writable Uint8Array, in-bounds integral row and colum
 
 AOT can count differences between two records when the bytecode collects both key lists, compares corresponding values by strict equality, then counts keys missing from the second record. Both loops may skip the same literal key. The compiler checks data flow, exits and live registers before omitting the temporary arrays. The runtime checks the live enumeration builtin, ordinary data-field reads, an identical shape and its cached enumerable own string keys. The cache holds at most 16 keys. A successful scan commits the numeric counter and charges the original taken backedges. A guard miss, low nursery headroom, GC stress or a fuel boundary resumes the ordinary instructions with the original counter, so enumeration hooks, getters, exceptions and pauses occur in order.
 
+### Captured string appends
+
+A compiled indexed loop can pass consecutive packed array elements to a method that appends its string argument to a captured string. Resolve an own data-property cache entry and check the live closure, module, installed entry and upvalue cell. Each successful call and backedge costs two ticks. Stop before a fuel boundary, a missing element, a coercion or an allocation that needs the collector. Publish the completed prefix with the ordinary write barrier and resume at the original loop header. The skipped scratch registers must be dead at that header.
+
 ### Indexed buffer walks
 
 A read-only loop can carry an index loaded from one typed array into the next iteration and use other arrays for data. The AOT compiler considers headers with one backedge and up to 80 instructions. It follows forward paths of supported numeric operations that reach that backedge. A preceding straight-line block of up to 32 instructions can initialize the walk using the same guarded views. Each array and native callee must stay in its original input register throughout the selected code.
@@ -217,6 +221,10 @@ A failed guard resumes ordinary AOT at the failing instruction. Earlier
 writes remain committed. Clear cached receiver headers before entering the
 copy, since a miss may skip their producers. Debit each completed backedge
 and leave the final fuel unit to ordinary code for pause and refill.
+
+### Spread calls to JavaScript closures
+
+For a spread call lowered to the three-argument Reflect.apply builtin, resume the interpreter at the call when its target is a JavaScript closure. This records the caller’s continuation and uses the interpreter’s fuel charge for the forwarded target. A dynamic call to the native `apply` method or `Reflect.apply` uses the original call site to forward a local guest closure. A packed argument list can enter the same frame as an interpreted call, retaining its destination, post-call PC and resumable entry charge.
 
 ### Super constructor calls
 

@@ -256,6 +256,8 @@ fn assert_selected_fuel_parity(ibc: &[u8], names: &[&[u8]], cases: &[(&[&str], &
     }
 }
 
+#[path = "aot_integration/forwarded_calls.rs"]
+mod forwarded_calls;
 #[path = "aot_integration/indexed_walk.rs"]
 mod indexed_walk;
 #[path = "aot_integration/record_diff.rs"]
@@ -1470,5 +1472,15 @@ fn named_native_calls_preserve_lookup_coercions_and_fuel() {
             (&[], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab"),
             (&["--no-lockdown"], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab|60|60|true|false|abab"),
         ],
+    );
+}
+
+#[test]
+fn indexed_appends_keep_captures_lookups_and_fuel() {
+    let ibc = compile_js(include_str!("fixtures/captured_append.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(generated.contains("uint32_t n = ibex_aot_append_loop("));
+    assert_selected_fuel_parity(
+        &ibc, &[b"push", b"flush"], &[(&[], "aβdexyz123a11c|aβde|aβdex!!!")],
     );
 }

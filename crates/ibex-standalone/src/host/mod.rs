@@ -245,8 +245,7 @@ impl CliHostHandle {
                     break;
                 };
                 progressed = true;
-                self.dispatch_event(vm, ev)?;
-                self.drain_jobs(vm)?;
+                self.dispatch_turn(vm, ev)?;
             }
 
             #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
@@ -310,8 +309,7 @@ impl CliHostHandle {
                 };
                 if let Some(ev) = ev {
                     self.idle_since.set(None);
-                    self.dispatch_event(vm, ev)?;
-                    self.drain_jobs(vm)?;
+                    self.dispatch_turn(vm, ev)?;
                 }
             }
         }
@@ -341,7 +339,7 @@ impl CliHostHandle {
         Ok(true)
     }
 
-    fn dispatch_event(&self, vm: &mut Vm, ev: HostEvent) -> Result<(), VmError> {
+    fn dispatch_turn(&self, vm: &mut Vm, ev: HostEvent) -> Result<(), VmError> {
         match ev {
             HostEvent::StdinChunk(bytes) => {
                 let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
@@ -403,8 +401,18 @@ impl CliHostHandle {
             }
             #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
             HostEvent::NativeWork(id) => node_api::complete(vm, id),
+            // @ref LLP 0019.003#4-scheduling — the preceding turn already
+            // drained jobs. A flush only releases the loop's liveness count.
+            #[cfg(feature = "net")]
+            HostEvent::HttpResponseFlushed => {
+                EVENT_LOOP.with_borrow_mut(|el| {
+                    el.in_flight_http_requests = el.in_flight_http_requests.saturating_sub(1);
+                });
+                return Ok(());
+            }
             HostEvent::Wake => Ok(()),
-        }
+        }?;
+        self.drain_jobs(vm)
     }
 
     /// Clone a sender for waking or posting events into this thread's `EventLoop`.
@@ -435,8 +443,7 @@ impl CliHostHandle {
         if !queued.is_empty() {
             progressed = true;
             for ev in queued {
-                self.dispatch_event(vm, ev)?;
-                self.drain_jobs(vm)?;
+                self.dispatch_turn(vm, ev)?;
             }
         }
         #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
@@ -446,8 +453,7 @@ impl CliHostHandle {
             && let Some(ev) = EVENT_LOOP.with(|el| el.borrow_mut().wait_next_bounded(max_wait))
         {
             progressed = true;
-            self.dispatch_event(vm, ev)?;
-            self.drain_jobs(vm)?;
+            self.dispatch_turn(vm, ev)?;
         }
 
         Ok(progressed)
@@ -1010,6 +1016,7 @@ fn install_cli_host_inner(
         ("osInfo", proc_ops::OP_OS_INFO),
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
+        ("bufferEncode", bytes::ENCODE),
         ("bufferDecode", bytes::DECODE),
         ("bufferCompare", bytes::COMPARE),
         ("bufferFind", bytes::FIND),

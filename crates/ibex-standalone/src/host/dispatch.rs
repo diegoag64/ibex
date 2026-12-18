@@ -12,6 +12,7 @@ pub(super) fn dispatch_cli_host(
         return result;
     }
     match op {
+        bytes::ENCODE => bytes::encode(vm, args),
         bytes::DECODE => bytes::decode(vm, args),
         bytes::COMPARE => Ok(bytes::compare(vm, args).unwrap_or(Value::UNDEFINED)),
         bytes::FIND => Ok(bytes::find(vm, args).unwrap_or(Value::UNDEFINED)),

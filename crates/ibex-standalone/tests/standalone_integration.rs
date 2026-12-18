@@ -489,6 +489,11 @@ const inf = zlib.inflateSync(def).toString("utf8");
 
 // 5. node:crypto SHA-256, HMAC, PBKDF2, HKDF, randomUUID, timingSafeEqual
 const sha = crypto.createHash("sha256").update("abc").digest("hex");
+const hashInput = Buffer.from("xabc!").subarray(1,4);
+const incremental = crypto.createHash("sha256").update(hashInput);
+assert.strictEqual(crypto.hash("sha256", hashInput), sha);
+hashInput.fill(0);
+assert.strictEqual(incremental.digest("hex"), sha);
 const hmac = crypto.createHmac("sha256", "key").update("msg").digest("hex");
 const uuid = crypto.randomUUID();
 const eq = crypto.timingSafeEqual(Buffer.from("same"), Buffer.from("same"));
@@ -1197,6 +1202,13 @@ function expectEq(label, actual, expected) {{
 
 // @ref LLP 0019.003#32-binary-data — preserve Node's permissive decoders,
 // relative offsets and unsigned ordering on nonzero-offset byte views.
+const encoded = Buffer.from([1,0xfb,0xff,2]).subarray(1);
+expectEq("bounded hex", encoded.toString("hex",0,2), "fbff");
+expectEq("bounded base64", encoded.toString("base64",0,2), "+/8=");
+expectEq("bounded url", encoded.toString("base64url",0,2), "-_8");
+const malformed = Buffer.from([0xef,0xbb,0xbf,0xf0,0x9f,0x92,0xa1,0xc0,0xe2,0x82]);
+expectEq("BOM, surrogate pair, overlong, short", malformed.toString(), "\ufeff💡\ufffd\ufffd");
+expectEq("truncated", malformed.toString("utf8",3,6), "\ufffd");
 expectEq("latin length", Buffer.byteLength(String.fromCharCode(200,231)), 4);
 expectEq("wide length", Buffer.byteLength("😃\ud800x\udc00"), 11);
 expectEq("hex partial", Buffer.from("01fae","hex").toString("hex"), "01fa");

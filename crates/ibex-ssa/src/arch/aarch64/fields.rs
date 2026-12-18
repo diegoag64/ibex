@@ -136,6 +136,56 @@ impl Arm64Emitter<'_> {
         a.buf.bind(done);
     }
 
+    // @ref LLP 0032.002#2.3 — the first entry can warm after compilation.
+    // Accept only own data. Missing bindings can throw a ReferenceError.
+    #[cfg(target_os = "macos")]
+    pub(super) fn cached_global(&mut self, dst: ValId, ic: u8, deopt: u32) {
+        let miss = if self.result_branch {
+            self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP)
+        } else {
+            self.alloc_deopt_stub(deopt)
+        };
+        #[cfg(test)]
+        EMITTED.set(EMITTED.get() | 8);
+        self.load_pic(4, ic);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        let bounds = a.buf.new_label();
+        a.ldr_w(2, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        a.cbz_w(2, miss);
+        a.add_x(2, X_CAGE, 2);
+        a.ldr_w(0, 2, 0);
+        a.ldrb_w(1, 2, 0);
+        a.cmp_w_imm(1, u32::from(CELL_OBJECT));
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(1, 2, 4);
+        a.ldr_w(3, 4, PIC_OFF_SHAPE_ID as u32);
+        a.cbz_w(3, miss);
+        a.cmp_w(1, 3);
+        a.b_cond(ArmCond::Ne, miss);
+        a.lsr_w_imm(0, 0, 16);
+        a.ldrb_w(1, 4, PIC_OFF_KIND_EPOCH as u32);
+        a.ldr_w(3, 4, PIC_OFF_SLOT as u32);
+        a.cmp_w_imm(1, C_PIC_OWN_INLINE);
+        a.b_cond(ArmCond::Eq, bounds);
+        a.cmp_w_imm(1, C_PIC_OWN_OVERFLOW);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(1, 4, PIC_OFF_AUX_U32 as u32);
+        a.cmp_w(0, 1);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(2, 2, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(2, miss);
+        a.add_x(2, X_CAGE, 2);
+        a.ldr_w(0, 2, SVA_OFF_LEN as u32);
+        a.buf.bind(bounds);
+        a.cmp_w(3, 0);
+        a.b_cond(ArmCond::Cs, miss);
+        const { assert!(OBJ_OFF_SLOTS == SVA_OFF_DATA) }
+        a.add_x_lsl(2, 2, 3, 2);
+        a.ldr_w(X_SCR0, 2, OBJ_OFF_SLOTS as u32);
+        self.emit_unpack_sv_scr0();
+        self.store_gp(dst, X_SCR0);
+    }
+
     pub(super) fn probe_field(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
         if u16::from(ic) >= self.hir.num_ics {
             Arm64Asm::new(&mut self.buf).b(miss);
@@ -339,5 +389,76 @@ fn live_method_cache_probes_every_entry_and_rechecks_overflow_and_epoch() {
         }
         pic.entries[index].kind_epoch ^= 1 << 8;
         assert_eq!(check(&cage, receiver, &pic), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn global_read_after_warmup_observes_replacement_getters_and_deletion() {
+    use super::packed::tests::run;
+    let src = r#"
+      function Link(k,t){this.k=k;this.t=t;}
+      var calls=0, reads=0;
+      function same(x,y){calls++;return x===y;}
+      function match(a,b){
+        if(!(a instanceof Link)) return compare(a,b);
+        if(!(b instanceof Link)) return false;
+        while(a!==null && b!==null){
+          if(!same(a.k,b.k)) return false;
+          a=a.t; b=b.t;
+        }
+        return a===b;
+      }
+      var x=new Link(1,null);
+      this.compare=same;
+      for(var i=0;i<32;i++) print(match(x,i),calls);
+      for(var i=0;i<48;i++) print(match(i,i),calls);
+      this.compare=function(x,y){calls++;return x+y;};
+      print(match(3,4),calls);
+      Object.defineProperty(this,'compare',{configurable:true,get:function(){
+        if(++reads===2) throw 42;
+        return same;
+      }});
+      print(match(5,6),calls,reads);
+      try{match(7,8);}catch(e){print(e,calls,reads);}
+      delete this.compare;
+      try{match(9,9);}catch(e){print(e.name,calls,reads);}
+    "#;
+    for step in [1, 13, 19, 53, u64::MAX] {
+        EMITTED.set(0);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && std::env::var_os("IBEX_JIT_NO_LIVE_GLOBAL").is_none() {
+        assert_ne!(EMITTED.get() & 8, 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn indexed_receiver_reads_follow_the_call_even_if_it_replaces_the_field() {
+    use super::packed::tests::run;
+    let src = r#"
+      var calls=0, reads=0;
+      function Item(key){this.key=key;}
+      Item.prototype.touch=function(){++calls;};
+      function select(i){
+        var v=this.items[i];
+        if(v==null) return v;
+        v.touch();
+        if(v.key>this.best.key) return v;
+        return this.best;
+      }
+      var item=new Item(3), state={items:[item,null],best:new Item(1),pick:select};
+      for(var i=0;i<80;i++) print(state.pick(i%2)?.key,calls);
+      Item.prototype.touch=function(){state.best=new Item(7); ++calls;};
+      print(state.pick(0).key,calls);
+      Object.defineProperty(state,"best",{get:function(){++reads;return new Item(9);}});
+      Item.prototype.touch=function(){if(++calls%2)throw 11;};
+      for(var j=0;j<20;j++){
+        try{print(state.pick(0).key,reads,calls);}catch(e){print(e,reads,calls);}
+      }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
     }
 }

@@ -128,6 +128,24 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                 if (ibex_defer_fill_lookup(vm, tv, argc ? ap[0] : ETAG_UNDEFINED,
                                            argc == 2u ? ap[1] : ETAG_UNDEFINED, argc)) return vm->status;
             }
+            // @ref LLP 0004#spread-calls-to-javascript-closures — an apply target may pause.
+            // The site-aware entry records the destination and the instruction after the call.
+            if (vm->aot_depth < IBEX_AOT_MAX_DEPTH
+                && (nbid == BID_FUNCTION_APPLY || (nbid == BID_REFLECT_APPLY && argc == 3u
+                    && (ap[2] & PTAG_MASK) == PTAG_OBJECT))) {
+                int reflect = nbid == BID_REFLECT_APPLY;
+                uint64_t target = reflect ? ap[0] : tv;
+                if (forwarded_closure_id(vm, target) != UINT32_MAX) {
+                    if (!verify_forward_target(vm, target, fp, fm->code + pc, vm->fuel_budget_left))
+                        return vm->status;
+                    CallFrame *nxt = NULL;
+                    const uint8_t *code = NULL;
+                    if (ibex_try_fn_call_fast(vm, cage, fp, fp->regs, fm->ics, fm->code + post_pc,
+                            dst, target, reflect ? ap + 1 : ap, reflect ? 2u : argc, 1,
+                            &nxt, &code, out_ret) == 1)
+                        return aot_enter_compact_frame(vm, fp, fm, pc, nxt, &vm->funcs[nxt->fn_id], out_ret);
+                }
+            }
             // @ref LLP 0032.002#2.4 — publish the bound target before charging entry fuel.
             if (nbid == BID_BOUND_CALLBACK && vm->fuel_remaining_u64 != UINT64_MAX
                 && vm->aot_depth < IBEX_AOT_MAX_DEPTH) {
@@ -548,8 +566,10 @@ int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t
     if ((cv & PTAG_MASK) == PTAG_OBJECT) {
         uint64_t header;
         memcpy(&header, vm->cage_base + (uint32_t)cv, 8);
+        uint32_t bid = (uint32_t)(header >> 32);
         if ((uint8_t)header == CELL_PROXY || ((uint8_t)header == CELL_NATIVE_FN
-            && (header >> 32) == BID_FUNCTION_CALL && forwarded_closure_id(vm, tv) != UINT32_MAX))
+            && ((bid == BID_FUNCTION_CALL && forwarded_closure_id(vm, tv) != UINT32_MAX)
+                || bid == BID_FUNCTION_APPLY || bid == BID_REFLECT_APPLY)))
             return ibex_aot_compact_call_noleaf(vm, fp, cv, tv, args, site, out_ret);
     }
     *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, args, AOT_SITE_X(site));

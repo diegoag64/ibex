@@ -638,6 +638,9 @@ pub(super) fn emit_function_inner(
             crate::record_diff::emit(out, &mut helpers.code, &ctx, inst_idx);
         }
         if fa.has_loops && counted.is_none() && fa.cfg_label_pcs.contains(&pc) {
+            if let Some(module) = module {
+                crate::append_loop::emit(out, &mut helpers.code, module, fa, inst_idx, prefix);
+            }
             crate::loop_opt_grid::emit(out, fa, inst_idx);
             if let Some(walk) = indexed_walks.get(&inst_idx) {
                 walk.emit(out, &ctx);
@@ -1191,6 +1194,12 @@ fn emit_inst(
             emit_construct(out, ctx, inst_idx, pc, len, dst, base, argc, live_in, live_after);
         }
         DecodedOp::CallBuiltin { dst, bid, base, argc } => {
+            // @ref LLP 0004#spread-calls-to-javascript-closures — forward guest calls with the caller's continuation.
+            if bid == 254 && argc == 3 {
+                let _ = write!(out, "    if ((r{base} & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)r{base}] == CELL_CLOSURE) {{ ");
+                ctx.spill(out, live_in, pc);
+                let _ = writeln!(out, " return ibex_aot_finish_interpreted(vm, out_ret); }}");
+            }
             if matches!(bid, 412 | 413 | 415) && argc >= 2 {
                 // @ref LLP 0004#super-constructor-calls — only an object receiver invokes the base.
                 let receiver = base + 1;
