@@ -7,6 +7,7 @@
 
 pub mod abi;
 pub mod aot_rt;
+pub mod aot_typed_rt;
 pub mod array;
 pub mod array_generic;
 pub mod aux_budget;

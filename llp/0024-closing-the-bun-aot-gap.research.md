@@ -151,3 +151,57 @@ Following the 4-seat panel's #1 requirement, we benchmarked all 10 real-world ap
 - **Tier 1 (16 `.ibx.ts` kernels):** `audio-biquad-fft --emit-c` `412 ms` → `41.9 ms` (`9.8×`), `--bundle` `711.2 ms` → `278.6 ms` (`-60.8%`), `k5-pool-map-churn` `-31.5%`, `spatial-hash-broadphase` `-20.5%`, 16-kernel compile geomean `199.6 ms` → `179.3 ms`; warm runtime geomean **`1.73×` faster than `bun-aot`** (14/16 faster or tied, 16/16 faster cold start).
 - **Tier 2 (21 canonical JS workloads):** `m-alloc-concat` AOT `11.63` → `8.75 ms` (`-24.8%`), `j4-schema` AOT `3.77` → `2.83 ms` (`-24.9%`) / interp `3.78` → `3.07 ms` (`-18.8%`), `m-alloc-obj4` AOT `7.48` → `5.70 ms` (`-23.8%`), `j3-json-1m` AOT `1.85` → `1.46 ms` (`-21.1%`), `m-alloc-arr4` AOT `6.82` → `5.87 ms` (`-13.9%`) / interp `11.90` → `9.94 ms` (`-16.5%`). `ibex3` sweeps pinned Hermes **21/21**; `ibex3-aot` beats `bun-aot` on **13/21** workloads with `3–5×` lower RSS and `22×` smaller binary (`2.61 MiB` vs `59.02 MiB`).
 - **Tier 3 (10 real-world apps):** `search-etl-minisearch` `[Symbol.iterator]` dropped from `32.4%` (`9,426` hits) to **`0%`** (total profiler samples `29,094` → `2,940`, `9.9×` reduction), cutting `ibex3` wall `69.9` → `63.4 ms` (`63` → `56 ms` exec) and `aot-full` `55.9` → `52.1 ms` (`50` → `46 ms` exec). Shared runtime helpers (`0024.003` §2.1) reduced 10-app `(other .text)` by **`-74.3%`** on `auto@128` (`102.1` → `26.2 KiB`) and **`-72.6%`** on `pgo@128` (`71.7` → `19.7 KiB`), increasing packed functions on 5/10 apps (`3.03 MiB` avg binary vs `59.55 MiB` `bun-aot`, `12.2 MiB` avg RSS vs `43.0 MiB` `bun-aot`). `0024.003` §2.2 (`use_inline_hot_paths` on `frame_backed`) was ablated and dropped after regressing packing (`5/132` → `2/132` on `search-etl-minisearch`) and full compile time (`392 s` → `455 s`).
+
+---
+
+## 11. Typed tier (2026-12-12)
+
+Ordinary AOT compiles each function alone. Every call builds a frame and every property access checks a cache. The typed tier compiles a call tree as C functions that call each other directly, with registers in C locals and fields at fixed offsets. It covers prototype methods, global functions assigned once and nested closures. It is built from the script alone, without running it.
+
+`closed_world.rs` finds the classes of the script: constructors, their fields in slot order and their methods. It then propagates the classes that can reach each field, parameter, return value and global. These sets are predictions. They only choose which checks to emit.
+
+### 11.1 Entry
+
+Loops of ordinary code stay as they are, because even one extra compare in a small loop changes its time noticeably. A function enters its graph only where it starts, and only after a sample suggests that the entry will pay. The initializer word of `FuncExecMeta`, unused outside module initializers, holds that state. A refill of fuel at one of the function's own loops marks it. Functions that call themselves or an unknown target can use up a slice without a refill in their own frame, so roots of that kind that are not methods also try the graph on their eighth call, even when the calls are short. A failed guard, or a run too short to pay for the entry checks, makes the function wait for 16 more such events. All paths have the same effects, fuel and stack limit, so this state changes only speed.
+
+A function with a loop that ordinary AOT already replaces, such as a counted, affine or record loop, keeps that loop and gets no graph. One exception is a single loop that fills an array parameter. Other typed functions may call it for a tagged array of at most 1024 elements.
+
+The first entry checks every global, class and method that the graph relies on and records each word it read as a witness. Later entries compare the witnesses of their own call tree, after checking that no prototype changed and no major collection ran. A minor collection can give another object an address in the nursery, so a witness counts only once neither its place nor the object it holds lives there. The learned state is static C data. It belongs to one VM and one module instance at a time. Another VM, or the same VM after a reset, starts over, and a thread that finds the state in use runs ordinary code.
+
+A profiler, a deadline, an interrupt or a preemption check needs exact positions. The graph is not entered while one is active.
+
+### 11.2 Classes and allocation
+
+The first instance of a class supplies its layout: a plain object with exactly the expected writable inline fields. Objects that are prototypes, frozen, in dictionary mode or with an unknown own property never match, so an own property cannot hide a method and a store cannot replace one. A check covers at most four classes. Two classes that share one prototype are told apart by nothing, so neither enters the graph then. Among classes that a check already allowed, the shape decides and not the whole header, because instances of one class can differ in inline capacity. A class whose instances add fields later has a family of shapes, learned from the shape table as they are met.
+
+`new C(...)` with a straight-line constructor allocates in the nursery with the final shape. Every field that the constructor sets must be free of setters and read-only properties on the whole prototype chain. A full nursery leaves the graph at the `new`, and so does every allocation under GC stress, so that the collections happen in ordinary code. Typed registers hold raw slots, so one number box can have several owners, and a module with a graph never updates boxes in place ([LLP 0031.020](./0031.020-record-number-storage.rfc.md#revised-ownership-boundary)).
+
+Field reads are reused until a store or a call that can write the same name. Each call carries the names that its callees can write. An indirect call can write any name that the graph writes. A store after which ordinary code may repack an array as numbers leaves the graph.
+
+### 11.3 Lean and general copies
+
+Each function is emitted twice. The lean copy compares only small integers inline, which lets Clang inline it. The general copy handles every number, string and object. A root starts lean and changes to the general tree at the first comparison that the lean code cannot decide. In the general copy, a function of up to 128 instructions that calls itself is inlined once into itself. Each level still counts as a frame.
+
+### 11.4 Certified graphs
+
+A root method without parameters that allocates nothing, calls no closure and reads no mutable global can get a third copy without shape checks or write barriers. On Richards this copy saves about 40% of the time.
+
+`typed_cert.rs` infers one type for every field, parameter and return value that the call tree uses. At entry, a walk over at most 64 reachable objects checks every field, every array, with one element class for each array, and that all objects are in the same generation. An object in a place without a type fails the walk, because nobody checked its fields. If the walk fails, the guarded copy runs.
+
+The inference only proposes. The emitter proves again that each value fits the type of the field, parameter or result it goes to. While the copy has typed arrays, it stores into those only, since any other array could be one of them under a second name. One value without a proof drops the certificate.
+
+### 11.5 Closures and arguments
+
+A call through a cell may have a predicted target. The call compares the closure, module, function and argument count. Another live target goes through a checked dispatch, and a target outside the graph leaves at the call. Until a closure captures a cell, only its own activation can read it, so its value stays in a C local and is written to the cell at the capture or on exit.
+
+A rest array or `arguments` that only serves `.length` and element reads stays on the C stack, for at most 16 arguments that also fit the frame. For `arguments`, ordinary code must have built the shape of that length first, and `Array.prototype.values` must be a plain property. An exit builds one array for all live aliases after rooting all values.
+
+### 11.6 Exits
+
+A failed check writes the live registers into the frame that ordinary code would have, with the position of the failing instruction. Callers write their frames with the position after the call. Nothing is undone, because completed stores and fuel charges are final. Each function of the graph has a cold copy of its ordinary code that can start at any of those positions. The frames finish there, innermost first, at the native depth they have in ordinary AOT. At its first back edge a cold copy moves on to a second copy, which has the ordinary caches and starts at loop headers. A pause for fuel leaves the same frames for the next slice.
+
+The stack limit counts every activation, also a closure that calls itself last, so `RangeError` comes at the same call as in ordinary code. Only calls that can recurse check the limit, and they leave room for the longest chain of other calls. An earlier version turned such calls into jumps and missed the limit.
+
+### 11.7 Compile time
+
+The graph is limited by C text: 30,000 bytes plus half of the module's ordinary C, not counting the first 1,800 bytes of each function. A body counts twice for its two copies, however many roots share it, and a copy that starts at loop headers counts 1.7 times. When everything does not fit, the roots with more callees come first, then those with indirect calls, then module order, and a function that is left out runs as ordinary code. A build with several C files compiles the graph in one of them. Reports do not emit graphs.

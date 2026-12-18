@@ -17,6 +17,10 @@ mod recursive_literals;
 mod records;
 #[path = "aot_direct_call/fields.rs"]
 mod fields;
+#[path = "aot_direct_call/typed_functions.rs"]
+mod typed_functions;
+#[path = "aot_direct_call/method_graphs.rs"]
+mod method_graphs;
 
 use ibex_aot::{
     CompileAotOptions, EmitOptions, analyze_module_report, compile_aot_binary,
@@ -736,6 +740,7 @@ fn external_caller_can_emit_a_single_function_without_a_prepared_module() {
         num_leaves: &[],
         numeric_twins: &[],
         selective_mode: false,
+        graph_roots: Default::default(),
     };
     let mut out = String::new();
     ibex_aot::emit::emit_function(&mut out, &view, &fa, "external", &[], false, &hints, None);

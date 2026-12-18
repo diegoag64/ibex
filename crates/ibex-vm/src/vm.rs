@@ -155,8 +155,7 @@ pub struct VmRoots {
     pub(crate) live_object_shapes_committed: bool,
     /// Dedicated GC-traced temporary root stack for compiled SSA/JIT frames (`LLP 0029` §3.1).
     pub jit_root_stack: Box<[Value]>,
-    /// Active live prefix of `jit_root_stack` synced from `VmState::jit_root_sp` before GC
-    /// (`LLP 0032.000` §2.4).
+    /// Live prefix of `jit_root_stack`, synced from `VmState::jit_root_sp` before GC (`LLP 0032.000` §2.4).
     pub jit_root_active_len: usize,
     /// Optional GC-traced prototype/constant handle slots used by compiled code (`LLP 0029` §3.4).
     pub jit_handles: Vec<HeapPtr32>,
@@ -229,6 +228,7 @@ pub struct Vm {
     pub nested_overdraw_cap: u64,
     pub(crate) nested_rust_depth: u32,
     pub(crate) overdraw_slice_active: bool,
+    pub(crate) aot_serial: u32,
     pub(crate) overdraw_exceeded: bool,
     pub(crate) restore_unlimited_after_drain: bool,
     pub(crate) null_proto_root_shape: u32,
@@ -616,6 +616,7 @@ impl Vm {
             nested_overdraw_cap: cfg.nested_overdraw_cap,
             nested_rust_depth: 0,
             overdraw_slice_active: false,
+            aot_serial: crate::aot_typed_rt::next_serial(),
             overdraw_exceeded: false,
             restore_unlimited_after_drain: false,
             null_proto_root_shape: 0,
@@ -971,8 +972,7 @@ impl Vm {
         }
     }
 
-    /// Sweep unreachable dictionary shapes marked during a committed major GC and release their
-    /// `aux_bytes` back to `Heap`.
+    /// Sweep dictionary shapes left unreachable by a committed major GC; release their `aux_bytes`.
     #[inline]
     pub(crate) fn reclaim_dead_dict_shapes_after_major(&mut self) {
         if self.roots.live_object_shapes_committed {
