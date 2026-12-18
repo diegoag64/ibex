@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.597× on Pixel 10a, 1.846× on Pixel 5, 1.800× on macOS M6, 1.755× on iOS Simulator. 3 of 13 applications reached 1.67× on all four targets. [Current results by application](#filtering-map-values-and-selecting-native-functions)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.618× on Pixel 10a, 1.877× on Pixel 5, 1.834× on macOS M6, 1.786× on iOS Simulator on M6. 4 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-edit-distance-rows)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -538,6 +538,58 @@ sdk=$(xcrun --sdk macosx --show-sdk-path)
 ```
 
 The executable reports 168,777 fuel units. Its SHA-256 is `b81d52743e735da68a3aee77bb170a72da0e4463d10e4e2a3f5099ff29498798`. [Training artifacts](profiles-jitless-arm64-callsite-feedback.tar.gz) · [Raw samples, per-app intervals, held-out data and binary identities](results-jitless-arm-67-percent.json)
+
+## MiniSearch fuzzy search on ARM64
+
+On Pixel 10a, the recursive fuzzy search accounted for 24.9% of sampled cycles in the retained MiniSearch package. Each character compares three neighboring byte costs, stores the least cost, and updates a running minimum. The AOT compiler recognizes this calculation from verified bytecode. The shipped compiler uses the original JavaScript and function selections. A feasibility build counted 2,377,889 matrix columns across 500,940 successful row checks.
+
+Each host completed 72 balanced rounds of four packages on the scored input. The matched control used the same selected functions, training input, runtime archive and compiler flags as the new package. The retention comparison uses the previously selected executable on each device. The intervals below are 95% paired bootstrap intervals.
+
+| MiniSearch throughput | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Previous selection / original Ibex | 1.563× (1.560–1.567) | 1.567× (1.554–1.580) | 1.521× (1.515–1.528) | 1.493× (1.484–1.503) |
+| Edit rows / matched control | 1.299× (1.295–1.302) | 1.326× (1.312–1.340) | 1.337× (1.314–1.353) | 1.337× (1.328–1.345) |
+| Edit rows / previous selection | 1.298× (1.294–1.302) | 1.322× (1.308–1.337) | 1.332× (1.309–1.348) | 1.335× (1.326–1.343) |
+| Edit rows / original Ibex | 2.029× (2.024–2.035) | 2.072× (2.053–2.092) | 2.025× (1.992–2.050) | 1.994× (1.978–2.012) |
+
+Two held-out workloads used the same 823-document corpus with different queries from the scored and training inputs. The typo-heavy workload uses a 0.35 fuzzy threshold. The exact-match workload disables fuzzy and prefix search. Each ran 32 rounds against a matched control on each platform. The macOS confirmation and full suite ran on mini F. The complete macOS holdout ran on mini E after another benchmark interrupted mini F.
+
+| Held-out throughput vs. matched control | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| Broader fuzzy search | 1.280× (1.276–1.284) | 1.336× (1.312–1.361) | 1.372× (1.369–1.375) | 1.366× (1.349–1.382) |
+| Exact matches only | 1.006× (1.000–1.012) | 1.000× (0.978–1.021) | 1.003× (0.999–1.007) | 0.988× (0.945–1.034) |
+
+Mini F subsequently finished an independent 32-round holdout. Its broader fuzzy and exact-only ratios were 1.369× (1.362–1.374) and 0.999× (0.993–1.005), respectively.
+
+### All 13 applications after edit distance rows
+
+All 13 programs ran for 18 interleaved rounds per device. MiniSearch used the new compiler. The other 12 used the previous suite’s exact binaries and bytecode, verified by SHA-256. Ratios use the original interpreter at `e4126815`. The suite weights each application equally.
+
+| Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
+| --- | ---: | ---: | ---: | ---: |
+| `exact3-shop-page` | 1.419× | 1.695× | 1.658× | 1.698× |
+| `server-access-log` | 1.832× | 3.308× | 2.490× | 2.474× |
+| `server-position-feed` | 1.437× | 2.162× | 2.170× | 1.960× |
+| `react-tsx-native` | 1.455× | 1.605× | 1.636× | 1.478× |
+| `edge-api-hono` | 1.738× | 2.099× | 1.927× | 1.985× |
+| `graphql-engine` | 1.537× | 1.500× | 1.590× | 1.601× |
+| `react-dom-ssr` | 1.431× | 1.537× | 1.529× | 1.526× |
+| `search-etl-minisearch` | 2.043× | 2.061× | 2.035× | 1.994× |
+| `css-linter-postcss` | 1.407× | 1.402× | 1.631× | 1.607× |
+| `prettier-format-js` | 1.561× | 1.574× | 1.476× | 1.462× |
+| `async-sse-pipeline` | 2.563× | 3.896× | 3.160× | 2.787× |
+| `protocols-msgpack-xml-csv` | 1.470× | 1.458× | 1.614× | 1.613× |
+| `spatial-delaunay-rbush` | 1.485× | 1.477× | 1.548× | 1.511× |
+| **Suite** | **1.618×** | **1.877×** | **1.834×** | **1.786×** |
+| Apps at ≥1.67× | 4/13 | 6/13 | 5/13 | 6/13 |
+
+All four lower bounds clear 1.67× for `server-access-log`, `edge-api-hono`, `search-etl-minisearch`, `async-sse-pipeline`. The Apple mobile measurements use an iOS Simulator on an M6.
+
+### Reproducing the edit-distance measurements
+
+The retained measurements contain 5,112 launches including screening, held-out inputs and the full suite. Each launch checked the Node output, full sequence and iteration count. Each candidate matched the expected bytecode fuel. Clang reported mismatched profile counters for some functions when using the macOS-trained guest profiles on Android. The manifest records those diagnostics for each build. Both Android phones reported thermal status zero before and after each retained round. A separate fixture compared interpreted and native output, fuel and pause count over 320 launches, including GC stress and changes to `Math.min`. [Raw measurements](results-jitless-arm-67-percent.json)
+
+Use compiler `46f23029` for the edit-row packages and `4e27d0d7` for the matched control. Use the runtime archives built at `110180f3` with the general ARM64 runtime profiles. Compile the scored input as a file at the manifest pathname. For training or held-out inputs, compile stdin with `--filename` set to that same pathname. Pass `--aot-select <mask>/selection.json --emit-c guest.c -o app.ibc`. Compile the guest with Clang 23, the target and SDK from the ARM64 build instructions below, the manifest flags, and `-fprofile-instr-use=<mask>/release.profdata` or the matched `base.profdata`. Re-emitting the scored guest, recompiling it, and linking with image basenames `android`, `mac` or `sim` reproduced all nine edit-row object and executable hashes. [Selection masks, profiles and inputs](profiles-jitless-arm64-edit-rows.tar.gz) · [General runtime profiles](profiles-jitless-arm-symbol-captures.tar.gz)
 
 ## Position-feed serialization and runtime profiles
 
