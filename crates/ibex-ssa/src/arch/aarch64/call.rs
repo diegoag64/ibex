@@ -101,6 +101,53 @@ fn check_target(a: &mut Arm64Asm<'_>, id: u32, miss: Label) {
     a.b_cond(ArmCond::Ne, miss);
 }
 
+// @ref LLP 0032.002#2.2 — fill [base + argc * 8, end) before publishing
+// the frame. For four to eight slots, the first and last groups cover
+// the window even when they overlap. Clobbers X0, X2 and end.
+fn fill_unused(a: &mut Arm64Asm<'_>, base: u32, count: u32, end: u32, argc: u32, paired: bool) {
+    let filled = a.buf.new_label();
+    a.mov_imm64(0, VAL_ETAG_UNDEFINED);
+    if paired {
+        let small = a.buf.new_label();
+        a.cmp_w_imm(count, argc + 4);
+        a.b_cond(ArmCond::Cc, small);
+        // Both groups fit. Only a gap in the middle needs the loop.
+        a.stp_x(0, 0, base, argc * 8);
+        a.stp_x(0, 0, base, argc * 8 + 16);
+        a.stp_x_pre(0, 0, end, -32);
+        a.stp_x(0, 0, end, 16);
+        a.cmp_w_imm(count, argc + 8);
+        a.b_cond(ArmCond::Ls, filled);
+        a.add_x_imm(2, base, argc * 8 + 32);
+        let wide = a.buf.new_label();
+        a.buf.bind(wide);
+        a.stp_x_pre(0, 0, end, -32);
+        a.stp_x(0, 0, end, 16);
+        a.cmp_x(2, end);
+        a.b_cond(ArmCond::Cc, wide);
+        a.b(filled);
+
+        // For two slots the last pair repeats the first store. STR preserves flags.
+        a.buf.bind(small);
+        a.cmp_w_imm(count, argc + 1);
+        a.b_cond(ArmCond::Cc, filled);
+        a.str_x(0, base, argc * 8);
+        a.b_cond(ArmCond::Eq, filled);
+        a.stp_x_pre(0, 0, end, -16);
+    } else {
+        let scalar = a.buf.new_label();
+        a.add_x_imm(2, base, argc * 8);
+        a.cmp_x(2, end);
+        a.b_cond(ArmCond::Eq, filled);
+        a.buf.bind(scalar);
+        a.str_x(0, 2, 0);
+        a.add_x_imm(2, 2, 8);
+        a.cmp_x(2, end);
+        a.b_cond(ArmCond::Cc, scalar);
+    }
+    a.buf.bind(filled);
+}
+
 impl Arm64Emitter<'_> {
     pub(super) fn guard_closure(&mut self, val: ValId, id: u32, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
@@ -277,8 +324,9 @@ impl Arm64Emitter<'_> {
         a.ldr_x(REGS, META, FM_OFF_AOT_FN as u32);
         a.cbnz_x(REGS, slow);
         a.ldrh_w(REGS, META, FM_OFF_FLAGS as u32);
-        a.mov_imm64(2, u64::from(C_FUNC_FLAG_CLASS_CTOR));
-        a.and_w(REGS, REGS, 2);
+        // Shift out every flag except the low constructor bit.
+        const { assert!(C_FUNC_FLAG_CLASS_CTOR == 1) }
+        a.lsl_w_imm(REGS, REGS, 31);
         a.cbnz_w(REGS, slow);
         a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
         a.cmp_w_imm(2, C_AOT_MAX_DEPTH);
@@ -312,41 +360,18 @@ impl Arm64Emitter<'_> {
             2 => a.stp_x(0, 1, BASE, 0),
             _ => unreachable!("direct entry stages at most two arguments"),
         }
-        let scalar = a.buf.new_label();
-        let filled = a.buf.new_label();
-        a.add_x_imm(2, BASE, argc * 8);
-        a.cmp_x(2, END);
-        a.b_cond(ArmCond::Eq, filled);
-        a.mov_imm64(0, VAL_ETAG_UNDEFINED);
-        if std::env::var_os("IBEX_JIT_NO_ARM_FILL").is_none() {
-            // @ref LLP 0032.002#2.2 — cover the first four unused registers,
-            // then work backwards in fours. Only the first group can overlap.
-            a.cmp_w_imm(COUNT, argc + 4);
-            a.b_cond(ArmCond::Cc, scalar);
-            a.stp_x_pre(0, 0, 2, 0);
-            a.stp_x_pre(0, 0, 2, 16);
-            a.add_x_imm(2, 2, 16);
-            a.cmp_x(2, END);
-            a.b_cond(ArmCond::Eq, filled);
-            let wide = a.buf.new_label();
-            a.buf.bind(wide);
-            a.stp_x_pre(0, 0, END, -16);
-            a.stp_x_pre(0, 0, END, -16);
-            a.cmp_x(2, END);
-            a.b_cond(ArmCond::Cc, wide);
-            a.b(filled);
-        }
-        a.buf.bind(scalar);
-        a.str_x(0, 2, 0);
-        a.add_x_imm(2, 2, 8);
-        a.cmp_x(2, END);
-        a.b_cond(ArmCond::Cc, scalar);
-        a.buf.bind(filled);
+        let paired = std::env::var_os("IBEX_JIT_NO_ARM_FILL").is_none();
+        fill_unused(&mut a, BASE, COUNT, END, argc, paired);
 
         // Match compact_call_frame, including a zero call_len and the
         // post-call continuation. cur_ip still identifies the call itself.
-        a.mov_imm64(2, u64::from(self.hir.fn_id) * SIZE_FUNC_EXEC_META as u64);
-        a.add_x(FUNCS, FUNCS, 2);
+        let offset = u64::from(self.hir.fn_id) * SIZE_FUNC_EXEC_META as u64;
+        if offset < 4096 {
+            a.add_x_imm(FUNCS, FUNCS, offset as u32);
+        } else {
+            a.mov_imm64(2, offset);
+            a.add_x(FUNCS, FUNCS, 2);
+        }
         const { assert!(FM_OFF_CODE == 0 && FM_OFF_ICS == 8) }
         a.ldp_x(0, 1, FUNCS);
         a.add_x_offset(2, 0, 2, next);
@@ -664,6 +689,36 @@ fn derived_record_keeps_saved_callees_and_resumes_after_effects() {
     {
         assert_ne!(CALL_ARITIES.get() & (1 << 2), 0);
         assert_ne!(CONSTRUCT_ARITIES.get() & (1 << 2), 0);
+    }
+}
+
+#[test]
+fn direct_fill_preserves_arguments_and_frame_bounds() {
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    for paired in [false, true] {
+        for argc in 0..=2 {
+            let mut buf = CodeBuf::new();
+            let mut a = Arm64Asm::new(&mut buf);
+            a.mov_x(7, 0);
+            a.mov_x(8, 1);
+            a.add_x_lsl(13, 7, 8, 3);
+            fill_unused(&mut a, 7, 8, 13, argc, paired);
+            a.mov_x(0, 8);
+            a.ret();
+            let entry = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+            // SAFETY: this AAPCS64 stub uses only volatile registers. Its
+            // writable window is backed by slots and the engine owns the code.
+            let fill: unsafe extern "C" fn(*mut u64, usize) -> usize =
+                unsafe { core::mem::transmute(entry) };
+            for count in (argc as usize..=65).chain([254, 255, u16::MAX as usize]) {
+                let mut slots: Vec<_> = (0..count as u64 + 8).collect();
+                let mut expected = slots.clone();
+                expected[4 + argc as usize..4 + count].fill(VAL_ETAG_UNDEFINED);
+                let actual = unsafe { fill(slots[4..].as_mut_ptr(), count) };
+                assert_eq!(actual, count);
+                assert_eq!(slots, expected, "paired={paired} argc={argc} count={count}");
+            }
+        }
     }
 }
 
