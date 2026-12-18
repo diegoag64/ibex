@@ -587,8 +587,8 @@ IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, 
     }
     for (unsigned i = 0; i < n; i++) {
         uint32_t a = ty_wa[dep[i]];
-        if (__builtin_expect(!a, 0)) return 0;
-        if (__builtin_expect(rd_u32(cage + a) != ty_wv[dep[i]], 0)) {
+        /* What was missing at the last full check may exist by now. */
+        if (__builtin_expect(!a || rd_u32(cage + a) != ty_wv[dep[i]], 0)) {
             if (fresh || !ty_enter(vm)) return 0;
             fresh = 1;
             i = (unsigned)-1;

@@ -65,7 +65,9 @@ fn check_graph_c(name: &str, ibc: &[u8], emitted: String, hits: usize, exits: us
             assert_eq!(run(&bins[2], flag, fuel, "0").0, ordinary, "{name} as emitted {flag} {fuel}");
         }
     }
-    assert_eq!(run(&bins[0], "", 0, "1").0, run(&bins[1], "", 0, "1").0, "{name} under GC stress");
+    let (stressed, stressed_hit, stressed_exit) = run(&bins[0], "", 0, "1");
+    assert_eq!(stressed, run(&bins[1], "", 0, "1").0, "{name} under GC stress");
+    assert!(hits + exits == 0 || stressed_hit + stressed_exit > 0, "{name} never enters the graph under GC stress");
     hit + exit
 }
 
@@ -417,7 +419,7 @@ fn method_graph_tells_apart_classes_only_by_their_own_prototypes() {
 /// Found by review: a later closure took the nursery address of the one a witness had seen.
 #[test]
 fn method_graph_trusts_no_witness_that_a_minor_collection_can_reuse() {
-    check_graph("graph_reused_address", &(unused() + r#"
+    let source = unused() + r#"
         // The graph trusts a global function while the word in its global slot is unchanged.
         // A minor collection empties the nursery, so a later closure can get the same address.
         // From fill(400000) to the second loop of a round, every allocation is one 24-byte closure;
@@ -457,7 +459,21 @@ fn method_graph_trusts_no_witness_that_a_minor_collection_can_reuse() {
         fill(400000); b6(); res[12] = loop6(200); fill(174763); a6(); res[13] = loop6(200);
         fill(400000); b7(); res[14] = loop7(200); fill(174764); a7(); res[15] = loop7(200);
         console.log(res.join(' '));
-    "#), 24, 16);
+    "#;
+    check_graph("graph_reused_address", &source, 24, 16);
+    // The counts above depend on the sizes of the nursery and of a closure. Unless the graph also
+    // checks what a witness holds, a later closure must still take an earlier one's address here.
+    let ibc = compile_script(&source);
+    let hot = ibex_aot::emit_c_module(&ibc).unwrap().replace("#define TY_HOT(fm) ((fm).init_data == 1u)", "#define TY_HOT(fm) 1");
+    let held = "((t <= STAG_BOXED_DOUBLE || t == STAG_CELL) && (v & ~STAG_MASK) - vm->nursery_start < vm->nursery_size)";
+    assert_eq!(hot.matches(held).count(), 1);
+    let dir = TempDir::new("graph_reused_address_check");
+    let output = |kind: &str, c: &str| {
+        let bin = dir.path().join(kind).with_extension(EXE_EXTENSION);
+        ibex_aot::link_c_with_runtime(c, ibex_aot::fnv1a64(&ibc), &bin, &ensure_aot_rt_lib(), &CompileAotOptions::default()).unwrap();
+        Command::new(&bin).arg("--no-lockdown").output().unwrap().stdout
+    };
+    assert_ne!(output("checked", &hot), output("trusting", &hot.replace(held, "0")));
 }
 
 #[test]
