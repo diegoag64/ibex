@@ -988,3 +988,41 @@ pub(crate) fn branches_on_result(h: &HirFunction) -> bool {
     }
     math >= 3 && initialized && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none()
 }
+
+// @ref LLP 0032.002#2.4 — a failed layout can recur in a later branch.
+// Reuse only the decision to check the live cache, never the result.
+pub(crate) fn failed_reads(
+    code: &[DecodedInst], failed: &[u32], snap: &crate::snapshot::FeedbackSnapshot,
+) -> Vec<(u16, crate::snapshot::IcHint)> {
+    use crate::snapshot::IcHint;
+    if !cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+        || failed.is_empty() || !snap.live_realm || std::env::var_os("IBEX_JIT_NO_REPEAT_SLOT").is_some()
+    {
+        return Vec::new();
+    }
+    code.iter().filter_map(|d| {
+        let DecodedOp::GetById { atom, ic, .. } = d.op else { return None };
+        if !failed.contains(&(d.pc as u32)) { return None; }
+        let hint = *snap.ic_hints.get(&ic)?;
+        matches!(hint, IcHint::MonoOwnInline { .. } | IcHint::MonoOwnOverflow { .. }).then_some((atom, hint))
+    }).collect()
+}
+
+#[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn retry_tracks_the_failed_property_and_layout_together() {
+    use crate::snapshot::{FeedbackSnapshot, IcHint};
+    let read = ibex_bc::Opcode::GetById8 as u8;
+    let code = ibex_bc::decode::decode_all(&[
+        read, 1, 0, 3, 0, read, 1, 0, 4, 1, read, 1, 0, 3, 2, read, 1, 0, 3, 3,
+    ]).unwrap();
+    let hint = IcHint::MonoOwnInline { shape_id: 7, slot: 1 };
+    let other = IcHint::MonoOwnInline { shape_id: 8, slot: 1 };
+    let mut snap = FeedbackSnapshot { live_realm: true, ..Default::default() };
+    snap.ic_hints.extend([(0, hint), (1, hint), (2, other), (3, hint)]);
+    assert!(failed_reads(&code, &[], &snap).is_empty());
+    let failed = failed_reads(&code, &[0], &snap);
+    assert!(!failed.contains(&(4, hint)));
+    assert!(!failed.contains(&(3, other)));
+    assert_eq!(failed.contains(&(3, snap.ic_hints[&3])), std::env::var_os("IBEX_JIT_NO_REPEAT_SLOT").is_none());
+}

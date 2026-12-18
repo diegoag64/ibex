@@ -158,6 +158,7 @@ pub fn build_hir(
     let want_char = cfg.specialize_str_char_code
         && !snap.ic_hints.is_empty()
         && crate::build_cfg::character_cases(&insts);
+    let failed_reads = crate::build_cfg::rebuild::failed_reads(&insts, &cfg.despec_pcs, snap);
     let bb_insts = crate::build_cfg::group_blocks(insts, &leader_vec);
 
     // Only live incoming bytecode registers need block parameters and snapshots.
@@ -773,6 +774,7 @@ pub fn build_hir(
                     if cfg.specialize_pic_shapes
                         && !despec
                         && let Some(&hint) = snap.ic_hints.get(&ic)
+                        && !failed_reads.contains(&(atom, hint))
                     {
                         match hint {
                             IcHint::MonoOwnInline { shape_id, slot } if shape_id != 0 => {

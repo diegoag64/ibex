@@ -1389,6 +1389,12 @@ impl<'a> Arm64Emitter<'a> {
                 Arm64Asm::new(&mut self.buf).b(miss);
             }
             #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            HirOp::GetGlobalById { ic, deopt, .. }
+                if fields::enabled() && u16::from(*ic) < self.hir.num_ics
+                    && std::env::var_os("IBEX_JIT_NO_LIVE_GLOBAL").is_none() => {
+                self.cached_global(dst, *ic, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
             HirOp::CallBuiltinOp { bid, args, deopt, .. } if args.len() == 1
                 && *bid == ibex_vm::builtin_ids::BuiltinId::MathLog as u16 => {
                 self.unary_log(dst, args[0], *deopt);
