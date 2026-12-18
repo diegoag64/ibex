@@ -226,6 +226,8 @@ and leave the final fuel unit to ordinary code for pause and refill.
 
 For a spread call lowered to the three-argument Reflect.apply builtin, resume the interpreter at the call when its target is a JavaScript closure. This records the caller’s continuation and uses the interpreter’s fuel charge for the forwarded target. A dynamic call to the native `apply` method or `Reflect.apply` uses the original call site to forward a local guest closure. A packed argument list can enter the same frame as an interpreted call, retaining its destination, post-call PC and resumable entry charge.
 
+For finite grants, an expanded dynamic call to a bound function also uses the compact call helper. It publishes the bound target’s frame before charging entry fuel, so a pause resumes with the original receiver, bound arguments and return site.
+
 ### Super constructor calls
 
 For direct, spread or forwarded `super()` with an object receiver, C11 code spills live registers and finishes the current constructor in the interpreter, starting at the call instruction. The current frame is the return and exception boundary for this dispatch. The interpreter charges entry to the base constructor and owns any fuel pause there. Forwarded arguments remain in the incoming frame slots. Code before the call executes once. Superclass and prototype lookups use the existing builtin paths.

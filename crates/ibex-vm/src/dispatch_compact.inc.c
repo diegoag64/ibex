@@ -560,7 +560,7 @@ int32_t ibex_aot_compact_call_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, ui
 }
 
 /* The last resort of an inline call site, which already tried closures and native leaves. A Proxy trap
- * or a forwarded .call needs the site to push a resumable frame. */
+ * or forwarded guest call needs the site to push a resumable frame. */
 int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
     const uint64_t *args, uint64_t site, uint64_t *out_ret) {
     if ((cv & PTAG_MASK) == PTAG_OBJECT) {
@@ -569,7 +569,8 @@ int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t
         uint32_t bid = (uint32_t)(header >> 32);
         if ((uint8_t)header == CELL_PROXY || ((uint8_t)header == CELL_NATIVE_FN
             && ((bid == BID_FUNCTION_CALL && forwarded_closure_id(vm, tv) != UINT32_MAX)
-                || bid == BID_FUNCTION_APPLY || bid == BID_REFLECT_APPLY)))
+                || bid == BID_FUNCTION_APPLY || bid == BID_REFLECT_APPLY
+                || (bid == BID_BOUND_CALLBACK && vm->fuel_remaining_u64 != UINT64_MAX))))
             return ibex_aot_compact_call_noleaf(vm, fp, cv, tv, args, site, out_ret);
     }
     *out_ret = ibex_aot_call_native_or_hof(vm, cv, tv, args, AOT_SITE_X(site));
