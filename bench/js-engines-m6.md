@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, the macOS ARM64 JIT used **7.092% less CPU time on Crypto** over 108 pairs. The total CPU time for 13 applications changed by −0.106% (−0.206% to +0.014%). Ibex beat Bun and Node on **2/8 V8-v7 tests**. It led on **3/13 in-app timings** and tied on Hono in both batches. Whole-process wins went from **8/13 to 9/13** on repeat. [Direct calls and measurements](#direct-calls-with-up-to-eight-arguments-on-arm64)
+
 On December 18, 2026, the macOS ARM64 JIT used **2.465% less CPU time on Richards** and **2.741% less on EarleyBoyer** over 108 pairs each. RayTrace used 0.768% more CPU time across 156 pairs. Ibex led Bun and Node on **2/8 V8-v7 tests**. The repeated app comparison gave **3/13 in-app wins** with one additional tie and **8/13 whole-process wins**. [Measurements and controls](#numeric-field-stores-and-constructor-links-on-arm64)
 
 On December 18, 2026, MiniSearch used **1.25% less CPU time** over 1,356 paired runs after Ibex started reusing checked Map entries. On three M6 minis Ibex led Bun and Node on **2/8 V8-v7 tests**, **3/13 in-app timings** (one additional tie) and **8/13 whole-process timings**. [Numeric Map lookups](#numeric-map-lookups-on-arm64) includes the repeat results.
@@ -6824,3 +6826,141 @@ Outputs and fuel matched on every paired input. Four additional programs checked
 An initial version of the frozen-field test omitted a strict directive. Both Ibex revisions and Bun direct file execution threw on a read-only assignment. Node file execution and classic script evaluation with Node and Bun ignored the write. The four-program comparison above makes the setter test explicitly strict. [Reproducer and invocation details](../issues/20261218-check-frozen-property-writes-in-standalone.md)
 
 [Inputs, release hashes, timings, counter values, controls and test programs](results-js-engines-m6-jit.json) are under `arm64NumericStoresAndPairLinks`.
+
+## Direct calls with up to eight arguments on ARM64
+
+Compare [e10f5b61](https://github.com/expo/ibex/commit/e10f5b61c3113878175b3f1a1858159cee964566) with [ef96220e](https://github.com/expo/ibex/commit/ef96220e2281d7328f07a06059cb5af87571c472) on three shared M6 minis. Negative time changes favor the new build. The fixed inputs keep the amount of JavaScript work constant. The timed V8-v7 harness counts iterations completed in a time window.
+
+### Calls from compiled code
+
+Crypto repeatedly calls functions with six arguments. The macOS ARM64 JIT used to go through the compact helper for calls with more than two arguments. Eligible function calls now check the installed callee and available space, then copy the arguments directly to the child frame in pairs. A call with an odd count ends with a single store. The caller's stack remains in place until the copy finishes, so both paths can read spilled values. Constructors and method calls keep their existing argument limits.
+
+| Fixed workload | CPU time | Elapsed time | D CPU | E CPU | F CPU | Instructions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Crypto | −7.092% (−7.434% to −6.011%) | −6.769% (−7.423% to −5.659%) | −6.922% | −6.808% | −7.336% | −5.617% |
+| RayTrace | −0.227% (−0.777% to +0.684%) | +0.063% (−0.834% to +1.064%) | −0.462% | +0.162% | +0.357% | −0.001% |
+| Splay | −0.177% (−1.199% to +0.936%) | +0.062% (−1.346% to +1.146%) | −0.057% | −2.567% | +1.253% | −0.016% |
+
+Each row uses 108 pairs, including 20 extra rounds per mini after the two full batches. The per-host columns show median CPU changes. Instruction counts come from separate runs.
+
+To check the effect of direct entry, each mini rotated both releases with the option enabled and with `IBEX_JIT_NO_ARM_ENTRY=1` for 16 more rounds on Crypto. With normal settings CPU time changed by −6.810% (−7.632% to −5.249%). With direct entry disabled the change was +0.628% (−0.530% to +3.604%). Dividing the normal time ratio by the disabled ratio within each round gave −7.922% (−10.170% to −5.975%). The switch covers all eligible calls, including short ones.
+
+### Argument load order
+
+After the first eight rounds per machine, EarleyBoyer and Richards had higher median CPU times. A second full batch reduced both estimates. Each mini also ran four rotations of three builds. The alternative kept arguments in X0 and X1 across the entry checks when calling with up to two arguments. This preserved the earlier short-call code while copying longer argument lists directly. The table gives CPU time changes over 36 rounds. The last column compares the alternative to the new build within each round.
+
+| Fixed workload | New vs. control | Early loads vs. control | Early loads vs. new |
+| --- | ---: | ---: | ---: |
+| Crypto | −7.061% (−9.915% to −4.742%) | −7.417% (−7.869% to −5.221%) | +0.504% (−1.345% to +2.401%) |
+| EarleyBoyer | −0.115% (−2.487% to +3.175%) | −0.177% (−1.522% to +2.782%) | +0.955% (−0.825% to +2.914%) |
+| Richards | −0.030% (−3.001% to +1.447%) | +2.831% (−0.194% to +5.827%) | +2.935% (−0.817% to +6.673%) |
+| RayTrace | −1.147% (−2.609% to +1.010%) | −1.916% (−4.462% to +1.578%) | −0.365% (−2.396% to +1.981%) |
+
+Keeping the early loads used 1.113% more CPU time across the four workloads together (95% interval +0.217% to +3.510%). Each individual difference between strategies had an interval spanning zero. The selected build uses the same argument copy for all eligible arities.
+
+### Full paired comparison
+
+| Fixed workload | First CPU | Repeat CPU | Pooled CPU | Instructions | Timed score change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Richards | +0.923% | −0.809% | +0.213% (−0.598% to +1.531%) | +0.068% | +15.857% |
+| DeltaBlue | −0.752% | −0.391% | −0.415% (−1.469% to +0.892%) | +0.015% | −0.066% |
+| Crypto | −6.910% | −7.276% | −7.125% (−7.611% to −6.085%) | −5.617% | +11.441% |
+| RayTrace | +0.459% | +0.425% | +0.425% (−0.542% to +2.011%) | −0.001% | +1.700% |
+| EarleyBoyer | +1.607% | −0.025% | +0.644% (−0.252% to +1.977%) | +0.003% | +5.462% |
+| RegExp | +0.210% | +0.007% | +0.147% (−0.892% to +1.008%) | −0.147% | +17.230% |
+| Splay | +0.362% | −0.572% | +0.086% (−1.087% to +1.123%) | −0.016% | +3.194% |
+| NavierStokes | +0.127% | −0.584% | +0.031% (−0.677% to +0.539%) | +0.000% | +2.933% |
+
+| Application | First CPU | Repeat CPU | Pooled CPU | Pooled elapsed | Instructions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | +0.018% | +0.184% | +0.102% (−0.254% to +0.371%) | +0.279% (−0.112% to +0.727%) | −0.068% |
+| react-dom-ssr | −0.180% | +0.047% | −0.131% (−0.267% to +0.139%) | −0.115% (−0.349% to +0.241%) | −0.015% |
+| edge-api-hono | −0.414% | −0.506% | −0.450% (−1.062% to +0.209%) | −1.000% (−1.457% to +0.036%) | +0.324% |
+| graphql-engine | −0.567% | −0.081% | −0.399% (−0.698% to −0.146%) | −0.328% (−0.677% to −0.151%) | −0.042% |
+| search-etl-minisearch | −0.841% | −0.640% | −0.777% (−1.008% to −0.374%) | −0.875% (−1.273% to −0.238%) | −0.265% |
+| css-linter-postcss | −0.140% | −0.627% | −0.346% (−0.657% to −0.013%) | −0.322% (−0.739% to +0.230%) | −0.022% |
+| prettier-format-js | +0.199% | +0.083% | +0.100% (−0.106% to +0.262%) | +0.182% (−0.081% to +0.337%) | −0.007% |
+| async-sse-pipeline | +0.164% | −0.454% | −0.110% (−0.730% to +0.345%) | −0.128% (−0.900% to +0.692%) | +0.094% |
+| protocols-msgpack-xml-csv | +0.085% | +0.395% | +0.317% (−0.088% to +0.549%) | +0.253% (+0.023% to +0.518%) | −0.159% |
+| spatial-delaunay-rbush | −0.167% | +0.019% | −0.097% (−0.314% to +0.237%) | +0.144% (−0.114% to +0.375%) | −0.023% |
+| exact3-shop-page | −0.932% | +0.360% | +0.086% (−1.122% to +1.149%) | −0.685% (−1.655% to +0.965%) | −0.094% |
+| server-access-log | −0.412% | −0.069% | −0.264% (−0.787% to +0.072%) | −0.190% (−1.058% to +0.544%) | +0.083% |
+| server-position-feed | +0.732% | −0.241% | +0.021% (−0.260% to +0.660%) | +0.119% (−0.516% to +0.516%) | +0.039% |
+| total | −0.091% | −0.175% | −0.106% (−0.206% to +0.014%) | −0.153% (−0.236% to −0.001%) | — |
+
+The pooled estimates use 48 pairs per fixed workload and 216 pairs per application. They exclude the additional rounds above. Parentheses show central 95% bootstrap intervals over paired rounds with 4,000 resamples. For totals, sum process times within each round before computing the ratio. Instruction counts come from separate alternating runs using macOS `time -lp`. The timed score column uses six pairs across the three hosts. Higher scores are better. The largest one-minute load averages during the recorded phases were 15.59 on D, 20.66 on E and 10.12 on F. Individual intervals are exploratory and unadjusted for multiple comparisons.
+
+### Ibex against Bun 1.4.5 and Node 26.15.1
+
+Each mini ran three rotations of the engines with the V8-v7 classic script. The table gives the median of nine scores per engine. Bold Ibex values beat both peers. The shared hosts varied in load. Use fixed work for the size of the change in Ibex itself.
+
+| V8-v7 | Ibex | Bun | Node |
+| --- | ---: | ---: | ---: |
+| Richards | 10,343 | 81,678 | 86,508 |
+| DeltaBlue | 12,331 | 100,678 | 162,849 |
+| Crypto | 37,222 | 94,829 | 75,927 |
+| RayTrace | 28,905 | 225,253 | 209,047 |
+| EarleyBoyer | 26,873 | 114,195 | 151,370 |
+| RegExp | **46,825** | 29,516 | 21,162 |
+| Splay | 39,034 | 42,733 | 31,272 |
+| NavierStokes | **87,556** | 57,020 | 66,928 |
+| Score | 29,368 | 78,264 | 83,677 |
+
+For applications, take the median of host medians in milliseconds. Each batch used 48 samples per standalone application and 36 per additional application per host. Lower times are better. Ties use the reported timing precision.
+
+**In-app time.** Ibex won the same three workloads in both batches. It led on exact3-shop-page, server-access-log, server-position-feed and tied for first on Hono.
+
+| Application | Ibex | Bun | Node | Ibex repeat | Bun repeat | Node repeat |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 8 | 6 | 12 | 10 | 8 | 16 |
+| react-dom-ssr | 18 | 12 | 15 | 22 | 14 | 18 |
+| edge-api-hono | 3 | 4 | 3 | 4 | 4 | 4 |
+| graphql-engine | 20 | 14 | 14 | 28 | 23 | 22 |
+| search-etl-minisearch | 17 | 15 | 19 | 22 | 21 | 26 |
+| css-linter-postcss | 13 | 7 | 7.5 | 16 | 9 | 9.5 |
+| prettier-format-js | 65 | 40 | 37.5 | 76.5 | 53 | 53 |
+| async-sse-pipeline | 3 | 2 | 3 | 5 | 4 | 6 |
+| protocols-msgpack-xml-csv | 30.5 | 15 | 17 | 47 | 26 | 32 |
+| spatial-delaunay-rbush | 20 | 13 | 15 | 22 | 16 | 19 |
+| exact3-shop-page | **0.244** | 0.252 | 0.432 | **0.169** | 0.231 | 0.351 |
+| server-access-log | **0.459** | 0.498 | 0.838 | **0.369** | 0.479 | 0.807 |
+| server-position-feed | **0.808** | 0.99 | 1.219 | **0.638** | 0.754 | 0.785 |
+
+**Whole-process time.** Ibex won eight workloads in the first batch and nine in the repeat. Only the spatial workload changed leaders, from Bun to Ibex.
+
+| Application | Ibex | Bun | Node | Ibex repeat | Bun repeat | Node repeat |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | **11.4565** | 12.9783 | 36.6756 | **13.6453** | 17.8081 | 46.3257 |
+| react-dom-ssr | 24.159 | 23.1654 | 43.5006 | 27.8723 | 27.1756 | 50.4987 |
+| edge-api-hono | **5.0914** | 9.0466 | 23.6082 | **7.445** | 11.9716 | 29.4313 |
+| graphql-engine | **24.8193** | 24.8282 | 39.5204 | **35.4116** | 39.9746 | 56.5351 |
+| search-etl-minisearch | **19.1977** | 20.3582 | 39.6801 | **25.3464** | 28.425 | 52.3793 |
+| css-linter-postcss | 15.6444 | 13.8979 | 29.167 | 18.836 | 17.2884 | 35.4725 |
+| prettier-format-js | 73.5165 | 56.2206 | 71.4975 | 88.3712 | 74.6333 | 95.3795 |
+| async-sse-pipeline | **5.038** | 7.5331 | 23.2261 | **10.7266** | 17.4111 | 43.0781 |
+| protocols-msgpack-xml-csv | 34.9752 | 23.4061 | 42.4707 | 54.1539 | 40.832 | 69.4642 |
+| spatial-delaunay-rbush | 22.6743 | 21.3029 | 41.396 | **25.555** | 27.0894 | 49.6382 |
+| exact3-shop-page | **7.363** | 13.485 | 38.242 | **6.017** | 14.074 | 33.188 |
+| server-access-log | **10.805** | 17.742 | 42.064 | **8.776** | 16.886 | 39.63 |
+| server-position-feed | **13.604** | 24.011 | 49.211 | **10.815** | 17.258 | 35.934 |
+
+### Trials and verification
+
+| Mini | Trial | Workload | Instructions | CPU time |
+| --- | ---: | ---: | ---: | ---: |
+| D | Unroll three constructor lookups | ray | −0.118% | +5.219% (−0.689% to +13.391%) |
+| D | Combine cache guards | ray | −0.512% | −0.257% (−3.799% to +5.504%) |
+| E | Stage arguments on the stack | crypto | −4.998% | −6.660% (−9.427% to −3.863%) |
+| E | Copy arguments directly after guards | crypto | −5.735% | −5.767% (−7.807% to +1.017%) |
+| F | Build four leaf objects together | splay | −0.431% | +0.298% (−0.736% to +2.626%) |
+| F | Initialize roots in pairs | splay | −0.065% | +0.338% (−4.984% to +5.503%) |
+
+Each trial used ten pairs on a single mini and three additional pairs for the instruction counts. The screening intervals use 600 resamples. A separate 16-round rotation on E measured −6.283% (−11.659% to −4.611%) CPU time for stack staging and −6.670% (−8.436% to −3.847%) for direct copying, relative to the control. Direct copying retired fewer instructions. The constructor, leaf allocation and root initialization trials stayed out of this build.
+
+Build with Rust 1.99.1 and `cargo build --offline --release --locked -p ibex-cli -p ibex-compiler-cli --bin ibex3 --bin ibex3c --features jit -j 4`. Every host produced the same control and candidate binaries. Both release binaries occupied 4,592,944 bytes. Freeze the control compiler and all inputs. Warm both runners, shuffle workloads, randomize order per pair of rounds and reverse the second round. Run `--jit --print-fuel`, adding `--no-lockdown --max-heap-mb 512` on fixed work. The Android and iOS interpreter packages are unchanged.
+
+Outputs and fuel matched on every paired input. Four additional programs checked odd argument counts, an iterator callback with eight arguments, changes of callee and arity, and mixed numeric and object arguments. Node and Bun agreed on full output. Both Ibex builds in interpreter and JIT modes agreed under 30 settings per program, including GC stress and low fuel. The first eight-argument program stayed in the interpreter at the default threshold. Three more cases added enough work to compile both caller and callback for five, six and eight arguments. Each passed all 30 settings. Disabling direct entry reduced the generated caller code size and preserved output and fuel in each case.
+
+The ARM VM and SSA suites passed 472 tests. Linux passed 1,195 tests. Both ARM modes passed the conformance, library and Test262 core harnesses and the stress reruns of conformance and libraries.
+
+[Inputs, release hashes, timings, counter values, controls and test programs](results-js-engines-m6-jit.json) are under `arm64DirectCallArguments`.
