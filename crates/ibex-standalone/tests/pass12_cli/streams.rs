@@ -487,6 +487,7 @@ console.log('ok');
     );
 }
 
+#[cfg(feature = "net")]
 #[test]
 fn http_response_commits_headers_before_flushing_them() {
     check(
