@@ -337,6 +337,7 @@ pub(crate) fn loop_headers(fa: &FuncAnalysis) -> BTreeSet<usize> {
 pub(crate) fn has_special_loop(module: &crate::PreparedModule<'_>, fa: &FuncAnalysis, prefix: &str) -> bool {
     let mut grid = String::new();
     for pc in &fa.cfg_label_pcs {
+        crate::append_loop::emit(&mut grid, &mut String::new(), module, fa, fa.pc_to_idx[pc], prefix);
         crate::loop_opt_grid::emit(&mut grid, fa, fa.pc_to_idx[pc]);
     }
     (!fa.counted_loops.is_empty() && crate::typed_emit::tagged_fill(fa).is_none())

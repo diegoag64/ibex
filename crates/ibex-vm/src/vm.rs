@@ -229,7 +229,6 @@ pub struct Vm {
     pub nested_overdraw_cap: u64,
     pub(crate) nested_rust_depth: u32,
     pub(crate) overdraw_slice_active: bool,
-    /// Tells this VM apart from every other one, for the caches of typed AOT code.
     pub(crate) aot_serial: u32,
     pub(crate) overdraw_exceeded: bool,
     pub(crate) restore_unlimited_after_drain: bool,
@@ -972,8 +971,7 @@ impl Vm {
         }
     }
 
-    /// Sweep unreachable dictionary shapes marked during a committed major GC and release their
-    /// `aux_bytes` back to `Heap`.
+    /// Sweep dictionary shapes left unreachable by a committed major GC; release their `aux_bytes`.
     #[inline]
     pub(crate) fn reclaim_dead_dict_shapes_after_major(&mut self) {
         if self.roots.live_object_shapes_committed {
