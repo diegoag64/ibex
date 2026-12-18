@@ -560,6 +560,7 @@ pub(super) fn emit_function_inner(
                 crate::append_loop::emit(out, &mut helpers.code, module, fa, inst_idx, prefix);
             }
             crate::loop_opt_grid::emit(out, fa, inst_idx);
+            let _ = crate::interval_search::emit(out, fa, inst_idx);
             if let Some(walk) = indexed_walks.get(&inst_idx) {
                 walk.emit(out, &ctx);
             }

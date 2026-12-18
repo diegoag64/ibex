@@ -151,6 +151,8 @@ Prefix results become visible together at the original loop header. The compiler
 
 Allow one store and no fallible operation after it. Commit live header values and charge one backedge together, reserving the last fuel unit for ordinary code. A miss or exit replays only the uncommitted iteration from the original header. Use the existing two-attempt limit for consecutive misses.
 
+A read-only interval search may test two adjacent packed-double entries and narrow integer endpoints by a signed midpoint. Guard the effective length for both accesses and require distinct live inputs with dead intermediate registers at the backedge and exit. Preserve negative zero by leaving it to ordinary code. Publish both endpoints after each chunk and leave the last fuel unit for the original backward branch. A successful interval match takes the original early exit.
+
 ### Literal initialization and string addition
 
 Expanded AOT code can initialize up to eight consecutive own slots while allocating a fresh template object. Require a ready template, sufficient inline capacity and nursery space, and values that pack without allocation. Copy the remaining template slots, including constants. On a miss, execute the original allocation and stores. The destination register cannot supply a field value.

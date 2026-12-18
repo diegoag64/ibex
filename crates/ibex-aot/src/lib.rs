@@ -23,6 +23,7 @@ mod record_diff;
 mod method_targets;
 pub mod loop_opt;
 pub mod loop_opt_call;
+mod interval_search;
 mod loop_opt_grid;
 pub mod loop_opt_int;
 mod loop_opt_str;
