@@ -565,6 +565,7 @@ pub(super) fn emit_function_inner(
                 walk.emit(out, &ctx);
             }
             crate::edit_distance::emit(out, &mut helpers.code, &ctx, inst_idx);
+            crate::ascii_decode::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
@@ -1232,6 +1233,10 @@ fn emit_inst(
                 ctx.check_slow(out, inst_idx, pc, live_after);
                 let _ = writeln!(out, " r{dst} = _r; }}");
             } else {
+                if bid == 254 && argc == 3 {
+                    let args = base + 2;
+                    let _ = write!(out, "    if (!ibex_aot_try_char_apply(vm, cage, r{base}, r{args}, &r{dst})) ");
+                }
                 let _ = write!(out, "    {{ ");
                 ctx.spill(out, live_in, pc);
                 let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, {bid}u, &fp->regs[{base}u], {argc}u); budget = vm->fuel_budget_left; ");

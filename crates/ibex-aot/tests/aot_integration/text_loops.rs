@@ -81,3 +81,27 @@ fn ascii_prefix_preserves_code_units_stores_and_backedge_fuel() {
         &[(&[], BASE), (&["--no-lockdown"], &unlocked)],
     );
 }
+
+#[test]
+fn ascii_decode_preserves_push_spread_flushes_and_fuel() {
+    let source = include_str!("../fixtures/ascii_decode.js");
+    let ibc = compile_js(source);
+    let call = " = ibex_aot_append_ascii(vm,";
+    let c = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(c.matches(call).count(), 1);
+    assert!(c.contains("if (!ibex_aot_try_char_apply(vm,"));
+    for changed in [
+        source.replace("byte & 128", "byte & 64"),
+        source.replace("units.push(byte);", "units.push(byte + 1);"),
+        source.replace("units.length >= flushAt", "units.length > flushAt"),
+    ] {
+        assert!(!ibex_aot::emit_c_module(&compile_js(&changed)).unwrap().contains(call));
+    }
+    let locked = "ABCDE?|?ABCDE?|?Z|FG|HI|20|256|K|1";
+    let unlocked = format!("{locked}|BCD|3|other");
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"readText", b"spread"],
+        &[(&[], locked), (&["--no-lockdown"], &unlocked)],
+    );
+}
