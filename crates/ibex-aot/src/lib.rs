@@ -19,6 +19,7 @@ mod literal;
 mod map_filter;
 mod edit_distance;
 mod ascii_decode;
+mod nullish_walk;
 mod indexed_walk;
 mod record_diff;
 mod method_targets;

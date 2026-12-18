@@ -149,6 +149,8 @@ Prefix results become visible together at the original loop header. The compiler
 
 ### Indexed array loops
 
+An indexed loop can advance past consecutive iterations whose active path reads an own null state and an own nullish entry, produces undefined and compares it to a non-undefined sentinel before incrementing. Prove that the index is the only live register changed on this path and that it takes one backedge per element. Recheck the length of the ordinary bound array and both tagged backing stores on entry. Stop at a hole, descriptor, callback or budget boundary. The original header rechecks the next index, including after a callback that mutates a captured array.
+
 [Forward branches in numeric array loops](../crates/ibex-aot/src/loop_opt_indexed.rs) may select data-dependent keys. Guard live numeric inputs, immutable captured numbers and rooted packed double or fixed Float64 storage. Check each key by unsigned round trip and effective length. Preserve access order across aliases. A leading unit increment may share its exact first sum and the minimum effective length across accesses until the corresponding copy is overwritten. Reject other writes to the carried cursor.
 
 Allow one store and no fallible operation after it. Commit live header values and charge one backedge together, reserving the last fuel unit for ordinary code. A miss or exit replays only the uncommitted iteration from the original header. Use the existing two-attempt limit for consecutive misses.

@@ -566,6 +566,7 @@ pub(super) fn emit_function_inner(
             }
             crate::edit_distance::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::ascii_decode::emit(out, &mut helpers.code, &ctx, inst_idx);
+            crate::nullish_walk::emit(out, &mut helpers.code, &ctx, inst_idx);
             crate::loop_opt_str::emit_ascii_prefix(out, &mut helpers.code, &ctx, inst_idx);
         }
         if let Some(plan) = affine_plan.get(&inst_idx) {
