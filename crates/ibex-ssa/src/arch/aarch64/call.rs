@@ -289,8 +289,9 @@ impl Arm64Emitter<'_> {
 
     // @ref LLP 0032.002#2.2 — no safepoint between reading the live entry and
     // publishing the initialized child. X9 still holds the module, X10 the
-    // checked depth and X11 the closure address after staging at most two args.
-    fn enter_installed(&mut self, pc: u32, next: u32, dst: u8, argc: u32, slow: Label) {
+    // checked depth and X11 the closure address.
+    fn enter_installed(&mut self, pc: u32, next: u32, dst: u8, args: &[ValId], space: u32, slow: Label) {
+        let argc = args.len() as u32;
         const FID: u32 = 3;
         const REGS: u32 = 4;
         const BASE: u32 = 7;
@@ -306,8 +307,7 @@ impl Arm64Emitter<'_> {
             assert!(FP_OFF_CALL_LEN == FP_OFF_FN_ID + 7);
         }
         let mut a = Arm64Asm::new(&mut self.buf);
-        // Keep X0 and X1 (arguments), X5 and X6 (callee and receiver)
-        // untouched until no check can return to the compact helper.
+        // Keep X5 (callee) and X6 (receiver) live for the compact helper.
         a.ldr_w(FID, X_SCR2, 4);
         a.ldr_w(REGS, X_VM, VM_OFF_NUM_FUNCS as u32);
         a.cmp_w(FID, REGS);
@@ -352,14 +352,21 @@ impl Arm64Emitter<'_> {
         a.cmp_x(END, 2);
         a.b_cond(ArmCond::Hi, slow);
 
-        // Excess actual arguments use the compact helper. Initialize every
-        // remaining slot, including missing parameters scanned by the GC.
-        match argc {
-            0 => {}
-            1 => a.str_x(0, BASE, 0),
-            2 => a.stp_x(0, 1, BASE, 0),
-            _ => unreachable!("direct entry stages at most two arguments"),
+        // @ref LLP 0032.002#2.2 — no guard can fail now. Read spills at
+        // the caller's SP and use only X0/X1 until the arguments are copied.
+        // Fill every remaining slot, including missing parameters seen by GC.
+        for (i, pair) in args.chunks(2).enumerate() {
+            self.load_gp(0, pair[0]);
+            let offset = 16 * i as u32;
+            if let Some(&second) = pair.get(1) {
+                self.load_gp(1, second);
+                Arm64Asm::new(&mut self.buf).stp_x(0, 1, BASE, offset);
+            } else {
+                Arm64Asm::new(&mut self.buf).str_x(0, BASE, offset);
+            }
         }
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.sub_x_imm(X_SP, X_SP, space);
         let paired = std::env::var_os("IBEX_JIT_NO_ARM_FILL").is_none();
         fill_unused(&mut a, BASE, COUNT, END, argc, paired);
 
@@ -487,11 +494,28 @@ impl Arm64Emitter<'_> {
         a.ldr_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
         a.cmp_w_imm(X_SCR1, C_AOT_MAX_DEPTH);
         a.b_cond(ArmCond::Cs, miss);
-        // Load every operand while SP still points at this frame's spills.
+        // Both entry paths load arguments before moving SP past the spills.
         if let Some(receiver) = this_val {
             self.load_gp(6, receiver);
             #[cfg(test)]
             CALL_ARITIES.set(CALL_ARITIES.get() | (1 << args.len()));
+        }
+        // Stack arguments occupy [0,24), followed by an 8-byte output
+        // and tagged arguments. Round up to preserve 16-byte alignment.
+        let space = if pair {
+            32
+        } else {
+            32 + 16 * (args.len() as u32).div_ceil(2)
+        };
+        let direct = site.is_some() && !pair && std::env::var_os("IBEX_JIT_NO_ARM_ENTRY").is_none();
+        let done = self.buf.new_label();
+        if direct {
+            #[cfg(test)]
+            ENTRY_ARITIES.set(ENTRY_ARITIES.get() | (1 << args.len()));
+            let slow = self.buf.new_label();
+            self.enter_installed(bc_pc, post_pc, dst_bc_reg, args, space, slow);
+            self.buf.set_section(Section::Far);
+            self.buf.bind(slow);
         }
         // Preserve x5 (callee), x6 (receiver), and x7 (argv). x8–x10
         // are free until the arguments are copied below the old SP.
@@ -500,28 +524,7 @@ impl Arm64Emitter<'_> {
             self.load_gp(reg, arg);
         }
         let mut a = Arm64Asm::new(&mut self.buf);
-        // Stack arguments occupy [0,24), followed by an 8-byte output
-        // and tagged arguments. Round up to preserve 16-byte alignment.
-        let space = if pair {
-            32
-        } else {
-            32 + 16 * (args.len() as u32).div_ceil(2)
-        };
         a.sub_x_imm(X_SP, X_SP, space);
-        let direct = site.is_some()
-            && !pair
-            && args.len() <= 2
-            && std::env::var_os("IBEX_JIT_NO_ARM_ENTRY").is_none();
-        let done = a.buf.new_label();
-        if direct {
-            #[cfg(test)]
-            ENTRY_ARITIES.set(ENTRY_ARITIES.get() | (1 << args.len()));
-            let slow = a.buf.new_label();
-            self.enter_installed(bc_pc, post_pc, dst_bc_reg, args.len() as u32, slow);
-            self.buf.set_section(Section::Far);
-            self.buf.bind(slow);
-        }
-        let mut a = Arm64Asm::new(&mut self.buf);
         if pair {
             #[cfg(all(test, target_os = "macos"))]
             PAIR_SITE.set(true);
@@ -635,10 +638,58 @@ thread_local! {
     pub(super) static TYPE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static CONSTRUCT_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static METHOD_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-    pub(super) static ENTRY_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    pub(super) static ENTRY_ARITIES: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
     pub(super) static CALL_ARITIES: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
     #[cfg(target_os = "macos")]
     pub(super) static TYPE_LEAF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_call_arities() {
+    CALL_ARITIES.set(0);
+    ENTRY_ARITIES.set(0);
+}
+
+#[cfg(test)]
+pub(super) fn assert_call_arity(argc: u32) {
+    assert_ne!(CALL_ARITIES.get() & (1 << argc), 0);
+    if cfg!(target_os = "macos") && std::env::var_os("IBEX_JIT_NO_ARM_ENTRY").is_none() {
+        assert_ne!(ENTRY_ARITIES.get() & (1 << argc), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn odd_argument_tail_survives_refills_and_callee_replacement() {
+    use super::packed::tests::run;
+    let src = r#"
+        var calls = 0, last = {bias: 17}, out = [0, 0, 0, 0];
+        function part(i, a, b, n, item) {
+            ++calls;
+            if (n === 53 && i === 1) throw item;
+            return i + a * 2 + b * 3 + n + item.bias;
+        }
+        function fill(op, n, item) {
+            for (var i = 0; i < 4; ++i) {
+                out[i] = out[i] + op(i, n + 2, n - 3, n, item);
+            }
+        }
+        function fewer(a) { return a; }
+        for (var n = 0; n < 72; ++n) {
+            try { fill(n === 55 ? fewer : part, n, last); }
+            catch (e) { print(e === last, calls); }
+            if (n >= 52) print(out.join(), calls);
+        }
+    "#;
+    for step in [1, 7, 53, u64::MAX] {
+        reset_call_arities();
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if indexed::enabled() && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
+        && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+    {
+        assert_call_arity(5);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -696,7 +747,7 @@ fn derived_record_keeps_saved_callees_and_resumes_after_effects() {
 fn direct_fill_preserves_arguments_and_frame_bounds() {
     let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
     for paired in [false, true] {
-        for argc in 0..=2 {
+        for argc in 0..=8 {
             let mut buf = CodeBuf::new();
             let mut a = Arm64Asm::new(&mut buf);
             a.mov_x(7, 0);

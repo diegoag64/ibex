@@ -682,13 +682,13 @@ pub(super) mod tests {
           }
         "#;
         for step in [1, 7, 19, 53, u64::MAX] {
-            call::CALL_ARITIES.set(0);
+            call::reset_call_arities();
             assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
         }
         if indexed::enabled() && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
             && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
         {
-            assert_ne!(call::CALL_ARITIES.get() & (1 << 6), 0);
+            call::assert_call_arity(6);
         }
     }
 
@@ -1023,7 +1023,7 @@ pub(super) mod tests {
           print(walk(m,51,visit,"q"),hits);
         "#;
         for step in [1, 7, 19, 53, u64::MAX] {
-            call::CALL_ARITIES.set(0);
+            call::reset_call_arities();
             iteration::EMITTED.set(0);
             let expected = run(src, step, false);
             assert!(expected.0.contains("pb"));
@@ -1032,7 +1032,7 @@ pub(super) mod tests {
         if iteration::calls() && std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none()
             && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
         {
-            assert_ne!(call::CALL_ARITIES.get() & (1 << 8), 0);
+            call::assert_call_arity(8);
             assert_eq!(iteration::EMITTED.get() & 24, 24);
         }
     }
