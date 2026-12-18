@@ -823,7 +823,20 @@ static TY_COLD int32_t ty_resume(VmState *vm, CallFrame *entry, uint64_t *out_re
     if (st == DISPATCH_OK) *out_ret = ret;
     return st;
 }
-/* An entry that left on a wrong guess, or did too little work to pay for the checks, makes the
-   function wait for this many refills at its loops. */
-#define TY_HOLD 16u
-static void ty_hold(FuncExecMeta *fm) { if (!fm->init_kind) fm->init_data = TY_HOLD + 1u; }
+/* An entry that left on a wrong guess, or entries that on average do too little work to pay for
+   themselves, make the function wait for 16 refills at its loops or 1024 calls. An entry takes about
+   30 ns, however many witnesses it has. The graph wins that back in 10 units of fuel where
+   ordinary code is slow and in 33 in a list walk, where it is fast. A function may owe a few
+   entries, and may bank the work of one slice. */
+#define TY_HOLD (16u * TY_REFILL)
+#define TY_PAYS 28
+#define TY_OWE (8 * TY_PAYS)
+#define TY_BANK 16384
+static uint64_t ty_fuel(const VmState *vm) { return vm->fuel_spent + vm->fuel_slice_granted - vm->fuel_budget_left; }
+static void ty_settle(FuncExecMeta *fm, int32_t st, uint64_t work) {
+    int64_t c = ty_cur->credit + (int64_t)work - TY_PAYS;
+    ty_cur->credit = c < TY_BANK ? (int32_t)c : TY_BANK;
+    if (st != INT32_MIN && !ty_cur->misses && c >= -TY_OWE) return;
+    ty_cur->credit = 0;
+    if (!fm->init_kind) fm->init_data = TY_HOLD + 1u;
+}

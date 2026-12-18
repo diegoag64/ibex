@@ -204,8 +204,9 @@ static const uint16_t ty_fo[TY_NC+1]={{{fo}}};
 #define TY_NONE UINT64_C(0xffffffff00000000)
 static uint64_t ty_s[TY_NC+1], ty_gkey, ty_pkey[TY_NC+1];
 static uint32_t ty_gslot[TY_NG+1], ty_mslot[TY_NM+1], ty_epoch, ty_gc_epoch;
-/* Exits on a wrong guess per root, and whether it runs the general functions. */
-typedef struct {{ uint32_t misses, general; }} TyStat;
+/* Exits on a wrong guess per root, whether it runs the general functions, and the fuel its
+   entries earned beyond their cost. */
+typedef struct {{ uint32_t misses, general; int32_t credit; }} TyStat;
 static TyStat ty_stat[{nroots}], *ty_cur = ty_stat;
 /* Where each global's value lives during one typed activation: cell and byte offset. */
 static uint32_t ty_gc[TY_NG+1], ty_go[TY_NG+1];
@@ -492,19 +493,16 @@ static CallFrame *ty_top;
             deps.iter().map(|w| format!("{w},")).collect::<String>(),
             deps.len()
         );
-        // Fuel that pays for the checks of an entry.
-        let pays = 128 + 8 * deps.len();
         let _ = writeln!(graph.decls, "IBEX_AOT_FN_LINK int32_t {prefix}_ty_root_{id}(VmState *, CallFrame *, uint64_t *);");
         let _ = writeln!(
             out,
             "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret);
 IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
     if(!TY_LOCK())return INT32_MIN;
-    uint32_t budget=vm->fuel_budget_left;
-    uint64_t spent=vm->fuel_spent;
+    uint64_t fuel=ty_fuel(vm);
     ty_cur=&ty_stat[{r}]; ty_cur->misses=0u;
     int32_t st=ty_try_{id}(vm,fp,out_ret);
-    if(st==INT32_MIN||ty_cur->misses||(vm->fuel_spent==spent&&budget-vm->fuel_budget_left<{pays}u))ty_hold(&vm->funcs[{id}]);
+    ty_settle(&vm->funcs[{id}],st,ty_fuel(vm)-fuel);
     TY_UNLOCK();
     return st==TY_EXIT?ty_resume(vm,fp,out_ret):st;
 }}"

@@ -774,14 +774,20 @@ fn method_graph_waits_for_long_loops() {
     let misses = "for (var i = 0; i < 200; i++) s += new C(0.5).run(2000);";
     for (name, calls, entered) in [
         ("graph_long", long.to_owned(), 150..200),
-        ("graph_short", short.to_owned(), 1..12),
+        ("graph_short", short.to_owned(), 1..40),
         ("graph_misses", misses.to_owned(), 1..12),
+        // Short runs that pay for themselves, and ones that long runs pay for.
+        ("graph_short_paid", "for (var i = 0; i < 9000; i++) s += new C(0).run(40);".to_owned(), 7000..9000),
+        // A function that calls itself samples its calls, which can be much shorter than a slice.
+        ("graph_short_calls", "function f(o, n) { while (n > 0) { if (n > 100) return f(o, n - 100); n = n - 1; o.inc(); } return o.v; }
+            var c = new C(0); for (var i = 0; i < 60000; i++) s += f(c, 1);".to_owned(), 1..800),
+        ("graph_mixed", "for (var i = 0; i < 200; i++) s += new C(0).run(2000) + new C(0).run(1) + new C(0).run(1);".to_owned(), 450..600),
         ("graph_long_later", format!("{short}{misses}{long}{long}{long}"), 60..600),
     ] {
         let ibc = compile_script(&source(&calls));
         let c = ibex_aot::emit_c_module(&ibc).unwrap();
         let call = "    TyRet t=ty_";
-        assert_eq!(c.matches(call).count(), 1, "{name}");
+        assert!(c.contains(call), "{name}");
         let c = format!("#include <stdio.h>\n{}", c.replace(call, &format!("    fputs(\"try\\n\", stderr);\n{call}")));
         let dir = TempDir::new(name);
         let bin = dir.path().join("wait").with_extension(EXE_EXTENSION);
