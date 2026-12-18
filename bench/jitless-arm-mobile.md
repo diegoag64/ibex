@@ -4,7 +4,7 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## JIT-less ARM64 throughput against the 1.67× target
 
-Across 13 JIT-less applications, throughput relative to original Ibex measured 1.658× on Pixel 10a, 1.945× on Pixel 5, 1.925× on macOS M6, 1.879× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-the-prettier-study)
+Across 13 JIT-less applications, throughput relative to original Ibex measured 1.658× on Pixel 10a, 1.945× on Pixel 5, 1.925× on macOS M6, 1.872× on iOS Simulator on M6. 5 of 13 applications reached 1.67× on all four targets. [Current results by application](#all-13-applications-after-the-prettier-study)
 
 The earlier ordinary-release comparison covers the Unicode and source-loader changes. [Bytecode release measurements](#release-comparison-after-the-unicode-and-source-loader-changes)
 
@@ -565,26 +565,39 @@ The function-selection study trained on a separate 37-block formatter input. Eac
 
 On the Pixel 10a, 32 checked launches of the preceding native formatter put 34.8% of sampled cycles in the interpreter dispatcher and 4.7% in the compact register-call helper. The type-branch fixture matched Node across 1,224 evaluations and preserved the fuel count under ordinary execution and GC stress. It exercised both operand orders, undeclared names, temporal dead zones, coercion and throwing getters.
 
+### Wider native function lists for Prettier
+
+The initial 63 training candidates accounted for 85.5% of prior alternate-input bytecode dispatches. Extending consideration to the top 128 raised coverage to 93.8%. We combined the four locally selected lists and then added the next 33 and 65 ranked functions, producing lists of 57, 90 and 122 before eligibility checks. Each accepted package used the new compiler and its own alternate-input LLVM profile. A wider list needed a lower paired 95% bound above parity against the local choice in both screening and separate confirmation. It also needed a gain of at least 2% over the pre-study package or a lower bound at or above 1.67× original Ibex in both runs.
+
+| Target | Confirmed wider list vs. local | Final Prettier vs. original | Final Prettier vs. pre-study | Wider list adopted |
+| --- | ---: | ---: | ---: | ---: |
+| Pixel 10a | 0.973× (0.972–0.974) | 1.639× (1.635–1.643) | 1.047× (1.044–1.050) | No |
+| Pixel 5 | 0.975× (0.965–0.986) | 1.574× (1.561–1.586) | 1.000× (1.000–1.000) | No |
+| macOS M6 | 1.001× (0.995–1.004) | 1.637× (1.634–1.641) | 1.114× (1.112–1.116) | No |
+| iOS Simulator on M6 | 1.025× (1.021–1.030) | 1.637× (1.632–1.642) | 1.139× (1.133–1.146) | Yes |
+
+Targets adopting a wider list reran the full suite for 18 balanced rounds. Other targets retained their primary full-suite run.
+
 ### All 13 applications after the Prettier study
 
 Each platform ran 18 fresh balanced rounds with original Ibex, the preceding package and the selected package. Application counts use unrounded estimates.
 
 | Application | Pixel 10a | Pixel 5 | macOS M6 | iOS Simulator on M6 |
 | --- | ---: | ---: | ---: | ---: |
-| `exact3-shop-page` | 1.374× | 1.679× | 1.790× | 1.707× |
-| `server-access-log` | 1.725× | 3.279× | 2.536× | 2.498× |
-| `server-position-feed` | 1.408× | 2.198× | 2.112× | 1.940× |
-| `react-tsx-native` | 1.562× | 2.023× | 1.944× | 1.797× |
-| `edge-api-hono` | 1.814× | 2.141× | 1.877× | 2.050× |
-| `graphql-engine` | 1.542× | 1.513× | 1.590× | 1.596× |
-| `react-dom-ssr` | 1.616× | 1.677× | 1.765× | 1.742× |
-| `search-etl-minisearch` | 2.033× | 2.043× | 2.044× | 1.984× |
-| `css-linter-postcss` | 1.406× | 1.395× | 1.618× | 1.629× |
-| `prettier-format-js` | 1.637× | 1.564× | 1.634× | 1.591× |
-| `async-sse-pipeline` | 2.600× | 3.925× | 3.168× | 2.876× |
-| `protocols-msgpack-xml-csv` | 1.463× | 1.420× | 1.621× | 1.614× |
-| `spatial-delaunay-rbush` | 1.702× | 1.732× | 1.832× | 1.796× |
-| **Suite geometric mean** | 1.658× | 1.945× | 1.925× | 1.879× |
+| `exact3-shop-page` | 1.374× | 1.679× | 1.790× | 1.739× |
+| `server-access-log` | 1.725× | 3.279× | 2.536× | 2.337× |
+| `server-position-feed` | 1.408× | 2.198× | 2.112× | 2.046× |
+| `react-tsx-native` | 1.562× | 2.023× | 1.944× | 1.793× |
+| `edge-api-hono` | 1.814× | 2.141× | 1.877× | 1.971× |
+| `graphql-engine` | 1.542× | 1.513× | 1.590× | 1.605× |
+| `react-dom-ssr` | 1.616× | 1.677× | 1.765× | 1.736× |
+| `search-etl-minisearch` | 2.033× | 2.043× | 2.044× | 1.977× |
+| `css-linter-postcss` | 1.406× | 1.395× | 1.618× | 1.610× |
+| `prettier-format-js` | 1.637× | 1.564× | 1.634× | 1.637× |
+| `async-sse-pipeline` | 2.600× | 3.925× | 3.168× | 2.792× |
+| `protocols-msgpack-xml-csv` | 1.463× | 1.420× | 1.621× | 1.622× |
+| `spatial-delaunay-rbush` | 1.702× | 1.732× | 1.832× | 1.789× |
+| **Suite geometric mean** | 1.658× | 1.945× | 1.925× | 1.872× |
 | Applications ≥1.67× | 5/13 | 9/13 | 9/13 | 9/13 |
 
 5 of 13 applications reached 1.67× on all four targets by point estimate. For 4, each target’s lower 95% bound also reached 1.67×. The release compiler reproduced all 13 scored bytecode modules. Both compilers reproduced the scored and training guest C for each native package. The archive contains the inputs, function lists, guest profiles and platform flags. Compile each source with its recorded scored filename and link the profiled guest to its target’s JIT-less runtime archive. [Build inputs and profiles](profiles-jitless-arm64-type-branches.tar.gz) · [Timings and verification](results-jitless-arm-67-percent.json)
