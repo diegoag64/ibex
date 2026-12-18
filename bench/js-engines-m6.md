@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, the macOS ARM64 JIT used **0.87% less CPU time on the protocols app** with [ASCII count and copy](#counting-and-copying-ascii-on-macos-arm64) enabled in the same binary. A separate comparison with the previous build found 0.21% less CPU time. Ibex led Bun and Node on **2/8 V8-v7 tests**, **3/13 in-app timings** and **9/13 whole-process timings** in the first comparison.
+
 On December 18, 2026, the macOS ARM64 JIT used **6.33% less CPU on fixed-work Splay** across 84 pairs. Ibex led Bun and Node on **2/8 timed V8-v7 tests**, **3/13 in-app timings** and **9/13 whole-process timings**. [Measurements and controls](#two-cached-object-layouts-on-macos-arm64).
 
 On December 18, 2026, the ARM64 JIT used **1.295% less CPU on MiniSearch** across 396 pairs. Ibex led Bun and Node on **2/8 timed V8-v7 tests**, **2/13 in-app timings** and **8/13 whole-process timings**. The app repeat gave 3 and 8 wins respectively. [Measurements and controls](#map-iterator-calls-and-edit-distance-on-arm64).
@@ -6252,3 +6254,106 @@ Rust 1.99.1 produced identical release binaries on the three minis. The macOS ex
 The four extra programs cover reordered fields, additions, descriptors changed between the read and write, throwing accessors, frozen receivers and links retained across allocations. Both Ibex builds in interpreter and JIT modes matched Node and Bun on 492 lines. The four modes agreed across 120 additional checks of fuel limits, timeouts, GC stress and compilation thresholds.
 
 [Raw measurements](results-js-engines-m6-jit.json) under `arm64MixedSlots` include hashes, samples, counters, diagnostic runs, trial summaries and correctness results.
+
+## Counting and copying ASCII on macOS ARM64
+
+On December 18, 2026, we compared [2a8ddcc3](https://github.com/expo/ibex/commit/2a8ddcc321fef4420060a5228751cba98ea19209) with [9116bd1b](https://github.com/expo/ibex/commit/9116bd1b26dba70fc3f48a01d5598330cf2b40cb) on three M6 minis. The new JIT entry handles two loops in the MessagePack library. It checks every byte and the live `charCodeAt` method before counting or writing. A copy also needs a private writable `Uint8Array` and enough space for the whole run. The JIT generated 48 bytes of entry code for these two functions combined, down from 10,352 bytes of hot and out-of-line code. That comparison excludes the shared helper in the executable. The runner changed from 4,576,400 to 4,592,912 bytes. Interpreter-only Android and iOS builds exclude these JIT paths.
+
+### Protocols measurements
+
+Enabling the shortcut in the same binary reduced CPU time by 0.87% and retired instructions by 1.20%. Comparing the two release builds gave 0.355% less CPU time in the app suite and 0.21% less CPU time in a separate repeat. We ran the separate repeat after the first two app batches gave smaller and more variable results than the switch comparison. All runs used the original full app. Negative changes favor the new code.
+
+| Comparison | Pairs | CPU time | Elapsed time |
+| --- | ---: | ---: | ---: |
+| Same runner, shortcut on vs off | 576 | −0.868% (−0.990% to −0.752%) | −0.870% (−1.009% to −0.734%) |
+| Full suite, first batch | 108 | −0.421% (−0.735% to −0.145%) | −0.353% (−0.711% to +0.278%) |
+| Full suite, second batch | 108 | +0.136% (−2.626% to +2.243%) | +0.201% (−2.806% to +1.625%) |
+| Separate repeat against old build | 576 | −0.207% (−0.349% to −0.026%) | −0.311% (−0.508% to −0.094%) |
+| Full suite, third batch | 288 | −0.332% (−0.640% to +0.095%) | −0.331% (−0.693% to −0.002%) |
+
+An earlier diagnostic inserted `Date.now()` calls into a copy of the bundle. Each row gives the mean time in ms for MessagePack, XML parsing, XML generation and CSV, in that order. We rotated the engines over 24 rounds on each mini and checked the original result. The timestamps have millisecond resolution. These measurements guide profiling only.
+
+| Mini | Previous Ibex JIT | Bun | Node | Ibex interpreter |
+| --- | ---: | ---: | ---: | ---: |
+| D | 24.38 / 7.62 / 2.42 / 1 | 6.83 / 7.67 / 2.08 / 1.54 | 9.58 / 7.83 / 2.67 / 1.54 | 29.12 / 6.96 / 2.17 / 0.79 |
+| E | 42.92 / 11.79 / 3.75 / 1.25 | 14.5 / 17.54 / 4.46 / 3.12 | 21.67 / 17.08 / 4.71 / 2.67 | 47.33 / 11.5 / 3.46 / 1.42 |
+| F | 25.92 / 7.62 / 2.58 / 0.83 | 7.79 / 7.92 / 2.29 / 1.46 | 10.67 / 8.33 / 2.12 / 1.42 | 30.33 / 7.04 / 2.17 / 0.92 |
+
+We tested one variant per mini against the old build. The count-only run had the smallest instruction saving and higher CPU time. The copy path accounted for most of the instruction saving. In the final build repeated misses allow ordinary compilation of the general loop. Running out of fuel leaves the specialization in place.
+
+| Pilot | Mini | Pairs | CPU time | Instructions |
+| --- | ---: | ---: | ---: | ---: |
+| Count only | D | 96 | +5.062% (+0.075% to +10.697%) | −0.152% |
+| Copy only | F | 96 | −0.529% (−0.875% to −0.084%) | −1.122% |
+| Count and copy | E | 96 | −0.382% (−0.532% to −0.131%) | −1.235% |
+
+### Results against Bun 1.4.5 and Node 26.15.1
+
+Ibex led both peers on 2 of 8 timed V8-v7 tests (RegExp, NavierStokes). The table gives median scores over nine runs per engine, with higher scores better. We used the classic script and rotated all three engines on each machine. The paired score column compares the two Ibex builds over six additional pairs. Fixed work uses identical iteration counts on both builds, with 24 pairs per workload. Splay changed by +0.135% (−0.954% to +0.815%) in CPU time including 60 more pairs. The eight fixed inputs together changed by −0.168% (−1.786% to +0.237%).
+
+| V8-v7 | Ibex JIT | Bun | Node | Paired score change | Fixed CPU | Instructions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Richards | 7,265 | 75,317 | 76,122 | −14.053% (−36.378% to +50.883%) | −0.721% (−2.628% to +0.483%) | — |
+| DeltaBlue | 11,306 | 101,061 | 160,356 | −13.884% (−30.905% to +44.063%) | −1.098% (−2.173% to +1.544%) | +0.011% |
+| Crypto | 29,455 | 97,549 | 72,017 | −0.541% (−26.269% to +34.049%) | −0.341% (−1.525% to −0.032%) | — |
+| RayTrace | 23,706 | 215,411 | 172,935 | −7.329% (−27.780% to +18.300%) | +0.020% (−2.508% to +1.422%) | — |
+| EarleyBoyer | 21,023 | 110,861 | 114,645 | +6.640% (−13.647% to +17.432%) | −0.235% (−1.825% to +0.789%) | — |
+| RegExp | **34,310** | 27,339 | 19,255 | +9.209% (+0.230% to +54.761%) | +0.045% (−2.196% to +1.170%) | — |
+| Splay | 33,623 | 39,605 | 25,792 | +9.617% (+0.086% to +53.076%) | −0.229% (−1.018% to +0.629%) | +0.040% |
+| NavierStokes | **79,691** | 49,368 | 59,954 | +11.403% (−10.445% to +26.335%) | +0.251% (−0.184% to +3.059%) | +0.028% |
+| Score | 23,657 | 73,558 | 67,528 | −0.584% (−8.352% to +19.986%) | — | — |
+
+For applications the order within each cell is Ibex JIT / Bun / Node, in ms. Lower times are better. We use the median of the three host medians, with 48 samples per standalone application and 36 for each additional one on each host. Ibex won 3/13 plus 2 tied in-app and 3/13 plus 1 tied in the repeat. It won 9/13 and 10/13 for the whole process. Only strict wins count toward the goal. On protocols the first execution medians were 28 / 13 / 15 ms. One mini reached a peak one-minute load of 25.72 in the repeat. Treat small leads cautiously.
+
+| Application | Execution | Execution repeat | Whole process | Whole process repeat |
+| --- | ---: | ---: | ---: | ---: |
+| `react-tsx-native` | 9 / 6 / 12 | 8 / 6 / 11 | 11.765 / 13.461 / 37.078 | 10.839 / 12.837 / 34.793 |
+| `react-dom-ssr` | 22 / 16 / 22 | 21 / 13 / 17 | 29.307 / 30.968 / 57.659 | 26.533 / 25.957 / 46.57 |
+| `edge-api-hono` | 3 / 3 / 3 | 4 / 4 / 4 | 5.065 / 8.86 / 23.186 | 7.212 / 11.0 / 26.814 |
+| `graphql-engine` | 20 / 15 / 14 | 22 / 16 / 16 | 25.095 / 25.53 / 40.073 | 27.785 / 29.301 / 44.514 |
+| `search-etl-minisearch` | 19 / 19 / 24 | 22 / 21 / 27 | 21.388 / 25.307 / 48.667 | 24.888 / 29.252 / 53.465 |
+| `css-linter-postcss` | 17 / 9 / 10 | 19 / 13 / 13.5 | 20.308 / 17.532 / 35.93 | 23.592 / 24.609 / 44.19 |
+| `prettier-format-js` | 76 / 52 / 50 | 72 / 50.5 / 53 | 86.427 / 72.334 / 92.042 | 81.766 / 71.019 / 92.502 |
+| `async-sse-pipeline` | 3 / 2 / 3 | 4 / 3 / 4 | 4.852 / 7.155 / 22.937 | 7.356 / 10.952 / 30.219 |
+| `protocols-msgpack-xml-csv` | 28 / 13 / 15 | 37 / 18 / 21 | 31.037 / 19.86 / 37.105 | 41.867 / 28.791 / 50.499 |
+| `spatial-delaunay-rbush` | 15 / 9 / 11 | 17 / 12 / 14 | 16.535 / 14.792 / 31.048 | 19.47 / 19.745 / 38.681 |
+| `exact3-shop-page` | 0.156 / 0.158 / 0.234 | 0.157 / 0.207 / 0.301 | 4.263 / 8.116 / 22.896 | 5.035 / 10.695 / 27.095 |
+| `server-access-log` | 0.332 / 0.343 / 0.543 | 0.335 / 0.445 / 0.713 | 6.563 / 10.278 / 26.98 | 7.279 / 13.334 / 32.11 |
+| `server-position-feed` | 0.545 / 0.553 / 0.67 | 0.547 / 0.735 / 0.74 | 8.536 / 12.192 / 28.667 | 9.251 / 16.202 / 32.145 |
+
+### Paired application runs
+
+Across the 13 apps, adding child CPU times within each round gave a CPU change of +0.034% with an interval spanning zero. Each mini ran two batches of 36 pairs. The second showed a 1.083% increase in total CPU time. We followed up with a third batch of 96 pairs per mini. We include all 504 pairs in the combined estimate. We warmed both binaries and shuffled workload order. Each pair of rounds reversed which build ran first per workload. Every process had to match the expected output and fuel. Values give median paired changes and central 95% bootstrap intervals over pairs, with 4,000 resamples. These intervals describe variation within this experiment on three shared machines. We did not adjust for multiple comparisons.
+
+| Workload | First batch CPU | Second batch CPU | Third batch CPU | All batches CPU | Instructions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `react-tsx-native` | +0.127% (−0.680% to +1.008%) | +0.407% (−1.977% to +6.583%) | +0.606% (+0.201% to +0.930%) | +0.473% (+0.135% to +0.792%) | +0.071% |
+| `react-dom-ssr` | −0.178% (−0.941% to +0.574%) | +3.237% (−0.476% to +5.967%) | −0.149% (−0.423% to +0.120%) | −0.035% (−0.290% to +0.278%) | −0.025% |
+| `edge-api-hono` | −0.498% (−2.106% to +0.603%) | +1.480% (−1.470% to +3.891%) | −0.806% (−1.454% to −0.190%) | −0.511% (−1.072% to +0.190%) | −0.173% |
+| `graphql-engine` | +0.033% (−0.473% to +0.645%) | +0.197% (−2.133% to +2.073%) | −0.008% (−0.256% to +0.108%) | +0.010% (−0.216% to +0.180%) | −0.005% |
+| `search-etl-minisearch` | +0.056% (−0.717% to +0.823%) | +0.303% (−3.555% to +2.508%) | −0.008% (−0.221% to +0.417%) | +0.045% (−0.191% to +0.390%) | −0.084% |
+| `css-linter-postcss` | −0.520% (−1.431% to +0.142%) | −0.254% (−3.107% to +2.752%) | +0.084% (−0.280% to +0.589%) | +0.010% (−0.427% to +0.274%) | −0.028% |
+| `prettier-format-js` | +0.044% (−0.637% to +0.317%) | +0.657% (−2.313% to +2.862%) | +0.066% (−0.264% to +0.280%) | +0.081% (−0.212% to +0.269%) | +0.009% |
+| `async-sse-pipeline` | −0.212% (−2.099% to +1.915%) | −0.491% (−2.544% to +1.135%) | −0.326% (−0.901% to +0.138%) | −0.301% (−0.794% to +0.098%) | −0.238% |
+| `protocols-msgpack-xml-csv` | −0.421% (−0.735% to −0.145%) | +0.136% (−2.626% to +2.243%) | −0.332% (−0.640% to +0.095%) | −0.355% (−0.599% to −0.088%) | −1.221% |
+| `spatial-delaunay-rbush` | +0.012% (−0.509% to +0.467%) | +2.827% (−1.486% to +6.492%) | −0.172% (−0.634% to +0.408%) | +0.049% (−0.345% to +0.434%) | −0.018% |
+| `exact3-shop-page` | −0.033% (−2.534% to +1.619%) | +3.730% (−0.402% to +7.734%) | +0.138% (−0.569% to +1.151%) | +0.320% (−0.286% to +1.255%) | +0.039% |
+| `server-access-log` | +0.512% (−0.838% to +1.762%) | −0.071% (−5.035% to +3.160%) | −0.134% (−0.551% to +0.329%) | −0.076% (−0.501% to +0.441%) | +0.004% |
+| `server-position-feed` | −0.001% (−0.640% to +0.806%) | −0.029% (−4.174% to +1.955%) | −0.109% (−0.612% to +0.174%) | −0.066% (−0.463% to +0.195%) | −0.141% |
+| Total | −0.068% (−0.407% to +0.257%) | +1.083% (+0.209% to +2.188%) | −0.097% (−0.222% to +0.064%) | +0.034% (−0.153% to +0.158%) | — |
+
+Native React TSX used 0.473% more CPU in the combined app batches. The direction reversed in a dedicated repeat. We ran 390 rounds per mini with three settings, rotating the order within each group of three rounds. The new build versus the old one gave −0.587% (−0.752% to −0.401%). Switching on ASCII scans in the same binary gave −0.156% (−0.355% to +0.115%). Both builds compiled zero functions in the trace runs. These results do not establish a repeatable change for this app.
+
+The first seven numeric columns below show peak one-minute load averages during the respective runs. The last five give median changes in protocols CPU time by mini. Instruction counts use six additional alternating pairs per app per machine and four per measured fixed workload.
+
+| Mini | Switch | First | Second | Peers | Peers repeat | Confirm | Third | Switch CPU | First CPU | Second CPU | Confirm CPU | Third CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| D | 11.16 | 9.89 | 9.33 | 16.07 | 8.68 | 11.19 | 12.23 | −1.092% | −0.406% | +0.165% | +0.599% | −0.315% |
+| E | 15.57 | 12.26 | 12.57 | 19.3 | 25.72 | 18.14 | 12.05 | −0.852% | −0.593% | −3.826% | −0.302% | −0.767% |
+| F | 3.54 | 5.88 | 7.18 | 10.94 | 8.69 | 5.94 | 5.67 | −0.764% | −0.293% | +1.431% | −0.212% | +0.268% |
+
+Build both versions with `cargo build --offline --release --locked -p ibex-cli -p ibex-compiler-cli --bin ibex3 --bin ibex3c --features jit -j 4`. We used Rust 1.99.1. All three builds matched byte for byte for each revision. We froze the compiler and inputs across both versions. The switch comparison sets `IBEX_JIT_NO_ASCII_SCAN=1` for the control. Use `--jit --print-fuel` for paired timings and add `--no-lockdown --max-heap-mb 512` for fixed work.
+
+On M6, 465 VM and SSA library tests passed. On Linux x86-64, 1,192 passed across the VM and both SSA configurations. Conformance, real libraries, Test262 core and GC stress passed with and without the JIT. Four additional programs covered range checks, non-ASCII and external strings, method changes, getters, exceptions, different views and buffer resizing. The non-ASCII test also confirmed both loops recompiled after repeated misses. Both Ibex builds in both modes matched Node and Bun on all 197 output lines. They agreed with each other at 30 additional settings per program including finite fuel limits, GC stress and compilation thresholds.
+
+See `arm64AsciiScans` in [the recorded measurements](results-js-engines-m6-jit.json) for the source and input hashes, observations, engine versions, code sizes, load samples, output checks and test sources.
