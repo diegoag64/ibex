@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 18, 2026, the macOS ARM64 JIT used **1.70% less CPU for GraphQL**. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 7 of 13 whole-process timings. [Results and controls](#null-and-undefined-array-entries-on-macos-arm64)
+
 On December 18, 2026, the macOS ARM64 JIT used **4.80% less CPU for React server rendering** and **1.22% less for MiniSearch**. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 6 of 13 whole-process timings. [Results and controls](#string-appends-and-map-entry-on-macos-arm64)
 
 On December 18, 2026, the macOS ARM64 JIT used **9.39% less CPU on MiniSearch** and **3.90% less on fixed-work Splay**. The timed Splay score rose 2.14%. Ibex led Bun and Node on 2 of 8 V8-v7 tests, 4 of 13 in-app timings and 6 of 13 whole-process timings. [Results and controls](#map-keys-and-recursive-allocation-on-macos-arm64)
@@ -4888,3 +4890,92 @@ All 3,618 paired measurements matched expected output and fuel. Six additional p
 All three minis built identical binaries. After the interval search and HTTP changes landed on main, E rebuilt the VM and compiler and matched both measured binaries byte for byte. On ARM64, 193 compiler tests and 253 VM tests passed normally and under GC stress. The compiler tests also passed with method appends disabled. The 10 end-to-end checks, four Lean comparisons, 83 conformance tests, five library tests and 107 active Test262 core cases passed. Linux x86-64 passed 878 compiler tests, 252 VM tests and 11 end-to-end tests. Both platforms passed Clippy and 52 compiler tests with default features disabled.
 
 [Raw data](results-js-engines-m6-jit.json) under `arm64AppendMethod` include engine hashes, inputs, paired samples, pilot results, operation counts and correctness checks.
+
+## Null and undefined array entries on macOS ARM64
+
+**December 18, 2026.** [The VM change](https://github.com/expo/ibex/commit/71638e60ccaa6caad91209af4187faeab0203277) changed GraphQL CPU time by **−1.696% (−1.886% to −1.557%)** against [the control](https://github.com/expo/ibex/commit/c22aedd40eaa42d36459e218d35158d346e6dfb8). Across all 13 applications the change was **−0.530% (−0.606% to −0.468%)**.
+
+GraphQL loops often read two arrays at the same index. When the elements have the expected `null` or `undefined` values, the JIT can finish several iterations together. It checks each element and stops before a hole, a mismatched value or a call to JavaScript. After a callback it checks the arrays again. The same analysis now identifies suitable loops on x86-64 and ARM64.
+
+A diagnostic run on mini E counted 160,637 such iterations in 36,588 batches. Of six applications checked, only GraphQL entered this code. In 24 paired pilot rounds on E, the first implementation changed GraphQL CPU time by −1.855% (−1.981% to −1.635%). We also tried entering at index initialization and handling the final jump in the helper. Neither variant showed a clear additional benefit, so the release keeps the original jump.
+
+In the separate comparison with other engines, GraphQL finished in 24.42 ms including startup, ahead of Bun at 24.72 ms and Node at 38.82 ms. The margin over Bun was small on both minis. The in-app timer puts Ibex at 20 ms and both peers at 14 ms.
+
+### CPU time against the control
+
+The two timed M6 minis each ran 27 rounds followed by 12 more for all applications, with six rounds of all eight fixed workloads in each batch. Each round shuffled workloads and rotated the three configurations over groups of three. The second comparison uses the same executable with `IBEX_JIT_NO_NULLISH_SCAN=1`. Lower is better. Each cell gives the median paired change with a 95% bootstrap interval from 4,000 resamples. Totals sum CPU times within each round before comparison. Only GraphQL showed a clear application gain when we toggled the scan in the same binary. Peak one-minute load was 2.79.
+
+| Workload | Paired rounds | Change against control | Change against scans disabled |
+| --- | ---: | ---: | ---: |
+| GraphQL | 78 | −1.696% (−1.886% to −1.557%) | −1.722% (−2.040% to −1.577%) |
+| React server rendering | 78 | −0.395% (−0.566% to −0.163%) | +0.021% (−0.162% to +0.185%) |
+| MiniSearch | 78 | −0.470% (−0.623% to −0.250%) | +0.043% (−0.287% to +0.234%) |
+| Protocol parsing | 78 | −0.117% (−0.267% to −0.069%) | +0.052% (−0.056% to +0.204%) |
+| Position feed | 78 | −0.493% (−0.794% to −0.246%) | +0.125% (−0.176% to +0.332%) |
+| All 13 applications | 78 | −0.530% (−0.606% to −0.468%) | −0.194% (−0.277% to −0.151%) |
+| Richards | 24 | +0.452% (+0.056% to +0.698%) | −0.203% (−0.510% to −0.131%) |
+| DeltaBlue | 24 | −0.633% (−0.825% to −0.462%) | −0.037% (−0.304% to +0.214%) |
+| EarleyBoyer | 24 | −0.008% (−0.077% to +0.127%) | −0.050% (−0.164% to +0.041%) |
+| RayTrace | 24 | +0.151% (−0.125% to +0.347%) | +0.030% (−0.092% to +0.199%) |
+| NavierStokes | 24 | +0.819% (+0.630% to +1.098%) | +0.105% (−0.123% to +0.258%) |
+| All eight fixed workloads | 24 | −0.138% (−0.258% to +0.044%) | −0.111% (−0.239% to +0.062%) |
+
+With fixed work, NavierStokes used 0.82% more CPU and Richards used 0.45% more. DeltaBlue used 0.63% less. The increases did not recur when toggling the scan in the same binary. The interval for the total spans zero. We have not isolated the cause of the individual changes.
+
+### Timed suite
+
+Six paired rounds compared the three Ibex configurations on the original V8-v7 suite. The overall score changed by +0.147% (−1.092% to +0.551%). The interval includes zero. Higher scores are better. One RayTrace run on D scored 31,344. The other five scored between 37,776 and 38,405. We kept all six observations.
+
+| V8-v7 score | Change against control | Change against scans disabled |
+| --- | ---: | ---: |
+| Richards | +0.167% (−0.251% to +1.013%) | +0.038% (−0.583% to +0.721%) |
+| DeltaBlue | +0.923% (+0.718% to +1.130%) | +0.159% (−0.334% to +0.790%) |
+| Crypto | −0.321% (−0.566% to −0.027%) | −0.257% (−0.643% to +0.120%) |
+| RayTrace | +0.242% (−9.463% to +0.878%) | +0.245% (−9.114% to +1.177%) |
+| EarleyBoyer | +0.166% (−0.836% to +1.118%) | −0.119% (−0.978% to +0.664%) |
+| RegExp | +0.451% (−0.397% to +0.629%) | +0.050% (−0.713% to +0.771%) |
+| Splay | +0.395% (−0.682% to +2.562%) | +0.693% (−0.469% to +2.054%) |
+| NavierStokes | −0.010% (−0.417% to +0.303%) | +0.481% (−0.252% to +0.546%) |
+| Score | +0.147% (−1.092% to +0.551%) | +0.122% (−1.137% to +0.279%) |
+
+### Engine comparisons
+
+Ibex led Bun 1.4.5 and Node v26.15.1 on **2 of 8 V8-v7 workloads** (RegExp and NavierStokes). Scores are medians of six runs of the original timed suite, with three engine orders per mini. Higher scores win. The CPU column compares the candidate with the control on separate fixed workloads.
+
+| V8-v7 | Ibex JIT | Bun | Node | Fixed CPU change |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 10,608 | 104,128.5 | 90,140 | +0.452% |
+| DeltaBlue | 14,771 | 156,210.5 | 225,528.5 | −0.633% |
+| Crypto | 43,838 | 168,990.5 | 121,029 | −0.081% |
+| RayTrace | 38,219 | 352,753 | 253,409 | +0.151% |
+| EarleyBoyer | 31,753.5 | 176,461.5 | 214,583 | −0.008% |
+| RegExp | **50,651** | 45,617.5 | 28,909 | +0.073% |
+| Splay | 50,610 | 72,066.5 | 48,703.5 | −0.204% |
+| NavierStokes | **122,652.5** | 76,350 | 89,262.5 | +0.819% |
+| Score | 35,701 | 120,110.5 | 106,176.5 | — |
+
+Ibex led on **4 of 13 in-app timings** and **7 of 13 whole-process timings**. Times are medians of host medians in milliseconds. Each host took 48 samples per standalone application and 36 per additional application. The standalone in-app timers use whole milliseconds. Bold marks a strict lead over both other engines. Ties are excluded.
+
+| Application | Ibex JIT | Bun | Node | Ibex wall | Bun wall | Node wall | CPU change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6 | 4 | 9 | **8.1961** | 9.7144 | 27.7681 | −0.775% |
+| react-dom-ssr | 15 | 9 | 12 | 19.2441 | 17.7828 | 34.8487 | −0.395% |
+| edge-api-hono | **2** | 3 | 3 | **4.1908** | 8.2415 | 21.9638 | −1.736% |
+| graphql-engine | 20 | 14 | 14 | **24.4182** | 24.7179 | 38.8215 | −1.696% |
+| search-etl-minisearch | 19 | 15 | 19 | 20.8908 | 20.3418 | 39.0197 | −0.470% |
+| css-linter-postcss | 13 | 7 | 7 | 15.4492 | 13.2973 | 28.1195 | −0.359% |
+| prettier-format-js | 51 | 29.5 | 28 | 57.3401 | 41.7322 | 54.5542 | −0.162% |
+| async-sse-pipeline | 3 | 2 | 3 | **4.6122** | 6.9723 | 21.4438 | −0.818% |
+| protocols-msgpack-xml-csv | 28 | 13 | 15 | 30.6632 | 19.5738 | 35.8859 | −0.117% |
+| spatial-delaunay-rbush | 14 | 9 | 10 | 16.1875 | 14.5671 | 29.8313 | +0.038% |
+| exact3-shop-page | **0.156** | 0.1575 | 0.2325 | **4.1145** | 7.8485 | 22.7065 | −0.709% |
+| server-access-log | **0.333** | 0.3385 | 0.5405 | **6.37** | 9.955 | 26.341 | −0.546% |
+| server-position-feed | **0.5275** | 0.5425 | 0.6355 | **8.1365** | 11.7335 | 27.382 | −0.493% |
+
+### Verification
+
+All 3,618 paired measurements matched expected output and fuel. Seven additional programs produced the same 1,726 lines as Node and Bun. The interpreter, control JIT and both candidate settings agreed across 210 cases covering fuel limits, collection stress, deadlines and compilation thresholds. These checks included changes during callbacks, inherited getters, missing elements, single and double reads, and the existing string append path that shares the array storage checks.
+
+All three minis built identical binaries. A Clippy fix changed the executable, so we repeated the entire comparison. Only the rebuilt binary contributes to the tables above. On ARM64, 194 compiler tests and 253 VM tests passed normally and under GC stress. The compiler tests also passed with the scan disabled. The 10 end-to-end checks, four Lean comparisons, 83 conformance tests, five library tests and 107 active Test262 core cases passed. Linux x86-64 passed 878 compiler tests, 252 VM tests and 11 end-to-end tests. Both platforms passed Clippy and 52 compiler tests with default features disabled.
+
+[Raw data](results-js-engines-m6-jit.json) under `arm64NullishScans` include engine hashes, inputs, paired samples, pilot results, operation counts and correctness checks.
