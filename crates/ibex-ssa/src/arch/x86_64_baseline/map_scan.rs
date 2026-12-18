@@ -179,103 +179,16 @@ fn filter_keys(
     pos: usize,
     labels: &[Label],
 ) -> Option<()> {
-    let [step, finished, tail @ ..] = &code[pos..] else {
-        return None;
-    };
-    let [moved, rest @ ..] = region::iterator::after_step(tail)? else {
-        return None;
-    };
-    let Op::LoadTrue(flag) = code.get(pos.checked_sub(1)?)?.op else {
-        return None;
-    };
-    let Op::IterNext {
-        iter, next, dst, ..
-    } = step.op
-    else {
-        return None;
-    };
-    let Op::LoadFalse(done) = finished.op else {
-        return None;
-    };
-    let Op::Mov {
-        dst: copy,
-        src: read,
-    } = moved.op
-    else {
-        return None;
-    };
-    // Match an optional empty-key exclusion before the pair of indexed reads.
-    let (exclude, skip, suffix) = match rest.first()?.op {
-        Op::JStrictEq { a, b, target } if a == copy => (b, Some(target), &rest[1..]),
-        _ => (iter, None, rest),
-    };
-    let [src, key, cmp, _, ..] = suffix else {
-        return None;
-    };
-    let Op::GetByVal {
-        obj,
-        key: index,
-        dst: left,
-    } = src.op
-    else {
-        return None;
-    };
-    let Op::GetByIdx {
-        obj: base,
-        idx,
-        dst: right,
-    } = key.op
-    else {
-        return None;
-    };
-    let Op::JStrictNeq { a: x, b: y, target } = cmp.op else {
-        return None;
-    };
-    let back = code.binary_search_by_key(&target, |d| d.pc).ok()?;
-    let (cond, start) = match code[back].op {
-        Op::Jmp { target: head } | Op::Jmp32 { target: head } if head < step.pc => {
-            let header = code.binary_search_by_key(&head, |d| d.pc).ok()?;
-            let Op::JFalse { cond, target } = code[header].op else {
-                return None;
-            };
-            (cond, target)
-        }
-        Op::JTrue { cond, .. } => {
-            let (Op::Jmp { target } | Op::Jmp32 { target }) = code.get(back + 1)?.op else {
-                return None;
-            };
-            (cond, target)
-        }
-        _ => return None,
-    };
-    let [lo, hi] = idx.to_le_bytes();
-    let inputs = [iter, next, obj, index, exclude, cond, lo, hi];
-    // The helper publishes a single iteration's final writes. Invariants
-    // must survive them even when the map has many consecutive rejects.
-    let outputs = [done, dst, copy, left, right, u8::from(skip.is_some()), 0, 0];
-    if flag != done
-        || dst != read
-        || base != copy
-        || (x, y) != (left, right)
-        || left == right
-        || skip.is_some_and(|t| t != target)
-        || target <= cmp.pc
-        || start != code[pos - 1].pc
-        || outputs[1..5].contains(&flag)
-        || left == copy
-        || inputs[..6].iter().any(|r| outputs[..5].contains(r))
-    {
-        return None;
-    }
+    let scan = crate::arch::key_filter::recognize(code, pos)?;
     a.mov_rr(Gpr::Rdi, R_VM);
     a.mov_rr(Gpr::Rsi, REGS);
-    a.mov_ri64(Gpr::Rdx, u64::from_le_bytes(inputs));
-    a.mov_ri64(Gpr::Rcx, u64::from_le_bytes(outputs));
+    a.mov_ri64(Gpr::Rdx, scan.inputs);
+    a.mov_ri64(Gpr::Rcx, scan.outputs);
     a.mov_rm64(SCR0, R_VM, VM_OFF_JIT_HELPERS as i32);
     a.mov_rm64(SCR0, SCR0, JitHelperId::FilterKeys as i32 * 8);
     a.call_r(SCR0);
     a.test32_rr(SCR0, SCR0);
-    a.jcc(Cc::Ne, labels[code.len() - suffix.len() + 3]);
+    a.jcc(Cc::Ne, labels[scan.accept]);
     Some(())
 }
 

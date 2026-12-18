@@ -1278,6 +1278,9 @@ IBEX_ALWAYS_INLINE int inline_pic_get_own_props(
 }
 
 extern int ibex_try_coll_lookup_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t bid_argc, uint64_t *out_res);
+#ifdef IBEX_JIT
+extern int ibex_jit_coll_lookup(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t bid_argc, uint64_t *out_res);
+#endif
 extern int ibex_pic_get_obj_non_obj_ool(
     const VmState *vm,
     const uint8_t *cage,
