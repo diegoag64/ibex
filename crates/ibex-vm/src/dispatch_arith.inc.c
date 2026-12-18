@@ -146,6 +146,13 @@ L_load_true_plain:
     }
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 L_add_after_one:
+    /* @ref LLP 0032.003#2.3 — only the installed forward jump can
+     * enter the comparison. A miss resumes at that original jump. */
+    if (*ip == OP_JMP8 && vm->jit_loops && fp->fn_id < vm->num_funcs &&
+        vm->jit_loops[fp->fn_id].entry) {
+        sh_u32 = fp->fn_id;
+        goto L_try_jit_region;
+    }
     /* @ref LLP 0001#3.4 — read the live operands after committing one.
      * Stop before any coercion or other observable operation. */
     for (unsigned count = 0; count < 2 && *ip == OP_ADD; ++count) {

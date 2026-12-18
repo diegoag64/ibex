@@ -389,6 +389,7 @@ extern uint32_t ibex_slow_iter_next(VmState *vm, uint64_t iter, uint64_t next, u
 extern void ibex_slow_iter_close(VmState *vm, uint64_t iter, uint32_t flags);
 extern void ibex_slow_define_own(VmState *vm, uint64_t obj, uint64_t key, uint64_t val, uint32_t flags);
 extern int ibex_try_iter_next_raw(VmState *vm, uint8_t *cage, uint64_t iter_v, uint64_t next_v, uint64_t *out_val);
+extern int ibex_try_coll_iter_create_fast(VmState *, uint8_t *, uint32_t, uint64_t, uint64_t *);
 extern int ibex_try_iter_open_fast(VmState *vm, uint8_t *cage, uint64_t src, uint64_t *out_iter);
 extern int ibex_try_iter_close_fast(const VmState *vm, const uint8_t *cage, uint64_t iter);
 /* Shared module-independent AOT runtime helpers (`dispatch_aot_helpers.c`, LLP 0024.003 §2.1). */

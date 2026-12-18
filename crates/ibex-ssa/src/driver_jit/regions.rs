@@ -36,7 +36,8 @@ pub(super) fn try_loop_region(
         if let Some(scan) = sampled_pc
             .and_then(|pc| crate::arch::aarch64::regexp::key_filter(id, code, pc))
         {
-            return publish_regions(vm, module, id, vec![None, Some(scan)], started);
+            let prefix = crate::arch::aarch64::regexp::prefix(id, code);
+            return publish_regions(vm, module, id, vec![prefix, Some(scan)], started);
         }
         #[cfg(target_os = "macos")]
         if crate::arch::leaf::ordinary_frame(&meta)

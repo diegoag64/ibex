@@ -211,3 +211,29 @@ pub(crate) fn nullish(
     }
     None
 }
+
+// @ref LLP 0032.003#2.3 — a forward entry after the index initializer
+// leaves the already committed one in place on either exit.
+#[cfg(target_os = "macos")]
+pub(crate) fn prefix(
+    id: u32,
+    code: &[ibex_bc::decode::DecodedInst],
+) -> Option<(u32, CompiledCode)> {
+    use ibex_bc::Opcode;
+    for (pos, pair) in code.windows(2).enumerate() {
+        if pair[0].opcode != Opcode::LoadOne || pair[1].opcode != Opcode::Jmp8 {
+            continue;
+        }
+        let Some((args, exit)) = crate::arch::key_filter::prefix(code, pos + 1) else {
+            continue;
+        };
+        let pc = pair[1].pc as u32;
+        let done = code[exit].pc as u32;
+        let body = emit_scan(id, JitHelperId::ComparePrefix, pc, done, |a| {
+            a.ldr_x(1, 1, FP_OFF_REGS as u32);
+            a.mov_imm64(2, args);
+        })?;
+        return Some((pc, body));
+    }
+    None
+}

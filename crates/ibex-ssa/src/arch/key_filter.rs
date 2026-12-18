@@ -114,6 +114,68 @@ pub(crate) fn recognize(code: &[DecodedInst], pos: usize) -> Option<Filter> {
     })
 }
 
+// @ref LLP 0032.003#2.3 — the helper commits all four outputs together.
+pub(crate) fn prefix(code: &[DecodedInst], pos: usize) -> Option<(u64, usize)> {
+    let [jump, inc, test, end, sum, left, right, eq, done, ..] = &code[pos..] else {
+        return None;
+    };
+    let Op::JLess {
+        a: index,
+        b: limit,
+        target: enter,
+    } = test.op
+    else {
+        return None;
+    };
+    let Op::AddN {
+        dst: total,
+        a: offset,
+        b,
+    } = sum.op
+    else {
+        return None;
+    };
+    let Op::GetByVal {
+        dst: x,
+        obj: src,
+        key: ki,
+    } = left.op
+    else {
+        return None;
+    };
+    let Op::GetByVal {
+        dst: y,
+        obj: key,
+        key: kj,
+    } = right.op
+    else {
+        return None;
+    };
+    let args = [src, key, offset, index, limit, total, x, y];
+    if jump.op.jump_target() != Some(test.pc)
+        || inc.op
+            != (Op::AddI8N {
+                dst: index,
+                src: index,
+                imm: 1,
+            })
+        || enter != sum.pc
+        || end.op != (Op::Jmp { target: done.pc })
+        || (b, ki, kj) != (index, total, index)
+        || eq.op
+            != (Op::JStrictEq {
+                a: x,
+                b: y,
+                target: inc.pc,
+            })
+        || args.iter().enumerate().any(|(i, r)| args[..i].contains(r))
+        || std::env::var_os("IBEX_JIT_NO_COMPARE_PREFIX").is_some()
+    {
+        return None;
+    }
+    Some((u64::from_le_bytes(args), pos + 8))
+}
+
 #[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
 #[test]
 fn key_filter_resumes_at_the_next_live_key() {
@@ -147,4 +209,48 @@ fn key_filter_resumes_at_the_next_live_key() {
     let enabled = ["IBEX_JIT_NO_KEY_FILTER", "IBEX_JIT_NO_REGIONS", "IBEX_JIT_NO_BASELINE"]
         .iter().all(|key| std::env::var_os(key).is_none());
     super::region_tests::compare_refill(src, enabled.then_some(true), 2, 16_399);
+}
+
+// @ref LLP 0032.003#2.3 — a forward string comparison can share a function
+// with an iterator filter, including its exception cleanup range.
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn prefix_scan_keeps_the_first_mismatch_and_replays_getters() {
+    let src = r#"
+        function find(map,text,skip) {
+            for(let i=0;i<text.length;++i) {
+                for(const key of map.keys()) {
+                    if (key !== skip && text[i] === key[0]) {
+                        let limit=Math.min(text.length-i,key.length);
+                        let j=1;
+                        while (j<limit && text[i+j]===key[j]) ++j;
+                        return j;
+                    }
+                }
+            }
+            return -1;
+        }
+        let m=new Map();
+        for(let i=0;i<64;i++)m.set('z'+i,i);
+        m.set('abcde',7);
+        for(let n=0;n<280;n++) print(find(m,'abcde',''));
+        for(const s of ['abcde','abcdef','abxdc','xax','xyab','xyz','a','xa','aé','a✓'])print(find(m,s,''));
+        m.delete('abcde');
+        let reads=0;
+        const key={0:'a',get 1(){reads++;return 'b'},get 2(){reads++;throw 87},length:4};
+        m.set(key,2);
+        try{print(find(m,'abcde',''))}catch(e){print(e,reads)}
+        m.clear();
+        m.set('abcd',1);
+        print(find(m,'abcd',''));
+    "#;
+    let enabled = [
+        "IBEX_JIT_NO_COMPARE_PREFIX",
+        "IBEX_JIT_NO_KEY_FILTER",
+        "IBEX_JIT_NO_REGIONS",
+        "IBEX_JIT_NO_BASELINE",
+    ]
+    .iter()
+    .all(|key| std::env::var_os(key).is_none());
+    super::region_tests::compare_refill(src, enabled.then_some(false), 2, 16_399);
 }

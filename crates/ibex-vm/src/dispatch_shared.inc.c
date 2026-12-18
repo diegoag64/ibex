@@ -1090,6 +1090,11 @@ L_call_prop0_body: {
         uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
         if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_ARRAY_POP, 0)) {
             if (pop_array_element(cage, (uint32_t)ov, regs + dst)) NEXT_AT(ret_ip);
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        } else if ((uint8_t)nch == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_MAP_KEYS) {
+            /* @ref LLP 0032.004#2.2 — keep the concrete native iterator. */
+            if (ibex_try_coll_iter_create_fast(vm, cage, BID_MAP_KEYS, ov, regs + dst)) NEXT_AT(ret_ip);
+#endif
         }
     }
     slow_callee = callee_v; slow_this = ov;

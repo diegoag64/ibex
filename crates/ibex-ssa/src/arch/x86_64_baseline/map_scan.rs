@@ -200,71 +200,15 @@ fn compare_prefix(
     pos: usize,
     labels: &[Label],
 ) -> Option<()> {
-    let [jump, inc, test, end, sum, left, right, eq, done, ..] = &code[pos..] else {
-        return None;
-    };
-    let Op::JLess {
-        a: index,
-        b: limit,
-        target: enter,
-    } = test.op
-    else {
-        return None;
-    };
-    let Op::AddN {
-        dst: total,
-        a: offset,
-        b,
-    } = sum.op
-    else {
-        return None;
-    };
-    let Op::GetByVal {
-        dst: x,
-        obj: src,
-        key: ki,
-    } = left.op
-    else {
-        return None;
-    };
-    let Op::GetByVal {
-        dst: y,
-        obj: key,
-        key: kj,
-    } = right.op
-    else {
-        return None;
-    };
-    let args = [src, key, offset, index, limit, total, x, y];
-    if jump.op.jump_target() != Some(test.pc)
-        || inc.op
-            != (Op::AddI8N {
-                dst: index,
-                src: index,
-                imm: 1,
-            })
-        || enter != sum.pc
-        || end.op != (Op::Jmp { target: done.pc })
-        || (b, ki, kj) != (index, total, index)
-        || eq.op
-            != (Op::JStrictEq {
-                a: x,
-                b: y,
-                target: inc.pc,
-            })
-        || args.iter().enumerate().any(|(i, r)| args[..i].contains(r))
-        || std::env::var_os("IBEX_JIT_NO_COMPARE_PREFIX").is_some()
-    {
-        return None;
-    }
+    let (args, exit) = crate::arch::key_filter::prefix(code, pos)?;
     a.mov_rr(Gpr::Rdi, R_VM);
     a.mov_rr(Gpr::Rsi, REGS);
-    a.mov_ri64(Gpr::Rdx, u64::from_le_bytes(args));
+    a.mov_ri64(Gpr::Rdx, args);
     a.mov_rm64(SCR0, R_VM, VM_OFF_JIT_HELPERS as i32);
     a.mov_rm64(SCR0, SCR0, JitHelperId::ComparePrefix as i32 * 8);
     a.call_r(SCR0);
     a.test32_rr(SCR0, SCR0);
-    a.jcc(Cc::Ne, labels[pos + 8]);
+    a.jcc(Cc::Ne, labels[exit]);
     Some(())
 }
 
