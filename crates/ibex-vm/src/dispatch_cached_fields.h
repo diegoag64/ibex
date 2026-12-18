@@ -155,6 +155,58 @@ IBEX_ALWAYS_INLINE int try_leaf_getter(uint8_t *cage, uint64_t callee, uint64_t 
 }
 #endif
 
+#if defined(IBEX_JIT) && (defined(__x86_64__) || \
+    (defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)))
+extern int ibex_try_array_push_fast(VmState *, uint8_t *, uint64_t, const uint64_t *, uint32_t, uint64_t *);
+
+/* @ref LLP 0032.002#2.4 — an object already fits in a compressed slot.
+ * Use the same four-slot transition as the native helper for the first
+ * object in an empty double array. Keep other growth in that helper. */
+IBEX_ALWAYS_INLINE int append_object(
+    VmState *vm, uint8_t *cage, uint32_t array, uint64_t arg
+) {
+    uint8_t *arr = cage + array;
+    uint64_t h;
+    memcpy(&h, arr, 8);
+    if ((uint8_t)h != CELL_ARRAY) return 0;
+    uint32_t proto, storage, props;
+    memcpy(&proto, arr + 8, 4);
+    memcpy(&storage, arr + 12, 4);
+    memcpy(&props, arr + 16, 4);
+    if (props || proto != vm->array_proto || (h & (FLAG_ARRAY_HAS_INDEX_PROPS | FLAG_FROZEN))) return 0;
+    if ((h >> 16) == 0 && storage && vm->nursery_end - vm->nursery_ptr >= 32u) {
+        uint32_t cap;
+        memcpy(&cap, cage + storage + 4, 4);
+        if (cap == 4u) {
+            uint32_t off = vm->nursery_ptr;
+            const uint32_t values[] = { CELL_SV_ARRAY, 4, 1, 0, (uint32_t)arg, SV_EMPTY, SV_EMPTY, SV_EMPTY };
+            memcpy(cage + off, values, sizeof values);
+            vm->nursery_ptr = off + 32u;
+            h |= (UINT64_C(1) << 32) | (1u << 16);
+            memcpy(arr, &h, 8);
+            memcpy(arr + 12, &off, 4);
+            check_write_barrier(vm, cage, array, off);
+            return 1;
+        }
+    }
+    if ((uint16_t)(h >> 16) == 1 && storage) {
+        uint32_t len = (uint32_t)(h >> 32), cap;
+        memcpy(&cap, cage + storage + 4, 4);
+        if (len < cap) {
+            uint32_t obj = (uint32_t)arg;
+            memcpy(cage + storage + OFF_SVA_SLOTS + (size_t)len * 4u, &obj, 4);
+            check_write_barrier(vm, cage, storage, obj);
+            ++len;
+            memcpy(cage + storage + OFF_SVA_LEN, &len, 4);
+            memcpy(arr + 4, &len, 4);
+            return 1;
+        }
+    }
+    uint64_t ignored;
+    return ibex_try_array_push_fast(vm, cage, PTAG_OBJECT | array, &arg, 1, &ignored);
+}
+#endif
+
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0032.003#2.3 — the cache identifies a slot. Reload its current
  * function before bypassing the ordinary property call. */
@@ -375,8 +427,6 @@ IBEX_ALWAYS_INLINE int try_field_comparison(
     return 1;
 }
 
-extern int ibex_try_array_push_fast(VmState *, uint8_t *, uint64_t, const uint64_t *, uint32_t, uint64_t *);
-
 /* @ref LLP 0007.019#2.2 — the array lookup can return any JS value.
  * Check the live native after resolving the method and before mutation. */
 IBEX_ALWAYS_INLINE int field_stack(
@@ -384,7 +434,13 @@ IBEX_ALWAYS_INLINE int field_stack(
 ) {
     uint64_t callee, native;
     uint64_t array = PTAG_OBJECT | off;
-    if (!inline_pic_get_obj(vm, cage, array, f->ics + 1, &callee) ||
+    uint32_t proto, props;
+    /* @ref LLP 0031.007#charge — preserve the deferred lookup before a
+     * possible fill. Both callers have checked the array cell kind. */
+    memcpy(&proto, cage + off + OFF_ARR_PROTO, 4);
+    memcpy(&props, cage + off + OFF_ARR_PROPS, 4);
+    if (props || proto != vm->array_proto || ibex_may_defer_fill_lookup(vm, array) ||
+        !inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_ARRAY, f->ics + 1, &callee) ||
         (callee & PTAG_MASK) != PTAG_OBJECT) return 0;
     memcpy(&native, cage + (uint32_t)callee, 8);
     if ((uint8_t)native != CELL_NATIVE_FN) return 0;
@@ -392,10 +448,10 @@ IBEX_ALWAYS_INLINE int field_stack(
         return (native >> 32) == BID_ARRAY_POP && pop_array_element(cage, off, out);
     }
     // With an object argument a failed push cannot have reserved a number box.
-    uint64_t ignored;
     if ((native >> 32) != BID_ARRAY_PUSH || vm->gc_stress ||
+        vm->array_push_clean_epoch != vm->proto_epoch ||
         (arg & PTAG_MASK) != PTAG_OBJECT ||
-        !ibex_try_array_push_fast(vm, cage, array, &arg, 1, &ignored)) return 0;
+        !append_object(vm, cage, off, arg)) return 0;
     *out = ETAG_UNDEFINED;
     return 1;
 }

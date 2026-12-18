@@ -1223,8 +1223,23 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
             if (s.add(obj) !== undefined || s.items.length !== 1) throw 41;
             if (s.take() !== obj || s.items.length || s.take() !== undefined) throw 42;
         }
+        s.items = new Array();
+        for (var k = 0; k < 36; ++k) {
+            var item = {value:k};
+            s.add(item);
+            if (s.items.length !== k + 1 || s.items[k] !== item) throw 53;
+        }
+        for (var k = 35; k >= 0; --k) if (s.take().value !== k) throw 54;
         s.items = [1.25, -0];
-        if (!Object.is(s.take(), -0) || s.take() !== 1.25) throw 43;
+        s.add(obj);
+        if (s.take() !== obj || !Object.is(s.take(), -0) || s.take() !== 1.25) throw 43;
+        var oldPush = Array.prototype.push, seen = 0;
+        Array.prototype.push = function(v) { if (v !== obj || this !== s.items) throw 55; ++seen; };
+        s.add(obj);
+        Array.prototype.push = oldPush;
+        if (s.items.length !== 0 || seen !== 1) throw 56;
+        s.add(obj);
+        if (s.take() !== obj) throw 57;
         s.items = [1, 2];
         Object.defineProperty(s.items, "1", {configurable:true, get() { ++count; return 3; }});
         if (s.take() !== 3 || count !== 1 || s.items.length !== 1) throw 44;
