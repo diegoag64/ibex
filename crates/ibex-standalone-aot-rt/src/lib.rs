@@ -181,6 +181,7 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
 
     let cfg = VmConfig {
         lockdown: false,
+        adaptive_nursery: true,
         ..VmConfig::default()
     };
     let mut vm = match Vm::new(cfg) {

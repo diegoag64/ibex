@@ -753,7 +753,6 @@ impl Heap {
         self.old_in_b = old_in_b;
         self.old_ptr = old_start + old_bytes.len() as u32;
         self.old_limit = old_start + self.old_space_size;
-        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         self.reset_growth_after_compaction();
         self.nursery_ptr = self.nursery_start;
         self.nursery_hwm = self.nursery_start;
@@ -835,7 +834,7 @@ impl Heap {
                     base,
                     HeapPtr32::new(off),
                     self.nursery_start,
-                    self.nursery_end,
+                    self.old_a_start,
                 );
             }
             let sz = unsafe { cell_byte_size(p) };
