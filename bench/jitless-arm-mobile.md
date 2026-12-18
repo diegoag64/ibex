@@ -552,7 +552,7 @@ Each target trained function selection on a shorter alternate render, using two 
 | macOS M6 | 1.769× (1.764–1.773) | 1.146× (1.143–1.149) | 1.087× (1.083–1.090) | 39 |
 | iOS Simulator on M6 | 1.720× (1.674–1.753) | 1.120× (1.088–1.146) | 1.082× (1.049–1.106) | 44 |
 
-A second physical M6 mini independently trained a 43-function list. In 40 balanced rounds its optimized package measured 1.773× (1.755–1.785) against original Ibex and 1.095× (1.091–1.101) against the same functions on the preceding compiler.
+A second physical M6 mini independently trained a 43-function list. In 40 balanced rounds its optimized package measured 1.773× (1.755–1.785) against original Ibex and 1.095× (1.091–1.101) against the same functions on the preceding compiler. The second mini selected the independently trained list in the follow-up comparison. Its 18-round full-suite geometric mean was 1.908× (1.882–1.923), with 8 of 13 applications at or above 1.67×.
 
 Two more renders used an 83-incident dataset with a seven-row page and a 211-incident dataset with reversed actions. Each ran for 24 paired rounds with the two-function packages and their existing profiles. Every scored launch checked the full output sequence and fuel. The regression fixture also exercised changed method lookup, coercion, an indexed getter, multiple captures, stepped fuel grants and GC stress. A second fixture replaced the method during coercion, changed the source array length and appended mixed-width strings across a 256-element boundary. The two fixtures completed 424 checked host launches.
 
