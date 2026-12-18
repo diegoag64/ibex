@@ -141,6 +141,8 @@ pub fn emit_aarch64(
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
             && (result_branch || indexed::reads_call_result(hir)
+                // @ref LLP 0032.002#2.1 — keep saved calls feeding a construction in native code.
+                || cfg!(target_os = "macos") && crate::build_calls::returns_derived_record(hir)
                 || crate::build_cfg::compares_records(hir)
                 || crate::build_cfg::updates_fields(hir) || crate::build_cfg::rebuilds_pair(hir)
                 || packed_doubles()

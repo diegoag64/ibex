@@ -420,7 +420,8 @@ pub(crate) fn quick_profitability_precheck(insts: &[DecodedInst]) -> bool {
             && (pre_unsupported_ops == 0 || (pre_unsupported_ops == 1
                 && insts.iter().any(|d| matches!(d.op, DecodedOp::Throw(_)))))
             && (pre_call_ops <= 2 && std::env::var_os("IBEX_JIT_NO_NUMERIC_FACTORY").is_none()
-                || cfg!(target_arch = "x86_64") && num_branches == 0 && (3..=4).contains(&pre_call_ops) && pre_unsupported_ops == 0
+                || cfg!(any(target_arch = "x86_64", target_os = "macos"))
+                    && num_branches == 0 && (3..=4).contains(&pre_call_ops) && pre_unsupported_ops == 0
                     && std::env::var_os("IBEX_JIT_NO_DERIVED_RECORD").is_none())
         {
             return true;
@@ -1249,7 +1250,7 @@ pub(crate) fn is_hir_worth_compiling(
         }
         if (native_ops >= 12 && pure_compute_ops > 0 && rebuild::record_result(hir, code_len))
             || crate::build_calls::computed_record(hir, code_len)
-            || crate::build_calls::derived_record(hir, code_len, helper_ops, pure_compute_ops) {
+            || crate::build_calls::derived_record(hir, code_len, helper_ops, call_ops, pure_compute_ops) {
             return true;
         }
         if RECORD_JIT

@@ -615,6 +615,57 @@ thread_local! {
     pub(super) static TYPE_LEAF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn derived_record_keeps_saved_callees_and_resumes_after_effects() {
+    use super::packed::tests::run;
+    let src = r#"
+      var hits=0, reads=0, mode=0, builds=0;
+      function Point(x,y,z){ this.x=x;this.y=y;this.z=z; }
+      Point.prototype.score=function(b){return this.x*b.x+this.y*b.y+this.z*b.z;};
+      function Row(a,v){++builds;this.a=a;this.v=v;}
+      var ops={
+        add:function(v,b){ ++hits; return this===ops?v+b.x:-200; },
+        scale:function(a,t){
+          ++hits;
+          if(mode===1) ops.add=function(v,b){ ++hits;return v-b.x; };
+          if(mode===2) throw 91;
+          return a.y*t;
+        }
+      };
+      function make(a,b){
+        var k=-a.score(b);
+        var v=ops.add(ops.scale(a,2*k),b);
+        return new Row(a,v);
+      }
+      var left=new Point(3,5,7),right=new Point(2,-1,4);
+      for(var i=0;i<80;i++) print(make(left,right).v,hits,builds);
+      mode=1;
+      print(make(left,right).v,hits,builds);
+      mode=2;
+      try{make(left,right);}catch(e){print(e,hits,builds);}
+      mode=0;
+      Object.defineProperty(ops,"scale",{get:function(){++reads;return function(){++hits;return -0;};}});
+      Row=function(a,v){++builds;return {v:v*3};};
+      print(make(left,right).v,hits,reads,builds);
+      Object.defineProperty(ops,"add",{get:function(){++reads;throw 76;}});
+      try{make(left,right);}catch(e){print(e,hits,reads,builds);}
+    "#;
+    CALL_ARITIES.set(0);
+    CONSTRUCT_ARITIES.set(0);
+    for step in [1, 7, 19, 53, u64::MAX] {
+        let expected = run(src, step, false);
+        assert!(expected.0.contains("91"));
+        assert_eq!(run(src, step, true), expected, "step {step}");
+    }
+    if ["IBEX_JIT_NO_DERIVED_RECORD", "IBEX_JIT_NO_ARM_CALL", "IBEX_JIT_NO_ARM_COLD"]
+        .iter().all(|k| std::env::var_os(k).is_none())
+    {
+        assert_ne!(CALL_ARITIES.get() & (1 << 2), 0);
+        assert_ne!(CONSTRUCT_ARITIES.get() & (1 << 2), 0);
+    }
+}
+
 #[test]
 fn compact_site_keeps_high_pc_bits_and_rejects_truncation() {
     assert_eq!(
