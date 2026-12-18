@@ -11,6 +11,69 @@ fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
     Some(u64::from(pc) | (u64::from(len) << 32) | (u64::from(dst) << 40) | (u64::from(argc) << 48))
 }
 
+// @ref LLP 0032.002#2.4 — probe only ordinary closures. Preserve both
+// operands in X2 and X3 for the full check on a miss.
+fn ordinary_instance(a: &mut Arm64Asm<'_>, row: u8, slow: Label, done: Label) {
+    use core::mem::offset_of;
+    use ibex_heap::ClosureCell;
+    const {
+        assert!(core::mem::size_of::<ibex_vm::abi::InstanceOfEntry>() == 16);
+        assert!(SV_TAG_OBJECT == 0);
+    }
+    assert!(usize::from(row) < ibex_vm::abi::INSTANCEOF_CACHE_LEN);
+    a.cmp_pointer_tag(3, 0, VAL_PTAG_OBJECT);
+    a.b_cond(ArmCond::Ne, slow);
+    a.cbz_w(3, slow);
+    a.add_x_uxtw(0, X_CAGE, 3);
+    a.ldrb_w(1, 0, 0);
+    a.cmp_w_imm(1, u32::from(CELL_CLOSURE));
+    a.b_cond(ArmCond::Ne, slow);
+    a.ldr_w(4, 0, offset_of!(ClosureCell, props) as u32);
+    a.ldr_w(5, 0, offset_of!(ClosureCell, proto) as u32);
+    a.cbz_w(4, slow);
+    a.cbz_w(5, slow);
+    a.add_x_uxtw(4, X_CAGE, 4);
+    a.ldr_w(6, 4, 4);
+    a.ldrb_w(7, 4, 0);
+    a.cmp_w_imm(7, u32::from(CELL_OBJECT));
+    a.b_cond(ArmCond::Ne, slow);
+    a.cbz_w(6, slow);
+    a.ldr_x(7, X_VM, VM_OFF_INSTANCEOF_CACHE as u32);
+    a.add_x_imm(7, 7, u32::from(row) * 16);
+    a.ldr_w(8, 7, IOE_OFF_RHS_PROPS_SHAPE as u32);
+    a.cmp_w(8, 6);
+    a.b_cond(ArmCond::Ne, slow);
+    a.ldr_w(8, 7, IOE_OFF_PROTO_EPOCH as u32);
+    a.ldr_w(1, X_VM, VM_OFF_PROTO_EPOCH as u32);
+    a.cmp_w(8, 1);
+    a.b_cond(ArmCond::Ne, slow);
+    a.ldr_w(8, 7, IOE_OFF_RHS_PROTO as u32);
+    a.cmp_w(8, 5);
+    a.b_cond(ArmCond::Ne, slow);
+
+    // OrdinaryHasInstance rejects primitives before reading the slot.
+    a.mov_w(0, X_ZR);
+    a.cmp_pointer_tag(2, 1, VAL_PTAG_OBJECT);
+    a.b_cond(ArmCond::Ne, done);
+    a.cbz_w(2, slow);
+    a.add_x_uxtw(6, X_CAGE, 2);
+    a.ldrb_w(1, 6, 0);
+    a.cmp_w_imm(1, u32::from(CELL_OBJECT));
+    a.b_cond(ArmCond::Ne, slow);
+    a.ldr_w(6, 6, OBJ_OFF_PROTO as u32);
+    a.cbz_w(6, slow);
+    a.ldrh_w(8, 7, IOE_OFF_PROTO_SLOT as u32);
+    a.ldrh_w(1, 4, 2);
+    a.cmp_w(8, 1);
+    a.b_cond(ArmCond::Cs, slow);
+    a.add_x_lsl(4, 4, 8, 2);
+    a.ldr_w(4, 4, OBJ_OFF_SLOTS as u32);
+    // A nonzero aligned prototype offset compares equal only to an object.
+    a.cmp_w(4, 6);
+    a.b_cond(ArmCond::Ne, slow);
+    a.mov_imm64(0, 1);
+}
+
 // x5 holds the tagged callee. Leave the checked closure address in X_SCR2.
 fn same_module_closure(a: &mut Arm64Asm<'_>, miss: Label) {
     a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);
@@ -92,6 +155,14 @@ impl Arm64Emitter<'_> {
         self.load_gp(2, lhs);
         self.load_gp(3, rhs);
         let mut a = Arm64Asm::new(&mut self.buf);
+        let inline = self.lir.instance_row;
+        let done = a.buf.new_label();
+        if let Some(row) = inline {
+            let slow = a.buf.new_label();
+            ordinary_instance(&mut a, row, slow, done);
+            a.buf.set_section(Section::Far);
+            a.buf.bind(slow);
+        }
         a.mov_x(0, X_VM);
         a.mov_x(1, X_CAGE);
         a.add_x_imm(4, X_SP, 0);
@@ -99,6 +170,11 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         a.cbz_w(0, miss);
         a.ldr_w(0, X_SP, 0);
+        if inline.is_some() {
+            a.b(done);
+            a.buf.set_section(Section::Hot);
+        }
+        a.buf.bind(done);
         self.store_gp(dst, 0);
         #[cfg(test)]
         TYPE_TEST.set(true);
@@ -335,7 +411,13 @@ impl Arm64Emitter<'_> {
             }
             _ => return false,
         };
-        let site = if cfg!(target_os = "macos") && this_val.is_some() {
+        // @ref LLP 0007.019#2.2 — reserve the pair entry for a two-argument
+        // construction. Only ordinary calls may enter an installed function.
+        let pair = cfg!(target_os = "macos")
+            && this_val.is_none()
+            && args.len() == 2
+            && std::env::var_os("IBEX_JIT_NO_ARM_PAIR").is_none();
+        let site = if cfg!(target_os = "macos") && (this_val.is_some() || pair) {
             let Some(site) = compact_site(bc_pc, post_pc, dst_bc_reg, args.len()) else {
                 return false;
             };
@@ -364,9 +446,14 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         // Stack arguments occupy [0,24), followed by an 8-byte output
         // and tagged arguments. Round up to preserve 16-byte alignment.
-        let space = 32 + 16 * (args.len() as u32).div_ceil(2);
+        let space = if pair {
+            32
+        } else {
+            32 + 16 * (args.len() as u32).div_ceil(2)
+        };
         a.sub_x_imm(X_SP, X_SP, space);
         let direct = site.is_some()
+            && !pair
             && args.len() <= 2
             && std::env::var_os("IBEX_JIT_NO_ARM_ENTRY").is_none();
         let done = a.buf.new_label();
@@ -379,10 +466,17 @@ impl Arm64Emitter<'_> {
             self.buf.bind(slow);
         }
         let mut a = Arm64Asm::new(&mut self.buf);
-        let argv = if this_val.is_some() { 7 } else { 6 };
-        a.add_x_imm(argv, X_SP, 32);
-        for (i, &reg) in ARGS[..args.len()].iter().enumerate() {
-            a.str_x(reg, argv, (i as u32) * 8);
+        if pair {
+            #[cfg(all(test, target_os = "macos"))]
+            PAIR_SITE.set(true);
+            a.mov_x(6, 0);
+            a.mov_x(7, 1);
+        } else {
+            let argv = if this_val.is_some() { 7 } else { 6 };
+            a.add_x_imm(argv, X_SP, 32);
+            for (i, &reg) in ARGS[..args.len()].iter().enumerate() {
+                a.str_x(reg, argv, (i as u32) * 8);
+            }
         }
         a.mov_x(0, X_VM);
         a.mov_x(1, X_FP);
@@ -396,7 +490,14 @@ impl Arm64Emitter<'_> {
             // X3 carries the call site and X4 the result pointer. X5–X7 stay live.
             a.mov_imm64(3, site);
             a.add_x_imm(4, X_SP, 24);
-            self.emit_call_helper(JitHelperId::CompactCallNoleaf);
+            let helper = JitHelperId::CompactCallNoleaf;
+            #[cfg(target_os = "macos")]
+            let helper = if pair {
+                JitHelperId::CompactPair
+            } else {
+                helper
+            };
+            self.emit_call_helper(helper);
         } else {
             a.mov_imm64(3, u64::from(bc_pc));
             a.mov_imm64(4, u64::from(post_pc));
@@ -473,6 +574,8 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(target_os = "macos")]
+    pub(super) static PAIR_SITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static TYPE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static CONSTRUCT_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     pub(super) static METHOD_ARITIES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -538,4 +641,84 @@ fn closure_target_requires_both_module_and_full_function_id() {
         let result = unsafe { check(state.as_ptr(), cage.as_ptr(), val) };
         assert_eq!(result, expected, "{val:x} {kind} {module} {id}");
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn instance_probe_rechecks_the_live_entry_and_slot() {
+    use ibex_vm::abi::{INSTANCEOF_CACHE_LEN, InstanceOfEntry};
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    let miss = a.buf.new_label();
+    let done = a.buf.new_label();
+    let saved = exit::SavedPairs::new(&[], 0);
+    saved.enter(&mut a, 0);
+    a.mov_x(X_VM, 0);
+    a.mov_x(X_CAGE, 1);
+    let row = INSTANCEOF_CACHE_LEN - 1;
+    ordinary_instance(&mut a, row as u8, miss, done);
+    a.b(done);
+    a.buf.bind(miss);
+    a.mov_imm64(0, 2);
+    a.buf.bind(done);
+    saved.leave(&mut a, 0);
+    a.ret();
+    let code = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+    // SAFETY: the stub preserves pinned registers. All offsets are within
+    // this synthetic cage, caller-owned state and cache, live on every call.
+    let probe: unsafe extern "C" fn(*const u64, *const u32, u64, u64) -> u32 =
+        unsafe { core::mem::transmute(code) };
+    let mut cage = [0u32; 32];
+    cage[2] = u32::from(CELL_CLOSURE);
+    cage[4] = 96;
+    cage[6] = 32;
+    cage[8] = u32::from(CELL_OBJECT) | (2 << 16);
+    cage[9] = 79;
+    cage[13] = 96;
+    cage[16] = u32::from(CELL_OBJECT);
+    cage[19] = 96;
+    let mut entry = InstanceOfEntry {
+        rhs_props_shape: 79,
+        rhs_proto: 96,
+        proto_slot: 1,
+        proto_epoch: 0xfe12_3456,
+        flags: 0,
+    };
+    let check = |e, cage: &[u32; 32], lhs, rhs| {
+        let mut cache = [InstanceOfEntry::default(); INSTANCEOF_CACHE_LEN];
+        cache[row] = e;
+        let mut state = [0u64; core::mem::size_of::<ibex_vm::abi::VmState>() / 8 + 1];
+        state[VM_OFF_INSTANCEOF_CACHE / 8] = cache.as_ptr() as u64;
+        state[VM_OFF_PROTO_EPOCH / 8] = 0xfe12_3456u64 << (8 * (VM_OFF_PROTO_EPOCH % 8));
+        unsafe { probe(state.as_ptr(), cage.as_ptr(), lhs, rhs) }
+    };
+    let rhs = VAL_PTAG_OBJECT | 8;
+    let lhs = VAL_PTAG_OBJECT | 64;
+    assert_eq!(check(entry, &cage, lhs, rhs), 1);
+    assert_eq!(check(entry, &cage, VAL_ETAG_NULL, rhs), 0);
+    assert_eq!(check(entry, &cage, lhs, VAL_ETAG_NULL), 2);
+    for (word, value) in [
+        (2, u32::from(CELL_NATIVE_FN)),
+        (4, 104),
+        (6, 0),
+        (8, u32::from(CELL_OBJECT) | (1 << 16)),
+        (9, 0),
+        (9, 78),
+        (13, SV_UNDEFINED_BITS),
+        (13, 104),
+        (16, u32::from(CELL_ARRAY)),
+        (19, 0),
+    ] {
+        let mut changed = cage;
+        changed[word] = value;
+        assert_eq!(check(entry, &changed, lhs, rhs), 2);
+    }
+    entry.proto_slot = 2;
+    assert_eq!(check(entry, &cage, lhs, rhs), 2);
+    assert_eq!(check(entry, &cage, VAL_ETAG_NULL, rhs), 0);
+    entry.proto_slot = 1;
+    entry.proto_epoch ^= 1;
+    assert_eq!(check(entry, &cage, VAL_ETAG_NULL, rhs), 2);
+    assert_eq!(check(entry, &cage, lhs, rhs), 2);
 }

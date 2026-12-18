@@ -486,6 +486,45 @@ int32_t ibex_aot_compact_parent(
     return vm->status;
 }
 
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+int32_t ibex_jit_pair_site(
+    VmState *vm, CallFrame *fp, FuncExecMeta *fm, uint64_t site,
+    uint64_t *out_ret, uint64_t cv, uint64_t first, uint64_t second
+) {
+    uint32_t pc = AOT_SITE_PC(site);
+    const uint64_t args[2] = { first, second };
+    /* @ref LLP 0007.019#2.2 — no guest frame or safepoint on a direct pair hit.
+     * The JIT already checked the callee tag, closure kind and module. */
+    if (!vm->gc_stress && vm->fuel_budget_left > 1u) {
+        uint8_t *cage = vm->cage_base;
+        const uint8_t *cl = cage + (uint32_t)cv;
+        uint32_t id, shape, props, proto;
+        memcpy(&id, cl + 4, 4);
+        memcpy(&shape, cl + 12, 4);
+        memcpy(&props, cl + 16, 4);
+        if (id < vm->num_funcs && shape && props && vm->jit_fns && !vm->jit_fns[id]) {
+            FuncExecMeta *ctor = &vm->funcs[id];
+            uint32_t off = vm->nursery_ptr;
+            if (ctor->num_regs >= 2u && ctor->init_kind == INIT_DIRECT && (ctor->init_data >> 31) &&
+                ctor->code && !ctor->aot_fn && !(ctor->flags & FUNC_FLAG_NON_CONSTRUCTOR_MASK) &&
+                vm->aot_depth < IBEX_AOT_MAX_DEPTH && fp + 1 < vm->frames_end &&
+                (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= ctor->num_regs &&
+                off <= vm->nursery_end && vm->nursery_end - off >= 64u &&
+                ctor_proto_offset(vm, cage, props, &proto) &&
+                ibex_init_pair(vm, ctor, cage + off, shape, proto, args)) {
+                vm->fp = fp;
+                vm->cur_ip = fm->code + pc;
+                --vm->fuel_budget_left;
+                *out_ret = PTAG_OBJECT | (uint64_t)off;
+                return DISPATCH_OK;
+            }
+        }
+    }
+    return ibex_aot_compact_parent(vm, fp, fm, pc, pc + AOT_SITE_LEN(site),
+        cv, args, 2u, AOT_SITE_DST(site), out_ret, NULL);
+}
+#endif
+
 int32_t ibex_jit_compact_construct(VmState *vm, CallFrame *fp, FuncExecMeta *fm,
     uint32_t pc, uint32_t post_pc, uint64_t cv, const uint64_t *args, uint32_t argc,
     uint8_t dst, uint64_t *out_ret) {

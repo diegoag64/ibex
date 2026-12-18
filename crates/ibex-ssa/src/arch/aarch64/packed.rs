@@ -830,6 +830,41 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pair_constructor_preserves_hooks_charges_and_live_arguments() {
+        call::PAIR_SITE.set(false);
+        check_records(r#"
+          var calls=0, writes=0;
+          function Pair(h,t) { this.head=h; this.tail=t; }
+          function change(x) { ++calls; return x; }
+          function map(p) {
+            if (p===null) return null;
+            var t=p.tail;
+            return new Pair(change(p.head),
+              t===null ? null : new Pair(change(t.head),map(t.tail)));
+          }
+          var x=new Pair(2,new Pair(4,new Pair(6,null))), total=0;
+          for(var i=0;i<60;i++){
+            var y=map(x);
+            total+=y.head+y.tail.head+y.tail.tail.head;
+          }
+          print(total,calls);
+          x.head=-0;
+          print(Object.is(map(x).head,-0),calls);
+          Pair.prototype={};
+          print(Object.getPrototypeOf(map(x))===Pair.prototype,calls);
+          Object.defineProperty(Pair.prototype,"head",{set:function(v){++writes;throw v;}});
+          try{map(x);}catch(e){print(e,writes,calls);}
+          Pair=function(a,b){return {head:a+10,tail:b};};
+          print(map(x).tail.head,calls,writes);
+        "#);
+        if ["IBEX_JIT_NO_ARM_PAIR", "IBEX_JIT_NO_ARM_CALL", "IBEX_JIT_NO_ARM_COLD",
+            "IBEX_JIT_NO_RECORD_REBUILD"].iter().all(|k| std::env::var_os(k).is_none()) {
+            assert!(call::PAIR_SITE.get());
+        }
+    }
+
     #[test]
     fn rebuilding_a_pair_keeps_evaluated_arguments_and_throws_once() {
         let src = r#"

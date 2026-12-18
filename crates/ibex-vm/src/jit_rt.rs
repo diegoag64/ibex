@@ -90,7 +90,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+    + 2 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -239,6 +239,8 @@ pub enum JitHelperId {
     TryInlineCharge,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     RecordTree,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    CompactPair,
 }
 
 #[cfg(feature = "jit")]
@@ -800,6 +802,9 @@ unsafe extern "C" {
         dst: u8,
         out_ret: *mut u64,
     ) -> i32;
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    fn ibex_jit_pair_site(vm: *mut VmState, fp: *mut CallFrame, fm: *mut crate::abi::FuncExecMeta,
+        site: u64, out: *mut u64, cv: u64, first: u64, second: u64) -> i32;
     fn ibex_jit_compact_construct(
         vm: *mut VmState,
         fp: *mut CallFrame,
@@ -1098,6 +1103,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(slow::try_inline_charge as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(tree::run as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(ibex_jit_pair_site as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }
