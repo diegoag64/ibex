@@ -10,7 +10,8 @@ static inline int ibex_aot_try_char_apply(
     memcpy(&header, function, sizeof(header));
     if ((uint8_t)header != CELL_NATIVE_FN || (uint32_t)(header >> 32) != BID_STRING_FROM_CHAR_CODE) return 0;
     memcpy(&bound, function + OFF_NF_BOUND_CAP, sizeof(bound));
-    if (bound != 0u || array[0] != CELL_ARRAY) return 0;
+    /* The implicit truth test matches the instrumented guest profile. */
+    if (bound || array[0] != CELL_ARRAY) return 0;
     memcpy(&length, array + 4, sizeof(length));
     memcpy(&prototype, array + 8, sizeof(prototype));
     if (prototype != vm->array_proto || !can_charge_native_apply(vm, length) ||
