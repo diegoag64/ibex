@@ -42,6 +42,21 @@ An on-device launcher timed each fresh process from before `fork` through `wait4
 
 [Per-launch data, hashes and paired estimates](results-android-jit-trial.json)
 
+### Exact shop page on Android
+
+The [shop workload](apps/exact3-shop-page.js) processes a page of GraphQL data and builds keyed rows. The JIT probe compiled zero functions and generated zero bytes of code for it. Across the 18 pairs on each phone, the interpreter saved a median of **560 KiB on Pixel 5** and **622 KiB on Pixel 10a** in peak resident memory. Neither phone showed a clear improvement in whole-process time with the JIT.
+
+| Phone | Measurement | Interpreter median | JIT median | Paired JIT change (95% interval) |
+|---|---|---:|---:|---:|
+| Pixel 5 | In-app time | 1.080 ms | 1.136 ms | +6.5% (+0.3 to +11.6) |
+| Pixel 5 | Whole process | 21.040 ms | 22.256 ms | +4.2% (−5.5 to +14.5) |
+| Pixel 5 | Peak resident memory | 9,614 KiB | 10,210 KiB | +5.8% (+5.4 to +7.0) |
+| Pixel 10a | In-app time | 2.801 ms | 2.952 ms | +1.2% (−7.1 to +39.8) |
+| Pixel 10a | Whole process | 66.079 ms | 74.868 ms | +1.2% (−2.7 to +35.7) |
+| Pixel 10a | Peak resident memory | 10,288 KiB | 10,926 KiB | +6.1% (+5.6 to +6.5) |
+
+These are the shop launches from the experiment above at `a803f777`. In-app time uses the workload's own timer. Compute the difference in KiB and percentage change within each pair before taking the median. This preserves pairing even when launch times vary substantially. The [Exact update](https://github.com/expo/exact/pull/6053) pinned the later `4fd36378` interpreter and separately checked the linked mobile binaries.
+
 ## JIT-less ARM64 throughput against the 1.67× target
 
 Across 13 JIT-less applications, selected-package throughput relative to original Ibex measured 1.919× on Pixel 10a, 1.993× on Pixel 5, 2.003× on M6 macOS, 1.941× on iOS Simulator on M6. 8 apps reached 1.67× on all four targets by point estimate and 7 at the lower 95% bound. 5 apps consistently cleared that lower-bound threshold across the recent full-suite comparisons. [Current package results](#small-integer-and-pointer-stores-in-android-packages)
