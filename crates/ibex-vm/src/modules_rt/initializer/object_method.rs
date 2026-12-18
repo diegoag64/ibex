@@ -126,3 +126,95 @@ fn only_the_identity_conversion_can_be_skipped() {
         assert_eq!(plan(&changed), None, "byte {offset}");
     }
 }
+
+const FIELD_LT: u8 = 24;
+const FIELD_GT: u8 = 25;
+const ARG_SELECT: u8 = 26;
+
+// @ref LLP 0007.019#2.2 — keep both arguments live across the method call.
+pub(super) fn select(ins: &[DecodedInst], caches: u16) -> Option<u8> {
+    match ins {
+        [first, second, cmp, ret] if caches == 2 => {
+            let GetById { dst: lhs, obj: 0, ic: 0, .. } = first.op else { return None };
+            let GetById { dst: rhs, obj: 1, ic: 1, .. } = second.op else { return None };
+            if lhs == 1 || lhs == rhs {
+                return None;
+            }
+            let Ret(out) = ret.op else { return None };
+            match cmp.op {
+                Lt { dst, a, b } if (dst, a, b) == (out, lhs, rhs) => Some(FIELD_LT),
+                Gt { dst, a, b } if (dst, a, b) == (out, lhs, rhs) => Some(FIELD_GT),
+                _ => None,
+            }
+        }
+        [load, call, branch, yes, jump, no, ret] if caches == 1 => {
+            let LoadThis(this) = load.op else { return None };
+            let CallProp2 { dst, obj, a0: 0, a1: 1, ic: 0, .. } = call.op else { return None };
+            let Ret(out) = ret.op else { return None };
+            (this >= 2 && dst >= 2 && obj == this
+                && matches!(branch.op, JFalse { cond, target } if cond == dst && target == no.pc)
+                && matches!(yes.op, Mov { dst, src: 0 } if dst == out)
+                && matches!(jump.op, Jmp { target } if target == ret.pc)
+                && matches!(no.op, Mov { dst, src: 1 } if dst == out))
+                .then_some(ARG_SELECT)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn comparing_fields_requires_both_original_objects_and_both_loaded_values() {
+    use Opcode as Op;
+    let mut code = [
+        Op::GetById8 as u8, 2, 0, 0, 0,
+        Op::GetById8 as u8, 3, 1, 1, 1,
+        Op::Gt as u8, 2, 2, 3,
+        Op::Ret as u8, 2,
+    ];
+    let plan = |code: &[u8]| select(&decode(code).unwrap(), 2);
+    assert_eq!(plan(&code), Some(FIELD_GT));
+    code[10] = Op::Lt as u8;
+    assert_eq!(plan(&code), Some(FIELD_LT));
+    assert_eq!(select(&decode(&code).unwrap(), 1), None);
+    for (offset, value) in [
+        (1, 1), (2, 1), (4, 1), (6, 2), (7, 0), (9, 0), (10, Op::Eq as u8),
+        (11, 3), (12, 3), (13, 2), (15, 3),
+    ] {
+        let mut bad = code;
+        bad[offset] = value;
+        assert_eq!(plan(&bad), None, "byte {offset}");
+    }
+}
+
+#[test]
+fn selecting_an_argument_requires_original_arguments_and_exact_branches() {
+    use Opcode as Op;
+    let code = [
+        Op::LoadThis as u8, 4,
+        Op::CallProp2_8 as u8, 3, 4, 0, 1, 0, 0,
+        Op::JFalse8 as u8, 3, 8,
+        Op::Mov as u8, 2, 0,
+        Op::Jmp8 as u8, 5,
+        Op::Mov as u8, 2, 1,
+        Op::Ret as u8, 2,
+    ];
+    let plan = |code: &[u8]| select(&decode(code).unwrap(), 1);
+    assert_eq!(plan(&code), Some(ARG_SELECT));
+    assert_eq!(select(&decode(&code).unwrap(), 2), None);
+    for (offset, value) in [
+        (1, 3), (3, 0), (4, 3), (5, 1), (6, 0), (8, 1), (10, 4), (11, 3),
+        (13, 3), (14, 1), (16, 2), (18, 3), (19, 0), (21, 1),
+    ] {
+        let mut bad = code;
+        bad[offset] = value;
+        assert_eq!(plan(&bad), None, "byte {offset}");
+    }
+    let mut bad = code;
+    bad[1] = 1;
+    bad[4] = 1;
+    assert_eq!(plan(&bad), None);
+    bad = code;
+    bad[3] = 0;
+    bad[10] = 0;
+    assert_eq!(plan(&bad), None);
+}

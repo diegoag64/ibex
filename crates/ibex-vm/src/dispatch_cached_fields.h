@@ -396,6 +396,45 @@ IBEX_ALWAYS_INLINE int field_stack(
     return 1;
 }
 
+/* @ref LLP 0007.019#2.2 — a signed comparison preserves the order of packed integers. */
+IBEX_ALWAYS_INLINE int compare_arguments(
+    uint8_t *cage, const FuncExecMeta *f, uint64_t a, uint64_t b, uint32_t *take
+) {
+    if ((a & PTAG_MASK) != PTAG_OBJECT || (b & PTAG_MASK) != PTAG_OBJECT) return 0;
+    uint8_t *left = own_inline_slot(cage + (uint32_t)a, f->ics);
+    uint8_t *right = own_inline_slot(cage + (uint32_t)b, f->ics + 1);
+    if (!left || !right) return 0;
+    int32_t x, y;
+    memcpy(&x, left, 4);
+    memcpy(&y, right, 4);
+    if ((x & STAG_MASK) != STAG_SMI || (y & STAG_MASK) != STAG_SMI) return 0;
+    *take = f->init_kind == FIELD_LT ? x < y : x > y;
+    return 1;
+}
+
+/* @ref LLP 0007.019#2.2 — check the method on the saved receiver before
+ * comparing the original arguments. Publish only the selected object. */
+static __attribute__((noinline)) int select_argument(
+    VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t id, uint64_t receiver,
+    const CallFrame *pending, const uint64_t *base, uint64_t *out
+) {
+    uint64_t callee;
+    if ((receiver & PTAG_MASK) != PTAG_OBJECT || f->aot_fn || !vm->jit_fns ||
+        vm->jit_depth >= IBEX_AOT_MAX_DEPTH || pending + 1 >= vm->frames_end ||
+        vm->jit_fns[id] || vm->jit_hotness[id] != 0xffffu ||
+        !inline_pic_get_obj(vm, cage, receiver, f->ics, &callee)) return 0;
+    uint32_t child = forwarded_closure_id(vm, callee);
+    if (child == UINT32_MAX) return 0;
+    const FuncExecMeta *g = vm->funcs + child;
+    uint32_t take;
+    if ((g->init_kind != FIELD_LT && g->init_kind != FIELD_GT) ||
+        !g->code || g->aot_fn || !vm->jit_fns[child] ||
+        vm->reg_stack_end - base < f->num_regs + g->num_regs ||
+        !compare_arguments(cage, g, base[0], base[1], &take)) return 0;
+    *out = take ? base[0] : base[1];
+    return 1;
+}
+
 __attribute__((noinline)) uint32_t ibex_try_field_read(
     VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t id,
     uint64_t receiver, uint32_t argc, uint64_t arg, uint32_t budget,
@@ -413,10 +452,9 @@ __attribute__((noinline)) uint32_t ibex_try_field_read(
             (f->init_kind == FORWARD_ARRAY_READ && f->init_data))) {
         return field_stack(vm, cage, f, off, arg, out);
     }
-    if (f->init_kind == FIELD_PUSH) return 0;
     uint32_t ticks = 1;
-    if (f->init_kind == FORWARD_ARRAY_READ) {
-        /* Re-resolve the method before bypassing either frame. The second
+    if (f->init_kind == FORWARD_ARRAY_READ || f->init_kind == FIELD_PUSH) {
+        /* @ref LLP 0007.019#2.2 — re-resolve before bypassing either frame. The second
          * closure must also have completed warmup and have stack space. */
         uint64_t callee;
         if (budget <= 2u || pending + 1 >= vm->frames_end || cage[off] != CELL_OBJECT ||
@@ -424,11 +462,16 @@ __attribute__((noinline)) uint32_t ibex_try_field_read(
         uint32_t child = forwarded_closure_id(vm, callee);
         if (child == UINT32_MAX) return 0;
         const FuncExecMeta *g = vm->funcs + child;
-        if (g->init_kind != FIELD_ARRAY_READ || g->num_params != argc ||
-            !g->code || g->aot_fn || vm->jit_fns[child] || vm->jit_hotness[child] != 0xffffu ||
+        int push = f->init_kind == FIELD_PUSH;
+        if ((push && !f->init_data) || g->init_kind != (push ? FIELD_PUSH : FIELD_ARRAY_READ) ||
+            g->num_params != argc || !g->code || g->aot_fn || vm->jit_fns[child] || vm->jit_hotness[child] != 0xffffu ||
             vm->reg_stack_end - base < f->num_regs + g->num_regs) return 0;
         off = field_object(cage, off, g->ics);
         if (!off) return 0;
+        if (push) {
+            if (cage[off] != CELL_ARRAY || !field_stack(vm, cage, g, off, arg, out)) return 0;
+            return 2;
+        }
         ticks = 2;
     }
     uint8_t *arr = cage + off;
