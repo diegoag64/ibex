@@ -1224,6 +1224,8 @@ impl<'a> Arm64Emitter<'a> {
                 }
                 self.store_gp(dst, X_SCR0);
             }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardClosureFn { val, fn_id, deopt } => self.guard_closure(*val, *fn_id, *deopt),
             HirOp::ChargeCallFuel { count, deopt } => {
                 self.charge_call_fuel(*count, *deopt);
             }

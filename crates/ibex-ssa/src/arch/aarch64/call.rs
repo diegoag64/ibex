@@ -11,7 +11,44 @@ fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
     Some(u64::from(pc) | (u64::from(len) << 32) | (u64::from(dst) << 40) | (u64::from(argc) << 48))
 }
 
+// x5 holds the tagged callee. Leave the checked closure address in X_SCR2.
+fn same_module_closure(a: &mut Arm64Asm<'_>, miss: Label) {
+    a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);
+    a.b_cond(ArmCond::Ne, miss);
+    a.cbz_w(5, miss);
+    a.add_x_uxtw(X_SCR2, X_CAGE, 5);
+    a.ldrb_w(X_SCR1, X_SCR2, 0);
+    a.cmp_w_imm(X_SCR1, u32::from(CELL_CLOSURE));
+    a.b_cond(ArmCond::Ne, miss);
+    a.ldr_w(X_SCR1, X_SCR2, CL_OFF_MOD_ID as u32);
+    a.ldr_w(X_SCR0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+    a.cmp_w(X_SCR0, X_SCR1);
+    a.b_cond(ArmCond::Ne, miss);
+}
+
+// @ref LLP 0032.003#2.1 — recheck the live callee before charging an inlined call.
+fn check_target(a: &mut Arm64Asm<'_>, id: u32, miss: Label) {
+    same_module_closure(a, miss);
+    a.ldr_w(
+        X_SCR1,
+        X_SCR2,
+        core::mem::offset_of!(ibex_heap::ClosureCell, header.extra) as u32,
+    );
+    a.cmp_w_const(X_SCR1, X_SCR0, id);
+    a.b_cond(ArmCond::Ne, miss);
+}
+
 impl Arm64Emitter<'_> {
+    pub(super) fn guard_closure(&mut self, val: ValId, id: u32, deopt: u32) {
+        let miss = self.alloc_deopt_stub(deopt);
+        if std::env::var_os("IBEX_JIT_NO_ARM_CLOSURE").is_some() {
+            Arm64Asm::new(&mut self.buf).b(miss);
+            return;
+        }
+        self.load_gp(5, val);
+        check_target(&mut Arm64Asm::new(&mut self.buf), id, miss);
+    }
+
     pub(super) fn guest_call(&mut self, inst: &crate::hir::HirInst, deopt: u32) {
         // @ref LLP 0032.001#2.2 — calling out of an admitted loop is independent of its guards.
         let miss = if matches!(inst.op, HirOp::Call { .. })
@@ -286,16 +323,7 @@ impl Arm64Emitter<'_> {
         };
         // Only a same-module closure uses the ordinary guest-frame helper.
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);
-        a.b_cond(ArmCond::Ne, miss);
-        a.add_x_uxtw(X_SCR2, X_CAGE, 5);
-        a.ldrb_w(X_SCR1, X_SCR2, 0);
-        a.cmp_w_imm(X_SCR1, u32::from(CELL_CLOSURE));
-        a.b_cond(ArmCond::Ne, miss);
-        a.ldr_w(X_SCR1, X_SCR2, CL_OFF_MOD_ID as u32);
-        a.ldr_w(X_SCR0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
-        a.cmp_w(X_SCR0, X_SCR1);
-        a.b_cond(ArmCond::Ne, miss);
+        same_module_closure(&mut a, miss);
         a.ldr_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
         a.cmp_w_imm(X_SCR1, C_AOT_MAX_DEPTH);
         a.b_cond(ArmCond::Cs, miss);
@@ -441,4 +469,49 @@ fn compact_site_keeps_high_pc_bits_and_rejects_truncation() {
         assert_eq!(compact_site(1, next, 0, 0), None);
     }
     assert_eq!(compact_site(1, 2, 0, 65536), None);
+}
+
+#[test]
+fn closure_target_requires_both_module_and_full_function_id() {
+    const ID: u32 = 0xa123_0456;
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    let miss = a.buf.new_label();
+    let saved = exit::SavedPairs::new(&[], 0);
+    saved.enter(&mut a, 0);
+    a.mov_x(X_VM, 0);
+    a.mov_x(X_CAGE, 1);
+    a.mov_x(5, 2);
+    a.mov_imm64(0, 0);
+    check_target(&mut a, ID, miss);
+    a.mov_imm64(0, 1);
+    a.buf.bind(miss);
+    saved.leave(&mut a, 0);
+    a.ret();
+
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let entry = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+    // SAFETY: the stub follows AAPCS64, saves the pinned registers and
+    // returns a zero-extended word. The engine owns its code throughout.
+    let check: unsafe extern "C" fn(*const u32, *const u32, u64) -> u64 =
+        unsafe { core::mem::transmute(entry) };
+    let mut state = [0u32; VM_OFF_CUR_MODULE_ID / 4 + 1];
+    state[VM_OFF_CUR_MODULE_ID / 4] = 0x10007;
+    let callee = VAL_PTAG_OBJECT | 8;
+    for (val, kind, module, id, expected) in [
+        (callee, CELL_CLOSURE, 0x10007, ID, 1),
+        (callee, CELL_CLOSURE, 7, ID, 0),
+        (callee, CELL_CLOSURE, 0x10007, 0x456, 0),
+        (callee, CELL_OBJECT, 0x10007, ID, 0),
+        (VAL_PTAG_STRING | 8, CELL_CLOSURE, 0x10007, ID, 0),
+        (VAL_PTAG_OBJECT, CELL_CLOSURE, 0x10007, ID, 0),
+    ] {
+        let mut cage = [0u32; 2 + CL_OFF_UPVALS / 4];
+        cage[2] = u32::from(kind) | 0x30000;
+        cage[3] = id;
+        cage[2 + CL_OFF_MOD_ID / 4] = module;
+        // SAFETY: both arrays cover every load at offsets zero and eight.
+        let result = unsafe { check(state.as_ptr(), cage.as_ptr(), val) };
+        assert_eq!(result, expected, "{val:x} {kind} {module} {id}");
+    }
 }

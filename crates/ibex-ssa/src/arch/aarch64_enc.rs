@@ -162,6 +162,10 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x9B00_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd);
     }
 
+    pub fn udiv_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x1ac0_0800 | (rm << 16) | (rn << 5) | rd);
+    }
+
     pub fn mul_w(&mut self, rd: u32, rn: u32, rm: u32) {
         // MADD Wd, Wn, Wm, WZR
         self.ins(0x1B00_7C00 | (rm << 16) | (rn << 5) | rd);
