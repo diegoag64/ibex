@@ -484,6 +484,19 @@ globalThis.__write = () => { globalThis.__view[0] = 123; return String(globalThi
 }
 
 #[test]
+fn length_reads_throw_for_null_and_undefined() {
+    let src = r#"
+        function lengthOf(value) {
+            try { return String(value.length); }
+            catch (e) { return e instanceof TypeError ? "TypeError" : e.name; }
+        }
+        globalThis.__out = [lengthOf("abc"), lengthOf(null), lengthOf([1]),
+                            lengthOf(undefined), lengthOf({}), String(null?.length)].join(",");
+    "#;
+    assert_all_modes(src, "3,TypeError,1,TypeError,undefined,undefined");
+}
+
+#[test]
 fn cached_accessors_throw_into_the_handler_at_the_first_instruction() {
     // At the start of a try block, even a one-byte error in the saved
     // instruction length would unwind past the handler.

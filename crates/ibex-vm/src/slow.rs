@@ -834,7 +834,13 @@ pub unsafe extern "C" fn ibex_slow_get_length_dispatch(
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.get_length += 1;
-    crate::pic_cache::slow_get_length_impl(vm, Value(obj_raw), unsafe { getter.as_mut() })
+    let recv = Value(obj_raw);
+    if recv.is_null() || recv.is_undefined() {
+        let err = vm.make_type_error("Cannot read properties of null or undefined");
+        set_throw(vm, err);
+        return Value::UNDEFINED.raw();
+    }
+    crate::pic_cache::slow_get_length_impl(vm, recv, unsafe { getter.as_mut() })
 }
 
 #[unsafe(no_mangle)]
