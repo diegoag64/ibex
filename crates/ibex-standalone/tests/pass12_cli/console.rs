@@ -937,3 +937,134 @@ assert.throws(()=>diff([1],['1']),{code:'ERR_INVALID_ARG_TYPE'})
 console.log('ok')
 "#);
 }
+
+// @ref LLP 0019.003#32-binary-data — exact host storage, code units and live ranges.
+#[test]
+fn buffer_codecs_preserve_units_and_storage() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { isAscii, isUtf8 } from 'node:buffer';
+const text = 'A\x80\u0101\ud800\ud83d\ude01';
+const bytes = Buffer.from(text, 'ucs2');
+assert.equal(bytes.toString('hex'), '41008000010100d83dd801de');
+assert.equal(bytes.toString('utf16le'), text);
+assert.equal(bytes.toString('ucs2', 2, 9), text.slice(1,4));
+assert.equal(Buffer.from([1]).toString('ucs2'), '');
+for (const enc of ['binary','latin1','ascii']) {
+  const b = Buffer.from(text,enc);
+  assert.equal(b.toString('hex'),'418001003d01');
+  assert.equal(b.toString(enc), enc === 'ascii' ? 'A\0\x01\0=\x01' : 'A\x80\x01\0=\x01');
+}
+assert.equal(Buffer.from('\u0141\u0142','base64').toString('hex'),'00');
+const raw = Buffer.from([255,65,0xc3,0x80,255]);
+assert(isAscii(raw.subarray(1,2)));
+assert(!isAscii(raw.subarray(1,4)));
+assert(isUtf8(raw.subarray(1,4)));
+assert(!isUtf8(raw.subarray(1,3)));
+assert(!isUtf8(raw));
+assert(isAscii(new DataView(raw.buffer,raw.byteOffset+1,1)));
+const save = Buffer.poolSize;
+Buffer.poolSize = 32;
+for (const enc of ['utf8','latin1','utf16le','base64','hex']) {
+  const value = '61626364'.repeat(8);
+  const a = Buffer.from(value,enc), b = Buffer.from(value,enc);
+  assert(Buffer.isBuffer(a));
+  assert.equal(a.byteOffset,0);
+  assert.equal(a.buffer.byteLength,a.length);
+  assert.notEqual(a.buffer,b.buffer);
+  a[0] ^= 1;
+  assert.notEqual(a[0],b[0]);
+}
+Buffer.poolSize = save;
+const dst = Buffer.alloc(8,0x2e);
+assert.equal(dst.write('a€',1,3,'utf8'),1);
+assert.equal(dst.write('AB',2,3,'ucs2'),2);
+assert.equal(dst.toString('hex'),'2e6141002e2e2e2e');
+const repeat = Buffer.from('abcdefghi');
+repeat.fill(repeat.subarray(2,5),1,8);
+assert.equal(repeat.toString(),'acdecdeci');
+repeat.fill('x',2,5);
+assert.equal(repeat.toString(),'acxxxdeci');
+if (typeof SharedArrayBuffer !== 'undefined') {
+  const shared = Buffer.from(new SharedArrayBuffer(12));
+  shared.fill('ab',1,10);
+  assert.equal(shared.toString('ascii',1,10),'ababababa');
+  assert(isAscii(shared));
+}
+console.log('ok');
+"#);
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — nested snapshots
+// preserve the removed listener, receiver and argument count.
+#[test]
+fn event_pair_snapshot_survives_recursive_removal() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+const ee = new EventEmitter(), log = [];
+function second(...args) { assert.equal(this,ee); log.push(args); }
+second.apply = null;
+ee.on('x', value => {
+  log.push(value);
+  if (value === 1) {
+    ee.off('x',second);
+    ee.once('x',second);
+    ee.emit('x',2,3);
+  }
+});
+ee.on('x',second);
+assert(ee.emit('x',1));
+assert.deepEqual(log,[1,2,[2,3],[1]]);
+console.log('ok');
+"#);
+}
+
+// @ref LLP 0019.003#31-paths — dirty paths preserve unresolved parents,
+// clamping only at an absolute root. Wide strings keep their code units.
+#[test]
+fn posix_components_distinguish_root_and_relative_parents() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { posix as p } from 'node:path';
+assert.equal(p.normalize('../../x/..//../'), '../../../');
+assert.equal(p.normalize('/../../x/..//../'), '/');
+assert.equal(p.join('/a//','b','./c','../../d/'), '/a/d/');
+assert.equal(p.join('', '.',''), '.');
+assert.equal(p.resolve('/x/y/z','..','../file'), '/x/file');
+assert.equal(p.resolve('/a/..','./'), '/');
+assert.equal(p.normalize('ø/./a/../\ud800//'), 'ø/\ud800/');
+assert.throws(()=>p.join('a','',null),{code:'ERR_INVALID_ARG_TYPE'});
+console.log('ok');
+"#);
+}
+
+// @ref LLP 0019.003#41-file-io — whole-file reads own independent, exact buffers.
+#[test]
+fn binary_file_results_keep_a_private_view() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import {join} from 'node:path';
+const dir = fs.mkdtempSync(join(os.tmpdir(),'ibex-bytes-'));
+const file = join(dir,'data');
+try {
+  for (const value of [Buffer.alloc(0),Buffer.from([0,255,1]),Buffer.alloc(65537,42)]) {
+    fs.writeFileSync(file,value);
+    const a = fs.readFileSync(file);
+    const b = await fs.promises.readFile(file);
+    assert.notEqual(a.buffer,b.buffer);
+    for (const result of [a,b]) {
+      assert.equal(Object.getPrototypeOf(result),Buffer.prototype);
+      assert.equal(result.byteOffset,0);
+      assert.equal(result.buffer.byteLength,result.length);
+      assert(result.equals(value));
+    }
+    if (a.length) a[0] ^= 1;
+    assert(b.equals(value));
+  }
+} finally { fs.rmSync(dir,{recursive:true,force:true}); }
+console.log('ok');
+"#);
+}

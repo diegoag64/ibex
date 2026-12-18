@@ -12,6 +12,8 @@ pub(super) const FIND: u16 = 183;
 pub(super) const UTF8_LENGTH: u16 = 184;
 pub(super) const DECODE: u16 = 185;
 pub(super) const ENCODE: u16 = 186;
+pub(super) const VALID: u16 = 187;
+pub(super) const REPEAT: u16 = 188;
 
 struct Span {
     handle: u32,
@@ -59,7 +61,7 @@ pub(super) fn read_target(vm: &mut Vm, view: Value, len: usize) -> Option<&mut [
         return None;
     }
     // SAFETY: the EPT checks generation, writable non-shared backing and bounds.
-    // The exclusive VM borrow lasts through the syscall, without reentry or GC.
+    // The exclusive VM borrow lasts through the write, without reentry or GC.
     unsafe {
         vm.heap
             .ept
@@ -123,11 +125,63 @@ pub(super) fn utf8_length(vm: &Vm, value: Value) -> Option<Value> {
     Some(Value::from_f64(len as f64))
 }
 
-// @ref LLP 0019.003#32-binary-data — accept only the canonical subset here.
-// Hand all other inputs back to Node's forgiving decoder without a guest throw.
+// @ref LLP 0019.003#32-binary-data — validate the live view without
+// materializing a string. The shim handles shared and detached views.
+pub(super) fn valid(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let &[view, ascii] = args else {
+        return Ok(Value::UNDEFINED);
+    };
+    let Some(data) = bytes(vm, view) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let valid = if ascii.as_bool() == Some(true) {
+        data.is_ascii()
+    } else {
+        encoding_rs::Encoding::utf8_valid_up_to(data) == data.len()
+    };
+    let len = data.len();
+    charge(vm, len)?;
+    Ok(Value::from_bool(valid))
+}
+
+// @ref LLP 0019.003#32-binary-data — the first copy has already handled
+// overlap. Double the initialized prefix inside one exclusive view borrow.
+pub(super) fn repeat(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let &[view, start, end, size] = args else {
+        return Ok(Value::FALSE);
+    };
+    let (Some(start), Some(end), Some(mut n)) = (index(start), index(end), index(size)) else {
+        return Ok(Value::FALSE);
+    };
+    if n == 0 || start >= end || n >= end - start {
+        return Ok(Value::FALSE);
+    }
+    let Some(view) = read_target(vm, view, end) else {
+        return Ok(Value::FALSE);
+    };
+    let range = &mut view[start..];
+    while n < range.len() {
+        let count = n.min(range.len() - n);
+        range.copy_within(..count, n);
+        n += count;
+    }
+    charge(vm, n)?;
+    Ok(Value::TRUE)
+}
+
+fn charge(vm: &mut Vm, len: usize) -> Result<(), Value> {
+    let units = len as u64 / 2048 * 8;
+    if units != 0 && vm.charge_runtime_fuel(units).is_err() {
+        return Err(Value::UNDEFINED);
+    }
+    Ok(())
+}
+
+// The mode numbers are shared with codecMode in cli_buffer.js. Keep the
+// permissive hex/Base64 fallback and TextEncoder for non-ASCII UTF-8 input.
 pub(super) fn decode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     use base64_simd::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
-    let &[s, hex, url] = args else {
+    let &[s, mode] = args else {
         return Ok(Value::UNDEFINED);
     };
     if !s.is_string() {
@@ -135,29 +189,39 @@ pub(super) fn decode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     }
     // SAFETY: read only the live string argument until the decoder returns owned bytes.
     let (raw, wide, _, _) = unsafe { ibex_vm::string::string_parts(&vm.heap, s.as_ptr().unwrap()) };
-    if wide {
-        return Ok(Value::UNDEFINED);
-    }
-    let units = raw.len() as u64 / 2048 * 8;
-    let bytes = if hex.as_bool() == Some(true) {
-        hex_simd::decode_to_vec(raw).ok()
-    } else {
-        // Node stops at the first padding byte, even between two valid blocks.
-        let end = memchr::memchr(b'=', raw).unwrap_or(raw.len());
-        let codec = if url.as_bool() == Some(true) {
-            URL_SAFE_NO_PAD
-        } else {
-            STANDARD_NO_PAD
-        };
-        codec.decode_to_vec(&raw[..end]).ok()
+    let len = raw.len();
+    let bytes = match mode.as_f64() {
+        Some(0.0) if !wide && raw.is_ascii() => Some(raw.to_vec()),
+        Some(1.0) if !wide => hex_simd::decode_to_vec(raw).ok(),
+        Some(m @ (2.0 | 3.0)) if !wide => {
+            // Node stops at the first padding byte, even between two valid blocks.
+            let end = memchr::memchr(b'=', raw).unwrap_or(len);
+            let codec = if m == 3.0 {
+                URL_SAFE_NO_PAD
+            } else {
+                STANDARD_NO_PAD
+            };
+            codec.decode_to_vec(&raw[..end]).ok()
+        }
+        // ASCII input is an alias for Latin-1. Truncate each code unit,
+        // including each half of a surrogate pair, to its low byte.
+        Some(4.0 | 5.0) if wide => {
+            Some(raw.as_chunks::<2>().0.iter().map(|unit| unit[0]).collect())
+        }
+        Some(4.0 | 5.0) => Some(raw.to_vec()),
+        Some(6.0) if wide => Some(raw.to_vec()),
+        Some(6.0) => Some(widen(raw)),
+        _ => return Ok(Value::UNDEFINED),
     };
-    if units != 0 && vm.charge_runtime_fuel(units).is_err() {
-        return Err(Value::UNDEFINED);
-    }
+    charge(vm, len)?;
     match bytes {
         Some(bytes) => super::alloc_u8_array(vm, bytes),
         None => Ok(Value::UNDEFINED),
     }
+}
+
+fn widen(data: &[u8]) -> Vec<u8> {
+    data.iter().flat_map(|&b| [b, 0]).collect()
 }
 
 // @ref LLP 0019.003#32-binary-data — Buffer and file reads preserve the BOM
@@ -189,10 +253,7 @@ impl Text {
     }
 
     fn charged(self, vm: &mut Vm, len: usize) -> Result<Value, Value> {
-        let units = len as u64 / 2048 * 8;
-        if units != 0 && vm.charge_runtime_fuel(units).is_err() {
-            return Err(Value::UNDEFINED);
-        }
+        charge(vm, len)?;
         self.finish(vm)
     }
 
@@ -261,6 +322,11 @@ pub(super) fn encode(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
                 .encode_to_string(data)
                 .into_bytes(),
         ),
+        Some(4.0) if data.is_ascii() => Text::Ascii(data.to_vec()),
+        Some(4.0) => Text::Wide(widen(data)),
+        Some(5.0) => Text::Ascii(data.iter().map(|b| b & 127).collect()),
+        // Drop the odd trailing byte without replacing unpaired surrogates.
+        Some(6.0) => Text::Wide(data[..len & !1].to_vec()),
         _ => return Ok(Value::UNDEFINED),
     };
     text.charged(vm, len)

@@ -632,6 +632,7 @@ process.nextTick(function() {
   throw Error('plain');
 });
 process.nextTick(function(x,y) {log.push(this===undefined,x,y)},'with','args');
+process.nextTick((a,b)=>{ throw Error(a+b); },'with','args');
 storage = new AsyncLocalStorage();
 storage.run('inside',()=>process.nextTick(()=>{throw Error('captured')}));
 process.nextTick(()=>log.push('last'));
@@ -640,7 +641,7 @@ Promise.resolve().then(()=>console.log(log.join(' ')));
         &[],
         &[],
         0,
-        "true 0 plain root true with args captured inside last nested",
+        "true 0 plain root true with args withargs root captured inside last nested",
     );
 }
 

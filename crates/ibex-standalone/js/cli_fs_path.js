@@ -3,7 +3,9 @@
 export function init(host, handle) {
   const {Date, ReadableStream, URL} = globalThis;
   const dateNow = Date.now;
+  const {setPrototypeOf} = Object;
   const { Buffer, EventEmitter, normEnc, modules, getOsInfo } = handle._ctx;
+  const fileBufferPrototype = Buffer?.prototype;
 
   // @ref LLP 0019.003#31-paths — both dialects are lexical on every host.
   function received(value) {
@@ -17,6 +19,10 @@ export function init(host, handle) {
     return s;
   }
   function components(tail, sep, absolute) {
+    if (sep === "/" && host.pathComponents) {
+      const result = host.pathComponents(tail,absolute);
+      if (result !== undefined) return result;
+    }
     const out = [];
     for (const part of tail.split(sep)) {
       if (!part || part === ".") continue;
@@ -65,8 +71,14 @@ export function init(host, handle) {
       const absolute = s[0] === sep;
       return {device:"", absolute, end:absolute ? 1 : 0};
     }
+    // @ref LLP 0019.003#31-paths — a POSIX path without repeated slashes
+    // or possible dot components already has its normalized spelling.
+    function simple(s) {
+      return s && s[0] !== "." && !s.includes("//") && !s.includes("/.");
+    }
     function normalize(input) {
       const s = convert(pathString(input));
+      if (!win && simple(s)) return s;
       const root = rootOf(s);
       let {device, absolute, end} = root;
       // Device namespaces allow the first segment after the prefix to change.
@@ -91,13 +103,19 @@ export function init(host, handle) {
       return device + (absolute ? sep : "") + tail;
     }
     function join(...parts) {
-      const nonempty = [];
-      for (const part of parts) if (pathString(part)) nonempty.push(part);
-      if (!nonempty.length) return ".";
-      let joined = nonempty.join(sep);
+      let count = 0;
+      for (let i = 0; i < parts.length; i++) {
+        if (pathString(parts[i])) {
+          if (count !== i) parts[count] = parts[i];
+          count++;
+        }
+      }
+      if (!count) return ".";
+      if (count !== parts.length) parts.length = count;
+      let joined = parts.join(sep);
       // A DOS device in an argument is opaque to Windows path joining.
-      if (win && nonempty.some(part => deviceName.test(part))) return convert(joined);
-      if (win && !/^[\\/]{2}[^\\/]/.test(nonempty[0])) joined = joined.replace(/^[\\/]{2,}/, sep);
+      if (win && parts.some(part => deviceName.test(part))) return convert(joined);
+      if (win && !/^[\\/]{2}[^\\/]/.test(parts[0])) joined = joined.replace(/^[\\/]{2,}/, sep);
       return normalize(joined);
     }
     function resolve(...parts) {
@@ -110,8 +128,14 @@ export function init(host, handle) {
           if (win && device && hasDrive(device)) s = handle._ctx.proc.env["=" + device.toUpperCase()] || s;
           if (!win && getOsInfo().platform === "win32") s = s.replaceAll("\\","/").replace(/^[a-z]:/i,"");
         }
-        s = convert(s);
         if (!s) continue;
+        if (!win) {
+          tail = tail ? s + "/" + tail : s;
+          if (s[0] !== "/") continue;
+          if (simple(tail)) return tail.length > 1 && tail.endsWith("/") ? tail.slice(0,-1) : tail;
+          return "/" + components(tail,sep,true);
+        }
+        s = convert(s);
         const root = rootOf(s);
         if (root.device && device && key(root.device) !== key(device)) {
           if (i < 0) absolute = true;
@@ -613,7 +637,9 @@ export function init(host, handle) {
     if (file !== 0 && enc && normEnc(enc) === "utf8")
       return run("fsReadFileUtf8", args, cb, null, opts?.signal);
     return run("fsReadFile", args, cb, raw => {
-      const buf = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+      // @ref LLP 0019.003#41-file-io — the host hands off a fresh, exact
+      // Uint8Array. Keep its view and storage together as the result.
+      const buf = setPrototypeOf(raw,fileBufferPrototype);
       return enc ? buf.toString(enc) : buf;
     }, opts?.signal);
   }
@@ -663,8 +689,14 @@ export function init(host, handle) {
       : cb;
     try {
       const big = !!opts?.bigint;
-      const proto = complete || big ? undefined : Stats.prototype;
-      return run("fsStat", [toPathStr(path),link,big,proto], complete, raw => makeStats(raw,big));
+      const name = toPathStr(path);
+      if (complete) return run("fsStat",[name,link,big],complete,raw => makeStats(raw,big));
+      // @ref LLP 0019.003#41-file-io — synchronous metadata needs neither
+      // an argument array nor a completion closure. Keep the host's path checks.
+      let raw;
+      try { raw = host.fsStat(name,link,big,big ? undefined : Stats.prototype); }
+      catch (err) { throw fileError(err); }
+      return makeStats(raw,big);
     } catch (e) {
       if (cb || !optional || !missing(e)) throw e;
     }
@@ -679,8 +711,10 @@ export function init(host, handle) {
     const convert = pathEncoding(opts);
     const args = [toPathStr(path), types, !!opts?.recursive];
     if (!cb && types) args.push(Dirent.prototype);
+    // The sync host has already installed Dirent.prototype on every entry.
+    if (!convert && (!types || !cb)) return run("fsReaddir",args,cb);
     return run("fsReaddir", args, cb, entries => {
-      if (!types) return convert ? entries.map(convert) : entries;
+      if (!types) return entries.map(convert);
       for (const entry of entries) {
         if (cb) Object.setPrototypeOf(entry, Dirent.prototype);
         if (convert) entry.name = convert(entry.name);

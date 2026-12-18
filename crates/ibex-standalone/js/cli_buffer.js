@@ -4,6 +4,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   // after a context replaces its public typed array constructors.
   const {Array,ArrayBuffer,DataView,Math,Number,Object,SharedArrayBuffer,String,Symbol,SyntaxError,Uint8Array,Uint32Array} = globalThis;
   // @ref LLP 0019.003#32-binary-data — capture before userland can replace the codecs.
+  const {setPrototypeOf} = Object;
   const {toHex, toBase64} = Uint8Array.prototype;
   const {fromHex, fromBase64} = Uint8Array;
   const urlOptions = {alphabet:"base64url", omitPadding:true};
@@ -29,10 +30,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   }
   function decodeHex(str) {
     const clean = String(str);
-    if (host?.bufferDecode) {
-      const bytes = host.bufferDecode(clean,true,false);
-      if (bytes) return bytes;
-    } else if (fromHex) {
+    if (!host?.bufferDecode && fromHex) {
       try { return fromHex(clean); }
       catch (e) { if (!(e instanceof SyntaxError)) throw e; }
     }
@@ -73,10 +71,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
 
   function decodeBase64(str, url) {
     const s = String(str);
-    if (host?.bufferDecode) {
-      const bytes = host.bufferDecode(s,false,url);
-      if (bytes) return bytes;
-    } else if (fromBase64) {
+    if (!host?.bufferDecode && fromBase64) {
       try { return fromBase64(s,url ? urlOptions : undefined); }
       catch (e) { if (!(e instanceof SyntaxError)) throw e; }
     }
@@ -86,7 +81,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     let buf = 0;
     let count = 0;
     for (let i = 0; i < s.length; i++) {
-      const c = s.charCodeAt(i);
+      const c = s.charCodeAt(i) & 255;
       if (c === 61) break;
       if (c >= 128) continue;
       const v = _b64Lut[c];
@@ -142,6 +137,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   }
 
   function encodingName(enc) {
+    if (enc === "utf8" || enc === "hex" || enc === "base64") return enc;
     const e = String(enc).toLowerCase();
     if (e === "utf8" || e === "utf-8") return "utf8";
     if (e === "utf16le" || e === "utf-16le" || e === "ucs2" || e === "ucs-2") return "utf16le";
@@ -218,12 +214,15 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   // @ref LLP 0019.003#32-binary-data — reserve before reading array
   // elements. Their getters may recursively allocate from the same pool.
   let pool, cursor = 0;
-  function allocate(size) {
+  function allocate(size, owned) {
     const n = sizeOf(size);
     const capacity = Buffer.poolSize;
     if (!pooling || !n || !Number.isSafeInteger(capacity) || capacity <= 0 ||
-        capacity >= heapLimit || n >= (capacity >>> 1))
-      return new FastBuffer(n);
+        capacity >= heapLimit || n >= (capacity >>> 1)) {
+      // @ref LLP 0019.003#32-binary-data — only the private host decoder
+      // supplies fresh, exact storage. A caller's view always gets copied.
+      return owned ? setPrototypeOf(owned,FastBuffer.prototype) : new FastBuffer(n);
+    }
     if (!pool || n > pool.byteLength - cursor) {
       pool = new ArrayBuffer(capacity);
       marked.add(pool);
@@ -231,6 +230,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     }
     const out = new FastBuffer(pool,cursor,n);
     cursor += Math.ceil(n / 8) * 8;
+    if (owned) out.set(owned);
     return out;
   }
   function copyArray(source) {
@@ -259,21 +259,35 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     throw Object.assign(new TypeError("The first argument must be of type string or an instance of " +
       "Buffer, ArrayBuffer, or Array or an Array-like Object. Received " + received(value)),{code:"ERR_INVALID_ARG_TYPE"});
   }
-  function encodeString(value, encoding) {
+  // Keep in sync with host/bytes.rs. The caller has validated the encoding.
+  function codecMode(enc) {
+    return enc === "utf8" ? 0 : enc === "hex" ? 1 : enc === "base64" ? 2 :
+      enc === "base64url" ? 3 : enc === "latin1" ? 4 : enc === "ascii" ? 5 : 6;
+  }
+  function encodeString(value, encoding, asBuffer = false) {
     const enc = typeof encoding === "string" && encoding ? requireEncoding(encoding) : "utf8";
-    if (enc === "hex") return decodeHex(value);
-    if (enc === "base64" || enc === "base64url") return decodeBase64(value,enc === "base64url");
-    if (enc === "utf16le") return encodeUtf16le(value);
-    if (enc === "latin1" || enc === "ascii") return encodeLatin1(value);
-    return toUtf8Bytes(value);
+    // Host UTF-8 decoding succeeds only on ASCII, one byte per code unit.
+    const ascii = enc === "utf8";
+    const decoded = host?.bufferDecode?.(value,ascii ? 0 : codecMode(enc));
+    if (decoded) {
+      if (!asBuffer) return decoded;
+      return allocate(ascii ? value.length : viewLength.call(decoded),decoded);
+    }
+    let bytes;
+    if (enc === "hex") bytes = decodeHex(value);
+    else if (enc === "base64" || enc === "base64url") bytes = decodeBase64(value,enc === "base64url");
+    else if (enc === "utf16le") bytes = encodeUtf16le(value);
+    else if (enc === "latin1" || enc === "ascii") bytes = encodeLatin1(value);
+    else bytes = toUtf8Bytes(value);
+    return asBuffer ? copyArray(bytes) : bytes;
   }
   // Packages such as safer-buffer copy Node's enumerable static methods.
   // Legacy callers can also construct the factories with new.
   Object.assign(Buffer, {
     from: function from(value, encodingOrOffset, length) {
-      if (typeof value === "string") return copyArray(encodeString(value,encodingOrOffset));
-      if (rawBuffer(value)) return fromStorage(value, encodingOrOffset, length);
+      if (typeof value === "string") return encodeString(value,encodingOrOffset,true);
       if (ArrayBuffer.isView(value)) return copyArray(value);
+      if (rawBuffer(value)) return fromStorage(value, encodingOrOffset, length);
       // @ref LLP 0019.003#32-binary-data — fork IPC sends the JSON
       // representation of a Buffer. Restore a fresh copy of the bytes.
       if (value && typeof value === "object") {
@@ -392,12 +406,8 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       // @ref LLP 0019.003#32-binary-data — use the exact byte view. Keep
       // the typed codecs for shared storage and hosts without the bridge.
       if (host?.bufferEncode) {
-        const mode = enc === "utf8" ? 0 : enc === "hex" ? 1 :
-          enc === "base64" ? 2 : enc === "base64url" ? 3 : -1;
-        if (mode >= 0) {
-          const result = host.bufferEncode(slice,mode);
-          if (result !== undefined) return result;
-        }
+        const result = host.bufferEncode(slice,codecMode(enc));
+        if (result !== undefined) return result;
       }
       if (enc === "hex") return encodeHex(slice);
       if (enc === "base64") return encodeBase64(slice);
@@ -413,7 +423,9 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     }
     equals(other) {
       checkBytes(other,"otherBuffer");
-      return this.length === other.length && compareBytes(this,0,this.length,other,0,other.length) === 0;
+      const len = this.length;
+      if (len !== other.length) return false;
+      return compareBytes(this,0,len,other,0,len) === 0;
     }
     compare(target, targetStart = 0, targetEnd, sourceStart = 0, sourceEnd = this.length) {
       checkBytes(target, "target");
@@ -456,11 +468,15 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       if (value === "") return super.fill(0, start, end);
       const pattern = typeof value === "string" ? encodeString(value,encoding) : inputBytes(value);
       if (!pattern.length) throw Object.assign(new TypeError("Invalid fill value"), {code:"ERR_INVALID_ARG_VALUE"});
+      // @ref LLP 0019.003#32-binary-data — seed the range once, even
+      // when the pattern aliases the destination. Repeat within that view.
+      if (pattern.length === 1) return super.fill(pattern[0],start,end);
       let n = Math.min(pattern.length, end - start);
-      this.set(pattern.subarray(0, n), start);
+      this.set(n === pattern.length ? pattern : pattern.subarray(0,n),start);
+      if (start + n < end && host?.bufferRepeat?.(this,start,end,n)) return this;
       while (start + n < end) {
         const count = Math.min(n, end - start - n);
-        this.set(new Uint8Array(this.buffer, this.byteOffset + start, count), start + n);
+        copyWithin.call(this,start + n,start,start + count);
         n += count;
       }
       return this;
@@ -484,7 +500,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
       }
       const off = offset;
       const enc = requireEncoding(encoding || "utf8");
-      const bytes = Buffer.from(str, enc);
+      const bytes = encodeString(str,enc);
       const maxLen = length === undefined ? this.length - off : length;
       let n = Math.min(bytes.length, maxLen, this.length - off);
       if (n <= 0) return 0;
@@ -498,7 +514,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
         const seqLen = lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : (lead & 0xf8) === 0xf0 ? 4 : 1;
         if (i + seqLen > n) n = i;
       }
-      if (n > 0) this.set(bytes.subarray(0, n), off);
+      if (n > 0) this.set(n === bytes.length ? bytes : bytes.subarray(0,n),off);
       return n;
     }
     slice(start, end) {
@@ -647,6 +663,7 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     return -1;
   }
   const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
+  const {copyWithin} = typedArray;
   const viewTag = Object.getOwnPropertyDescriptor(typedArray,Symbol.toStringTag).get;
   const viewLength = Object.getOwnPropertyDescriptor(typedArray,"length").get;
   const viewBuffer = Object.getOwnPropertyDescriptor(typedArray,"buffer").get;
@@ -675,12 +692,12 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
   }
   // @ref LLP 0019.003#32-binary-data — a reversed range contributes zero bytes.
   function compareBytes(a, start, end, b, other, limit) {
-    const left = Math.max(0, end - start), right = Math.max(0, limit - other);
-    const n = Math.min(left, right);
-    if (host?.bufferCompare && n >= 16) {
+    if (host?.bufferCompare) {
       const result = host.bufferCompare(a,start,end,b,other,limit);
       if (result !== undefined) return result;
     }
+    const left = Math.max(0, end - start), right = Math.max(0, limit - other);
+    const n = Math.min(left, right);
     for (let i = 0; i < n; i++) {
       const x = a[start + i], y = b[other + i];
       if (x !== y) return x < y ? -1 : 1;
@@ -854,10 +871,14 @@ export function init(standalone = false, heapLimit = 0x7fffffff) {
     return view ? new Uint8Array(raw, input.byteOffset, input.byteLength) : new Uint8Array(raw);
   }
   function isUtf8(input) {
+    const valid = host?.bufferValid?.(input,false);
+    if (valid !== undefined) return valid;
     const bytes = inputBytes(input);
     try { _tdFatal.decode(decoderBytes(bytes)); return true; } catch { return false; }
   }
   function isAscii(input) {
+    const valid = host?.bufferValid?.(input,true);
+    if (valid !== undefined) return valid;
     const bytes = inputBytes(input);
     for (let i = 0; i < bytes.length; i++) if (bytes[i] > 0x7f) return false;
     return true;

@@ -743,13 +743,14 @@ export function init(host, standalone, buffers, createEvents) {
       }
       if (chunk === null)
         throw Object.assign(new TypeError("May not write null values to stream"), {code:"ERR_STREAM_NULL_VALUES"});
-      if (!this.writableObjectMode) enc ||= this._defaultEncoding;
-      if (enc && (enc !== "buffer" || typeof chunk === "string") && !Buffer.isEncoding(enc)) writeEncoding(enc);
-      if (!this.writableObjectMode && (this._decodeStrings || typeof chunk !== "string")) {
+      const objects = this.writableObjectMode;
+      if (!objects) enc ||= this._defaultEncoding;
+      if (enc && enc !== "utf8" && (enc !== "buffer" || typeof chunk === "string") && !Buffer.isEncoding(enc)) writeEncoding(enc);
+      if (!objects && (this._decodeStrings || typeof chunk !== "string")) {
         chunk = streamBytes(chunk, enc);
         enc = "buffer";
       }
-      const len = this.writableObjectMode ? 1 : chunk.length;
+      const len = objects ? 1 : chunk.length;
       this._writes.push({chunk, enc, cb, len});
       this.writableLength += len;
       this._pumpWrites();
@@ -1232,14 +1233,14 @@ export function init(host, standalone, buffers, createEvents) {
     if (exiting) return;
     // @ref LLP 0019.003#46-test-runner — report a thrown assertion while
     // the originating async context is still active, as for timers.
-    // @ref LLP 0019.003#4-scheduling — most HTTP and stream ticks take no
-    // arguments. Keep the error boundary in the drain for these calls. A
-    // captured task must report a throw inside its own async context.
+    // @ref LLP 0019.003#4-scheduling — untracked ticks share the drain's
+    // error boundary. Captured tasks report throws inside their own context.
     const captured = handle._ctx.captureTick?.(fn,args);
     if (captured) ticks.push(captured);
     else if (standalone && !args.length) ticks.push(fn);
-    else ticks.push({fn:turn(fn), args});
+    else ticks.push({fn,args});
   };
+  const applyTick = Reflect.apply;
   const builtinTick = proc.nextTick;
   // @ref LLP 0019.003#4-scheduling — internal stream callbacks have no
   // arguments. Keep every tick in the same FIFO, including when the app
@@ -1262,8 +1263,12 @@ export function init(host, standalone, buffers, createEvents) {
           try { tick(); } catch (err) { uncaught(err); }
         } else {
           const fn = tick.fn;
-          if (tick.args) fn(...tick.args);
-          else fn();
+          if (!tick.args) fn();
+          else if (!standalone) fn(...tick.args);
+          else {
+            try { applyTick(fn,undefined,tick.args); }
+            catch (err) { uncaught(err); }
+          }
         }
       }
     }

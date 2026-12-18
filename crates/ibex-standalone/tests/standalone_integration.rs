@@ -348,6 +348,13 @@ function checkPaths(platform, cwd) {
   eq(path.win32, win);
   eq(path.posix, posix);
   eq(posix.join("a", "b"), "a/b");
+  eq(posix.join("", "a", "", "b/", ""), "a/b/");
+  eq(posix.join("a", "/b", "..", ".d"), "a/.d");
+  eq(posix.normalize("a/b.js/"), "a/b.js/");
+  eq(posix.normalize("//a/./b/../"), "/a/");
+  eq(posix.resolve("x", "/abc/", "sub/"), "/abc/sub");
+  eq(posix.resolve("x", "/abc", "../"), "/");
+  eq(posix.resolve("/abc", ".hidden", "b"), "/abc/.hidden/b");
   eq(posix.basename("a\\b"), "a\\b");
   eq(win.sep, "\\");
   eq(win.delimiter, ";");
