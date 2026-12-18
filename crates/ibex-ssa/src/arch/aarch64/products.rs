@@ -62,17 +62,22 @@ impl Arm64Emitter<'_> {
         a.mov_w(7, X_ZR);
         a.mov_imm64(2, (1u64 << (bits + 3)) - 1);
         a.mov_imm64(3, u64::from(0x8000_0000 | SV_TAG_MASK));
+        a.add_x_imm(0, 0, SVA_OFF_DATA as u32);
+        a.add_x_imm(1, 1, SVA_OFF_DATA as u32);
         a.cbz_w(8, doubles);
         let top = a.buf.new_label();
         a.buf.bind(top);
-        a.add_x_lsl(9, 0, 7, 2);
-        a.ldr_w(9, 9, SVA_OFF_DATA as u32);
-        // Remove the tag but keep 8*x. A negative SMI leaves the sign
-        // bit set. Every other representation leaves a nonzero low tag.
+        a.ldr_w_scaled(9, 0, 7);
+        a.ldr_w_scaled(10, 1, 7);
+        // Check both lanes together. After subtracting the SMI tag, a
+        // negative SMI has its sign bit set and any other representation
+        // has a nonzero low tag. Keep the original tagged addend in w10.
         a.sub_w_imm(9, 9, SV_TAG_SMI);
-        a.and_w(10, 9, 3);
-        a.cbnz_w(10, finish);
-        accumulate(&mut a, bits, top, finish);
+        a.sub_w_imm(8, 10, SV_TAG_SMI);
+        a.orr_w(8, 8, 9);
+        a.and_w(8, 8, 3);
+        a.cbnz_w(8, finish);
+        accumulate(&mut a, bits, top);
         a.b(finish);
         a.buf.bind(doubles);
         // Only bitwise operations consume the source, so truncation is
@@ -81,14 +86,17 @@ impl Arm64Emitter<'_> {
         a.mov_imm64(12, ibex_value::SMI_MAX as u64);
         let top = a.buf.new_label();
         a.buf.bind(top);
-        a.add_x_lsl(9, 0, 7, 3);
-        a.ldr_d(0, 9, DA_OFF_DATA as u32);
+        a.ldr_d_scaled(0, 0, 7);
+        a.ldr_w_scaled(10, 1, 7);
+        a.and_w(8, 10, 3);
+        a.cmp_w_imm(8, SV_TAG_SMI);
+        a.b_cond(ArmCond::Ne, finish);
         a.fcmp_d(0, 0);
         a.b_cond(ArmCond::Vs, finish);
         a.fcvtzs_x_d(9, 0);
         a.cmp_x(9, 12);
         a.b_cond(ArmCond::Hi, finish);
-        accumulate(&mut a, bits, top, finish);
+        accumulate(&mut a, bits, top);
         a.buf.bind(finish);
         // w7 is exactly the number of committed stores. w5 still holds
         // the incoming carry if the very first element failed.
@@ -118,20 +126,15 @@ impl Arm64Emitter<'_> {
     }
 }
 
-// Read both words before the overwrite, including for overlapping ranges.
+// Both loads precede this store, including for overlapping ranges.
 // The proof bounds the result to 28 remainder bits and 31 carry bits.
 // After scaling by eight, the destination tag stays in the low three bits.
-fn accumulate(a: &mut Arm64Asm<'_>, bits: u32, top: Label, finish: Label) {
-    a.add_x_lsl(11, 1, 7, 2);
-    a.ldr_w(10, 11, SVA_OFF_DATA as u32);
-    a.and_w(8, 10, 3);
-    a.cmp_w_imm(8, SV_TAG_SMI);
-    a.b_cond(ArmCond::Ne, finish);
+fn accumulate(a: &mut Arm64Asm<'_>, bits: u32, top: Label) {
     a.madd_x(9, 9, 4, 10);
     a.add_x_lsl(9, 9, 5, 3);
     a.and_w(10, 9, 2);
     a.lsr_x_imm(5, 9, bits + 3);
-    a.str_w(10, 11, SVA_OFF_DATA as u32);
+    a.str_w_scaled(10, 1, 7);
     a.add_x_imm(7, 7, 1);
     a.cmp_w(7, 6);
     a.b_cond(ArmCond::Cc, top);

@@ -537,6 +537,9 @@ pub(super) mod tests {
           }
           var a=[2,null,4], b=[1,null,3], x=0, hits=0;
           for(var j=0;j<68;++j) x+=copy(a,b,j&2,j,3);
+          print(copy(a,b,0.5,91,1),b[0.5],b[0]);
+          print(copy(a,b,-0,92,1),b[0]);
+          print(copy(a,b,4294967296,93,1),b[4294967296],b[0]);
           print(x,b[0],b[2],copy(b,b,0,268435455,3));
           print(copy(a,b,0,-268435456,2),b[0]);
           print(copy(a,b,2,-0,1),1/b[2]);

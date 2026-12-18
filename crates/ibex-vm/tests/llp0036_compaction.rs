@@ -61,6 +61,33 @@ fn cached_map_calls_follow_live_methods_and_reinserted_entries() {
 }
 
 #[test]
+fn cached_map_keys_rechecks_the_slot_and_keeps_a_live_cursor() {
+    // @ref LLP 0032.004#2.2 — a warm call must observe changes to both the method and map.
+    let src = r#"
+        function open(m) { return m.keys(); }
+        const m = new Map([[1, 10], [2, 20]]);
+        for (let i = 0; i < 10; ++i) open(m);
+        const it = open(m);
+        const out = [it.next().value];
+        m.clear();
+        m.set(3, 30);
+        out.push(it.next().value, it.next().done);
+        const keys = Map.prototype.keys;
+        Map.prototype.keys = Map.prototype.values;
+        out.push(open(m).next().value);
+        Map.prototype.keys = keys;
+        out.push(open(m).next().value);
+        let hits = 0;
+        Object.defineProperty(m, "keys", {get() { ++hits; return () => "own"; }});
+        out.push(open(m), hits);
+        return out.join(",");
+    "#;
+    for stress in [false, true] {
+        assert_eq!(run_js_with_cap(src, 16, stress), "1,3,true,30,3,own,1");
+    }
+}
+
+#[test]
 fn llp0036_lru_churn_bounded_under_8mib_cap() {
     // Test 1: Canonical JS LRU eviction idiom `map.delete(map.keys().next().value)` & Set equivalent.
     // On baseline 748be3f, 60_000 cycles leaks O(N) entries and OOMs under 8 MiB!

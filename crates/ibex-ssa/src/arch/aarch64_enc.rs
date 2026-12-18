@@ -350,6 +350,19 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x6D40_0000 | (dt2 << 10) | (rn << 5) | dt);
     }
 
+    // Register offsets in elements. W accesses scale by four, D by eight.
+    pub fn ldr_w_scaled(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.ins(0xB860_7800 | (rm << 16) | (rn << 5) | rt);
+    }
+
+    pub fn str_w_scaled(&mut self, rt: u32, rn: u32, rm: u32) {
+        self.ins(0xB820_7800 | (rm << 16) | (rn << 5) | rt);
+    }
+
+    pub fn ldr_d_scaled(&mut self, dt: u32, rn: u32, rm: u32) {
+        self.ins(0xFC60_7800 | (rm << 16) | (rn << 5) | dt);
+    }
+
     pub fn ldr_d_reg(&mut self, dt: u32, rn: u32, rm: u32) {
         self.ins(0xFC60_6800 | (rm << 16) | (rn << 5) | dt);
     }
@@ -512,6 +525,18 @@ impl<'a> Arm64Asm<'a> {
     pub fn fcvtzs_x_d(&mut self, xd: u32, dn: u32) {
         self.ins(0x9E78_0000 | (dn << 5) | xd);
     }
+}
+
+#[test]
+fn scaled_register_offsets_use_the_element_width() {
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    a.ldr_w_scaled(9, 0, 7);
+    a.ldr_w_scaled(10, 1, 7);
+    a.str_w_scaled(10, 1, 7);
+    a.ldr_d_scaled(0, 0, 7);
+    let words = buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+    assert!(words.eq([0xb867_7809, 0xb867_782a, 0xb827_782a, 0xfc67_7800]));
 }
 
 #[test]
