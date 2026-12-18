@@ -753,6 +753,18 @@
         if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {
             uint64_t header;
             memcpy(&header, cage + (uint32_t)callee_v, 8);
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+            // @ref LLP 0007.001#3.2 — probe the live native after evaluating the arguments.
+            uint32_t bid = (uint32_t)(header >> 32);
+            if ((uint8_t)header == CELL_NATIVE_FN && bid >= BID_DATAVIEW_GET_INT8 &&
+                bid <= BID_DATAVIEW_GET_FLOAT64 && vm->direct_view) {
+                uint64_t result;
+                if (ibex_try_call_dataview_fast(vm, cage, bid, this_v, &a0, 1u, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+            }
+#endif
             if (__builtin_expect((uint8_t)header == CELL_NATIVE_FN
                     && (uint32_t)(header >> 32) == BID_REGEXP_EXEC, 0) && !vm->no_regexp_route) {
                 slow_callee = callee_v; slow_this = this_v;
@@ -794,6 +806,19 @@
         if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {
             uint64_t header;
             memcpy(&header, cage + (uint32_t)callee_v, 8);
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+            // @ref LLP 0007.001#3.2 — probe the live native after evaluating the arguments.
+            uint32_t bid = (uint32_t)(header >> 32);
+            if ((uint8_t)header == CELL_NATIVE_FN && bid >= BID_DATAVIEW_SET_INT8 &&
+                bid <= BID_DATAVIEW_SET_FLOAT64 && vm->direct_view) {
+                uint64_t args[2] = { regs[ip[4]], regs[ip[5]] };
+                uint64_t result;
+                if (ibex_try_call_dataview_fast(vm, cage, bid, this_v, args, 2u, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS2);
+                }
+            }
+#endif
             if (__builtin_expect((uint8_t)header == CELL_NATIVE_FN
                     && (uint32_t)(header >> 32) == BID_STRING_REPLACE, 0) && !vm->no_regexp_route) {
                 slow_callee = callee_v; slow_this = this_v;

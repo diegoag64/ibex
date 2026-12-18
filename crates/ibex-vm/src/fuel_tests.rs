@@ -1344,3 +1344,79 @@ fn array_literals_and_iteration_resume_at_observable_reads() {
         }
     }
 }
+
+// @ref LLP 0001#3.4 — retain the exact read or call at the first observable operation.
+#[test]
+fn forward_index_and_view_calls_preserve_lookup_order_and_fuel() {
+    let src = r#"
+        function walk(limit, skip, seen) {
+            var count=0;
+            for (var i=0; i<limit.length; ++i) {
+                if (skip[i] === null) {
+                    var v = seen[i]?.value;
+                    if (v !== undefined) count += v;
+                }
+            }
+            return count;
+        }
+        var a = [0,1,2,3], flags = new Array(4).fill(null), entries = [{value:1},undefined,{value:3},{value:4}];
+        var visits = 0;
+        for (var k=0; k<40; ++k) {
+            if (walk(a,flags,entries)!==8) throw 1;
+        }
+        flags[3] = 0;
+        if (walk(a,flags,entries)!==4 || walk(a,[null],entries)!==1) throw 2;
+        var inherited = Object.create(Array.prototype);
+        Object.defineProperty(inherited,2,{get:function(){++visits;return null;},set:function(v){Object.defineProperty(this,2,{value:v,configurable:true});}});
+        delete flags[2];
+        Object.setPrototypeOf(flags, inherited);
+        if (walk(a,flags,entries)!==4 || visits!==1) throw 3;
+        Object.defineProperty(entries,1,{get:function(){++visits; flags[2]=true; return {value:7};}});
+        if (walk(a,flags,entries)!==8 || visits!==2) throw 4;
+        Object.defineProperty(flags,0,{get:function(){++visits;throw 67;}});
+        try { walk(a,flags,entries); throw 5; } catch(e) { if(e!==67 || visits!==3) throw 6; }
+        function put(v,i,x) { v.setUint8(i,x); }
+        function get(v,i) { return v.getUint8(i); }
+        var v=new DataView(new ArrayBuffer(16),2,12), effects=0;
+        for (var i=0;i<60;i++) {
+            put(v, i%12, i+256);
+            if(get(v,i%12)!==i) throw 10;
+        }
+        v.setFloat64(1,-0);
+        if (!Object.is(v.getFloat64(1),-0)) throw 11;
+        v.setUint16(2,0x1234);
+        if (v.getUint16(2)!==0x1234 || get(v,2)!==0x12) throw 12;
+        try {get(v,12);throw 13;} catch(e){if(!(e instanceof RangeError)) throw e;}
+        put(v,{valueOf:function(){++effects;return 0;}},{valueOf:function(){++effects;return 7;}});
+        if (get(v,0)!==7 || effects!==2) throw 14;
+        var orig=DataView.prototype.getUint8;
+        DataView.prototype.getUint8=function(i) {++effects;return this===v ? i+111 : 0;};
+        if(get(v,3)!==114 || effects!==3) throw 15;
+        DataView.prototype.getUint8=orig;
+        Object.defineProperty(v,"setUint8",{get:function(){++effects;throw 71;}});
+        try{put(v,0,9);throw 16;}catch(e){if(e!==71 || effects!==4 || get(v,0)!==7) throw 17;}
+        globalThis.answer = visits + effects;
+    "#;
+    let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
+        .unwrap();
+    let mut total = None;
+    for stress in [false, true] {
+        for step in [1, 3, 17, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                lockdown: false,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(7.0));
+            assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
+        }
+    }
+}

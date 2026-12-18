@@ -473,6 +473,10 @@ impl Vm {
             no_regexp_route: u32::from(std::env::var_os("IBEX_JIT_NO_REGEXP_ROUTE").is_some()),
             #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
             literals: crate::abi::LiteralCache::new(heap.max_heap_bytes),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            forward_index: u8::from(std::env::var_os("IBEX_JIT_NO_FORWARD_INDEX").is_none()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            direct_view: u8::from(std::env::var_os("IBEX_JIT_NO_DIRECT_VIEW").is_none()),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             numeric_powers: Default::default(),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -1488,8 +1492,6 @@ impl Vm {
         let g = self.roots.intrinsics.global_obj;
         object::get_prop_by_atom(self, Value::from_object(g), atom)
     }
-
-
 }
 
 #[path = "vm_exec.rs"]

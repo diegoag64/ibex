@@ -184,6 +184,61 @@ IBEX_ALWAYS_INLINE const uint8_t *push_number_fields(
     return ip;
 }
 
+/* @ref LLP 0001#3.4 — an in-range index on one array can also
+ * address a different array. Check both lengths on each read. */
+IBEX_ALWAYS_INLINE int present_element(
+    const uint8_t *cage, uint64_t *regs, const uint8_t *get, uint32_t idx
+) {
+    uint64_t base = regs[get[2]];
+    if ((base & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *arr = cage + (uint32_t)base;
+    uint64_t head;
+    memcpy(&head, arr, 8);
+    uint32_t meta = (uint32_t)head;
+    if ((meta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
+        (meta >> 16) == 0 || (meta >> 16) > 2 || idx >= (uint32_t)(head >> 32)) return 0;
+    uint32_t off, count, sv;
+    memcpy(&off, arr + OFF_ARR_STORAGE, 4);
+    if (!off) return 0;
+    const uint8_t *data = cage + off;
+    memcpy(&count, data + OFF_SVA_LEN, 4);
+    if (idx >= count) return 0;
+    memcpy(&sv, data + OFF_SVA_SLOTS + (size_t)idx * 4, 4);
+    if (sv == SV_EMPTY) return 0;
+    regs[get[1]] = unpack_sv(cage, sv);
+    return 1;
+}
+
+// @ref LLP 0001#8 — only take forward branches, leaving every backedge charged.
+static __attribute__((noinline)) const uint8_t *forward_index(
+    const uint8_t *cage, uint64_t *regs, const uint8_t *ip, uint32_t len
+) {
+    const uint8_t *test = ip + OP_LEN_GET_LENGTH;
+    uint8_t key = test[1];
+    if (test[2] != ip[1] || (int8_t)test[3] <= 0) return test;
+    const uint8_t *get = test + test[3];
+    if (*get != OP_GET_BY_VAL || get[3] != key) return test;
+    uint64_t value = regs[key];
+    uint32_t idx;
+    if (value >= UINT64_C(0x41e0000000000000) ||
+        !decode_nonnegative_index(u64_to_f64(value), &idx) || idx >= len) return test;
+    if (!present_element(cage, regs, get, idx)) return get;
+    const uint8_t *load = get + OP_LEN_GET_BY_VAL;
+    if (*load != OP_LOAD_NULL) return load;
+    const uint8_t *branch = load + OP_LEN_LOAD_NULL;
+    if (*branch != OP_JSTRICT_NEQ8 || branch[1] != get[1] || branch[2] != load[1] ||
+        (int8_t)branch[3] <= 0) return load;
+    regs[load[1]] = ETAG_NULL;
+    if (regs[get[1]] != ETAG_NULL) return branch + branch[3];
+    const uint8_t *other = branch + OP_LEN_JSTRICT_NEQ8;
+    if (*other != OP_GET_BY_VAL || other[3] != key || key == get[1] || key == load[1] ||
+        !present_element(cage, regs, other, idx)) return other;
+    const uint8_t *check = other + OP_LEN_GET_BY_VAL;
+    if (*check != OP_JNULLISH8 || check[1] != other[1] || (int8_t)check[2] <= 0) return check;
+    uint64_t v = regs[check[1]];
+    return check + (v == ETAG_NULL || v == ETAG_UNDEFINED ? check[2] : OP_LEN_JNULLISH8);
+}
+
 /* @ref LLP 0001#3.4 — GetLength has already published the length.
  * Only skip a comparison known to fall through and an own object read. */
 static __attribute__((noinline)) const uint8_t *next_array_object(

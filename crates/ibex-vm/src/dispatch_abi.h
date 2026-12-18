@@ -332,6 +332,7 @@ struct VmState {
     uint32_t factory_owners[4][4];
 #elif defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
     LiteralCache literals;
+    uint8_t forward_index, direct_view;
 #endif
 #endif
 #ifdef IBEX_HOST_ASYNC_CONTEXT
@@ -1285,13 +1286,8 @@ extern int ibex_pic_get_obj_non_obj_ool(
     uint64_t *out_callee
 );
 extern int ibex_call_dataview_fast_ool(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint32_t bid,
-    uint64_t slow_this,
-    const uint64_t *slow_args,
-    uint32_t slow_argc,
-    uint64_t *out_res
+    const VmState *vm, const uint8_t *cage, uint32_t bid, uint64_t slow_this,
+    const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res
 );
 extern int ibex_call_cap_fast_ool(
     VmState *vm,
