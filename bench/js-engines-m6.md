@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, we kept the full method lookup. A shortcut saved **0.89%** on DeltaBlue but cost **20.59%** when a wrapper called a method stored directly on the object. At [`12165301`](https://github.com/expo/ibex/commit/12165301625b922992d94e39b3d3c1dce1b6669c), Ibex led Bun 1.5.0 and Node 26.15.1 on 2/8 V8-v7 scores, 1/13 in-app times and 10/13 whole-process times on M6 and 5/8 V8-v7 scores, 2/13 in-app times and 13/13 whole-process times on 450b. [Results and controls](#forwarded-array-methods-and-deltablue-on-m6).
+
 On December 19, 2026, compact pointer reads and writes reduced **PostCSS time by 0.82% and Prettier time by 0.48%** in 288 high-resolution pairs on three M6 Macs. Both improved again in a separate test with two copies of each build. Total CPU time across the 13 apps was inconclusive in the release pairs. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 3/13 in-app times and 9/13 whole-process times on M6 and 5/8 V8-v7 scores, 2/13 in-app times and 13/13 whole-process times on 450b. [Results and controls](#reading-and-writing-compact-pointers-on-arm64).
 
 On December 19, 2026, the ARM64 JIT cut the instructions retired on Richards by **1.82%** and emitted 320 fewer bytes. Across 192 pairs of release runs, CPU time fell by 1.06%. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 1/8 V8-v7 scores, 2/13 in-app times and 11/13 whole-process times on M6 and 5/8 V8-v7 scores, 2/13 in-app times and 13/13 whole-process times on 450b. The Macs had very different loads. [Measurements by host and workload](#testing-null-and-undefined-on-arm64).
@@ -11937,3 +11939,137 @@ We compared both Ibex releases in 96 more high-resolution pairs on each Mac. We 
 | spatial-delaunay-rbush | −0.014% (−0.440 to +0.622) |
 
 The [data](./results-js-engines-m6-jit-followup.json) under `armCompactPointers` include input, build and engine hashes, answers, sample order, timing and counter results. Each `compiledBytes` entry contains the compilation count, hot bytes and cold bytes for the parent and release. The diagnostic slot counts give total and consecutive occurrences by tag. The four-copy samples record the build label, in-app milliseconds and process CPU milliseconds.
+
+## Forwarded array methods and DeltaBlue on M6
+
+We kept the existing implementation at [`12165301`](https://github.com/expo/ibex/commit/12165301625b922992d94e39b3d3c1dce1b6669c). In a diagnostic run on Mac D, the interpreter bypassed two frames for 2,430,852 forwarded appends and 6,429 forwarded reads in fixed-work DeltaBlue. None of the other 20 workloads entered either of these cases. To test what would happen on a miss, we also measured wrappers that call methods on different kinds of objects.
+
+The shortcut checked only the first entry in the inner method cache. It required the current shape, prototype epoch and an inline prototype slot, then reloaded the live closure. On any miss it entered the original wrapper. The second version also moved the array stack and limit checks out of line. The final column kept a separate helper with the full lookup on a miss.
+
+| Change in process CPU time | First entry only | First entry and separate checks | Full lookup on miss |
+|---|---:|---:|---:|
+| Shared prototype | −8.484% (−10.247 to −5.835) | −9.014% (−10.613 to −7.470) | +0.933% (−2.427 to +2.794) |
+| Two receiver shapes | −11.025% (−11.589 to −9.735) | −9.846% (−11.182 to −8.045) | −0.945% (−1.783 to −0.198) |
+| Method on each instance | +20.585% (+18.834 to +22.943) | +23.482% (+20.438 to +26.641) | +3.403% (+1.435 to +6.713) |
+| Instance method after 32 additional properties | +22.396% (+20.669 to +23.765) | +22.988% (+21.634 to +24.750) | +3.082% (+1.138 to +4.800) |
+
+Each test alternated between two objects for 300,000 forwarded indexed reads. We ran 24 rounds per test on each of three shared M6 Macs, with a randomized order followed by its reverse. Every result was 6,600,000 and all paired fuel counts matched. A separate correctness check covered method replacement, throwing getters and array mutation. The parent and four candidates matched Node and Bun on both scripts, including runs with a low JIT threshold and GC stress.
+
+### Fixed work and applications
+
+The table gives median paired changes in process CPU time. Each round summed the 13 application times before dividing by the control. We pooled complete rounds across Macs D, E and F. Parentheses are central 95% intervals from 4,000 bootstrap resamples of the rounds. Negative values favor the candidate. The intervals cover each comparison separately. Treat small effects on these shared machines with caution.
+
+| M6 variant | Rounds per host, DeltaBlue / apps | DeltaBlue CPU | 13 apps CPU |
+|---|---:|---:|---:|
+| Complete a global field chain on a small integer | 12 / 36 | +0.257% (−2.909 to +6.258) | −0.274% (−1.514 to +0.520) |
+| Also accept booleans | 12 / 36 | −0.799% (−2.846 to +0.583) | −1.079% (−2.205 to −0.121) |
+| Accept any nonempty value | 12 / 36 | −0.519% (−3.799 to +4.511) | −0.455% (−1.300 to +0.114) |
+| Consume a following forward jump on false after loose equality or inequality | 16 / 44 | +5.495% (+4.025 to +6.131) | +0.305% (+0.049 to +0.436) |
+| Also consume a jump on true | 16 / 44 | +6.078% (+5.146 to +6.948) | +0.070% (−0.048 to +0.297) |
+| Include strict comparisons too | 16 / 44 | +5.598% (+5.095 to +6.646) | +0.187% (+0.118 to +0.352) |
+| Pass field helper arguments in eight registers | 12 / 36 | +0.781% (+0.383 to +1.375) | +0.447% (+0.305 to +0.580) |
+| Move field comparisons out of line | 12 / 36 | −0.059% (−1.008 to +0.998) | +0.202% (+0.072 to +0.252) |
+| First cache entry only | 12 / 36 | −1.012% (−1.962 to −0.199) | +0.224% (+0.049 to +0.359) |
+| Optimize the field helper for size | 12 / 28 | +0.130% (−0.840 to +3.146) | +0.500% (+0.171 to +1.023) |
+| Mark the entry checks as unlikely to fail | 12 / 28 | +0.172% (−0.513 to +3.260) | +0.700% (+0.368 to +1.141) |
+| Move stack and limit checks out of line | 12 / 28 | +0.572% (−0.522 to +2.956) | +0.200% (−0.150 to +0.517) |
+| Repeat first entry only | 15 / 35 | −1.192% (−3.023 to −0.607) | −0.167% (−0.781 to +1.001) |
+| First entry and separate checks | 15 / 35 | −1.345% (−2.382 to −0.848) | −0.063% (−1.082 to +0.711) |
+| Full lookup on miss | 15 / 35 | −0.677% (−3.267 to −0.031) | +0.229% (−0.144 to +1.120) |
+| Move the entire lookup out of line | 15 / 35 | −0.483% (−1.361 to +0.351) | +0.136% (−0.737 to +0.649) |
+| Confirm first entry only | 24 / 96 | −0.892% (−1.323 to −0.395) | +0.118% (+0.064 to +0.185) |
+| Confirm first entry and separate checks | 24 / 96 | −0.637% (−1.086 to −0.212) | +0.175% (+0.122 to +0.228) |
+| Repeat integer and boolean completion | 20 / 80 | +1.145% (+0.182 to +1.994) | −0.001% (−0.268 to +0.253) |
+
+The first-entry shortcut reduced DeltaBlue instructions on all three Macs in both screens. In the confirmation run its CPU time fell by 0.89%, but applications took 0.12% more CPU overall. No application entered the wrappers in the diagnostic run, so we cannot attribute that small cost to the lookup itself.
+
+The global read profile recorded 4,862,501 object slots and 3,135,471 small integers on DeltaBlue. Across the 13 applications it recorded only objects. On Ryzen, repeating the integer and boolean version gave +0.084% (−0.619 to +0.357) on DeltaBlue and +0.150% (−0.193 to +0.341) on the applications. On Mac E, 7,166,259 of 7,166,550 loose equality or inequality dispatches on DeltaBlue were followed by a short conditional jump. Consuming the forward jump inside the comparison made all three versions slower.
+
+### Richards on 450b
+
+We toggled 649 individual x86-64 JIT options in separate traced Richards runs. Of those, 93 changed the sequence of compiled function IDs or their hot or cold byte counts. We ranked those runs by CPU time relative to the median of the five nearest controls and repeated the best five without tracing.
+
+| Option set to 1 | Richards CPU, 30 rounds | Another 156 rounds |
+|---|---:|---:|
+| `IBEX_JIT_NO_EARLY_LOOKUP` | +0.144% (−0.220 to +0.608) | — |
+| `IBEX_JIT_NO_LOADED_METHOD` | −0.435% (−1.066 to +0.420) | +0.043% (−0.223 to +0.358) |
+| `IBEX_JIT_NO_METHOD_HINTS` | +0.419% (−0.700 to +0.743) | — |
+| `IBEX_JIT_NO_RETURN_FORWARD` | +0.168% (−0.410 to +0.716) | — |
+| `IBEX_JIT_NO_FORWARD_ELSE` | −0.282% (−0.758 to +0.242) | +0.012% (−0.325 to +0.239) |
+
+Neither finalist produced a repeatable Richards gain. Disabling loaded methods increased total CPU across the eight fixed workloads by +59.867% (+58.852 to +61.073) over 14 rounds. The 13 applications changed by +0.069% (−0.276 to +0.521) over 40 rounds.
+
+### Engine comparison
+
+Each engine took each position once in three rotations of the classic script on every machine. For the ten standalone apps we used 48 samples per engine per host and for the three additional apps we used 36. We report the median of host medians on M6 for applications and the median of individual scores for V8-v7. Ibex ran precompiled bytecode with `--jit`. Bun and Node ran source, which affects the whole-process comparison. A tie counts as no win.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 12257 | **95326** | 84400 | 45977 | **48448** | 36908 |
+| DeltaBlue | 12067 | 160865 | **182631** | **96684** | 67302 | 91005 |
+| Crypto | 38776 | **126756** | 104824 | **57790** | 53627 | 47942 |
+| RayTrace | 34267 | **266618** | 240126 | 75775 | **110036** | 103894 |
+| EarleyBoyer | 26643 | 153536 | **155584** | 55515 | 72121 | **73938** |
+| RegExp | **49284** | 45186 | 23686 | **19840** | 18183 | 10584 |
+| Splay | 48324 | **62046** | 40925 | **45431** | 25946 | 17472 |
+| NavierStokes | **115010** | 64786 | 77613 | **68709** | 43036 | 48134 |
+| Score | 30852 | **104752** | 87080 | **52976** | 48027 | 42647 |
+
+All three Macs were shared. The load range uses the one-minute average at the start of each of the nine V8-v7 processes. We retained all runs. Ibex led NavierStokes on all three Macs. It also led RegExp on all three.
+
+| M6 | Load | RegExp Ibex | Bun | Node | NavierStokes Ibex | Bun | Node | In-app leads | Process leads |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| D | 5.5–8.0 | **39901** | 30882 | 23686 | **84652** | 55594 | 76794 | 3/13 | 9/13 |
+| E | 3.3–5.0 | **49922** | 46460 | 28366 | **115010** | 59212 | 83994 | 2/13 | 10/13 |
+| F | 1.9–3.5 | **54240** | 45186 | 21435 | **120056** | 73088 | 66202 | 1/13 | 10/13 |
+
+| M6 application, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 9 | **6** | 12 | **12.1925** | 17.5086 | 39.2194 |
+| react-dom-ssr | 15 | **10** | 13 | **19.7702** | 21.6142 | 37.4243 |
+| edge-api-hono | 4 | 4 | 4 | **6.4312** | 13.6428 | 29.0888 |
+| graphql-engine | 28 | **20.5** | 21 | **34.9076** | 37.3025 | 54.0945 |
+| search-etl-minisearch | 25 | **22** | 32 | **28.333** | 32.2344 | 61.712 |
+| css-linter-postcss | 18 | **10** | 11 | **21.9229** | 22.6531 | 39.8049 |
+| prettier-format-js | 73 | **39.5** | 42.5 | 81.7576 | **57.3293** | 77.2231 |
+| async-sse-pipeline | 4 | **3** | 4 | **6.8796** | 11.7268 | 28.1473 |
+| protocols-msgpack-xml-csv | 37 | **21** | 25 | 42.7845 | **34.8959** | 56.3604 |
+| spatial-delaunay-rbush | 20 | **12** | 15 | 22.9676 | **22.737** | 41.7561 |
+| exact3-shop-page | 0.22 | **0.214** | 0.321 | **5.894** | 18.007 | 31.279 |
+| server-access-log | **0.383** | 0.45 | 0.768 | **8.484** | 21.129 | 35.003 |
+| server-position-feed | 0.739 | **0.528** | 0.9 | **12.096** | 21.485 | 40.125 |
+
+| Ryzen application, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 29 | **19.8516** | 36.0501 | 62.279 |
+| react-dom-ssr | 43 | **31** | 40 | **54.2839** | 64.4576 | 81.7423 |
+| edge-api-hono | 11 | **10** | 14 | **18.0658** | 31.4894 | 45.5672 |
+| graphql-engine | **46** | 48 | 51 | **60.8355** | 86.2235 | 102.5659 |
+| search-etl-minisearch | 44 | **42** | 56 | **51.6884** | 67.3972 | 94.1263 |
+| css-linter-postcss | 30 | **22** | 31 | **38.3841** | 47.5814 | 67.1479 |
+| prettier-format-js | 119 | 102.5 | **98** | **137.4665** | 149.1101 | 157.1065 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.5482** | 28.4331 | 45.2527 |
+| protocols-msgpack-xml-csv | 54 | **40** | 56 | **63.6961** | 68.9132 | 96.0567 |
+| spatial-delaunay-rbush | 27 | **22** | 35 | **33.0955** | 44.1331 | 68.0841 |
+| exact3-shop-page | 0.48 | **0.444** | 0.743 | **10.842** | 27.133 | 40.793 |
+| server-access-log | **1.018** | 1.188 | 1.968 | **18.305** | 35.597 | 59.915 |
+| server-position-feed | 1.416 | **0.997** | 1.714 | **22.775** | 33.061 | 54.516 |
+
+Against [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0) and [Node 26.15.1](https://nodejs.org/dist/v26.15.1/), Ibex led on 2/8 V8-v7 scores, 1/13 in-app times and 10/13 whole-process times on M6 and 5/8 V8-v7 scores, 2/13 in-app times and 13/13 whole-process times on Ryzen. A separate 32-round comparison on each host replaced the two millisecond clock reads in each of the ten standalone workloads with high-resolution reads. Combining those medians with the three other in-app timings gives 2/13 leads on M6 and 3/13 on Ryzen.
+
+Both Ibex labels in the high-resolution run used the same executable. We use the first label for the peer comparison. The ten app clocks used `__ibex_now_ms` in Ibex and `performance.now` in Bun and Node.
+
+| In-app ms | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 8.1248 | **5.9272** | 11.6125 | **12.7438** | 12.9346 | 29.8033 |
+| react-dom-ssr | 19.2845 | **12.2076** | 16.7449 | 42.7124 | **30.3169** | 38.9392 |
+| edge-api-hono | **3.8926** | 4.09 | 4.4012 | 11.1993 | **9.46** | 13.5761 |
+| graphql-engine | 26.4667 | **19.511** | 20.0839 | **46.1601** | 47.2093 | 51.0114 |
+| search-etl-minisearch | 22.5987 | **19.9262** | 26.2067 | 44.5315 | **42.5591** | 56.6196 |
+| css-linter-postcss | 16.4183 | **8.8815** | 9.7307 | 30.3065 | **22.2044** | 31.794 |
+| prettier-format-js | 69.2104 | **39.4271** | 40.0875 | 119.2987 | 101.8828 | **99.3357** |
+| async-sse-pipeline | 3.0409 | **2.3948** | 3.5039 | 7.9213 | **5.8685** | 9.1314 |
+| protocols-msgpack-xml-csv | 32.1327 | **16.3307** | 20.0334 | 53.6992 | **40.012** | 54.1366 |
+| spatial-delaunay-rbush | 18.5302 | **11.3408** | 13.776 | 26.7806 | **21.5418** | 33.8694 |
+
+The [data](./results-js-engines-m6-jit-followup.json) under `armForwardedFields` include input, tool and engine hashes, answers, sample order, CPU times and instruction counts. The `stress` entries include each JavaScript program and the CPU time in milliseconds in execution order. The `flags` entries record the switch names and function IDs with hot and cold code sizes from the diagnostic runs.
