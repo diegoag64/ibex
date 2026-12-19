@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, we kept the existing Map key scan. Continuing into a string comparison saved **1.61% of CPU time in MiniSearch**, but cost 0.42% on the Exact shop page and 0.31% on the position feed. Two revisions still slowed down GraphQL. [Results and controls](#comparing-string-prefixes-after-a-map-key-match-on-macos-arm64).
+
 On December 19, 2026, the ARM64 JIT used **1.94% less CPU for EarleyBoyer** and retired 2.13% fewer instructions. Total CPU time across the 13 applications showed no clear change. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 2/13 in-app times and 10/13 whole-process times on M6 and 6/8 V8-v7 scores, 2/13 in-app times and 13/13 whole-process times on 450b. [Results and controls](#shorter-global-object-reads-on-arm64).
 
 On December 19, 2026, we kept the full method lookup. A shortcut saved **0.89%** on DeltaBlue but cost **20.59%** when a wrapper called a method stored directly on the object. At [`12165301`](https://github.com/expo/ibex/commit/12165301625b922992d94e39b3d3c1dce1b6669c), Ibex led Bun 1.5.0 and Node 26.15.1 on 2/8 V8-v7 scores, 1/13 in-app times and 10/13 whole-process times on M6 and 5/8 V8-v7 scores, 2/13 in-app times and 13/13 whole-process times on 450b. [Results and controls](#forwarded-array-methods-and-deltablue-on-m6).
@@ -12289,3 +12291,109 @@ We compared both Ibex releases in 96 more high-resolution pairs on each Mac. We 
 PostCSS took 0.33% longer in the 288 pairs. That increase did not repeat in 480 additional rounds with two copies of each build. We balanced order and immediate predecessors within four-round blocks and swapped the paths assigned to each build halfway through. The change in the sum of in-app times was −0.031% (−0.144 to +0.079), compared with +0.051% between copies of the parent and −0.017% between copies of the release.
 
 See `armGlobalTags` in the [data](./results-js-engines-m6-jit-followup.json) for inputs, hashes, checks and timings. Each `compiledBytes` pair gives function count, hot bytes and cold bytes for the parent and release. The combined build is under `notRetained`. The timing label `finish` refers to that combined build in the eight-build comparison and to the final executable in the release high-resolution runs.
+
+## Comparing string prefixes after a Map key match on macOS ARM64
+
+**Keep the current scan.** In a trial against [`c801d93c`](https://github.com/expo/ibex/commit/c801d93c9b35a8937fc74e90b4cee18c2ccb2b2e) on December 19, 2026, matching a key and comparing the following characters together reduced MiniSearch indexing time by 4.05%. Across the full suite, small losses on other apps offset part of that gain. The trial affected only the macOS ARM64 JIT build. The Linux x86-64 executable was byte-for-byte identical to its control. Exact's interpreter-only mobile builds were outside this trial.
+
+### Where MiniSearch saved time
+
+The existing filter scans `Map.keys()` until the first character matches. The candidate then checked the live global and method slots for native `Math.min`, verified the saved source length and compared characters up to `Math.min(length - offset, key.length)`. A miss after accepting a key resumed at the global read with the iterator already advanced. A diagnostic build on F recorded 51,489 entries, 46,708 matches and 46,701 completed comparisons. The limit was one in 22,616 cases.
+
+Each mini ran 160 fresh-process pairs with frozen bytecode. We randomized order and reversed it in the next round. The intervals below are central 95% intervals from 4,000 bootstrap resamples of the median paired percentage change. Negative numbers mean less time or work. The instruction counts use four launches per build on each host.
+
+| MiniSearch | CPU change | Instructions retired | Index, ms before → after | Queries, ms before → after |
+|---|---:|---:|---:|---:|
+| M6 D | −1.89% (−2.49 to −1.10) | −1.27% | 8.970 → 8.854 | 15.299 → 15.422 |
+| M6 E | −1.58% (−1.71 to −1.42) | −1.10% | 6.098 → 5.827 | 10.077 → 10.084 |
+| M6 F | −1.60% (−2.27 to −0.89) | −1.09% | 7.619 → 7.289 | 12.469 → 12.419 |
+
+Across 480 pairs, CPU time changed by **−1.61% (−1.82 to −1.46)** and elapsed time by −1.60% (−1.85 to −1.23). A separate 64 rounds per host timed normalization, indexing and queries individually. The paired change was −4.05% (−4.68 to −3.53) for indexing, +0.09% (−0.18 to +0.43) for queries and −1.49% (−1.68 to −1.26) overall. Each phase column shows separate medians.
+
+We also ran 288 rotations on D and F using two copies of each build. Each group of four balanced both position and preceding executable. We exchanged file paths halfway through. The ratio of sums for the two copies showed −1.71% (−1.87 to −1.56) on the high-resolution in-app timer. The two control copies differed by +0.08% (−0.13 to +0.22) and the two candidate copies by −0.13% (−0.33 to +0.11).
+
+### Why the change stayed out
+
+The totals use the ratio of summed times in each round. The first fixed-work run suggested a small CPU cost. The repeat did not reproduce it.
+
+| Paired work on M6 D, E and F | Pairs | CPU change | Elapsed change |
+|---|---:|---:|---:|
+| 13 apps | 144 | −0.11% (−0.20 to −0.02) | −0.08% (−0.20 to +0.05) |
+| 13 apps, repeat | 96 | −0.08% (−0.19 to −0.03) | −0.11% (−0.22 to −0.03) |
+| 8 fixed V8-v7 workloads | 18 | +0.10% (+0.03 to +0.77) | +0.12% (−0.08 to +1.04) |
+| 8 fixed workloads, repeat | 42 | −0.06% (−0.46 to +0.17) | −0.01% (−0.37 to +0.22) |
+| 8 fixed workloads, pooled | 60 | +0.06% (−0.16 to +0.15) | +0.07% (−0.22 to +0.20) |
+
+Position feed CPU time increased in both application runs. We repeated four workloads for 240 pairs each per machine, then tested two revisions alongside MiniSearch. The first inlined the key filter into its single ARM64 caller. The second also marked the compiler's infrequent pattern check cold. The table shows CPU changes. Each revision ran against the original control.
+
+| Workload | Candidate, 720 pairs | Inline, 312 pairs | Inline and cold, 432 pairs |
+|---|---:|---:|---:|
+| exact3-shop-page | +0.42% (+0.18 to +0.60) | +0.20% (−0.37 to +0.66) | −0.28% (−0.55 to +0.00) |
+| server-position-feed | +0.31% (+0.19 to +0.42) | +0.02% (−0.23 to +0.22) | +0.53% (+0.39 to +0.66) |
+| react-dom-ssr | +0.18% (+0.11 to +0.27) | +0.18% (−0.01 to +0.37) | +0.06% (−0.04 to +0.17) |
+| graphql-engine | +0.18% (+0.10 to +0.25) | +0.32% (+0.16 to +0.50) | +0.64% (+0.58 to +0.72) |
+| search-etl-minisearch | See 480 pairs above | −1.64% (−1.83 to −1.44) | −1.44% (−1.55 to −1.36) |
+
+On E and F, 480 additional rotations with two copies of each build confirmed the original candidate's in-app costs. The shop page took 0.38% longer (+0.24 to +0.52) and the position feed 0.31% longer (+0.23 to +0.41). Intervals for both pairs of identical copies included zero on each workload. The shop page compiled zero functions, so the new generated path did not run there. These results establish a difference between the executables. They do not identify its cause.
+
+Earlier MiniSearch pilots tried a direct Map write and a change to numeric handling. The Map write reduced CPU time on D by 0.70% but increased it by 0.79% on 450b. The numeric result on F was inconclusive. The x86-64 prefix trials showed a 0.70% cost or no clear change.
+
+### Comparing the original candidate with Bun and Node
+
+These ARM64 numbers describe the rejected candidate. [The preceding comparison](#shorter-global-object-reads-on-arm64) covers the runtime retained on main. The Ryzen numbers here use the unchanged executable. We used [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0) and [Node 26.15.1](https://nodejs.org/dist/v26.15.1/) on D, F and 450b. E ran the paired Ibex tests only. One-minute load averages during the classic-script runs ranged from 8.2 to 49.0 on D, 1.9 to 5.0 on F and 1.2 to 1.5 on 450b. Treat small leads cautiously.
+
+Each engine ran V8-v7 three times per host, once in each position. The scores are medians across launches. Higher is better. Both Macs individually led Bun and Node on RegExp and NavierStokes.
+
+| V8-v7 | M6 Ibex | Bun | Node | 450b Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 9198 | **86498.5** | 67758.5 | **46659** | 44826 | 37290 |
+| DeltaBlue | 10966 | 137241.5 | **151522.5** | **97980** | 69014 | 88387 |
+| Crypto | 31776.5 | **98000** | 65627 | **57494** | 53971 | 48118 |
+| RayTrace | 26405.5 | **222514.5** | 176265 | 68005 | **109666** | 104042 |
+| EarleyBoyer | 19599 | 105364.5 | **120217.5** | 55190 | **72512** | 72274 |
+| RegExp | **32395** | 25507.5 | 19492.5 | **19749** | 17855 | 10313 |
+| Splay | 32702.5 | **39262** | 38541 | **44950** | 26022 | 17692 |
+| NavierStokes | **82759** | 56160.5 | 61744.5 | **68412** | 42993 | 48282 |
+| Score | 23862 | **76053.5** | 66606 | **52470** | 47777 | 42669 |
+
+For applications we took the median of host medians. The ten standalone apps used 48 samples per engine per host and the remaining three used 36 with two warmups and eight timed iterations. Lower is better. Ibex ran precompiled bytecode with `--jit`. Bun and Node loaded source, which affects whole-process times. Ibex led on 3 of 13 in-app times and 11 of 13 whole-process times on M6. The corresponding counts on 450b were 2 and 13.
+
+| M6 app, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 7 | **5** | 10.5 | **9.373** | 14.219 | 33.2048 |
+| react-dom-ssr | 20.5 | **13** | 18 | **26.0913** | 27.569 | 47.9011 |
+| edge-api-hono | **4** | 4.5 | 5 | **7.6668** | 15.3913 | 31.2349 |
+| graphql-engine | 21.5 | **16.25** | 16.5 | **26.9921** | 30.527 | 43.4742 |
+| search-etl-minisearch | 19.25 | **17** | 22.5 | **21.8286** | 25.7959 | 46.2209 |
+| css-linter-postcss | 14.25 | **8** | 9 | **17.2133** | 17.3703 | 32.4992 |
+| prettier-format-js | 63 | 37.75 | **37.5** | 70.9196 | **54.8721** | 69.9972 |
+| async-sse-pipeline | 3.5 | **2** | 3.5 | **5.8938** | 10.9706 | 25.8581 |
+| protocols-msgpack-xml-csv | 29 | **15.5** | 18.75 | 33.1722 | **26.7558** | 44.2689 |
+| spatial-delaunay-rbush | 18 | **11.5** | 15 | **20.8328** | 21.6589 | 39.5003 |
+| exact3-shop-page | **0.202** | 0.203 | 0.3425 | **6.292** | 20.2995 | 29.8955 |
+| server-access-log | **0.404** | 0.436 | 0.7625 | **9.4335** | 24.1805 | 37.3415 |
+| server-position-feed | 0.6805 | **0.493** | 0.879 | **11.9605** | 24.276 | 38.36 |
+
+| 450b app, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.9066** | 36.0439 | 62.3798 |
+| react-dom-ssr | 43 | **31** | 40 | **54.5138** | 64.5219 | 82.0749 |
+| edge-api-hono | 11 | **10** | 13.5 | **17.4055** | 31.691 | 45.0959 |
+| graphql-engine | **46** | 47 | 51 | **60.9218** | 86.9532 | 102.4524 |
+| search-etl-minisearch | 44 | **42** | 57 | **51.5445** | 67.9462 | 95.171 |
+| css-linter-postcss | 30 | **22** | 32 | **38.5901** | 47.9448 | 68.6126 |
+| prettier-format-js | 119 | 101.5 | **98** | **137.1845** | 149.0511 | 157.8249 |
+| async-sse-pipeline | 8 | **6** | 9.5 | **15.5149** | 28.5285 | 44.9166 |
+| protocols-msgpack-xml-csv | 53 | **39** | 57 | **63.2744** | 67.7817 | 95.4011 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.3137** | 43.9595 | 67.6474 |
+| exact3-shop-page | 0.454 | **0.447** | 0.748 | **10.286** | 25.799 | 40.748 |
+| server-access-log | **1.018** | 1.194 | 1.975 | **18.532** | 34.902 | 59.008 |
+| server-position-feed | 1.418 | **0.997** | 1.739 | **22.519** | 32.972 | 54.267 |
+
+A second comparison changed only the two timing reads in the ten standalone apps to `__ibex_now_ms` in Ibex and `performance.now` in Bun and Node. We rotated all four executables including the control for 32 rounds per host. Combining these medians with the three other in-app timings gives 5 of 13 leads on M6 and 3 of 13 on 450b. On M6, the high-resolution MiniSearch times were 24.57 ms for the candidate, 24.66 for the control, 25.98 for Bun and 35.81 for Node. Both Ibex builds led in this run. Bun led on the standard timer.
+
+### Reproduction and correctness
+
+We built with Rust 1.99.1 and `cargo build --offline --release --locked -p ibex-cli -p ibex-compiler-cli --bin ibex3 --bin ibex3c --features jit -j 4`. We used the control compiler throughout, `--jit --print-fuel` for the paired comparisons and additional `--no-lockdown --max-heap-mb 512` for fixed V8-v7 work. All three Macs used the same executable hashes. The [measurement file](results-js-engines-m6-jit-followup.json) under `mapKeyPrefix` includes the source and binary hashes, raw timings, orders, seeds, instruction counts, threshold results and comparison tables. Its `release` label denotes the original candidate built in release mode.
+
+All 13 applications matched the reference answers and fuel on all three Macs under the interpreter, default JIT, thresholds 2 through 128 in powers of two and separate runs disabling the key filter or prefix scan. The focused case covered partial matches, non-ASCII input, a replaced method and a throwing getter. Both Ibex builds agreed with Bun and Node and spent 20,979 fuel in the interpreter, default JIT, low-threshold and GC stress runs. The compiler, VM, parity and fuel tests and Clippy passed on D and 450b. Each also passed the 107 core Test262 cases, 83 conformance cases and five library cases.
