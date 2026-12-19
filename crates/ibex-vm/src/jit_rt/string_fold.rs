@@ -1,4 +1,4 @@
-//! @ref LLP 0032.003#2.3 — bounded string folds, with no guest calls or allocation.
+//! @ref LLP 0032.003#2.3 — bounded string operations without guest calls or collection.
 use super::{CallFrame, Value, Vm, VmState};
 use crate::builtin_ids::BuiltinId;
 use crate::collections::collections_builtins::is_intrinsic_native;
@@ -164,7 +164,7 @@ fn scan(vm: &mut Vm, frame: &CallFrame, layout: u64, reason: &mut u8) -> Option<
         if offset < 0.0 || f64::from(offset as i32) != offset {
             return None;
         }
-        let dst = copy_target(vm, read(array), offset as usize, bytes.len())?;
+        let dst = byte_span(vm, read(array), offset as usize, bytes.len())?;
         // SAFETY: the private EPT allocation is disjoint from the inline
         // string in the cage. Every byte has passed both range checks.
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
@@ -175,7 +175,7 @@ fn scan(vm: &mut Vm, frame: &CallFrame, layout: u64, reason: &mut u8) -> Option<
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn copy_target(vm: &Vm, array: Value, start: usize, n: usize) -> Option<*mut u8> {
+fn byte_span(vm: &Vm, array: Value, start: usize, n: usize) -> Option<*mut u8> {
     use ibex_heap::{
         ArrayBufferCell, CellHeader, CellKind, FLAG_AB_RESIZABLE, FLAG_AB_SHARED, FLAG_TA_AUTO_LEN,
         TypedArrayCell, TypedArrayKind,
@@ -204,4 +204,152 @@ fn copy_target(vm: &Vm, array: Value, start: usize, n: usize) -> Option<*mut u8>
     }
     let ptr = crate::typed_array::ta_resolve_bytes_rw(vm, view, 0, view.byte_len as usize)?;
     Some(ptr.wrapping_add(start))
+}
+
+// @ref LLP 0032.003#2.3 — enter with the original frame, before allocating the private array.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) unsafe extern "C" fn byte_string(
+    state: *mut VmState,
+    fp: *mut CallFrame,
+    out: *mut u64,
+    layout: u64,
+    names: u64,
+) -> i32 {
+    let mut reason = crate::jit_exit::JIT_EXIT_REASON_SPEC_GUARD;
+    let result = {
+        // SAFETY: the installed entry supplies this active, verified frame.
+        let mut vm = unsafe { crate::slow::vm_from_state(state) };
+        collect_bytes(&mut vm, unsafe { &*fp }, layout, names, &mut reason)
+    };
+    if let Some(value) = result {
+        unsafe { out.write(value.raw()) };
+        super::DISPATCH_OK
+    } else {
+        unsafe { super::ibex_jit_deopt_to_interp_with_reason(state, fp, 0, reason, out) }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn chunk_limit(vm: &Vm, frame: &CallFrame, slot: u8, cell: bool) -> Option<i32> {
+    use ibex_heap::{CellHeader, CellKind, ClosureCell, UpvalCell};
+    use ibex_value::SmallValue;
+
+    let ptr = frame
+        .closure
+        .as_ptr()
+        .filter(|p| frame.closure.is_object() && !p.is_null())?;
+    let raw = vm.heap.ptr_to_raw(ptr);
+    let header = unsafe { &*raw.cast::<CellHeader>() };
+    if header.kind() != Some(CellKind::Closure) || u16::from(slot) >= header.aux() {
+        return None;
+    }
+    // SAFETY: the closure owns header.aux() packed slots immediately after its header and fields.
+    let cap = unsafe {
+        *raw.cast::<ClosureCell>()
+            .add(1)
+            .cast::<SmallValue>()
+            .add(usize::from(slot))
+    };
+    if !cell {
+        return cap.as_smi();
+    }
+    let val = cap.unpack_inline().ok()?;
+    let ptr = val.as_ptr().filter(|p| val.is_cell() && !p.is_null())?;
+    let cell = unsafe { &*vm.heap.ptr_to_raw(ptr).cast::<UpvalCell>() };
+    if cell.header.kind() != Some(CellKind::UpvalCell) {
+        return None;
+    }
+    cell.value.as_smi()
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn collect_bytes(
+    vm: &mut Vm,
+    frame: &CallFrame,
+    layout: u64,
+    names: u64,
+    reason: &mut u8,
+) -> Option<Value> {
+    use ibex_heap::{CellHeader, CellKind, NativeFnCell, StringInlineCell, string_inline_size};
+
+    let [source, start, count, slot, kind, ascii, ..] = layout.to_le_bytes();
+    // SAFETY: the selector accepts only input registers below the parameter count.
+    let read = |r: u8| Value(unsafe { *frame.regs.add(usize::from(r)) });
+    let count = read(count).as_f64()?;
+    let n = count as u32;
+    let offset = read(start).as_f64()?;
+    if !(1..=128).contains(&n)
+        || f64::from(n) != count
+        || offset < 0.0
+        || f64::from(offset as i32) != offset
+        || vm.state.gc_stress != 0
+        || vm.nested_rust_depth >= Vm::SPREAD_STACK_GUARD.1
+        || vm.state.fast_array_valid_epoch != vm.shapes.proto_epoch
+        || vm.state.array_push_clean_epoch != vm.shapes.proto_epoch
+        || (kind != 0 && chunk_limit(vm, frame, slot, kind == 2)? <= n as i32)
+    {
+        return None;
+    }
+    // The global and static method can change without advancing the prototype epoch.
+    let array_proto = vm.roots.intrinsics.array_proto;
+    let global = vm.roots.intrinsics.global_obj;
+    if array_proto.is_null() || global.is_null() {
+        return None;
+    }
+    let push = own_data(vm, frame, Value::from_object(array_proto), names as u16)?;
+    let ctor = own_data(vm, frame, Value::from_object(global), (names >> 16) as u16)?;
+    if !is_intrinsic_native(vm, push, BuiltinId::ArrayPush)
+        || !is_intrinsic_native(vm, ctor, BuiltinId::StringCtor)
+    {
+        return None;
+    }
+    // SAFETY: the native constructor check above proves the sidecar layout.
+    let props = unsafe { (*vm.heap.ptr_to_raw(ctor.as_ptr()?).cast::<NativeFnCell>()).props };
+    if props.is_null() {
+        return None;
+    }
+    let method = own_data(vm, frame, Value::from_object(props), (names >> 32) as u16)?;
+    if !is_intrinsic_native(vm, method, BuiltinId::StringFromCharCode) {
+        return None;
+    }
+    let size = string_inline_size(n as usize);
+    if vm.state.reg_stack_base.wrapping_add(n as usize) > vm.state.reg_stack_end
+        || size > vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize
+    {
+        return None;
+    }
+    let src = byte_span(vm, read(source), offset as usize, n as usize)?;
+    // SAFETY: the checked fixed view is backed by an unshared EPT allocation.
+    // The nursery bump cannot collect or change the allocation.
+    let bytes = unsafe { core::slice::from_raw_parts(src, n as usize) };
+    if ascii != 0 && !bytes.is_ascii() {
+        return None;
+    }
+    // @ref LLP 0001#8 — the backedges use the slice, ReflectApply uses the reserve.
+    let reserve = vm.state.fuel_remaining_u64;
+    let spent = vm.state.fuel_spent.checked_add(u64::from(n));
+    if n >= vm.state.fuel_budget_left || u64::from(n) > reserve || spent.is_none() {
+        *reason = crate::jit_exit::JIT_EXIT_REASON_FUEL;
+        return None;
+    }
+    let spent = spent?;
+    let ptr = vm.heap.try_alloc_nursery(size)?;
+    // SAFETY: all checks precede this fresh inline allocation. No guest code
+    // can observe the omitted intermediate arrays or the string being filled.
+    unsafe {
+        let dst = vm.heap.ptr_to_raw(ptr).cast::<StringInlineCell>();
+        dst.write(StringInlineCell {
+            header: CellHeader::new(CellKind::StringInline, 0, 0, n),
+            hash: 0,
+            byte_len: n,
+        });
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(1).cast::<u8>(), bytes.len());
+    }
+    vm.state.nursery_ptr = vm.heap.nursery_ptr;
+    vm.state.fuel_budget_left -= n;
+    if reserve != u64::MAX {
+        vm.state.fuel_remaining_u64 -= u64::from(n);
+    }
+    vm.state.fuel_spent = spent;
+    Some(Value::from_string(ptr))
 }

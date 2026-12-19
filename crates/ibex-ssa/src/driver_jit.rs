@@ -353,11 +353,13 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             // @ref LLP 0032.003#2.3 — check complete entry paths before building SSA.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if !recompiling && (matches!(insts.first()?.op, ibex_bc::decode::DecodedOp::LoadZero(_))
-                || crate::arch::ascii::candidate(&insts))
+                || crate::arch::ascii::candidate(&insts) || crate::arch::code_units::candidate(&insts))
             {
                 let started = env_stats.then(std::time::Instant::now);
                 let (kind, entry) = if matches!(insts[0].op, ibex_bc::decode::DecodedOp::LoadZero(_)) {
                     ("record tree", crate::arch::record::arm::emit(vm, mod_id, fn_id, &insts))
+                } else if crate::arch::code_units::candidate(&insts) {
+                    ("byte string", crate::arch::code_units::emit(&view, &meta, &insts))
                 } else {
                     ("ASCII scan", crate::arch::ascii::emit(&view, &meta, &insts))
                 };
