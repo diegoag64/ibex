@@ -131,27 +131,29 @@ fn write_pair(vm: &Vm, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>, pair: [f64
     let width = table.len().ilog2();
     let first = &table[(hash >> (64 - width)) as usize];
     let mut slot = first;
-    // Select the source before copying its 47 bytes of text.
-    let mut probe = first;
-    let primary = first.get();
-    if primary.len != 0 && primary.bits != bits {
-        // Prefer an empty alternative. On two misses in occupied slots
-        // replace the primary, leaving the alternative available for reuse.
-        let other = &table[((hash << width) >> (64 - width)) as usize];
-        probe = other;
-        if other.get().len == 0 {
-            slot = other;
+    // @ref LLP 0007.011#2.1 — the first empty slot ends the search.
+    // Entries stay occupied until a full reset, even after replacement.
+    let mut probes = 0;
+    for n in 0..6 {
+        probes += 1;
+        let index = ((hash << (n * width)) >> (64 - width)) as usize;
+        let probe = &table[index];
+        let saved = probe.get();
+        if saved.len == 0 {
+            slot = probe;
+            break;
+        }
+        if saved.bits == bits {
+            ctx.pair_misses = 0;
+            let end = out.len() + usize::from(saved.len);
+            out.extend_from_slice(&saved.text);
+            out.truncate(end);
+            return;
         }
     }
-    let saved = probe.get();
-    if saved.len != 0 && saved.bits == bits {
-        ctx.pair_misses = 0;
-        let end = out.len() + usize::from(saved.len);
-        out.extend_from_slice(&saved.text);
-        out.truncate(end);
-        return;
-    }
-    ctx.pair_misses += 1;
+    // Stop trying sooner when unrelated pairs compete for a full table.
+    // Entry requires fewer than 64 failed probes, so this reaches at most 69.
+    ctx.pair_misses += probes;
     let start = out.len();
     write_number_fast(out, pair[0]);
     out.push(b',');
@@ -814,11 +816,25 @@ fn numeric_pairs_compare_both_words_and_reuse_only_complete_spellings() {
     let atom = vm.roots.atoms.intern("toJSON");
     let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
     let mut out = vec![];
-    // Both changes cancel before the multiplication, sharing both probe indices.
+    // All six hash slices for this pair address different slots. Changes
+    // to both words cancel before multiplication, preserving every index.
     let colliding = |i: u64| [
         f64::from_bits(1.25f64.to_bits() ^ (i << 17)),
         f64::from_bits(4.0f64.to_bits() ^ i),
     ];
+    for i in 0..6 {
+        write_pair(&vm, &mut ctx, &mut out, colliding(i));
+    }
+    assert_eq!(ctx.pair_misses, 21); // 1 + 2 + 3 + 4 + 5 + 6 probes
+    for i in 0..6 {
+        write_pair(&vm, &mut ctx, &mut out, colliding(i));
+        assert_eq!(ctx.pair_misses, 0);
+    }
+    // With no empty slot, the seventh pair replaces the first.
+    write_pair(&vm, &mut ctx, &mut out, colliding(6));
+    assert_eq!(ctx.pair_misses, 6);
+    write_pair(&vm, &mut ctx, &mut out, colliding(0));
+    assert_eq!(ctx.pair_misses, 12);
     for pair in [
         [0.0, 0.0], [-0.0, 0.0], [f64::NAN, f64::NEG_INFINITY],
         [f64::MAX, -f64::MAX], [-1.25, 4.0], [1.25, -4.0],
