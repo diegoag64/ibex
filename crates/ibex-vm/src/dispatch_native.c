@@ -23,7 +23,6 @@ extern int ibex_try_str_starts_ends_with_fast(VmState *vm, uint8_t *cage, uint64
 extern int ibex_try_string_at_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_object_assign_fast(VmState *vm, uint8_t *cage, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_array_push_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
-extern int ibex_try_array_slice_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 
 /* @ref LLP 0007.009#2-register-abi-cap_fast_str_ret_1--hoisted-indexofincludes-cratesibex-vm — shared 1-arg 1-byte String.prototype.indexOf/includes fast path */
 int ibex_try_str_indexof_1(

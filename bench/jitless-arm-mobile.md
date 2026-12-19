@@ -36,6 +36,8 @@ cargo tree --locked -p "$package" --target "$target" --edges normal \
 
 We repeated the dependency check after [Exact updated both lockfiles](https://github.com/expo/exact/commit/703a4369c7355a920f6c6b461d3612f3844827e9) to [Ibex `34bd14e1`](https://github.com/expo/ibex/commit/34bd14e1638f8827318c77ece9a74f1c4de1c6e3). All three mobile targets retained the same VM features and exclusions. The phone timings below still refer to the December 18 runners.
 
+On December 19, [Exact `5313cbdd`](https://github.com/expo/exact/commit/5313cbdd47b92ed82f4b20207f5c2ee734ded04c) pinned both lockfiles to [Ibex `ccef108d`](https://github.com/expo/ibex/commit/ccef108ded3efcf83ff1556ab890a6233f881e41). We repeated the locked dependency check for both Android targets and the iOS session. All three kept the interpreter, SIMD, host time zones and web APIs. None pulled in the JIT, Node-API, libuv or the compiler. We did not rerun the phone timings on this revision.
+
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|
 | `async-sse-pipeline` | 0 | -3.1% (-7.3 to +2.3) | +9.2% (-2.1 to +22.3) |
@@ -72,6 +74,19 @@ The two workloads that benefited most from the experimental JIT also ran faster 
 | Exact shop, native React TSX and React server rendering | +6.9% (−0.8 to +12.1) | +7.1% (−6.4 to +14.3) |
 
 This follow-up uses the same 936 launches at `a803f777`. We selected the groups after the run. The last row is a subset of the preceding row. For each round and application, divide the JIT's `reportedMs` by the interpreter's. Take the geometric mean of those ratios within the group, giving each application equal weight, then the median across 18 rounds. The intervals use the same round bootstrap as the process measurements above. The applications time different amounts of work, and ten use integer millisecond clocks. These measurements exclude process startup and do not capture sustained frame times.
+
+### Time inside and outside the measured code
+
+For the amount of work these scripts actually ran, the interpreter spent less time in the measured sections of the Exact shop and two React workloads combined. The experimental JIT saved time across the full suite. On both phones the intervals for time outside the measured sections include zero.
+
+| Experimental JIT change in summed time | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Shop and both React workloads, measured sections | +3.6% (+1.7 to +11.1) | +8.0% (+1.3 to +11.1) |
+| Shop and both React workloads, remaining time | +1.6% (−6.9 to +9.1) | +0.1% (−4.6 to +8.6) |
+| All 13 applications, measured sections | −8.9% (−10.6 to −7.5) | −6.6% (−10.7 to −2.9) |
+| All 13 applications, remaining time | +1.0% (−7.1 to +4.5) | +4.9% (−5.9 to +14.2) |
+
+This follow-up reuses the [December 18 launches](results-android-jit-trial.json). The [shop, access log and position feed](https://github.com/expo/ibex/blob/a803f777daa37e1f1f7ce843fdcc36472c924f24/bench/run.mjs#L232-L239) report an average per iteration. Multiply their `reportedMs` by eight and use the other ten applications’ `reportedMs` directly. Subtract that measured duration from each launch’s `elapsedMs` to estimate the remaining time. It includes startup, warmup, output, shutdown and timer error. Sum each part per engine and round, then apply the same paired comparison and bootstrap as for total elapsed time. The sums give more weight to longer workloads than the equal-weight comparison above. The rendering group was selected after the experiment.
 
 ### Exact shop page on Android
 

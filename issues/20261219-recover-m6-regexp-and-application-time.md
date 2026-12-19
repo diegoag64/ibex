@@ -25,3 +25,16 @@ Build both revisions with Rust 1.99.1 and `cargo build --locked --release -p ibe
 Relative to `481e6497`, the [forward jump change](../bench/js-engines-m6.md#following-a-forward-jump-after-an-array-filter) recovered 1.033% of in-app position-feed time across 120 pairs and 1.252% across 96 rounds of two copies each. These comparisons have a different baseline from the table above. The RegExp CPU interval included zero.
 
 Prettier used another 0.102% CPU (0.010 to 0.202) in the pairs and 0.093% (0.014 to 0.150) with copies. Its in-app median did not change. Check startup and code layout while retaining the position-feed gain. The 0.122% React CPU increase in pairs did not clearly repeat with copies. The access log took 0.249% more in-app time with copies, but its intervals included zero in the pairs and in a longer 160-iteration run. The same procedure above applies with 40 pairs and 32 rounds with copies per Mini. See `forwardJump` in the [data file](../bench/results-js-engines-m6-jit-followup.json).
+
+## Direct method calls after fc1c13a4
+
+The [direct calls for two native methods](../bench/js-engines-m6.md#direct-method-calls-on-the-exact-shop-page) saved 1.91% in the longer shop test and 0.20% in process CPU across all 13 applications. Preserve those gains while recovering the following costs relative to `fc1c13a4`. The table gives median paired changes and individual 95% bootstrap intervals on three M6 Minis.
+
+| Workload | First comparison | Separate comparison |
+|---|---:|---:|
+| RegExp CPU | +0.551% (+0.383 to +0.863) | +0.710% (+0.646 to +0.828) |
+| Splay CPU | +0.481% (+0.054 to +1.184) | +0.509% (+0.112 to +0.714) |
+| Access log in app | +0.519% (+0.200 to +0.856) | +0.364% (+0.120 to +0.630) |
+| GraphQL CPU | +0.104% (−0.038 to +0.154) | +0.333% (+0.219 to +0.442) |
+
+RegExp and Splay used 24 pairs each and 60 separate pairs each. The two applications used 120 pairs and 96 separate rounds with two identical copies per build. The GraphQL interval included zero in the first comparison. The longer access-log test also took 0.285% more time (+0.186 to +0.405) across 168 pairs. Compare using the `nativeMethodCalls` inputs in the [data file](../bench/results-js-engines-m6-jit-followup.json). JIT compilation traces matched for every workload. The individual effects of the two dispatch changes on RegExp and Splay remain uncertain.

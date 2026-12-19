@@ -1241,7 +1241,12 @@ L_call_prop1_body: {
             } else if (nbid == BID_NUMBER_TO_FIXED) {
                 uint64_t result;
                 /* @ref LLP 0007.019#2.5 — reuse the guarded numeric formatter. */
-                if (ibex_try_call_w16_fast(vm, cage, nbid, ov, &a0, 1u, &result)) {
+#ifdef IBEX_DIRECT_METHOD_CALLS
+                int hit = ibex_try_number_to_fixed_fast(vm, cage, ov, &a0, 1u, &result);
+#else
+                int hit = ibex_try_call_w16_fast(vm, cage, nbid, ov, &a0, 1u, &result);
+#endif
+                if (hit) {
                     regs[dst] = result;
                     NEXT_AT(ret_ip);
                 }
@@ -1333,6 +1338,21 @@ L_call_prop2_body: {
                 TRY_CALL_CLOSURE(ov, a0, ret_ip, dst, step_len, 1u, 0, {
                     new_regs[0] = a1;
                 });
+#ifdef IBEX_DIRECT_METHOD_CALLS
+            } else if (nbid == BID_ARRAY_SLICE) {
+                /* @ref LLP 0007.016#2.4 — retain the live receiver and both bounds
+                 * for ordinary dispatch if the dense slice helper declines. */
+                slow_abuf[0] = a0; slow_abuf[1] = a1;
+                uint64_t result;
+                if (ibex_try_array_slice_fast(vm, cage, ov, slow_abuf, 2u, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ret_ip);
+                }
+                slow_callee = callee_v; slow_this = ov;
+                slow_args = slow_abuf; slow_argc = 2u;
+                slow_dst = dst; slow_ret_ip = ret_ip;
+                goto L_dispatch_native_miss;
+#endif
             } else if (__builtin_expect(nbid == BID_MATH_IMUL && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS), 0)) {
                 int32_t ia = js_to_i32(u64_to_f64(a0)), ib = js_to_i32(u64_to_f64(a1));
                 double d = (double)(int32_t)((uint32_t)ia * (uint32_t)ib);

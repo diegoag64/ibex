@@ -77,12 +77,51 @@ mod wave17_tests {
     }
 
     #[test]
+    fn two_bound_slices_preserve_holes_species_and_evaluation_order() {
+        let src = r#"
+            function take(a, lo, hi) { return a.slice(lo, hi); }
+            const data = [{id: 0}, {id: 1}, {id: 2}];
+            let ok = true;
+            for (let i = 0; i < 80; ++i) {
+                const j = i & 1;
+                const pair = take(data, j, j + 2);
+                ok = ok && pair.length === 2 && pair[0] === data[j] && pair[1] === data[j + 1];
+                pair[1] = null;
+            }
+            const sparse = [, 1, , 2];
+            const a = take(sparse, 0, 2), b = take(sparse, 1, 3);
+            ok = ok && !(0 in a) && a[1] === 1 && b[0] === 1 && !(1 in b);
+            let trace = "";
+            const lo = {valueOf(){ trace += "l"; return -3; }};
+            const hi = {valueOf(){ trace += "h"; return -1; }};
+            const chosen = take(data, lo, hi);
+            ok = ok && chosen[0] === data[0] && chosen[1] === data[1] && trace === "lh";
+            try { take(data, {valueOf(){trace += "t"; throw 7}}, hi); ok = false; }
+            catch (e) { ok = ok && e === 7 && trace === "lht"; }
+            const holder = [1,2,3];
+            holder.constructor = {get [Symbol.species](){ trace += "s"; return Array; }};
+            ok = ok && take(holder, 1, 3).join() === "2,3" && trace === "lhts";
+            const saved = Array.prototype.slice;
+            Array.prototype.slice = function(i, j) { return this.length + i + j; };
+            ok = ok && take(data, 0, 2) === 5;
+            Array.prototype.slice = saved;
+            globalThis.__out = ok && take(data, 1, 3)[1].id === 2 ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            let out = run_vm(src, stress);
+            assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
     fn two_decimal_places_preserve_width_rounding_and_dispatch() {
         let src = r#"
             function format(x, digits) { return x.toFixed(digits); }
             let ok = true;
             for (const [value, expected] of [
                 [-0, '0.00'], [-0.001, '-0.00'], [0.07, '0.07'], [0.125, '0.13'],
+                [0.01, '0.01'], [-0.01, '-0.01'], [0.99, '0.99'], [1, '1.00'],
+                [-9.999, '-10.00'], [10, '10.00'], [100, '100.00'],
                 [1.005, '1.00'], [9.994, '9.99'], [9.999, '10.00'], [10.01, '10.01'],
                 [99.99, '99.99'], [99.999, '100.00'], [-99.99, '-99.99'],
                 [99999.01, '99999.01'], [-99999.01, '-99999.01']
@@ -93,6 +132,7 @@ mod wave17_tests {
             let calls = 0;
             const digits = { valueOf() { calls++; return 2; } };
             ok = ok && format(4.5, digits) === '4.50' && calls === 1
+                && format(4.5, undefined) === '5'
                 && format(7.5, 2.9) === '7.50' && format(2.5, 3) === '2.500';
             const saved = Number.prototype.toFixed;
             Number.prototype.toFixed = function(n) { return 'custom' + n; };
