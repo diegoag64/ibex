@@ -8039,3 +8039,32 @@ The experimental split build with the JIT beat both engines on 1/8 V8-v7 scores,
 | server-position-feed | 1.51 | **1.003** | 1.734 | **23.757** | 33.066 | 54.725 |
 
 See `fullCaptureSplitExperiment` in the [data](results-js-engines-m6-jit.json) for the per-host results, controls, CPU samples, instruction counts, hashes and fuel checks.
+
+### ARM64 field method calls after warmup
+
+We kept the [6003b47f](https://github.com/expo/ibex/commit/6003b47fdf2053aac750e83bc837c258b6d9baef) runtime. On an M6, a helper specialized for zero arguments used 2.68% less CPU in a 20-pair pilot on DeltaBlue. On the three machines together, 108 new pairs gave **−0.76%** (−1.15% to +0.28%). All three minis retired about 0.46% fewer instructions. Total CPU across 13 applications changed by −0.48% (−2.52% to +1.63%) over 36 rounds. Both repeat intervals include no change.
+
+The first experiment admitted additional methods to the ARM64 JIT and enabled the existing checked call path. The two field updates no longer fell back at the two-argument calls. The loop still fell back at a method lookup. The field helper experiments kept ordinary compilation decisions. Each cell below shows the median paired CPU change on one mini. The three columns tested different changes.
+
+| Experiment | D | E | F |
+|---|---:|---:|---:|
+| DeltaBlue, 12 pairs each | Field updates +4.87% | Loops +2.96% | Both plus caller +3.35% |
+| EarleyBoyer, 16 pairs each | Equality +0.55% | Recursive loop +4.57% | Three callees +0.39% |
+| DeltaBlue field helpers, 20 pairs each | Shorter argument list −2.68% | Inline helper −0.25% | Inline comparisons −0.34% |
+
+We checked omitted and extra arguments after warming the direct and forwarded methods. The ordinary and experimental builds each passed 213 SSA and 268 VM tests. The argument test also passed with field optimizations disabled.
+
+#### Unchanged release compared with Bun 1.5.0 and Node 26.15.1
+
+The machines were shared during the run. Ibex led the faster peer by less than 2% on Richards and RegExp on Linux. Those leads may change on repeat. The three M6 minis each ran the V8-v7 classic script three times per engine in rotating order, as did the Ryzen 5 3600. Application timings use 48 samples per standalone workload and 36 per additional workload. Only strict wins over both peers count.
+
+| Machine | V8-v7 | In-app time | Whole process |
+|---|---:|---:|---:|
+| M6 | 2/8 | 1/13 | 11/13 |
+| Ryzen | 6/8 | 1/13 | 13/13 |
+
+The access log was the only in-app win common to both platforms. Hono tied for first on M6. React TSX and GraphQL tied for first on Linux.
+
+The median one-minute system load at V8 launch was 7.6 on D, 11.5 on E and 7.5 on F. As a sensitivity check, D and F alone gave 2/8 V8-v7 wins, 2/13 in-app wins and 11/13 whole-process wins. The table includes all three machines.
+
+[Paired CPU times, counters, build hashes and peer scores](results-js-engines-m6-jit.json) are under `arm64FieldCallArity`. The freshly compiled standalone application files contained their temporary source paths. All 6,531 function bodies matched the original files on each host. Replacing just the path prefix in a separate copy reproduced all ten inputs byte for byte.
