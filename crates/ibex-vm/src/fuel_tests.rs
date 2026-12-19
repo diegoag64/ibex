@@ -1399,11 +1399,12 @@ fn array_literals_and_iteration_resume_at_observable_reads() {
             var out = [];
             for (var v of list) {
                 if (v.x + low > 8 || v.y < low || v.y > low + 0.5) continue;
-                if (out.push(v) !== out.length) throw 6;
+                if (out.push(v) !== out.length || v !== p) throw 6;
             }
             return out.length;
         }
-        var p = {x: 2, y: 1.25}, list = [p, {x: 10}, {x: 2, y: 0}];
+        // Each comparison can jump to continue. Only p reaches the push.
+        var p = {x: 2, y: 1.25}, list = [p, {x: 10, y: 1}, {x: 2, y: 0}, {x: 2, y: 2}];
         for (var i = 0; i < 10; ++i) if (select(list, 1) !== 1) throw 7;
         p.x = {valueOf() { ++hits; return 3; }};
         Object.defineProperty(p, "y", {get() { return ++hits === 6 ? 1.5 : 2; }});

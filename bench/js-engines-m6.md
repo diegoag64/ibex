@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, following one short forward jump reduced **M6 position-feed time by 1.03% in the app**. Total in-app time across 13 applications was flat. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 9/13 whole-process timings on M6 and 5/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#following-a-forward-jump-after-an-array-filter)
+
 On December 19, 2026, reusing checked field addresses and shortening capacity checks reduced M6 CPU time by **0.97% across the eight fixed workloads**. RegExp used 0.28% more CPU. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 9/13 whole-process timings on M6 and 5/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#reusing-checked-field-addresses-on-aarch64)
 
 On December 19, 2026, saving prototype methods before argument evaluation cut fixed Richards CPU time by **2.37%** and RayTrace CPU time by **0.78%** on M6. The Linux executable was unchanged. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 10/13 whole-process timings on M6 and 5/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#saving-prototype-methods-before-argument-evaluation)
@@ -10426,3 +10428,113 @@ Against [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0) and 
 | exact3-shop-page | 0.458 | **0.449** | 0.754 | **10.593** | 26.205 | 42.161 |
 | server-access-log | **1.018** | 1.189 | 1.967 | **18.204** | 35.045 | 60.192 |
 | server-position-feed | 1.413 | **0.99** | 1.75 | **22.538** | 33.043 | 55.705 |
+
+## Following a forward jump after an array filter
+
+On December 19, 2026, following one short forward jump reduced **M6 position-feed time by 1.03% in the app**. When we increased the number of timed iterations from eight to 160, the improvement was 1.08%. Instructions retired fell 0.39% on the normal input. Across all 13 applications the median change in total in-app time was zero.
+
+A loop that skips a record after one of several comparisons can share the same `continue` jump. On macOS ARM64 with JIT support, the interpreter can now follow that forward `Jmp8` as it finishes the array read or filter. The original handler still runs for a jump to itself or an earlier instruction. Those jumps can charge fuel and enter compiled loops. The x86-64 Linux executable matched [481e6497](https://github.com/expo/ibex/commit/481e64975ab88b2f306a22f33d5eda99efcdf4d6) byte for byte. The change leaves mobile builds alone.
+
+The regression test takes every comparison exit and verifies the identity of the accepted object under four fuel budgets, with and without GC stress. A separate program exercised changes of shape, inherited properties, skipped getters, coercions and exceptions. Bun, Node and both Ibex builds returned the same answer. Ibex used 2,010 ticks in interpreter, JIT and GC stress runs. Compilation traces matched the parent across the 21 workloads on all four hosts.
+
+### Matched runs on three M6 Minis
+
+For every build and input, warm up once and run each sample in a new process. Shuffle workloads by round. Rotate executable order from a random start for each complete block. Compare identical bytecode and check the result and fuel on every run. Cells show the median percentage change in time and the central 95% interval from 4,000 bootstrap resamples of host and round pairs. Negative values favor the change. Sum times within a round before computing a total. Intervals are per comparison.
+
+The longer runs used 56 pairs per host on three short applications. The two other applications check whether a similar change appears elsewhere.
+
+| 160 timed iterations, 168 pairs | CPU | Elapsed | In app |
+|---|---:|---:|---:|
+| total | −0.533% (−0.566 to −0.480) | −0.549% (−0.615 to −0.448) | −0.562% (−0.620 to −0.495) |
+| exact3-shop-page | +0.018% (−0.149 to +0.127) | −0.142% (−0.324 to +0.147) | −0.008% (−0.182 to +0.118) |
+| server-access-log | +0.025% (−0.036 to +0.147) | +0.064% (−0.073 to +0.212) | +0.047% (−0.071 to +0.184) |
+| server-position-feed | −1.023% (−1.092 to −0.955) | −0.971% (−1.082 to −0.879) | −1.077% (−1.158 to −0.976) |
+
+The standard series used 40 pairs per host. For a second measurement we made a copy of each executable, rotated all four paths together for 32 rounds per host and compared the two sums.
+
+| Application | CPU, 120 pairs | In app, 120 pairs | CPU, 96 rounds with copies | In app, 96 rounds with copies |
+|---|---:|---:|---:|---:|
+| total | −0.028% (−0.085 to +0.001) | +0.000% (−0.003 to +0.601) | −0.048% (−0.100 to −0.005) | −0.005% (−0.308 to +0.295) |
+| async-sse-pipeline | +0.011% (−0.356 to +0.294) | +0.000% (+0.000 to +0.000) | −0.145% (−0.348 to +0.128) | +0.000% (+0.000 to +0.000) |
+| css-linter-postcss | −0.293% (−0.494 to −0.061) | +0.000% (+0.000 to +0.000) | −0.151% (−0.313 to +0.008) | +0.000% (+0.000 to +0.000) |
+| edge-api-hono | +0.249% (−0.195 to +0.432) | +0.000% (+0.000 to +0.000) | −0.167% (−0.553 to +0.103) | +0.000% (+0.000 to +0.000) |
+| exact3-shop-page | −0.017% (−0.426 to +0.284) | −0.145% (−0.536 to +0.451) | −0.052% (−0.649 to +0.354) | +0.000% (−0.436 to +0.163) |
+| graphql-engine | −0.172% (−0.257 to −0.082) | +0.000% (+0.000 to +0.000) | −0.196% (−0.322 to +0.060) | +0.000% (+0.000 to +0.000) |
+| prettier-format-js | +0.102% (+0.010 to +0.202) | +0.000% (+0.000 to +1.961) | +0.093% (+0.014 to +0.150) | +0.000% (+0.000 to +0.000) |
+| protocols-msgpack-xml-csv | +0.065% (−0.084 to +0.149) | +0.000% (+0.000 to +0.000) | +0.050% (−0.102 to +0.194) | +0.000% (+0.000 to +0.000) |
+| react-dom-ssr | +0.122% (+0.038 to +0.195) | +0.000% (+0.000 to +0.000) | +0.067% (−0.070 to +0.207) | +0.000% (+0.000 to +0.000) |
+| react-tsx-native | +0.025% (−0.238 to +0.284) | +0.000% (+0.000 to +0.000) | −0.037% (−0.256 to +0.181) | +0.000% (+0.000 to +0.000) |
+| search-etl-minisearch | −0.059% (−0.177 to +0.048) | +0.000% (+0.000 to +0.000) | −0.008% (−0.165 to +0.067) | +0.000% (+0.000 to +0.000) |
+| server-access-log | +0.000% (−0.220 to +0.286) | −0.119% (−0.277 to +0.106) | +0.095% (−0.134 to +0.372) | +0.249% (+0.079 to +0.370) |
+| server-position-feed | −0.585% (−0.714 to −0.381) | −1.033% (−1.254 to −0.869) | −0.876% (−1.113 to −0.671) | −1.252% (−1.397 to −1.024) |
+| spatial-delaunay-rbush | −0.095% (−0.359 to +0.136) | +0.000% (+0.000 to +0.000) | +0.123% (−0.210 to +0.341) | +0.000% (+0.000 to +0.000) |
+
+The position feed improved in all three series. Prettier used about 0.1% more CPU in both standard comparisons. In-app medians for Prettier were unchanged. The small CPU increase for React server rendering did not clearly repeat with copies, while the access log slowed only in the comparison with copies. The [open issue](../issues/20261219-recover-m6-regexp-and-application-time.md#follow-up-after-the-forward-jump-change) tracks these costs.
+
+The eight fixed workloads together used 0.14% less CPU. Each workload ran eight pairs per host. The interpreter change targets array traversal. Small shifts in unrelated workloads can also arise from code layout and timing variation.
+
+| Fixed work, 24 pairs | CPU | Elapsed |
+|---|---:|---:|
+| total | −0.136% (−0.293 to −0.058) | −0.138% (−0.299 to −0.068) |
+| fixed-crypto | +0.040% (−0.038 to +0.135) | +0.038% (−0.021 to +0.121) |
+| fixed-deltablue | −0.153% (−0.789 to +0.003) | −0.165% (−0.776 to −0.005) |
+| fixed-eb | −0.176% (−0.262 to −0.062) | −0.174% (−0.281 to −0.103) |
+| fixed-navier-stokes | −0.096% (−0.179 to +0.431) | −0.167% (−0.367 to +0.477) |
+| fixed-ray | −0.147% (−0.397 to −0.012) | −0.127% (−0.409 to −0.004) |
+| fixed-regexp | −0.078% (−0.342 to +0.228) | −0.061% (−0.564 to +0.342) |
+| fixed-richards | +0.041% (−0.111 to +0.207) | +0.045% (−0.089 to +0.223) |
+| fixed-splay | +0.294% (−0.345 to +0.823) | +0.030% (−0.293 to +0.704) |
+
+Two alternatives for the Exact shop page stayed out of this build. Overlapping word comparisons and copies for short JSON strings reduced CPU by 0.46% on one Mini but added 1.13% on Ryzen. Continuing a cached global read through another receiver to a string reduced CPU by 0.63% on one Mini but added 0.78% on Ryzen. Simplifying that path increased total application CPU by 0.78% on a Mini. These were exploratory trials on individual hosts.
+
+### Engine comparison
+
+Each engine took each position once in three rotations of the classic V8-v7 script per host. Scores are medians of nine runs per engine on M6 and three on Ryzen. Application times are medians across the three M6 host estimates or the single Ryzen estimate. Each host used 48 samples per bundled workload and 36 per additional app. Whole-process time includes startup with precompiled Ibex bytecode. A tie counts as no win.
+
+Against [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0) and [Node 26.15.1](https://nodejs.org/dist/v26.15.1/), Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 9/13 whole-process timings on M6. On Ryzen it led on 5/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings. See `forwardJump` in the [data file](results-js-engines-m6-jit-followup.json) for the hashes, samples, checks and controls.
+
+The Minis were shared. On Mini E the one-minute load average rose from 1.60 to 5.77 during the rotations. Its Ibex overall scores ranged from 25,979 to 39,145, and Bun ranged from 87,182 to 123,303. All runs are included. Recomputing the V8-v7 medians with D and F alone gives the same two wins, RegExp and NavierStokes.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 14057 | **103018** | 89794 | 46690 | **48936** | 45593 |
+| DeltaBlue | 16781 | 171669 | **222778** | **98278** | 65364 | 87468 |
+| Crypto | 47817 | **168556** | 120729 | **58386** | 52552 | 48234 |
+| RayTrace | 43437 | **347129** | 248192 | 76515 | **109370** | 104486 |
+| EarleyBoyer | 32816 | 180911 | **211428** | 56295 | 72705 | **72721** |
+| RegExp | **54932** | 49740 | 28787 | **19768** | 18638 | 10212 |
+| Splay | 50924 | 74085 | **114177** | **45333** | 26005 | 43810 |
+| NavierStokes | **121540** | 76350 | 86814 | **68789** | 42993 | 48230 |
+| Score | 39116 | **123253** | 116529 | **53766** | 48023 | 48664 |
+
+| M6 application, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 6 | **4** | 9 | **8.2066** | 11.556 | 28.1288 |
+| react-dom-ssr | 15 | **9** | 12 | **18.6537** | 19.4997 | 34.9759 |
+| edge-api-hono | 3 | 3 | 3 | **4.7822** | 10.2174 | 22.3122 |
+| graphql-engine | 20 | 14 | 14 | **24.4459** | 25.8713 | 38.8403 |
+| search-etl-minisearch | 17 | **14** | 19 | **18.9225** | 21.5466 | 39.395 |
+| css-linter-postcss | 13 | 7 | 7 | 15.0514 | **14.7233** | 27.8172 |
+| prettier-format-js | 52 | 28 | 28 | 57.8895 | **41.7675** | 54.8891 |
+| async-sse-pipeline | 3 | **2** | 3 | **4.5804** | 8.874 | 21.7574 |
+| protocols-msgpack-xml-csv | 24 | **12** | 14 | 27.2352 | **21.0586** | 36.1369 |
+| spatial-delaunay-rbush | 14 | **9** | 10 | 16.1294 | **15.9739** | 29.9714 |
+| exact3-shop-page | 0.154 | **0.15** | 0.232 | **4.224** | 11.111 | 22.526 |
+| server-access-log | **0.321** | 0.326 | 0.541 | **6.394** | 13.119 | 26.395 |
+| server-position-feed | 0.492 | **0.366** | 0.601 | **7.869** | 13.33 | 26.768 |
+
+| Ryzen application, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.9105** | 36.2756 | 62.22 |
+| react-dom-ssr | 43 | **31** | 40 | **54.5771** | 64.1611 | 81.9145 |
+| edge-api-hono | 11 | **9.5** | 13.5 | **18.1032** | 31.2115 | 44.6497 |
+| graphql-engine | **46** | 47 | 51 | **60.7832** | 85.1744 | 102.3329 |
+| search-etl-minisearch | 44 | **42** | 55 | **51.4749** | 67.3374 | 93.4731 |
+| css-linter-postcss | 30 | **23** | 31 | **38.2914** | 48.847 | 67.589 |
+| prettier-format-js | 119 | 102 | **98** | **137.2615** | 148.562 | 157.418 |
+| async-sse-pipeline | 8 | **6** | 10 | **15.5461** | 28.2473 | 45.2509 |
+| protocols-msgpack-xml-csv | 54 | **40** | 57 | **63.7103** | 69.0192 | 95.9033 |
+| spatial-delaunay-rbush | 27 | **22** | 35 | **33.2011** | 44.2411 | 67.4683 |
+| exact3-shop-page | 0.466 | **0.44** | 0.759 | **11.067** | 25.277 | 41.116 |
+| server-access-log | **1.017** | 1.188 | 1.963 | **18.239** | 35.03 | 59.581 |
+| server-position-feed | 1.418 | **0.995** | 1.707 | **22.438** | 32.89 | 55.27 |

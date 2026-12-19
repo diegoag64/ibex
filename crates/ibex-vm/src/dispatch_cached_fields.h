@@ -544,7 +544,10 @@ repeat_numeric_read:
         if (*next != OP_JLESS8 || (int8_t)next[3] <= 0 || next[next[3]] == OP_IN) break;
         uint64_t a = regs[next[1]], b = regs[next[2]];
         if (a >= FIRST_TAG_BITS || b >= FIRST_TAG_BITS) break;
-        if (u64_to_f64(a) < u64_to_f64(b)) return next + next[3];
+        if (u64_to_f64(a) < u64_to_f64(b)) {
+            next += next[3];
+            break;
+        }
         next += OP_LEN_JLESS8;
         /* @ref LLP 0001#3.4 — no guest call or heap write intervened.
          * Recheck the live receiver since any destination can alias it. */
@@ -552,6 +555,9 @@ repeat_numeric_read:
             goto repeat_numeric_read;
         }
     }
+    /* @ref LLP 0001#3.4 — a short forward jump neither charges a
+     * backedge nor enters a JIT region. Follow at most one. */
+    if (*next == OP_JMP8 && (int8_t)next[1] > 0) return next + next[1];
     return next;
 }
 
