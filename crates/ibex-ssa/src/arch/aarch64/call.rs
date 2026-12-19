@@ -960,8 +960,9 @@ fn forwarded_triples_preserve_defaults_hooks_and_pauses() {
       Point.prototype.init=function(x,y,z){ this.x=x||0; this.y=y||0; this.z=z||0; };
       function scale(p,b){ return new Point(p.x*b,p.y*b,p.z*b); }
       var p={x:1.25,y:-2.5,z:0.125}, sum=0, calls=0;
+      var dec={x:1.1,y:-2.2,z:1.1};
       for(var i=1;i<=80;i++){
-        var a=scale(p,i);
+        var a=scale(i%2 ? dec : p,i);
         sum+=a.x+a.y+a.z;
       }
       var b=scale({x:-0,y:NaN,z:Infinity},1);
@@ -970,6 +971,15 @@ fn forwarded_triples_preserve_defaults_hooks_and_pauses() {
       for(var j=0;j<40;j++) sum+=scale(p,j).z;
       var c=scale({x:-0,y:NaN,z:-Infinity},1);
       print(sum,Object.is(c.x,-0),Number.isNaN(c.y),c.z);
+      var d=scale(dec,1);
+      d.x=8.75;
+      print(d.x,d.y,d.z);
+      Point.prototype.init=function(x,y,z){ this.x=x; this.y=y||0; this.z=z; };
+      for(var k=0;k<40;k++) d=scale(dec,1);
+      d.z=9.5;
+      print(d.x,d.y,d.z);
+      var e=scale({x:-0,y:NaN,z:-0},1);
+      print(Object.is(e.x,-0),e.y,Object.is(e.z,-0));
       Object.defineProperty(Point.prototype,"z",{set:function(v){ ++calls; throw this.y+v; }});
       try{ scale(p,2); }catch(e){ print(e,calls); }
       Point.prototype.init.apply=function(obj,args){ ++calls; obj.x=args[2]+10; };
@@ -979,6 +989,8 @@ fn forwarded_triples_preserve_defaults_hooks_and_pauses() {
     for step in [1, 7, 19, 53, u64::MAX] {
         let expected = run(src, step, false);
         assert!(expected.0.contains("10.375"));
+        assert!(expected.0.contains("8.75 -2.2 1.1"));
+        assert!(expected.0.contains("1.1 -2.2 9.5"));
         assert_eq!(run(src, step, true), expected, "step {step}");
     }
     if std::env::var_os("IBEX_JIT_NO_NUMERIC_FACTORY").is_none()

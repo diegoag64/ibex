@@ -288,6 +288,12 @@ IBEX_ALWAYS_INLINE uint32_t init_triple(VmState *vm, CallFrame *fp, uint64_t cv,
                                                    avail - need, vm->fuel_budget_left, &final_shape);
     if (!target || target->init_kind == INIT_NESTED) return 0;
     uint8_t *inst = ctor_allocate(vm, cage, final_shape, proto);
+    /* @ref LLP 0007.019#2.2 — all three values need boxes and are
+     * truthy regardless of which fields default falsy inputs to zero. */
+    if (init_finite_box(args[0]) & init_finite_box(args[1]) & init_finite_box(args[2])) {
+        init_three_boxes(vm, cage, inst, args[0], args[1], args[2]);
+        return off;
+    }
     if (init_forward_fields(vm, cage, target, inst, final_shape, args, 3u)) return off;
     vm->nursery_ptr = off;
     return 0;

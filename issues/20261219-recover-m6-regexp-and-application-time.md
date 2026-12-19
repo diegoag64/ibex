@@ -69,3 +69,9 @@ The React TSX CPU increase in the first run (+0.59%) did not repeat (−0.15%, �
 Recover GraphQL execution time while preserving the [Richards CPU reduction](../bench/js-engines-m6.md#reusing-object-checks-for-arm64-stores). GraphQL took 1.537% longer (+0.104 to +4.742) in 96 high-resolution pairs, then 0.308% longer (+0.170 to +0.510) in 480 more pairs. All three repeat estimates were positive. Only D excluded zero individually. The ordinary trace compiled two functions with 992 hot bytes and 216 cold bytes on each build. Compare the emitted code and repeat with the JIT off to isolate any effect of executable layout.
 
 The initial GraphQL and access-log process CPU increases were inconclusive over 480 more pairs, as was the apparent improvement inside React TSX. See `armGuardedStoresAndMethodProbes.repeatApps` and `repeatPrecision` in the [M6 measurements](../bench/results-js-engines-m6-jit-followup.json).
+
+## Forwarded constructors after f70d0655
+
+Recover Hono execution time while retaining the [RayTrace improvement](../bench/js-engines-m6.md#packing-three-numbers-in-forwarded-constructors-on-macos-arm64). With `--jit`, Hono took 0.466% longer (+0.005 to +0.725) in 96 high-resolution pairs and 0.234% longer (+0.084 to +0.364) in 480 more. The repeat estimates on D, E and F were +0.238%, +0.324% and +0.209%. The interval on E included zero.
+
+Neither executable compiled a function on the timed Hono input. The changed constructor entry requires a compiled caller. Another 480 pairs with JIT disabled gave +0.053% (−0.029 to +0.187). Compare the layout and instruction counts of interpreter dispatch and JIT hotness checks across both binaries. See `armForwardedNumericTriples.repeatPrecision` and `honoInterpreter` in the [M6 measurements](../bench/results-js-engines-m6-jit-followup.json).
