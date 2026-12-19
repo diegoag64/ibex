@@ -281,6 +281,33 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x3100_001F | (magnitude << 10) | (tmp << 5));
     }
 
+    // @ref LLP 0032.001#2.3 — a successful check leaves the address in X_SCR2.
+    pub(super) fn guard_shape(&mut self, shape: u32, min: u16, exact: Option<u32>, miss: Label) {
+        use crate::abi::{CELL_OBJECT, VAL_PTAG_OBJECT};
+        self.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
+        self.b_cond(ArmCond::Ne, miss);
+        self.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
+        self.ldrb_w(X_SCR1, X_SCR2, 0);
+        self.cmp_w_imm(X_SCR1, u32::from(CELL_OBJECT));
+        self.b_cond(ArmCond::Ne, miss);
+        if exact.is_some() || min != 0 {
+            self.ldrh_w(X_SCR1, X_SCR2, 2);
+            if let Some(cap) = exact {
+                if cap < u32::from(min) {
+                    self.b(miss);
+                }
+                self.cmp_w_const(X_SCR1, X_SCR3, cap);
+                self.b_cond(ArmCond::Ne, miss);
+            } else {
+                self.cmp_w_const(X_SCR1, X_SCR3, u32::from(min));
+                self.b_cond(ArmCond::Cc, miss);
+            }
+        }
+        self.ldr_w(X_SCR1, X_SCR2, 4);
+        self.cmp_w_const(X_SCR1, X_SCR3, shape);
+        self.b_cond(ArmCond::Ne, miss);
+    }
+
     pub fn cmp_w_imm(&mut self, rn: u32, imm12: u32) {
         self.subs_w_imm(X_ZR, rn, imm12);
     }

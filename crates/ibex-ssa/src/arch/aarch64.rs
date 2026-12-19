@@ -270,23 +270,39 @@ impl<'a> Arm64Emitter<'a> {
         a.ret();
     }
 
+    // @ref LLP 0032.002#2.2 — no intervening instruction or label. The store
+    // of the tagged value can use X_TMP for addressing, but preserves X_SCR2.
+    fn checked_address(&self, obj: ValId) -> Option<u32> {
+        if !matches!(self.adjacent_store(obj), Some(StoreSource::Gp(X_SCR0)))
+            || !matches!(self.hir.inst(obj).op, HirOp::GuardObjShape { .. })
+        {
+            return None;
+        }
+        #[cfg(all(test, unix, feature = "jit", target_arch = "aarch64"))]
+        fields::EMITTED.set(fields::EMITTED.get() | 128);
+        Some(X_SCR2)
+    }
+
     fn load_field_bits(&mut self, obj: ValId, slot: u16, overflow: Option<Label>) {
-        self.load_gp(X_SCR0, obj);
+        let address = self.checked_address(obj).unwrap_or_else(|| {
+            self.load_gp(X_SCR0, obj);
+            Arm64Asm::new(&mut self.buf).add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
+            X_SCR0
+        });
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
-        let base = if let Some(miss) = overflow {
-            a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_OVERFLOW as u32);
+        let (base, offset) = if let Some(miss) = overflow {
+            a.ldr_w(X_SCR0, address, OBJ_OFF_OVERFLOW as u32);
             a.cbz_w(X_SCR0, miss);
             a.add_x(X_SCR0, X_CAGE, X_SCR0);
             a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
             a.mov_imm64(X_SCR2, u64::from(slot));
             a.cmp_w(X_SCR1, X_SCR2);
             a.b_cond(ArmCond::Ls, miss);
-            SVA_OFF_DATA
+            (X_SCR0, SVA_OFF_DATA)
         } else {
-            OBJ_OFF_SLOTS
+            (address, OBJ_OFF_SLOTS)
         };
-        a.ldr_w(X_SCR0, X_SCR0, base as u32 + 4 * u32::from(slot));
+        a.ldr_w(X_SCR0, base, offset as u32 + 4 * u32::from(slot));
     }
 
     // @ref LLP 0032.002#2.2 — always store the value, including any traced root.
@@ -859,32 +875,9 @@ impl<'a> Arm64Emitter<'a> {
             } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_gp(X_SCR0, *val);
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    // @ref LLP 0032.001#2.3 — an exact overflow capacity also bounds inline slots.
-                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
-                    a.b_cond(ArmCond::Ne, dlbl);
-                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
-                    a.ldrb_w(X_SCR1, X_SCR2, 0);
-                    a.cmp_w_imm(X_SCR1, CELL_OBJECT as u32);
-                    a.b_cond(ArmCond::Ne, dlbl);
-                    let exact = self.hir.overflow_caps.get(shape_id).copied();
-                    if exact.is_some() || *min_inline_cap != 0 {
-                        a.ldr_w(X_SCR1, X_SCR2, 0);
-                        a.lsr_w_imm(X_SCR1, X_SCR1, 16);
-                        if let Some(cap) = exact {
-                            if cap < u32::from(*min_inline_cap) { a.b(dlbl); }
-                            a.cmp_w_const(X_SCR1, X_SCR3, cap);
-                            a.b_cond(ArmCond::Ne, dlbl);
-                        } else {
-                            a.cmp_w_const(X_SCR1, X_SCR3, u32::from(*min_inline_cap));
-                            a.b_cond(ArmCond::Cc, dlbl);
-                        }
-                    }
-                    a.ldr_w(X_SCR1, X_SCR2, 4);
-                    a.cmp_w_const(X_SCR1, X_SCR3, *shape_id);
-                    a.b_cond(ArmCond::Ne, dlbl);
-                }
+                let exact = self.hir.overflow_caps.get(shape_id).copied();
+                Arm64Asm::new(&mut self.buf).guard_shape(*shape_id, *min_inline_cap, exact, dlbl);
+                // Keep the tagged value in X_SCR0 and the checked address in X_SCR2.
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::GuardBounds { idx, len, deopt } => {

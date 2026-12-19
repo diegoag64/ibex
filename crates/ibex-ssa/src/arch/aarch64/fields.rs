@@ -16,24 +16,25 @@ impl Arm64Emitter<'_> {
         let miss = self.alloc_deopt_stub(deopt);
         let done = self.buf.new_label();
         let other = self.buf.new_label();
-        let base = match self.lir.val_loc[obj.0 as usize] {
-            Loc::GpReg(r) => ALLOC_GP[r as usize],
-            _ => {
-                self.load_gp(X_SCR0, obj);
-                X_SCR0
+        let address = self.checked_address(obj).unwrap_or_else(|| {
+            let base = match self.lir.val_loc[obj.0 as usize] {
+                Loc::GpReg(r) => ALLOC_GP[r as usize],
+                _ => {
+                    self.load_gp(X_SCR0, obj);
+                    X_SCR0
+                }
+            };
+            if matches!(self.hir.inst(obj).op, HirOp::GuardInlineSlots { .. }) {
+                return base;
             }
-        };
+            Arm64Asm::new(&mut self.buf).add_x_uxtw(X_SCR0, X_CAGE, base);
+            X_SCR0
+        });
         let fp = match self.lir.val_loc[dst.0 as usize] {
             Loc::FpReg(r) => ALLOC_FP[r as usize],
             _ => D_SCR0,
         };
         let mut a = Arm64Asm::new(&mut self.buf);
-        let address = if matches!(self.hir.inst(obj).op, HirOp::GuardInlineSlots { .. }) {
-            base
-        } else {
-            a.add_x_uxtw(X_SCR0, X_CAGE, base);
-            X_SCR0
-        };
         a.ldr_w(
             X_SCR0,
             address,
@@ -615,6 +616,34 @@ fn shared_and_mixed_slots_check_the_live_capacity_and_full_shape() {
     check(&[(1, 0), (4097, 0)], Some(5000));
     check(&[(1, 2), (4097, 0)], Some(0));
     check(&[(1, 3), (2, 1), (4096, 0), (4097, 4999)], Some(1));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn adjacent_field_addresses_expire_before_effects() {
+    use super::packed::tests::run;
+    let src = r#"
+        function sum(a, b) {
+            let total = 0;
+            for (let i=0; i<2; ++i) total += a.next.x * b.next.x + a.next.y * b.next.y;
+            return total;
+        }
+        let calls = 0, a = {next:{x:1.5, y:3}}, b = {next:{x:4, y:5}};
+        for (let i=0; i<80; ++i) print(sum(a,b));
+        Object.defineProperty(b.next, "x", {get() {
+            a.next = {pad:1, x:7, y:9};
+            if (++calls === 3) throw 31;
+            return 6;
+        }});
+        try { print(sum(a,b),calls); sum(a,b); } catch (e) { print(e,calls); }
+    "#;
+    for step in [1, 13, 19, 53, u64::MAX] {
+        EMITTED.set(0);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if std::env::var_os("IBEX_JIT_NO_REG_FORWARD").is_none() {
+        assert_ne!(EMITTED.get() & 128, 0);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
