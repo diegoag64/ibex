@@ -9,40 +9,6 @@
 #ifndef IBEX_DISPATCH_CELL_LAYOUT_H
 #  include "dispatch_cell_layout.h"
 #endif
-/* Value & SmallValue Constants (exact lockstep with crates/ibex-value) */
-#define CANONICAL_NAN_BITS  UINT64_C(0x7ff8000000000000)
-#define FIRST_TAG_BITS      UINT64_C(0xfff9000000000000)
-#define ETAG_EMPTY          UINT64_C(0xfff9000000000000)
-#define ETAG_UNDEFINED      UINT64_C(0xfff9800000000000)
-#define ETAG_NULL           UINT64_C(0xfffa000000000000)
-#define ETAG_BOOL           UINT64_C(0xfffa800000000000)
-#define ETAG_FALSE          (ETAG_BOOL)
-#define ETAG_TRUE           (ETAG_BOOL | UINT64_C(1))
-#define ETAG_SYMBOL         UINT64_C(0xfffb000000000000)
-#define ETAG_HOST_CAP       UINT64_C(0xfffb800000000000)
-#define ETAG_MASK           UINT64_C(0xffff800000000000)
-#define PTAG_STRING         UINT64_C(0xfffc000000000000)
-#define PTAG_BIGINT         UINT64_C(0xfffd000000000000)
-#define PTAG_OBJECT         UINT64_C(0xfffe000000000000)
-#define PTAG_CELL           UINT64_C(0xffff000000000000)
-#define PTAG_MASK           UINT64_C(0xffff000000000000)
-
-#define STAG_MASK           7u
-#define STAG_OBJECT         0u
-#define STAG_STRING         1u
-#define STAG_BIGINT         2u
-#define STAG_BOXED_DOUBLE   3u
-#define STAG_SMI            4u
-#define STAG_CELL           5u
-#define STAG_SYM_OR_CAP     6u
-#define STAG_IMMEDIATE      7u
-
-#define SV_EMPTY            7u
-#define SV_UNDEFINED        ((1u << 3) | 7u)
-#define SV_NULL             ((2u << 3) | 7u)
-#define SV_FALSE            ((3u << 3) | 7u)
-#define SV_TRUE             ((4u << 3) | 7u)
-
 #define CALL_FRAME_SUPER_FLAG 0x40000000u
 
 /* Dispatch statuses */
@@ -614,16 +580,25 @@ IBEX_ALWAYS_INLINE float f64_to_f32_safe(double dv) {
 
 IBEX_ALWAYS_INLINE uint64_t unpack_sv(const uint8_t *cage, uint32_t sv) {
     uint32_t tag = sv & STAG_MASK;
-    /* @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — expand aligned pointers without a per-tag indirect branch */
-    static const uint64_t pointer_tags[] = {
-        [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
-        [STAG_BIGINT] = PTAG_BIGINT,
-    };
 #if defined(IBEX_ARM64_INTERP_FAST_PATHS)
     if (tag == STAG_OBJECT) return PTAG_OBJECT | (uint64_t)sv;
 #endif
+    /* @ref LLP 0001#3.1 — expand aligned pointers without a per-tag indirect branch. */
     if (__builtin_expect(tag <= STAG_BIGINT, 1)) {
+#if defined(IBEX_JIT) && defined(IBEX_ARM64_INTERP_FAST_PATHS)
+        /* The low tag in sv cancels the subtraction, leaving the full unsigned offset. */
+        static const uint64_t pointer_bias[] = {
+            [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING - STAG_STRING,
+            [STAG_BIGINT] = PTAG_BIGINT - STAG_BIGINT,
+        };
+        return pointer_bias[tag] + (uint64_t)sv;
+#else
+        static const uint64_t pointer_tags[] = {
+            [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
+            [STAG_BIGINT] = PTAG_BIGINT,
+        };
         return pointer_tags[tag] | (uint64_t)(sv & ~STAG_MASK);
+#endif
     }
     if (tag == STAG_SMI) {
         double d = (double)((int32_t)sv >> 3);
@@ -678,11 +653,24 @@ IBEX_ALWAYS_INLINE int pack_sv_noalloc(uint64_t v, uint32_t *out_sv) {
 #endif
         return 0;
     }
+#if defined(IBEX_JIT) && defined(IBEX_ARM64_INTERP_FAST_PATHS)
+    /* @ref LLP 0001#3.1 — the four pointer tags are the last four high words. */
+    if (v >= PTAG_STRING) {
+        _Static_assert((PTAG_STRING >> 48) == 0xfffc && (PTAG_BIGINT >> 48) == 0xfffd &&
+                       (PTAG_OBJECT >> 48) == 0xfffe && (PTAG_CELL >> 48) == 0xffff,
+                       "pointer tag order must match the compact tag table");
+        static const uint8_t tags[] = { STAG_STRING, STAG_BIGINT, STAG_OBJECT, STAG_CELL };
+        if (__builtin_expect(((uint32_t)v & STAG_MASK) != 0u, 0)) return 0;
+        *out_sv = (uint32_t)v | tags[(v >> 48) & 3u];
+        return 1;
+    }
+#else
     uint64_t ptag = v & PTAG_MASK;
     if (ptag == PTAG_OBJECT) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_OBJECT; return 1; }
     if (ptag == PTAG_STRING) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_STRING; return 1; }
     if (ptag == PTAG_BIGINT) { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_BIGINT; return 1; }
     if (ptag == PTAG_CELL)   { if (__builtin_expect(((uint32_t)v & 7u) != 0u, 0)) return 0; *out_sv = ((uint32_t)v) | STAG_CELL;   return 1; }
+#endif
     if (v == ETAG_UNDEFINED) { *out_sv = SV_UNDEFINED; return 1; }
     if (v == ETAG_NULL)      { *out_sv = SV_NULL;      return 1; }
     if (v == ETAG_FALSE)     { *out_sv = SV_FALSE;     return 1; }

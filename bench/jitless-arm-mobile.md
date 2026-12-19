@@ -47,6 +47,8 @@ We compared the three locked dependency trees with both proposed updates on Dece
 
 [Exact merged #6824](https://github.com/expo/exact/commit/ff90e010e74175a62c5211cfb64a200780d37624) on December 19. At [`497e1053`](https://github.com/expo/exact/commit/497e1053150a9a1280ab813bf8a5602103c1f3ed), both lockfiles pin Ibex `fc1c13a4`. We checked all three mobile targets again. The only Ibex crates in their runtime trees were `ibex-seam`, `ibex-vm`, `ibex-bc`, `ibex-heap` and `ibex-value`. Each tree still matched the [proposed update to `bb199125`](https://github.com/expo/exact/pull/6863) after normalizing paths and the revision.
 
+[Exact `a4f98875`](https://github.com/expo/exact/commit/a4f98875252da341834ee026e7ee9f4c2aa13a8a) still pinned `fc1c13a4`. We compared both Android runtime trees and the iOS session with the [proposed update to `d35921cb`](https://github.com/expo/exact/pull/6996). After normalizing checkout paths and revisions, all three matched their respective trees on main. The [compact pointer change](./js-engines-m6.md#reading-and-writing-compact-pointers-on-arm64) requires a macOS ARM64 build with JIT support. It leaves both mobile configurations unchanged. The phone timings below are from December 18.
+
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|
 | `async-sse-pipeline` | 0 | -3.1% (-7.3 to +2.3) | +9.2% (-2.1 to +22.3) |
