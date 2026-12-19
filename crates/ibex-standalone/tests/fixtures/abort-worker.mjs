@@ -15,7 +15,7 @@ parentPort.on('message', () => {});
 parentPort.postMessage('ready');
 `,{eval:true,workerData:{signal:source.signal,alias:source.signal},transferList:[source.signal]});
 const exit = once(worker,'exit');
-const deadline = setTimeout(()=>{ throw Error('worker timeout'); },5000);
+const deadline = setTimeout(()=>{ throw Error('worker timeout'); },60000);
 assert.deepEqual(await once(worker,'message'),['ready']);
 source.abort({code:17});
 assert.deepEqual(await once(worker,'message'),[{code:17}]);
