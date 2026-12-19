@@ -1310,8 +1310,36 @@ static inline int inline_in_dense_array(
     return 0;
 }
 
+IBEX_ALWAYS_INLINE uint32_t typeof_object_tag(
+    const VmState *vm, const uint8_t *cage, uint64_t v, uint32_t callable, uint32_t ordinary
+) {
+    uint32_t meta; memcpy(&meta, cage + (uint32_t)v, 4);
+    uint32_t k = meta & 0xffu;
+    int is_fn = (k == CELL_CLOSURE) || (k == CELL_NATIVE_FN)
+              || (k == CELL_PROXY && (meta >> 16) != 0u)
+              || ((uint32_t)v == vm->function_proto);
+    return is_fn ? callable : ordinary;
+}
+
 /* `JTypeOf` test: does `typeof v` match tag `t` (`ibex_bc::spec::TYPEOF_TAG_*`, bit 7 negates)? */
 IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const VmState *vm, const uint8_t *cage, uint64_t v, uint32_t t) {
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    /* @ref LLP 0001#3.1 — bit n accepts verified TYPEOF_TAG n. Only the
+     * internal object test includes functions and excludes null. */
+    enum { UNDEF = 1, OBJ = 2, BOOL_VAL = 4, NUM = 8, STR = 16, SYM = 32,
+           BIG = 64, FUNC = 128, IS_OBJ = 256, RECORD = IS_OBJ | OBJ };
+    /* Top 17 bits from ETAG_EMPTY through PTAG_CELL. Read object headers below. */
+    static const uint16_t kinds[] = {
+        UNDEF, UNDEF, OBJ, BOOL_VAL, SYM, RECORD, STR, STR, BIG, BIG, 0, 0, RECORD, RECORD
+    };
+    uint32_t mask = NUM;
+    if ((v & PTAG_MASK) == PTAG_OBJECT) {
+        mask = typeof_object_tag(vm, cage, v, IS_OBJ | FUNC, RECORD);
+    } else if (v >= FIRST_TAG_BITS) {
+        mask = kinds[(v >> 47) - (FIRST_TAG_BITS >> 47)];
+    }
+    return ((mask >> (t & 0x7fu)) & 1u) ^ (t >> 7);
+#else
     uint32_t idx;
     if (v < FIRST_TAG_BITS) idx = 3u;
     else if ((v & PTAG_MASK) == PTAG_STRING) idx = 4u;
@@ -1319,12 +1347,7 @@ IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const VmState *vm, const uint8
     else if (v == ETAG_UNDEFINED || v == ETAG_EMPTY) idx = 0u;
     else if (v == ETAG_NULL) idx = 9u; /* typeof "object", but not an Object */
     else if ((v & PTAG_MASK) == PTAG_OBJECT) {
-        uint32_t meta; memcpy(&meta, cage + (uint32_t)v, 4);
-        uint32_t k = meta & 0xffu;
-        int is_fn = (k == CELL_CLOSURE) || (k == CELL_NATIVE_FN)
-                  || (k == CELL_PROXY && (meta >> 16) != 0u)
-                  || ((uint32_t)v == vm->function_proto);
-        idx = is_fn ? 7u : 1u;
+        idx = typeof_object_tag(vm, cage, v, 7u, 1u);
     } else if ((v & ETAG_MASK) == ETAG_SYMBOL) idx = 5u;
     else if ((v & PTAG_MASK) == PTAG_BIGINT) idx = 6u;
     else idx = 1u;
@@ -1333,6 +1356,7 @@ IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const VmState *vm, const uint8
                  : tag == 1u ? (idx == 1u || idx == 9u)
                  : (idx == tag);
     return hit ^ (t >> 7);
+#endif
 }
 
 extern int ibex_try_iter_close_closure_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t iter_v, uint32_t suppress, uint32_t *io_budget);
@@ -1458,42 +1482,5 @@ IBEX_ALWAYS_INLINE int inline_ta_put(const VmState *vm, const uint8_t *cage, uin
     }
     return 0;
 }
-
-#ifdef IBEX_JIT
-/* @ref LLP 0007.019#2.2 — no JavaScript and no allocation. A miss
- * must leave the entire call available for normal execution. */
-static __attribute__((unused, noinline)) int try_unary_predicate(
-    VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint64_t arg, uint64_t *out
-) {
-    uint64_t value;
-    uint32_t answer;
-    if (f->init_data == 0) {
-        if (!inline_pic_get_own_props(cage, vm->global_obj, f->ics, &value) ||
-            !ibex_rt_instanceof_fast(vm, cage, arg, value, &answer)) return 0;
-    } else {
-        uint32_t lit = vm->mod_strings[f->init_data - 1u];
-        if (!lit) return 0;
-        if (arg == ETAG_NULL || arg == ETAG_UNDEFINED) {
-            value = ETAG_UNDEFINED;
-        } else {
-            uint32_t shape;
-            if ((arg & PTAG_MASK) == PTAG_OBJECT) {
-                uint64_t hdr;
-                memcpy(&hdr, cage + (uint32_t)arg, 8);
-                if ((uint8_t)hdr != CELL_OBJECT) return 0;
-                shape = (uint32_t)(hdr >> 32);
-            } else if (arg < FIRST_TAG_BITS) shape = SYNTH_SHAPE_NUMBER;
-            else if ((arg & PTAG_MASK) == PTAG_STRING) shape = SYNTH_SHAPE_STRING;
-            else if ((arg & ETAG_MASK) == ETAG_BOOL) shape = SYNTH_SHAPE_BOOLEAN;
-            else return 0;
-            if (!inline_pic_get_proto_synth(vm, cage, shape, f->ics, &value)) return 0;
-        }
-        uint64_t tag = inline_typeof_val(vm, cage, value);
-        answer = (uint32_t)tag == lit || dispatch_str_strict_eq(vm, cage, tag, PTAG_STRING | lit);
-    }
-    *out = ETAG_BOOL | answer;
-    return 1;
-}
-#endif
 
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */

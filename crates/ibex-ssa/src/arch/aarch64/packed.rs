@@ -174,15 +174,21 @@ pub(super) mod tests {
         run_checked(src, step, jit, |_| {})
     }
 
-    fn run_checked(src: &str, step: u64, jit: bool, check: impl FnOnce(&Vm)) -> (String, Vec<u64>) {
-        let code = ibex_compile::compile_source(
-            src,
-            &ibex_compile::CompileOptions {
-                is_script: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    fn compile_script(src: &str) -> Vec<u8> {
+        let options = ibex_compile::CompileOptions {
+            is_script: true,
+            ..Default::default()
+        };
+        ibex_compile::compile_source(src, &options).unwrap()
+    }
+
+    pub(in super::super) fn run_checked(
+        src: &str,
+        step: u64,
+        jit: bool,
+        check: impl FnOnce(&Vm),
+    ) -> (String, Vec<u64>) {
+        let code = compile_script(src);
         let mut vm = Vm::new(VmConfig {
             lockdown: false,
             fuel_budget: step,
@@ -253,14 +259,7 @@ pub(super) mod tests {
               q.x===a && p.y===a && q.y===b && p.z===3 && q.z===8 && p.u+q.u===6;
           }
         "#;
-        let code = ibex_compile::compile_source(
-            src,
-            &ibex_compile::CompileOptions {
-                is_script: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let code = compile_script(src);
         let config = || VmConfig {
             lockdown: false,
             ..Default::default()

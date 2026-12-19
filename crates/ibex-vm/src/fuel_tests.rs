@@ -385,6 +385,49 @@ fn capture_groups_distinguish_symbols_and_capabilities_across_a_partial_tail() {
     }
 }
 
+// @ref LLP 0001#3.1 — compare type branches with the ordinary typeof result
+// across both halves of immediate tags and across callable object kinds.
+#[test]
+fn type_branches_agree_with_typeof_across_refills() {
+    let code = ibex_compile::compile_source(
+        r#"
+        function check(x, expected) {
+            if (typeof x !== expected) throw "value";
+            var hits = 0;
+            if (typeof x === "undefined") { ++hits; if (expected !== "undefined") throw 1; }
+            if (typeof x === "object") { ++hits; if (expected !== "object") throw 2; }
+            if (typeof x === "boolean") { ++hits; if (expected !== "boolean") throw 3; }
+            if (typeof x === "number") { ++hits; if (expected !== "number") throw 4; }
+            if (typeof x === "string") { ++hits; if (expected !== "string") throw 5; }
+            if (typeof x === "symbol") { ++hits; if (expected !== "symbol") throw 6; }
+            if (typeof x === "bigint") { ++hits; if (expected !== "bigint") throw 7; }
+            if (typeof x === "function") { ++hits; if (expected !== "function") throw 8; }
+            if (hits !== 1) throw hits;
+        }
+        check(undefined, "undefined"); check(null, "object"); check(false, "boolean");
+        check(NaN, "number"); check(-0, "number"); check("x", "string");
+        check(Symbol(), "symbol"); check(cap, "object"); check(42n, "bigint");
+        check({}, "object"); check(check, "function"); check(Math.min, "function");
+        check(Function.prototype, "function");
+        check(new Proxy({}, {}), "object"); check(new Proxy(check, {}), "function");
+        "#,
+        &Default::default(),
+    )
+    .unwrap();
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    vm.set_global("cap", Value::from_host_cap(ibex_value::HostCap(7)))
+        .unwrap();
+    let mut result = vm.run_module_stepped(code).unwrap();
+    while matches!(result, RunOutcome::OutOfFuel) {
+        result = vm.resume_with_fuel(1).unwrap();
+    }
+    assert!(matches!(result, RunOutcome::Completed(_)));
+}
+
 #[test]
 fn captured_integer_branches_keep_values_and_charge_only_taken_backedges() {
     use Opcode::{JStrictEqI8, JStrictEqI8_8, JStrictNeqI8, JStrictNeqI8_8};

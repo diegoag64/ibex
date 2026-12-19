@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, the macOS ARM64 type check reduced CPU time across 13 apps by **0.190% with the JIT** and **0.295% in interpreter-only builds**. Protocol parsing took 0.240% more CPU with the JIT. In a separate comparison with Bun 1.5.0 and Node 26.15.1, Ibex won 1/8 V8-v7 scores, 1/13 in-app timings and 11/13 whole-process timings. [Type checks and full results](#arm64-object-branches-and-loop-fuel)
+
 On December 19, 2026, Ibex at `896561e9` beat Bun 1.5.0 and Node 26.15.1 on **2/8 V8-v7 tests on M6** and **4/8 on Ryzen**. On the repeat it won **2/13 in-app timings** and **9/13 whole-process timings** on M6. Ryzen gave **2/13** and **13/13** respectively. [Full results and bundler controls](#bun-150-and-node-26151-on-arm64-and-x86-64)
 
 On December 18, 2026, an ARM64 JIT change used **2.425% less CPU time on Splay** and **1.094% more on Richards** in dedicated repeats. We kept the existing write barrier because total CPU time increased across the eight fixed workloads and the 13 applications showed no clear overall gain. Compared with Bun 1.4.5 and Node 26.15.1, the candidate led **2/8 V8-v7 tests** across both orders. It led on **3/13 in-app timings** and **1/13 on repeat**. It led **8/13 whole-process timings** in both batches. [Measurements](#one-branch-for-two-layout-reference-stores-on-arm64)
@@ -3614,7 +3616,7 @@ Each mini ran 48 samples per standalone application and 36 per additional applic
 
 ### Selection and verification
 
-D tried admitting more callers, E tried compiling callback targets and F tried more constructors. A broader admission rule on D changed fuel on the protocol workload. We discarded it and [reproduced the difference](../issues/20261217-arm64-jit-drops-two-fuel-ticks.md) on the original build by forcing compilation of one function. A separate prototype that packed two-field objects reduced Splay CPU time by 5.77% on D. Sharing integer literals alone saved 6.18% on F. D and F tested a concatenation variant from E after simulator load rose on E.
+D tried admitting more callers, E tried compiling callback targets and F tried more constructors. A broader admission rule on D changed fuel on the protocol workload. We discarded it and [reproduced the difference](../issues/closed/20261217-arm64-jit-drops-two-fuel-ticks.md) on the original build by forcing compilation of one function. A separate prototype that packed two-field objects reduced Splay CPU time by 5.77% on D. Sharing integer literals alone saved 6.18% on F. D and F tested a concatenation variant from E after simulator load rose on E.
 
 The [data](results-js-engines-m6-jit.json) under `arm64RepeatedLiterals` include hashes, samples, load and test counts. The control was 4,444,000 bytes and the new binary was 4,444,016 bytes. Both minis passed VM and compiler tests with and without GC stress. Linux x86-64 on 450b passed both suites and Clippy.
 
@@ -7452,3 +7454,82 @@ We kept the existing ARM64 decoder. The arithmetic version reduced total applica
 We extended the existing ARM64 slot-copy test to include undefined and false. All 209 ARM64 tests and 880 x86-64 tests in the SSA library passed. Three extra loops exercised compiled object field, array and captured variable reads. Results and fuel agreed between builds under fuel limits, collection stress and different compilation thresholds. On Linux the runtime executable was identical. The compiler includes the ARM64 emitter and changed, but both compiler builds produced identical bytecode for the suite and 13 application sources.
 
 [Machine-readable results](results-js-engines-m6-jit.json) under `bun150ArmAndX64` include hashes, engine orders, application results, paired samples and diagnostic runs.
+
+## ARM64 object branches and loop fuel
+
+On December 19, 2026, we compared a macOS ARM64 type check with [70b721d9](https://github.com/expo/ibex/commit/70b721d9ec1c52d25a4169512171f1530280afef). A type branch can now test a single bit after classifying the value. Only object pointers need a header read. React TSX showed the largest repeatable gain. The other targets keep their previous paths.
+
+### Paired CPU time on three M6 minis
+
+Negative changes favor the new code. The table shows medians of 180 paired rounds with the JIT and 192 paired rounds in separate interpreter-only builds. We used the same bytecode, checked output and fuel, warmed both binaries and reversed their order every second round. We summed the 13 CPU times within each round before taking the ratio. Parentheses give 95% bootstrap intervals from 4,000 resamples. The row estimates are exploratory. We did not adjust for multiple comparisons.
+
+| Application | JIT enabled | Interpreter only |
+|---|---:|---:|
+| react-tsx-native | −1.314% (−1.540 to −1.013) | −1.046% (−1.226 to −0.812) |
+| react-dom-ssr | −0.556% (−0.718 to −0.436) | −0.206% (−0.295 to −0.106) |
+| edge-api-hono | −0.054% (−0.559 to +0.321) | −0.272% (−0.520 to +0.074) |
+| graphql-engine | −0.533% (−0.653 to −0.415) | −0.228% (−0.288 to −0.088) |
+| search-etl-minisearch | −0.189% (−0.426 to −0.008) | −0.599% (−0.766 to −0.374) |
+| css-linter-postcss | −0.569% (−0.735 to −0.407) | +0.299% (+0.083 to +0.536) |
+| prettier-format-js | −0.064% (−0.196 to +0.077) | −0.432% (−0.496 to −0.301) |
+| async-sse-pipeline | −0.044% (−0.306 to +0.421) | −0.579% (−0.898 to −0.230) |
+| protocols-msgpack-xml-csv | +0.240% (+0.066 to +0.459) | +0.133% (−0.048 to +0.377) |
+| spatial-delaunay-rbush | −0.207% (−0.429 to +0.037) | −0.565% (−0.652 to −0.406) |
+| exact3-shop-page | +0.343% (−0.247 to +0.780) | +0.739% (+0.035 to +1.190) |
+| server-access-log | +0.057% (−0.411 to +0.386) | +0.232% (−0.096 to +0.466) |
+| server-position-feed | −0.322% (−0.512 to −0.138) | +0.169% (−0.027 to +0.328) |
+| **All 13** | −0.190% (−0.238 to −0.112) | −0.295% (−0.342 to −0.218) |
+
+The JIT build used less total app CPU on each mini. The protocol regression also appeared in the initial four-way comparison. Two alternatives changed the table index and the order of the object check. Both made protocol parsing slower. In the interpreter-only build the Exact shop page and PostCSS used more CPU. These are desktop CLI measurements. Neither phone build enables this change. The [open issue](../issues/20261219-recover-protocol-postcss-and-shop-cpu.md) tracks all three CPU increases.
+
+We also tried the change on Linux x86-64 on a Ryzen 5 3600. The 13 applications used 0.659% less CPU in 40 pairs and 0.496% less in a 28-pair repeat. But the total for eight fixed V8 inputs rose 1.190% in six pairs. In a further 32 pairs each, Crypto used 4.554% more CPU and RegExp used 1.477% more. We excluded this target and verified the final Linux binary matched the original SHA-256.
+
+### V8-v7 and applications with Bun and Node
+
+Each engine ran the same classic script. We used `node:vm` for Bun and Node, and `--jit --no-lockdown --max-heap-mb 512` for Ibex. We rotated the three engines three times on each Mac. Higher scores win. The medians below use nine runs per engine. The last column gives the change in CPU time for the same amount of work over a separate 24 pairs. Across those eight fixed inputs the CPU change was −0.231% (−0.519 to +0.098).
+
+| V8-v7 | Ibex | Bun 1.5.0 | Node 26.15.1 | Fixed CPU change |
+|---|---:|---:|---:|---:|
+| Richards | 9415 | **103414** | 74724 | +0.011% (−0.448 to +0.409) |
+| DeltaBlue | 13885 | 169196 | **221773** | −0.132% (−0.672 to +0.177) |
+| Crypto | 41718 | **165159** | 100284 | +0.125% (−0.101 to +0.577) |
+| RayTrace | 34523 | **339655** | 229619 | −0.499% (−0.829 to −0.100) |
+| EarleyBoyer | 26452 | 179932 | **184347** | +0.080% (−0.137 to +0.243) |
+| RegExp | 47553 | **47870** | 26119 | +0.211% (−0.017 to +0.551) |
+| Splay | 50215 | **71239** | 45953 | +0.370% (−0.564 to +0.720) |
+| NavierStokes | **120352** | 72864 | 79542 | +0.501% (−0.026 to +1.139) |
+| Score | 33955 | **118587** | 94051 | — |
+
+The one-minute load at the start of a timed run reached 10.69 on D, 4.21 on E and 2.07 on F. We kept every run. RegExp trailed Bun by 0.66% on the pooled median. The paired fixed-work interval spans zero, so the change in rank alone does not establish a regression.
+
+The application medians use 48 samples per engine and host from `bench/real-apps.mjs` and 36 for each of the three extra applications from `bench/run.mjs --apps`. Each cell gives the median of three host medians in milliseconds. Ties at the timer’s resolution do not count as wins.
+
+| Application | Ibex in-app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 7 | **5** | 10 | **9.6935** | 14.1332 | 33.2435 |
+| react-dom-ssr | 16 | **10** | 13 | **20.0254** | 20.8253 | 37.8142 |
+| edge-api-hono | **3** | **3** | **3** | **5.0559** | 10.9662 | 24.3969 |
+| graphql-engine | 27 | **20.5** | **20.5** | **32.8608** | 37.9472 | 54.7371 |
+| search-etl-minisearch | 25 | **23** | 31.5 | **28.2441** | 34.8046 | 60.7741 |
+| css-linter-postcss | 19 | **11** | 13 | **23.3187** | 24.2476 | 42.048 |
+| prettier-format-js | 78.5 | 51 | **46.5** | 88.4334 | **69.43** | 83.7931 |
+| async-sse-pipeline | 4 | **3** | 5 | **8.4746** | 15.0771 | 33.8775 |
+| protocols-msgpack-xml-csv | 40 | **22** | 29 | 45.8175 | **39.0479** | 65.0837 |
+| spatial-delaunay-rbush | 20 | **13.5** | 19 | **23.5053** | 25.1483 | 46.8362 |
+| exact3-shop-page | **0.2** | 0.206 | 0.301 | **5.874** | 14.577 | 29.285 |
+| server-access-log | 0.336 | **0.328** | 0.547 | **6.952** | 13.109 | 28.03 |
+| server-position-feed | 0.751 | **0.512** | 0.898 | **12.28** | 21.104 | 40.198 |
+
+### Why the protocol helper lost fuel
+
+[The original report](../issues/closed/20261217-arm64-jit-drops-two-fuel-ticks.md) showed two or three missing ticks when the JIT compiled function 394. We restored the original bytecode and verified its SHA-256. We then replayed it and the new bundle on D, E and F. Each comparison covered interpreter and adaptive entry, forced adaptive entry, and 31 fixed thresholds. The original executable reproduced every deficit. `70b721d9` charged 2,064,669 ticks on every run.
+
+The [ARM64 type fix](https://github.com/expo/ibex/commit/1669f1dcd79a2ba4209f852c8407c26421cccd3c) already corrected the branch at PC 3. Restoring just the former object check on F made the helper exit at PC 7 again and reproduced all deficits. The wrong branch skipped a loop. The regression test now checks the pause sequence and final fuel even when both branches produce the same result. In that test the original behavior printed zero and spent 98 ticks. The interpreter and corrected JIT printed zero and spent 144.
+
+### Other trials
+
+Forcing 15 more DeltaBlue methods raised the compilation count from 9 to 35 including retries. On D, median CPU time over three trials changed from 1,004.1 to 1,004.8 ms. A retry that handled two reads from the same global object removed nine exits at PC 296 in one caller, but nine other exits still retired the entry. We kept the existing admission rules.
+
+Across 36 pairs, jumping directly from an argument comparison to the selected branch cost 1.922% more CPU on DeltaBlue. Reading the arguments directly changed CPU time by +0.186% and inlining the selection by −0.061%. Both intervals included zero. Across 72 rounds of the 13 apps, the three changes gave −0.089%, +0.049% and +0.152% respectively. We discarded all three.
+
+See `arm64CallerAdmission` in the [data](results-js-engines-m6-jit.json) for the controls, per-round totals, per-host engine results and replay by threshold.

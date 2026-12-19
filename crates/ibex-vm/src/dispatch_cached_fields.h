@@ -77,6 +77,43 @@ IBEX_ALWAYS_INLINE int pop_array_element(uint8_t *cage, uint32_t off, uint64_t *
     return 1;
 }
 
+#ifdef IBEX_JIT
+/* @ref LLP 0007.019#2.2 — no JavaScript and no allocation. A miss
+ * must leave the entire call available for normal execution. */
+static __attribute__((unused, noinline)) int try_unary_predicate(
+    VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint64_t arg, uint64_t *out
+) {
+    uint64_t value;
+    uint32_t answer;
+    if (f->init_data == 0) {
+        if (!inline_pic_get_own_props(cage, vm->global_obj, f->ics, &value) ||
+            !ibex_rt_instanceof_fast(vm, cage, arg, value, &answer)) return 0;
+    } else {
+        uint32_t lit = vm->mod_strings[f->init_data - 1u];
+        if (!lit) return 0;
+        if (arg == ETAG_NULL || arg == ETAG_UNDEFINED) {
+            value = ETAG_UNDEFINED;
+        } else {
+            uint32_t shape;
+            if ((arg & PTAG_MASK) == PTAG_OBJECT) {
+                uint64_t hdr;
+                memcpy(&hdr, cage + (uint32_t)arg, 8);
+                if ((uint8_t)hdr != CELL_OBJECT) return 0;
+                shape = (uint32_t)(hdr >> 32);
+            } else if (arg < FIRST_TAG_BITS) shape = SYNTH_SHAPE_NUMBER;
+            else if ((arg & PTAG_MASK) == PTAG_STRING) shape = SYNTH_SHAPE_STRING;
+            else if ((arg & ETAG_MASK) == ETAG_BOOL) shape = SYNTH_SHAPE_BOOLEAN;
+            else return 0;
+            if (!inline_pic_get_proto_synth(vm, cage, shape, f->ics, &value)) return 0;
+        }
+        uint64_t tag = inline_typeof_val(vm, cage, value);
+        answer = (uint32_t)tag == lit || dispatch_str_strict_eq(vm, cage, tag, PTAG_STRING | lit);
+    }
+    *out = ETAG_BOOL | answer;
+    return 1;
+}
+#endif
+
 /* @ref LLP 0001#3.4 — a chain of own object reads starting at a global.
  * Keep intermediate receivers in registers for any later call or miss.
  * A closure's own slots belong to its separate properties object. */

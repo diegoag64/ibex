@@ -11,7 +11,7 @@ Build both revisions with `cargo build --release --locked -p ibex-cli --bin ibex
 
 The fixed inputs also show CPU increases on DeltaBlue (+0.633%), NavierStokes (+0.528%) and RayTrace (+0.483%). Compiled function counts, total hot bytes, loop region counts and traced exit counts were unchanged for these three inputs and the three applications in separate diagnostic runs. These counts do not identify the cause of the timing changes.
 
-Check Splay and the full application set when testing a fix. The [fuel loss](20261217-arm64-jit-drops-two-fuel-ticks.md) required a separate experiment that forced compilation on the original build.
+Check Splay and the full application set when testing a fix. The [fuel loss](closed/20261217-arm64-jit-drops-two-fuel-ticks.md) required a separate experiment that forced compilation on the original build.
 
 In a separate 192-round repeat across the two minis, protocol CPU rose 0.862% and position feed CPU rose 0.283%. On the in-app timer the position feed was 0.957% slower and the access log was 0.549% slower. In the 32-round repeat of the fixed inputs DeltaBlue CPU rose 0.709% and NavierStokes rose 0.844%.
 
