@@ -15,8 +15,13 @@ The stripped interpreter runner occupied 3,833,696 bytes. The JIT runner occupie
 | Mean peak resident memory | +7.0% (+6.8 to +7.2) | +6.6% (+6.4 to +6.8) |
 | Elapsed time, equal weight per application | −4.8% (−10.2 to −3.6) | −2.3% (−7.3 to +6.9) |
 | Total elapsed time excluding MiniSearch and Delaunay/RBush | +2.5% (−0.9 to +4.9) | +3.4% (−0.9 to +6.6) |
+| Exact shop and both React workloads, total elapsed time | +2.9% (−1.2 to +10.1) | +5.9% (+0.2 to +7.7) |
+| Exact shop and both React workloads, total CPU time | +2.8% (−1.3 to +10.2) | +5.6% (+0.1 to +8.9) |
+| Exact shop and both React workloads, mean peak resident memory | +6.0% (+5.6 to +6.3) | +5.9% (+5.7 to +6.6) |
 
 Each number is the median paired change over 18 rounds on one device. Parentheses give the central 95% interval from 4,000 bootstrap resamples of the rounds. For totals, sum the times for each engine within a round before taking the ratio. Equal weighting uses the geometric mean of the application ratios. Negative time changes favor the JIT. The application rows below use elapsed time.
+
+We grouped the Exact shop and two React workloads after the run to assess rendering costs. Each round includes three fresh processes per engine. The Pixel 5 time interval includes a small gain. The Pixel 10a interval favors the interpreter. Both phones used less memory with the interpreter. The intervals cover each comparison separately. These measurements use the December 18 runner at `a803f777`. [Exact’s update](https://github.com/expo/exact/commit/53f45988c48c112c460933ae6d5e98d648d97032) pins the later `d07aba29` revision.
 
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|

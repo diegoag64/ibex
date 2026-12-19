@@ -116,6 +116,46 @@
             -0.914,
             4.932
           ]
+        },
+        "exactShopAndReact": {
+          "applications": [
+            "exact3-shop-page",
+            "react-dom-ssr",
+            "react-tsx-native"
+          ],
+          "totalElapsedMs": {
+            "medians": [
+              183.575,
+              190.105
+            ],
+            "change": [
+              2.896,
+              -1.18,
+              10.066
+            ]
+          },
+          "totalCpuMs": {
+            "medians": [
+              178.544,
+              185.95
+            ],
+            "change": [
+              2.751,
+              -1.276,
+              10.236
+            ]
+          },
+          "meanPeakRssKiB": {
+            "medians": [
+              12078.667,
+              12804.667
+            ],
+            "change": [
+              6.0,
+              5.615,
+              6.347
+            ]
+          }
         }
       },
       "byApplication": {
@@ -1265,6 +1305,46 @@
             -0.876,
             6.599
           ]
+        },
+        "exactShopAndReact": {
+          "applications": [
+            "exact3-shop-page",
+            "react-dom-ssr",
+            "react-tsx-native"
+          ],
+          "totalElapsedMs": {
+            "medians": [
+              450.684,
+              468.846
+            ],
+            "change": [
+              5.869,
+              0.208,
+              7.679
+            ]
+          },
+          "totalCpuMs": {
+            "medians": [
+              431.979,
+              442.25
+            ],
+            "change": [
+              5.572,
+              0.064,
+              8.892
+            ]
+          },
+          "meanPeakRssKiB": {
+            "medians": [
+              12831.333,
+              13610.0
+            ],
+            "change": [
+              5.853,
+              5.693,
+              6.643
+            ]
+          }
         }
       },
       "byApplication": {
