@@ -145,9 +145,7 @@ fn write_pair(vm: &Vm, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>, pair: [f64
         }
         if saved.bits == bits {
             ctx.pair_misses = 0;
-            let end = out.len() + usize::from(saved.len);
-            out.extend_from_slice(&saved.text);
-            out.truncate(end);
+            append_pair(out, probe);
             return;
         }
     }
@@ -167,6 +165,16 @@ fn write_pair(vm: &Vm, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>, pair: [f64
         slot.set(entry);
         ctx.wrote_pair = true;
     }
+}
+
+// @ref LLP 0007.011#2.1 — on Linux x86-64, inlining copies 47 bytes
+// before the key comparison at each probe. Read the spelling only on a hit.
+#[cfg_attr(all(target_os = "linux", target_arch = "x86_64"), inline(never))]
+fn append_pair(out: &mut Vec<u8>, probe: &std::cell::Cell<crate::abi::JsonPair>) {
+    let saved = probe.get();
+    let end = out.len() + usize::from(saved.len);
+    out.extend_from_slice(&saved.text);
+    out.truncate(end);
 }
 
 // A dense double array cannot invoke indexed getters. Require the complete
@@ -827,7 +835,15 @@ fn numeric_pairs_compare_both_words_and_reuse_only_complete_spellings() {
     }
     assert_eq!(ctx.pair_misses, 21); // 1 + 2 + 3 + 4 + 5 + 6 probes
     for i in 0..6 {
-        write_pair(&vm, &mut ctx, &mut out, colliding(i));
+        let pair = colliding(i);
+        let mut expected = vec![b'['];
+        write_number_fast(&mut expected, pair[0]);
+        expected.push(b',');
+        write_number_fast(&mut expected, pair[1]);
+        // Every probe can supply the hit, even across an output reallocation.
+        out = vec![b'['];
+        write_pair(&vm, &mut ctx, &mut out, pair);
+        assert_eq!(out, expected);
         assert_eq!(ctx.pair_misses, 0);
     }
     // With no empty slot, the seventh pair replaces the first.

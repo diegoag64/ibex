@@ -19,3 +19,11 @@ Build both revisions with Rust 1.99.1 and `cargo build --locked --release -p ibe
 **PostCSS is inconclusive.** Across 192 rotations the change was −0.177% (−0.354% to −0.025%). The two copies differed by +0.663% (+0.439% to +0.818%). Use the identical-copy control again when evaluating a fix.
 
 An instrumented build entered `write_pair` for the position feed and skipped it for both affected inputs. Comparing the text sections located code from `call_native` and `cached_cost` 352 bytes later in the newer release. Check how code placement affects the hot calls before changing the JSON algorithm. The position feed retained its in-app gain and the isolated 4,096-distinct-pair case improved by 8.95%. See the [controlled runs](../bench/js-engines-m6.md#separating-json-costs-from-linux-code-layout) and `nativeCallDispatch.linux.cores` in the data.
+
+## Copying numeric text only after a match
+
+Across 144 RegExp rotations on Linux, the smaller numeric pair lookup used **0.855% less CPU** than the mean of two copies of `3eeb5733` (95% interval −1.143% to −0.456%). It still used **0.893% more** than `838638dd` (+0.535% to +1.365%). Keep the issue open. The identical copies differed by +0.047% (−0.160% to +0.189%). Each comparison uses the median of 18 group medians from fresh executables on three physical cores.
+
+Over 576 rotations, PostCSS used −0.134% CPU relative to `838638dd` (−0.299% to +0.086%). The position feed took 1.246% less time inside the app, and serializing 4,096 distinct pairs took 9.270% less time in 36 isolated rounds. Preserve both gains when investigating the remaining RegExp difference. See the [measurements](../bench/js-engines-m6.md#copying-cached-json-text-after-a-key-match) and `deferredNumericPairText.linux.controlled` in the data.
+
+Across 288 rotations of the full application suite, CPU changes for Hono, protocol parsing and React server rendering all had intervals that included zero relative to `3eeb5733`. Against `838638dd` the increases were +0.374%, +0.319% and +0.429% respectively. Recheck these three alongside RegExp. The older comparison includes two changes to the pair lookup.
