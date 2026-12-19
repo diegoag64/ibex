@@ -1145,7 +1145,7 @@ L_call_getter_slow: {
     TRY_CALL_CLOSURE(slow_callee, slow_this, slow_ret_ip, slow_dst, slow_ret_ip - ip, 0u, 0, {
         uint64_t value;
         if (budget > 1u && _fm->aot_fn == NULL && !vm->gc_stress
-            && try_leaf_getter(cage, slow_callee, slow_this, _code, &value)) {
+            && try_leaf_getter(cage, slow_callee, slow_this, IBEX_GETTER_SOURCE(_fm, _code), &value)) {
             --budget;
             regs[slow_dst] = value;
             NEXT_AT(slow_ret_ip);

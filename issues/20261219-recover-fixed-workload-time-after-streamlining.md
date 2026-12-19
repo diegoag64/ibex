@@ -1,0 +1,13 @@
+# Recover fixed workload time after streamlining shared property reads
+
+**Status:** Open
+**Systems:** VM, JIT, Linux x86-64, macOS ARM64
+**Author:** Codex
+**Date:** 2026-12-19
+**Severity:** P0
+
+With the shared property read change on the Ryzen 5 3600, the fixed Crypto workload used 1.320% more process CPU than on `8d5473d0` (+0.930% to +2.503%). A 16-round repeat with two copies of each build measured +1.982% (+1.432% to +3.118%). Identical parent copies differed by 0.495% and identical new copies by 0.764%. NavierStokes used 0.472% more CPU in the repeat (+0.139% to +0.748%). Preserve the RegExp and application gains while checking the cost of the new dispatch path and code placement.
+
+Build the parent and this revision with Rust 1.99.1 and `cargo build --locked --release -p ibex-cli --features jit --bin ibex3`. Run identical fixed-work bytecode in fresh processes with `--jit --print-fuel --no-lockdown --max-heap-mb 512`. Warm each executable once per workload, shuffle workload order, then rotate the four copies once per position in randomized blocks of four. Verify the input hashes, outputs and fuel against `propertyReads` in the [data](../bench/results-js-engines-m6-jit-followup.json). Divide the sum of the two new CPU times by the sum of the two parent times in each round.
+
+On the M6 Minis, also check MiniSearch elapsed time with the arithmetic getter change. Across 36 rounds per host the median change was +0.466% (+0.126% to +0.833%). Identical parent copies differed by −0.403% (−0.939% to +0.017%). Check repeatability before attributing this to the getter. See the [measurements and controls](../bench/js-engines-m6.md#shared-property-reads-and-arithmetic-getters).

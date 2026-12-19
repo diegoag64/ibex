@@ -23,6 +23,73 @@ use ibex_heap::{ElementsKind, TypedArrayKind};
 use ibex_value::{HeapPtr32, Value};
 
 #[test]
+fn full_property_cache_rechecks_a_missing_key_after_prototype_changes() {
+    // @ref LLP 0007.015#2.1 — the final two shapes share the realm cache.
+    let src = r#"
+        const proto = {}, late = Object.create(proto);
+        late.data = 20;
+        let calls = 0;
+        const items = [{x:1}, {a:1,x:2}, {b:2,x:3}, {c:3,x:4}, {d:4,x:5}, late];
+        function read(o) { return o.x; }
+        for (let i = 0; i < 48; ++i) {
+            const j = i % 6;
+            if (read(items[j]) !== (j === 5 ? undefined : j + 1)) throw 1;
+        }
+        proto.x = 11;
+        for (let i = 0; i < 8; ++i) if (read(late) !== 11) throw 2;
+        Object.defineProperty(proto, "x", {get() { return this.data + ++calls; }, configurable:true});
+        for (let i = 0; i < 8; ++i) if (read(late) !== 21 + i) throw 3;
+        delete proto.x;
+        if (read(late) !== undefined || calls !== 8) throw 4;
+        late.x = 31;
+        if (read(late) !== 31 || read(items[4]) !== 5) throw 5;
+        globalThis.count = calls;
+    "#;
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(code).unwrap();
+    assert_eq!(vm.get_global("count").as_f64(), Some(8.0));
+}
+
+#[test]
+fn arithmetic_getters_preserve_calls_and_fuel_after_field_changes() {
+    // @ref LLP 0001#8 — compare direct returns to one-tick pauses and GC stress.
+    let src = r#"
+        const proto = {
+            get length() { return this.head + 1; },
+            get prev() { return this.head - 3; }
+        };
+        let calls = 0, sum = 0;
+        const obj = Object.create(proto);
+        for (let i = 0; i < 32; ++i) {
+            obj.head = i - 16;
+            if (obj.length !== i - 15 || obj.prev !== i - 19) throw 1;
+            sum += obj.length;
+        }
+        obj.head = 1.25;
+        if (obj.length !== 2.25 || obj.prev !== -1.75) throw 2;
+        obj.head = "a";
+        if (obj.length !== "a1") throw 3;
+        obj.head = {valueOf() { ++calls; return 7; }};
+        if (obj.length !== 8 || calls !== 1) throw 4;
+        Object.defineProperty(obj, "head", {get() { ++calls; throw 17; }});
+        try { obj.length; throw 5; } catch (e) { if (e !== 17 || calls !== 2) throw 6; }
+        globalThis.answer = sum;
+    "#;
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let mut ticks = None;
+    for step in [1, 2, 7, u64::MAX] {
+        let mut vm = Vm::new(VmConfig { fuel_budget: step, ..Default::default() }).unwrap();
+        let mut result = vm.run_module_stepped(code.clone()).unwrap();
+        while matches!(result, crate::RunOutcome::OutOfFuel) {
+            result = vm.resume_with_fuel(step).unwrap();
+        }
+        assert_eq!(vm.get_global("answer").as_f64(), Some(16.0));
+        assert_eq!(vm.fuel_spent(), *ticks.get_or_insert(vm.fuel_spent()));
+    }
+}
+
+#[test]
 fn coerced_keys_index_primitive_strings_once_before_prototypes() {
     let src = r#"
         let count = 0;

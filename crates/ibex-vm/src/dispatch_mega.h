@@ -11,17 +11,19 @@ IBEX_ALWAYS_INLINE const MegaGetEntry *mega_get_entry(const VmState *vm, uint32_
     return me;
 }
 
-static __attribute__((noinline)) int ibex_try_mega_get_key(
+#if defined(IBEX_JIT) && defined(__linux__) && defined(__x86_64__)
+static __attribute__((noinline))
+#else
+IBEX_ALWAYS_INLINE
+#endif
+int read_mega_entry(
     const VmState *vm,
     const uint8_t *cage,
     const uint8_t *obj,
     uint32_t meta,
-    uint32_t sh,
-    uint32_t mkey,
+    const MegaGetEntry *me,
     uint64_t *out_val
 ) {
-    const MegaGetEntry *me = mega_get_entry(vm, sh, mkey);
-    if (!me) return 0;
     uint32_t ke = me->kind_epoch;
     uint32_t kind = ke & 0xffu;
     uint32_t sl = me->slot;
@@ -68,6 +70,20 @@ static __attribute__((noinline)) int ibex_try_mega_get_key(
         }
     }
     return 0;
+}
+
+static __attribute__((noinline)) int ibex_try_mega_get_key(
+    const VmState *vm,
+    const uint8_t *cage,
+    const uint8_t *obj,
+    uint32_t meta,
+    uint32_t sh,
+    uint32_t mkey,
+    uint64_t *out_val
+) {
+    const MegaGetEntry *me = mega_get_entry(vm, sh, mkey);
+    if (!me) return 0;
+    return read_mega_entry(vm, cage, obj, meta, me, out_val);
 }
 
 static inline int ibex_try_mega_get(

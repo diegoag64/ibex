@@ -553,9 +553,29 @@ L_get_by_id_body: {
                 else {
                     if (e[3].shape_id != 0u) {
                         uint16_t atom = (*ip == OP_GET_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
+#if defined(IBEX_JIT) && defined(__linux__) && defined(__x86_64__)
+                        /* @ref LLP 0007.015#2.1 — keep common shared hits in dispatch.
+                         * The slot reader checks the receiver's current capacity. */
+                        uint32_t key = (vm->cur_module_id << 16) | atom;
+                        const MegaGetEntry *me = mega_get_entry(vm, sh, key);
+                        if (!me) goto L_get_by_id_slow;
+                        if (me->kind_epoch == ((vm->proto_epoch << 8) | PIC_ABSENT)) {
+                            regs[dst] = ETAG_UNDEFINED;
+                            NEXT_AT(sh_next);
+                        }
+                        uint64_t mv;
+                        if ((me->kind_epoch & 0xffu) == PIC_OWN_INLINE) {
+                            if (!inline_read_own_slot(cage, obj, meta >> 16, me->slot, &mv)) goto L_get_by_id_slow;
+                            regs[dst] = mv;
+                            NEXT_AT(sh_next);
+                        }
+                        int mr = read_mega_entry(vm, cage, obj, meta, me, &mv);
+                        const uint8_t *nx = sh_next;
+#else
                         uint64_t mv;
                         int mr = ibex_try_mega_get(vm, cage, obj, meta, sh, atom, &mv);
                         const uint8_t *nx = ip + OP_LENGTHS[*ip];
+#endif
                         if (mr == 1) { regs[dst] = mv; NEXT_AT(nx); }
                         else if (mr == 2) {
                             slow_callee = mv; slow_this = ov; slow_dst = dst; slow_ret_ip = nx;

@@ -295,6 +295,8 @@ To support frame-budgeted UI execution, exact regression-testable operation cost
 
 In the ARM64 interpreter on macOS and in JIT-less builds for iOS and Android, a verified getter returning its receiver or an existing packed element of a captured array can return directly after the usual stack check. It pays one entry tick. With one tick left, the VM enters the getter frame so a pause retains its stack and continuation. Holes, indexed properties, AOT functions and GC stress take the ordinary call path.
 
+In macOS ARM64 builds with JIT support, the same rule applies to a getter that returns a numeric field of `this` plus or minus a small integer constant. Match `LoadThis`, a named read, `LoadOne` or `LoadI8`, `Add` or `Sub`, and `Ret` in order. Check the register dependencies, including that the constant leaves the field intact. Use the getter’s first cache entry for the read. Require an ordinary object, matching shape, and a live own inline slot containing a small integer or boxed double. Use the ordinary numeric operation and NaN handling. A miss enters the original getter before any observable lookup or coercion. JIT-less builds keep the shorter inline helper.
+
 ## 9. Final verification results (2026-12-02)
 
 Measured on `expo-build-450a` (pinned CPU 2, 5 samples, commit `49f8a72`, full ledger in [bench/results-final-450a.json](../bench/results-final-450a.json)):
