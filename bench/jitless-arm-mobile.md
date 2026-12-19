@@ -38,7 +38,12 @@ We repeated the dependency check after [Exact updated both lockfiles](https://gi
 
 On December 19, [Exact `1c90907f`](https://github.com/expo/exact/commit/1c90907f875edd64cd1aed2e0093962e8f5ad757) pinned both lockfiles to [Ibex `ccef108d`](https://github.com/expo/ibex/commit/ccef108ded3efcf83ff1556ab890a6233f881e41). We repeated the locked dependency check at [Exact `5313cbdd`](https://github.com/expo/exact/commit/5313cbdd47b92ed82f4b20207f5c2ee734ded04c) for both Android targets and the iOS session. All three kept the interpreter, SIMD, host time zones and web APIs. None pulled in the JIT, Node-API, libuv or the compiler.
 
-We also compared [Exact main at `cbef1990`](https://github.com/expo/exact/commit/cbef1990e239650a5d71fed9a5e94f3f3a2493b1) with [the proposed update to Ibex `fc1c13a4`](https://github.com/expo/exact/pull/6824) using the command above. All three runtime dependency trees matched line for line after replacing the Ibex revision. The phone timings still describe the December 18 runners.
+We compared the three locked dependency trees with both proposed updates on December 19. After normalizing checkout paths and the Ibex revision, each tree matched its counterpart line for line. The JIT, Node-API, libuv and compiler stayed out of both Android targets and the iOS session. The phone timings below still describe the December 18 runners.
+
+| Exact main with Ibex `ccef108d` | Proposed Ibex revision |
+|---|---|
+| [`cbef1990`](https://github.com/expo/exact/commit/cbef1990e239650a5d71fed9a5e94f3f3a2493b1) and [`66ccb6d3`](https://github.com/expo/exact/commit/66ccb6d3422382b96422fa14b3ed8c83857f60fd) | [`fc1c13a4` in #6824](https://github.com/expo/exact/pull/6824) |
+| [`365b454c`](https://github.com/expo/exact/commit/365b454cf691891d1fc5dda5017c66c935fcdce4) | [`bb199125` in #6863](https://github.com/expo/exact/pull/6863) |
 
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|

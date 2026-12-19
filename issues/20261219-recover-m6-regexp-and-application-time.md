@@ -55,3 +55,11 @@ Use the same release builds and compiler flags as above. For the precise compari
 The [ARM64 method and comparison changes](../bench/js-engines-m6.md#shorter-method-calls-and-linked-list-comparisons-on-arm64) increased in-app time for the shop by 0.466% (+0.375 to +0.626) and the access log by 0.085% (+0.024 to +0.161) in 432 pairs with 128 timed iterations. Position-feed time fell 0.109% (−0.195 to −0.020). The RegExp increase of 0.270% in the initial 24 pairs did not repeat in 96 more pairs (+0.012%, −0.127 to +0.219).
 
 All three applications compiled zero functions in the ordinary probes. Using the same executables without `--jit` in 384 additional pairs gave +0.586% (+0.500 to +0.695) on the shop and +0.060% (−0.011 to +0.151) on the access log. The shop difference persists with code generation disabled. Check executable layout and compare the smaller mobile runtime separately. Reproduce from `armMethodEntryAndPredicates` in the [M6 data](../bench/results-js-engines-m6-jit-followup.json), using two warmups and 128 iterations of the three additional applications.
+
+## Short position-feed runs after 06e4e760
+
+With the [ARM64 edit-distance change](../bench/js-engines-m6.md#reusing-the-last-edit-distance-byte-on-arm64), position-feed time inside the application rose 1.77% (+0.67 to +2.70) across 132 paired rounds. A focused repeat over 672 pairs gave +1.23% (+0.61 to +2.17) in the app and +0.71% (+0.12 to +1.63) for the process. Both runs used two warmups and eight timed iterations. At 128 timed iterations, 432 pairs gave −0.56% (−1.03 to +0.07) in the app and −0.53% (−1.00 to −0.01) over the process.
+
+A separate 528-round rotation compared both releases with and without `--jit` at eight iterations. The in-app increase repeated with the JIT enabled (+1.24%, +0.62 to +1.70). With the JIT off the estimate was +0.13% (−0.52 to +0.77). The position feed does not run the edit-distance loop. Check the cost of entering the JIT on this short input. The experiment does not isolate a cause.
+
+The React TSX CPU increase in the first run (+0.59%) did not repeat (−0.15%, −0.54 to +0.34). See `byteRows.arm` in the [M6 measurements](../bench/results-js-engines-m6-jit-followup.json).
