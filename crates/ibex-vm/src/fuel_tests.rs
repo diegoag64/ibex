@@ -640,8 +640,8 @@ fn check_regexp_charge(src: &str, expected: &[&str]) {
 
 #[test]
 fn narrow_property_read_mixes_shapes_overflow_and_a_getter() {
-    // @ref LLP 0030.002#2 — the fifth shape at the same narrow site must
-    // preserve the receiver and charge exactly one entry per getter.
+    // @ref LLP 0030.002#4 — warm two sites in opposite orders. The same
+    // shape can store item inline in a literal and out of line after growth.
     let code = ibex_compile::compile_source(
         r#"
         let hits = 0, sum = 0;
@@ -652,8 +652,12 @@ fn narrow_property_read_mixes_shapes_overflow_and_a_getter() {
         large.a=1; large.b=2; large.c=3; large.d=4; large.e=5;
         large.f=6; large.g=7; large.h=8; large.i=9; large.j=10;
         large.k=11; large.l=12; large.m=13; large.item=3;
+        const literal = {a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:9,j:10,k:11,l:12,m:13,item:7};
+        const pair = [large, literal];
         const objects = [{item:1}, {other:0, item:2}, large, child];
         for (let i = 0; i < 32; ++i) {
+            if (pair[i & 1].item !== (i & 1 ? 7 : 3)) throw "overflow first";
+            if (pair[1 - (i & 1)].item !== (i & 1 ? 3 : 7)) throw "inline first";
             if (i === 16) objects[0] = {last:0, item:5};
             sum += objects[i & 3].item;
         }

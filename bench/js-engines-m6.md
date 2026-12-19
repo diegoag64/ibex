@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, we kept the existing property read after testing nine variants on M6 and three on Ryzen. The Ryzen trials reduced total application CPU time by 1.1% to 1.5% but slowed the Exact shop and RegExp. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 10/13 whole-process timings on M6 and 6/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#inline-and-overflow-property-reads-on-the-same-shape)
+
 On December 19, 2026, the macOS ARM64 JIT reduced time in an isolated object filter by 34% to 72% on three M6 Minis. Fixed DeltaBlue retired 0.38% to 0.49% fewer instructions. The timed DeltaBlue tests showed no clear speedup. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 2/13 in-app timings and 10/13 whole-process timings on M6. It led on 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Filter tests and full comparison](#filtering-packed-object-arrays-on-macos-arm64)
 
 On December 19, 2026, the Linux x86-64 build used **0.86% less CPU for RegExp** and spent **0.57% less time inside the position feed**. Against Bun 1.5.0 and Node 26.15.1, Ibex won 4/8 V8-v7 scores, 3/13 in-app timings and 13/13 process timings on Ryzen. On M6 it won 2/8, 2/13 and 9/13 respectively. [Results and controls](#copying-cached-json-text-after-a-key-match)
@@ -8702,3 +8704,99 @@ Each machine ran three rotations of the classic V8-v7 script and used 48 samples
 | exact3-shop-page | 0.464 | **0.445** | 0.752 | **10.628** | 26.414 | 40.867 |
 | server-access-log | **1.057** | 1.183 | 1.963 | **18.621** | 35.244 | 58.815 |
 | server-position-feed | 1.475 | **0.989** | 1.754 | **23.33** | 32.721 | 55.404 |
+
+## Inline and overflow property reads on the same shape
+
+We kept the existing property read. None of the nine M6 trials clearly reduced CPU time across the 13 applications. Each Linux trial reduced total application CPU time but slowed the Exact shop page and fixed-work RegExp.
+
+The timings and cache trace predate [the AOT call changes](https://github.com/expo/ibex/pull/123). At the measured revision, an inline entry had zero in `aux_u32`. The AOT change uses that field for a header key on ordinary objects. The two trials that always added it to the slot would now compute the wrong address. Only the overflow entry uses that field as a slot offset.
+
+In a separate diagnostic build, the narrow property read `GetById8` accounted for 38.2% of recorded interpreter dispatches in Richards, 22.0% in DeltaBlue and 22.9% in the Exact shop. We counted transfers through the dispatch table at sites with at least eight hits. The timing builds omitted the counters.
+
+We compared each trial with [f08b7a1f](https://github.com/expo/ibex/commit/f08b7a1fe65f269400d45a8bbc445cdf8c09265b) using Rust 1.99.1 and the release JIT build. Each fresh process ran the same bytecode and had to match the output and fuel. We rotated the order of the executables. Negative values mean less time. Parentheses give 95% intervals from 4,000 bootstrap resamples of paired rounds, one comparison at a time. All machines ran other work.
+
+| Machine | Change to the property read | Paired rounds | Total CPU for 13 applications |
+|---|---|---:|---:|
+| M6 D | Check inline kind and capacity together | 20 | +0.566% (−1.724 to +2.798) |
+| M6 D | Always add the cached slot offset | 22 | +1.575% (−3.847 to +3.184) |
+| M6 D | Inline expansion for objects, strings and integers | 28 | +0.147% (−0.471 to +0.594) |
+| M6 E | Share one read across both storage kinds | 20 | +0.062% (−2.210 to +4.029) |
+| M6 E | Select among the remaining three shapes | 22 | +1.548% (−3.866 to +6.674) |
+| M6 E | Predict inline storage in the shared read | 28 | +0.903% (−0.217 to +2.254) |
+| M6 F | Group the first shape, kind and capacity checks | 20 | +1.259% (−1.024 to +4.373) |
+| M6 F | Branch directly to a following conditional jump | 22 | +0.243% (−2.707 to +2.364) |
+| M6 F | Select storage before expanding the value | 28 | +1.202% (−0.985 to +3.541) |
+| Ryzen | Share one read across both storage kinds | 20 | −1.127% (−1.349 to −0.827) |
+| Ryzen | Always add the cached slot offset | 22 | −1.428% (−2.411 to −1.328) |
+| Ryzen | Select storage before expanding the value | 28 | −1.462% (−1.978 to −0.976) |
+
+On Ryzen, sharing the read saved CPU time on four large applications combined. In 36 additional rotations of GraphQL, Prettier, protocols and React DOM the change was −2.082% (−2.396 to −2.025). Adding the cached offset unconditionally gave −3.048% (−3.221 to −2.811). Across 216 rotations on three cores, the same trials increased time inside the Exact shop by +4.337% (+4.065 to +4.495) and +3.160% (+2.974 to +3.379). We chose these workloads for follow-up after the initial runs.
+
+### Repeating the Linux comparison with identical copies
+
+We used three new sets of executable files on each of three cores. Each set randomly assigned names to two identical copies of the parent and the three trials. Each trial is compared with the mean of the parents in its rotation. The last row compares the two parents directly. The apps ran for 90 rotations and fixed-work RegExp ran for 45.
+
+| Ryzen | Exact shop in-app time | GraphQL CPU | RegExp CPU |
+|---|---:|---:|---:|
+| Share one read across both storage kinds | +4.568% (+4.162 to +4.974) | −0.037% (−0.224 to +0.146) | +3.006% (+2.888 to +3.172) |
+| Always add the cached slot offset | +3.187% (+2.979 to +3.585) | −0.833% (−1.022 to −0.530) | +3.734% (+3.370 to +3.975) |
+| Select storage before expanding the value | +2.241% (+2.065 to +2.717) | −0.460% (−0.731 to −0.189) | +0.954% (+0.766 to +1.204) |
+| Identical copies | −0.102% (−0.487 to +0.280) | −0.245% (−0.346 to −0.136) | −0.205% (−0.438 to +0.056) |
+
+We also timed 160,000 iterations of four property reads in the interpreter, after an equal warmup. In 15 Ryzen rotations, sharing the read reduced time for four overflow fields by 1.88% but increased it for inline fields by 3.37%. With the unconditional offset, overflow improved by 2.55% and inline slowed by 2.03%. All three trials slowed the loop that followed each field to another object by 3.65% to 6.39%. These isolated timings do not establish which instructions slowed RegExp.
+
+The new VM test alternates two receivers with the same shape. A separate trace on M6 confirmed that both `GetById8` sites read objects with inline capacities of 4 and 14. The first cached overflow slot 9 with a base of 4. The second cached inline slot 13. Both returned the right values with a fuel budget of one and with GC stress.
+
+The interpreter, default JIT settings and a JIT threshold of four produced the same 248 lines as Bun and Node in a separate check covering getters, deletion, proxy traps and primitive receivers. All builds spent 458 fuel and matched each other at 20 fuel limits. The [data](results-js-engines-m6-jit.json) under `sharedOwnSlotReads` includes the source of the check, per-workload estimates and hashes.
+
+After merging the AOT changes at [29f6e16a](https://github.com/expo/ibex/commit/29f6e16ade110c3d5007e4a73da749a128dab25e), we repeated the Linux correctness checks. The output and fuel still matched. All 1,145 release tests in the VM and SSA libraries passed, including the test that warms the two layouts in opposite orders.
+
+### Retained property read against Bun 1.5.0 and Node 26.15.1
+
+Each machine ran three rotations of the classic V8-v7 script and used 48 samples per bundled workload and 36 per additional application. The M6 columns use medians over nine scores per engine and three host estimates per application. Ten apps use integer millisecond timers. Small differences can change the win count on another run. On M6, Ibex led both peers on 2/8 V8-v7 scores, 1/13 in-app timings and 10/13 whole-process timings. On Ryzen it led on 6/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings. Counts use strict comparisons and exclude the overall score.
+
+The timed Ibex executables, Bun, Node and the V8-v7 script had the same hashes as in the [filter comparison](#filtering-packed-object-arrays-on-macos-arm64). Ryzen RegExp and GraphQL now edged ahead of both peers, while the M6 Exact shop fell behind Bun. Those changes in rank show run-to-run variation.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 7060 | **76005** | 66230 | **45999** | 45342 | 36696 |
+| DeltaBlue | 10414 | 114629 | **184172** | **97478** | 67910 | 89180 |
+| Crypto | 31381 | **98745** | 72063 | **59567** | 53911 | 48145 |
+| RayTrace | 25974 | **235243** | 185071 | 77033 | **110110** | 103672 |
+| EarleyBoyer | 22018 | 129121 | **138740** | 55382 | **72620** | 71303 |
+| RegExp | **38587** | 35402 | 19951 | **18092** | 17711 | 9971 |
+| Splay | 36431 | **48756** | 30200 | **45513** | 25653 | 17406 |
+| NavierStokes | **83698** | 59745 | 73088 | **69154** | 42993 | 48230 |
+| Score | 24035 | **84942** | 77995 | **53232** | 47525 | 42044 |
+
+| M6, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | **11** | 22 | **18.6714** | 29.7614 | 64.3723 |
+| react-dom-ssr | 22.5 | **16.5** | 22.5 | **33.4151** | 36.0802 | 59.5653 |
+| edge-api-hono | 4 | 4 | 4 | **7.7105** | 15.1213 | 30.3719 |
+| graphql-engine | 26 | 20 | 20 | **32.0977** | 36.7 | 52.8909 |
+| search-etl-minisearch | 25 | **23** | 31 | **28.5472** | 34.8515 | 60.3951 |
+| css-linter-postcss | 19 | **11** | 12 | 23.3985 | **22.9932** | 41.3044 |
+| prettier-format-js | 70 | **40.5** | 41.5 | 78.7243 | **60.4365** | 76.7895 |
+| async-sse-pipeline | 3 | **2** | 3 | **6.2869** | 11.4526 | 26.0289 |
+| protocols-msgpack-xml-csv | 31 | **15** | 18 | 35.0209 | **27.2165** | 44.1457 |
+| spatial-delaunay-rbush | 17 | **11** | 14 | **20.177** | 21.8199 | 39.3247 |
+| exact3-shop-page | 0.227 | **0.218** | 0.326 | **6.31** | 19.344 | 31.291 |
+| server-access-log | **0.414** | 0.481 | 0.861 | **8.578** | 21.508 | 43.465 |
+| server-position-feed | 0.667 | **0.519** | 1.049 | **11.245** | 22.129 | 44.291 |
+
+| Ryzen, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.7997** | 36.0419 | 62.1921 |
+| react-dom-ssr | 44 | **31.5** | 40 | **55.4454** | 65.4995 | 81.6916 |
+| edge-api-hono | 11 | **9** | 14 | **18.2799** | 31.7076 | 45.2331 |
+| graphql-engine | **47** | 49 | 51 | **61.5374** | 88.194 | 102.9513 |
+| search-etl-minisearch | 44 | **42** | 57 | **51.703** | 67.4094 | 94.1881 |
+| css-linter-postcss | 31 | **22.5** | 31 | **38.9276** | 47.9511 | 68.053 |
+| prettier-format-js | 122 | 101.5 | **98** | **139.8927** | 149.4252 | 158.6091 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.4084** | 28.5629 | 44.7689 |
+| protocols-msgpack-xml-csv | 54 | **40** | 57 | **64.0851** | 68.8258 | 96.9787 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.726** | 44.2632 | 67.339 |
+| exact3-shop-page | 0.445 | **0.441** | 0.765 | **9.959** | 25.553 | 41.228 |
+| server-access-log | **1.056** | 1.193 | 1.983 | **18.906** | 35.238 | 58.715 |
+| server-position-feed | 1.474 | **0.997** | 1.695 | **23.154** | 32.935 | 54.615 |
