@@ -55,6 +55,24 @@ L_load_str_body: {
                 }
             }
         }
+        /* @ref LLP 0001#3.4 — read the operands after the load. Only
+         * forward targets can bypass the branch's backedge check. */
+        if ((*sh_next == OP_JSTRICT_EQ8 || *sh_next == OP_JSTRICT_NEQ8)
+                && sh_next[2] == ip[1] && (int8_t)sh_next[3] > 0) {
+            uint64_t test = regs[sh_next[1]];
+            int eq = test == lit || ((test & PTAG_MASK) == PTAG_STRING &&
+                                    dispatch_str_strict_eq(vm, cage, test, lit));
+            if (*sh_next == OP_JSTRICT_NEQ8) NEXT_AT(sh_next + (eq ? OP_LEN_JSTRICT_NEQ8 : sh_next[3]));
+            if (eq) NEXT_AT(sh_next + sh_next[3]);
+            /* @ref LLP 0032.003#2.3 — preserve switch entry on a missed case. */
+            sh_next += OP_LEN_JSTRICT_EQ8;
+            if (vm->jit_loops && fp->fn_id < vm->num_funcs && vm->jit_loops[fp->fn_id].entry) {
+                ip = sh_next;
+                sh_u32 = fp->fn_id;
+                goto L_try_jit_region;
+            }
+            NEXT_AT(sh_next);
+        }
 #endif
         /* @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — skip the next dispatch on a string case miss
          * Matches still use the branch handler, including its backedge fuel check. */

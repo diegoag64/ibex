@@ -38,3 +38,14 @@ The [direct calls for two native methods](../bench/js-engines-m6.md#direct-metho
 | GraphQL CPU | +0.104% (−0.038 to +0.154) | +0.333% (+0.219 to +0.442) |
 
 RegExp and Splay used 24 pairs each and 60 separate pairs each. The two applications used 120 pairs and 96 separate rounds with two identical copies per build. The GraphQL interval included zero in the first comparison. The longer access-log test also took 0.285% more time (+0.186 to +0.405) across 168 pairs. Compare using the `nativeMethodCalls` inputs in the [data file](../bench/results-js-engines-m6-jit-followup.json). JIT compilation traces matched for every workload. The individual effects of the two dispatch changes on RegExp and Splay remain uncertain.
+
+## Short string comparisons after cd4d7a3c
+
+Preserve the [PostCSS and React gains](../bench/js-engines-m6.md#short-string-comparisons-on-macos-arm64) while recovering the cost of protocol parsing and MiniSearch. Relative to `cd4d7a3c`, the table gives median paired changes in percent and individual 95% bootstrap intervals on three M6 Minis.
+
+| Application | CPU, 96 rounds of copies | In app, 192 rounds with higher precision | In app, 48 blocks of four rounds |
+|---|---:|---:|---:|
+| protocols-msgpack-xml-csv | +0.767% (+0.335 to +1.241) | +0.481% (+0.272 to +0.668) | +0.473% (+0.288 to +0.577) |
+| search-etl-minisearch | +0.124% (−0.203 to +0.430) | +0.319% (+0.143 to +0.520) | +0.376% (+0.173 to +0.643) |
+
+Use the same release builds and compiler flags as above. For the precise comparison replace the two calls to `Date.now()` around each timed workload with `__ibex_now_ms()` and use the same bytecode for both builds. Run two copies per build with equal-length names. In each group of four rounds, balance position and all ordered pairs of consecutive launches within rounds. Swap the names between builds after 32 rounds. Check both halves on each host. MiniSearch had only 414 observed string loads followed by short inequality branches on Mini D. Measure the effect of code layout as well as dispatch. The standard repeat also found a 0.713% increase in elapsed time for MiniSearch (0.247% to 1.360%). The `shortLiteralBranches` entry in the [data file](../bench/results-js-engines-m6-jit-followup.json) includes the raw samples, launch orders and hashes.

@@ -52,6 +52,57 @@ fn full_property_cache_rechecks_a_missing_key_after_prototype_changes() {
 }
 
 #[test]
+fn literal_branches_preserve_string_values_and_backedge_fuel() {
+    // @ref LLP 0001#3.4 — cached strings compare by value. A backward jump still pays its tick.
+    let src = r#"
+        function classify(x) {
+            switch (x) {
+                case "alpha": return 1;
+                case "βeta": return 2;
+                case "a\0b": return 3;
+                case "": return 4;
+                default: return 0;
+            }
+        }
+        function check(x, expected) {
+            if (classify(x) !== expected) throw 1;
+            if (x === "alpha") {
+                if (expected !== 1) throw 2;
+            } else if (expected === 1) throw 3;
+            if (x !== "βeta") {
+                if (expected === 2) throw 4;
+            } else if (expected !== 2) throw 5;
+        }
+        const obj = { valueOf() { throw 6; }, toString() { throw 7; } };
+        const items = ["alpha", "βeta", "a\0b", "", "Alpha"];
+        for (let i = 0; i < 16; ++i) {
+            for (let j = 0; j < items.length; ++j) {
+                const s = items[j];
+                check(s.slice(0, 1) + s.slice(1), j === 4 ? 0 : j + 1);
+            }
+            check(obj, 0);
+            check(null, 0);
+            check(0, 0);
+        }
+        let i = 0;
+        do { ++i; } while (items[i] !== "a\0b");
+        globalThis.answer = i;
+    "#;
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let mut ticks = None;
+    for step in [1, 2, 7, u64::MAX] {
+        let config = VmConfig { fuel_budget: step, ..Default::default() };
+        let mut vm = Vm::new(config).unwrap();
+        let mut result = vm.run_module_stepped(code.clone()).unwrap();
+        while matches!(result, crate::RunOutcome::OutOfFuel) {
+            result = vm.resume_with_fuel(step).unwrap();
+        }
+        assert_eq!(vm.get_global("answer").as_f64(), Some(2.0));
+        assert_eq!(vm.fuel_spent(), *ticks.get_or_insert(vm.fuel_spent()));
+    }
+}
+
+#[test]
 fn arithmetic_getters_preserve_calls_and_fuel_after_field_changes() {
     // @ref LLP 0001#8 — compare direct returns to one-tick pauses and GC stress.
     let src = r#"
