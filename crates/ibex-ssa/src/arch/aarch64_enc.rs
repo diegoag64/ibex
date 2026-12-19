@@ -202,7 +202,12 @@ impl<'a> Arm64Asm<'a> {
     }
 
     pub fn eor_w(&mut self, rd: u32, rn: u32, rm: u32) {
-        self.ins(0x4A00_0000 | (rm << 16) | (rn << 5) | rd);
+        self.eor_w_lsl(rd, rn, rm, 0);
+    }
+
+    pub fn eor_w_lsl(&mut self, rd: u32, rn: u32, rm: u32, shift: u32) {
+        assert!(shift < 32);
+        self.ins(0x4A00_0000 | (rm << 16) | (shift << 10) | (rn << 5) | rd);
     }
 
     pub fn mvn_w(&mut self, rd: u32, rm: u32) {
@@ -250,6 +255,12 @@ impl<'a> Arm64Asm<'a> {
     pub fn cmp_x(&mut self, rn: u32, rm: u32) {
         // SUBS XZR, Xn, Xm
         self.ins(0xEB00_001F | (rm << 16) | (rn << 5));
+    }
+
+    // TST Wn, #0x600. Rotate the two low bits right by 23.
+    pub fn tst_write_flags(&mut self, rn: u32) {
+        const { assert!(crate::abi::C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO == 0x600) }
+        self.ins(0x7217_041F | (rn << 5));
     }
 
     // ANDS WZR, Wn, Wm
@@ -475,6 +486,11 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0xA900_0000 | ((off / 8) << 15) | (t << 10) | (n << 5) | r);
     }
 
+    pub fn ldp_w(&mut self, r: u32, t: u32, n: u32, off: u32) {
+        assert!(off < 256 && off & 3 == 0);
+        self.ins(0x2940_0000 | ((off / 4) << 15) | (t << 10) | (n << 5) | r);
+    }
+
     pub fn stp_w(&mut self, r: u32, t: u32, n: u32, off: u32) {
         assert!(off < 256 && off & 3 == 0);
         self.ins(0x2900_0000 | ((off / 4) << 15) | (t << 10) | (n << 5) | r);
@@ -580,6 +596,17 @@ impl<'a> Arm64Asm<'a> {
     pub fn fcvtzs_x_d(&mut self, xd: u32, dn: u32) {
         self.ins(0x9E78_0000 | (dn << 5) | xd);
     }
+}
+
+#[test]
+fn field_write_flags_and_prototype_lookup() {
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    a.tst_write_flags(10);
+    a.ldp_w(2, 3, 4, 4);
+    a.eor_w_lsl(0, 0, 1, 8);
+    let words = buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes);
+    assert!(words.eq([0x7217_055f, 0x2940_8c82, 0x4a01_2000]));
 }
 
 #[test]

@@ -45,6 +45,8 @@ We compared the three locked dependency trees with both proposed updates on Dece
 | [`cbef1990`](https://github.com/expo/exact/commit/cbef1990e239650a5d71fed9a5e94f3f3a2493b1) and [`66ccb6d3`](https://github.com/expo/exact/commit/66ccb6d3422382b96422fa14b3ed8c83857f60fd) | [`fc1c13a4` in #6824](https://github.com/expo/exact/pull/6824) |
 | [`365b454c`](https://github.com/expo/exact/commit/365b454cf691891d1fc5dda5017c66c935fcdce4) | [`bb199125` in #6863](https://github.com/expo/exact/pull/6863) |
 
+[Exact merged #6824](https://github.com/expo/exact/commit/ff90e010e74175a62c5211cfb64a200780d37624) on December 19. At [`497e1053`](https://github.com/expo/exact/commit/497e1053150a9a1280ab813bf8a5602103c1f3ed), both lockfiles pin Ibex `fc1c13a4`. We checked all three mobile targets again. The only Ibex crates in their runtime trees were `ibex-seam`, `ibex-vm`, `ibex-bc`, `ibex-heap` and `ibex-value`. Each tree still matched the [proposed update to `bb199125`](https://github.com/expo/exact/pull/6863) after normalizing paths and the revision.
+
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|
 | `async-sse-pipeline` | 0 | -3.1% (-7.3 to +2.3) | +9.2% (-2.1 to +22.3) |

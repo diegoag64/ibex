@@ -393,10 +393,9 @@ fn method_hit(a: &mut Arm64Asm<'_>, slow: Label) {
     // XOR leaves just the low kind byte iff the packed epoch is current.
     a.ldr_w(0, 4, PIC_OFF_KIND_EPOCH as u32);
     a.ldr_w(1, X_VM, VM_OFF_PROTO_EPOCH as u32);
-    a.lsl_w_imm(1, 1, 8);
-    a.eor_w(0, 0, 1);
-    a.ldr_w(2, 4, PIC_OFF_AUX_U32 as u32);
-    a.ldr_w(3, 4, PIC_OFF_SLOT as u32);
+    a.eor_w_lsl(0, 0, 1, 8);
+    const { assert!(PIC_OFF_SLOT == PIC_OFF_AUX_U32 + 4) }
+    a.ldp_w(2, 3, 4, PIC_OFF_AUX_U32 as u32);
     a.cbz_w(2, slow);
     a.add_x(2, X_CAGE, 2);
     let slot = a.buf.new_label();

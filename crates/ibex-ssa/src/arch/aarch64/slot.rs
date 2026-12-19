@@ -306,6 +306,19 @@ impl Arm64Emitter<'_> {
         true
     }
 
+    // @ref LLP 0032.001#2.3 — the guard must still describe the live object.
+    // Limit compile time on long blocks. Older guards use the full header check.
+    fn recent_shape_guard(&self, obj: ValId, prefix: &[InstId]) -> bool {
+        prefix
+            .iter()
+            .rev()
+            .take(16)
+            .map(|id| &self.hir.insts[id.0 as usize])
+            .filter(|inst| !inst.dead)
+            .take_while(|inst| inst.op.effect().is_pure_for_gvn())
+            .any(|inst| inst.val == obj)
+    }
+
     pub(super) fn store_field(
         &mut self,
         obj: ValId,
@@ -313,6 +326,7 @@ impl Arm64Emitter<'_> {
         val: ValId,
         deopt: u32,
         integer: bool,
+        prefix: &[InstId],
     ) {
         let miss = self.alloc_deopt_stub(deopt);
         let shape = match self.hir.inst(obj).op {
@@ -330,14 +344,30 @@ impl Arm64Emitter<'_> {
                 return;
             }
         };
-        self.writable_header(obj, shape.is_none(), miss);
-        let mut a = Arm64Asm::new(&mut self.buf);
-        a.cmp_w_const(X_SCR1, X_SCR3, u32::from(slot));
-        a.b_cond(ArmCond::Ls, miss);
-        if let Some(shape_id) = shape {
-            a.ldr_w(X_SCR1, X_SCR2, 4);
-            a.cmp_w_const(X_SCR1, X_SCR3, shape_id);
+        if shape.is_some() && self.recent_shape_guard(obj, prefix) {
+            // Only an adjacent guard leaves the address live. X2 must also
+            // contain the receiver for the barrier and the helper path.
+            let adjacent = self.checked_address(obj).is_some();
+            self.load_gp(2, obj);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            if !adjacent {
+                a.add_x_uxtw(X_SCR2, X_CAGE, 2);
+            }
+            a.ldr_w(X_SCR1, X_SCR2, 0);
+            a.tst_write_flags(X_SCR1);
             a.b_cond(ArmCond::Ne, miss);
+            #[cfg(all(test, target_os = "macos"))]
+            REUSED_GUARD.set(true);
+        } else {
+            self.writable_header(obj, shape.is_none(), miss);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            a.cmp_w_const(X_SCR1, X_SCR3, u32::from(slot));
+            a.b_cond(ArmCond::Ls, miss);
+            if let Some(shape_id) = shape {
+                a.ldr_w(X_SCR1, X_SCR2, 4);
+                a.cmp_w_const(X_SCR1, X_SCR3, shape_id);
+                a.b_cond(ArmCond::Ne, miss);
+            }
         }
         let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot);
         if integer {
@@ -392,6 +422,7 @@ thread_local! {
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
     static REFERENCE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REUSED_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static NUMBER_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESULT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -566,10 +597,12 @@ fn guarded_field_stores_preserve_references_and_recheck_the_receiver() {
     "#;
     for step in [1, 7, 19, 53, u64::MAX] {
         REFERENCE_WRITE.set(false);
+        REUSED_GUARD.set(false);
         assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
     }
     if enabled() && std::env::var_os("IBEX_JIT_NO_SLOT_REF").is_none() {
         assert!(REFERENCE_WRITE.get());
+        assert!(REUSED_GUARD.get());
     }
 }
 

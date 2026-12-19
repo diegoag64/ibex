@@ -21,7 +21,7 @@ use super::aarch64_enc::{
 };
 use super::{CodeBuf, CompiledCode, Label, Section, TargetArch};
 use crate::abi::*;
-use crate::hir::{CmpOp, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, Terminator, ValId};
+use crate::hir::{CmpOp, HirFunction, HirInst, HirOp, InstId, IntBinOp, NumBinOp, Repr, Terminator, ValId};
 use crate::lir::{LirFunction, Loc, ParMove, resolve_parcopy};
 use ibex_vm::jit_rt::JitHelperId;
 
@@ -638,10 +638,10 @@ impl<'a> Arm64Emitter<'a> {
             self.distance_row(row);
         }
         let inst_ids = self.hir.blocks[bi].insts.clone();
-        for iid in inst_ids {
+        for (at, iid) in inst_ids.iter().enumerate() {
             let inst = self.hir.insts[iid.0 as usize].clone();
             if !inst.dead {
-                self.emit_inst(&inst)?;
+                self.emit_inst(&inst, &inst_ids[..at])?;
             }
         }
         match self.hir.blocks[bi].term.clone() {
@@ -705,7 +705,7 @@ impl<'a> Arm64Emitter<'a> {
         Ok(())
     }
 
-    fn emit_inst(&mut self, inst: &crate::hir::HirInst) -> Result<(), String> {
+    fn emit_inst(&mut self, inst: &HirInst, _prefix: &[InstId]) -> Result<(), String> {
         let dst = inst.val;
         match &inst.op {
             HirOp::EntryReg(r) => {
@@ -1023,11 +1023,11 @@ impl<'a> Arm64Emitter<'a> {
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::StoreObjSlot { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
-                self.store_field(*obj, *slot, *val, *deopt, false);
+                self.store_field(*obj, *slot, *val, *deopt, false, _prefix);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::StoreObjSlotI32 { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
-                self.store_field(*obj, *slot, *val, *deopt, true);
+                self.store_field(*obj, *slot, *val, *deopt, true, _prefix);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::PutById { obj, atom, ic, val, deopt }

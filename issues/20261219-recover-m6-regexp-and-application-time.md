@@ -63,3 +63,9 @@ With the [ARM64 edit-distance change](../bench/js-engines-m6.md#reusing-the-last
 A separate 528-round rotation compared both releases with and without `--jit` at eight iterations. The in-app increase repeated with the JIT enabled (+1.24%, +0.62 to +1.70). With the JIT off the estimate was +0.13% (−0.52 to +0.77). The position feed does not run the edit-distance loop. Check the cost of entering the JIT on this short input. The experiment does not isolate a cause.
 
 The React TSX CPU increase in the first run (+0.59%) did not repeat (−0.15%, −0.54 to +0.34). See `byteRows.arm` in the [M6 measurements](../bench/results-js-engines-m6-jit-followup.json).
+
+## ARM64 field stores after 2b86cc25
+
+Recover GraphQL execution time while preserving the [Richards CPU reduction](../bench/js-engines-m6.md#reusing-object-checks-for-arm64-stores). GraphQL took 1.537% longer (+0.104 to +4.742) in 96 high-resolution pairs, then 0.308% longer (+0.170 to +0.510) in 480 more pairs. All three repeat estimates were positive. Only D excluded zero individually. The ordinary trace compiled two functions with 992 hot bytes and 216 cold bytes on each build. Compare the emitted code and repeat with the JIT off to isolate any effect of executable layout.
+
+The initial GraphQL and access-log process CPU increases were inconclusive over 480 more pairs, as was the apparent improvement inside React TSX. See `armGuardedStoresAndMethodProbes.repeatApps` and `repeatPrecision` in the [M6 measurements](../bench/results-js-engines-m6-jit-followup.json).
