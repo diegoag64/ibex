@@ -1332,7 +1332,8 @@ pub(crate) fn helpers(
         .copied()
         .filter(|&id| {
             let fa = all[id as usize].as_ref().unwrap();
-            fa.has_loops && fa.counted_loops.is_empty()
+            // An indirect call that can only reach the function itself would leave almost every time.
+            fa.has_loops && fa.counted_loops.is_empty() && !(bodies[&id].has_dyn && bodies[&id].callees.is_empty())
         })
         .collect();
     let root_set: BTreeSet<u32> = roots.iter().copied().collect();
@@ -1427,7 +1428,7 @@ pub(crate) fn helpers(
             (id, (text, cost))
         })
         .collect();
-    let (roots, live) = affordable(&plan, &bodies, &copies, roots, 30_000 + ordinary() / 2);
+    let (roots, live) = affordable(&bodies, &copies, roots, 30_000 + ordinary() / 2);
     let cert = infer_cert(view, &all, &plan, &bodies, &roots);
     let cbodies: Option<BTreeMap<u32, Body>> = cert.as_ref().and_then(|cp| {
         let body = |&id: &u32| Some((id, plan.body(all[id as usize].as_ref().unwrap(), Some(cp)).filter(|b| !b.unproven)?));
@@ -1439,23 +1440,15 @@ pub(crate) fn helpers(
 /// The roots whose call trees fit into `left` bytes of C. Measured with Clang: next to a byte of
 /// ordinary C, a byte of the tier takes up to 1.5 times as long to compile, and a byte of a loop
 /// that starts in the middle up to 2.5 times. An empty module takes as long as 60,000 bytes.
-fn affordable(plan: &Plan<'_, '_>, bodies: &BTreeMap<u32, Body>, copies: &BTreeMap<u32, (String, usize)>, roots: Vec<u32>, mut left: usize) -> (Vec<u32>, BTreeSet<u32>) {
+fn affordable(bodies: &BTreeMap<u32, Body>, copies: &BTreeMap<u32, (String, usize)>, roots: Vec<u32>, mut left: usize) -> (Vec<u32>, BTreeSet<u32>) {
     // Each predicted cell target is already an edge in Body::callees.
     // Other live functions remain available to the checked
     // dispatch. Calls outside this set leave at the original call PC.
     let cost_of = |f: &u32| 2 * bodies[f].code.len() + copies.get(f).map_or(0, |c| c.1);
-    let fits = bodies.keys().map(cost_of).sum::<usize>() <= left;
-    let dynamic: BTreeSet<u32> = if fits {
-        bodies.keys().copied().filter(|id| !plan.owner.contains_key(id)).collect()
-    } else {
-        BTreeSet::new()
-    };
     // Put call chains before independent loops. Stable ordering keeps
     // equally connected roots in module order.
     let mut roots = roots;
-    if !fits {
-        roots.sort_by_key(|id| std::cmp::Reverse((bodies[id].callees.len(), bodies[id].has_dyn)));
-    }
+    roots.sort_by_key(|id| std::cmp::Reverse((bodies[id].callees.len(), bodies[id].has_dyn)));
     let mut live = BTreeSet::new();
     let roots = roots
         .into_iter()
@@ -1466,9 +1459,6 @@ fn affordable(plan: &Plan<'_, '_>, bodies: &BTreeMap<u32, Body>, copies: &BTreeM
                     continue;
                 }
                 todo.extend(&bodies[&f].callees);
-                if bodies[&f].has_dyn {
-                    todo.extend(&dynamic);
-                }
                 // Each body is emitted twice, for small integers and for every value.
                 cost += cost_of(&f);
                 if cost > left {

@@ -836,6 +836,22 @@ fn method_graph_leaves_specialized_loops_to_ordinary_code() {
     assert!(!has_graph(&source("s = 0; for (var i = 0; i < m; i = i + 1) s = s + a[i];")));
 }
 
+// @ref LLP 0024#11-typed-tier-2026-12-12 — a callback alone does not bring functions into the graph
+#[test]
+fn method_graph_needs_more_than_an_indirect_call() {
+    let source = |more: &str| format!(r#"
+        function R() {{ this.i = 0; this.v = 0; }}
+        R.prototype.add = function(x) {{ this.v = this.v + x; }};
+        R.prototype.run = function(n, f) {{ while (this.i < n) {{ this.i = this.i + 1; f(this.i); {more} }} return this.v; }};
+        function seen(x) {{ return x; }}
+        console.log(new R().run(300, seen));
+    "#) + &unused();
+    assert!(!has_graph(&source("")));
+    let c = ibex_aot::emit_c_module(&compile_script(&source("this.add(1);"))).unwrap();
+    // `add`, `run` and `seen` are functions 2, 3 and 4.
+    assert_eq!([2, 3, 4].map(|f| c.contains(&format!("TyRet ty_{f}("))), [true, true, false]);
+}
+
 // @ref LLP 0024#11-typed-tier-2026-12-12 — a check chain stops at four classes
 #[test]
 fn method_graph_declines_a_call_with_five_receiver_classes() {

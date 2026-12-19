@@ -394,10 +394,11 @@ fn dynamic_dispatch_and_unrolled_calls_preserve_the_stack_boundary() {
         let body = format!(
             r#"
             var ticks=0;
+            function same(x){{return x}}
             function descend(fn,n){{
                 ticks++;
                 var v=0;
-                while(n>0){{v={call}; n=0;}}
+                while(n>0){{v={call}; n=same(0);}}
                 return v+1;
             }}
             for(var i=253;i<=257;i++){{
