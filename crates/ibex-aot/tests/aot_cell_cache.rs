@@ -98,7 +98,7 @@ fn find_fn_id(ibc: &[u8], name: &str) -> u32 {
 }
 
 fn fn_body(c_src: &str, fn_id: u32) -> &str {
-    let needle = format!("ibex_aot_fn_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{");
+    let needle = format!("ibex_aot_fn_{fn_id}_body(VmState");
     let start = c_src.find(&needle).unwrap_or_else(|| panic!("missing {needle}"));
     let end = c_src[start..].find("\n}\n").unwrap() + start + 3;
     &c_src[start..end]

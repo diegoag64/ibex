@@ -91,7 +91,7 @@ pub(crate) fn set_property(
                 let is_proto = vm.shapes.is_proto(shape_id);
                 if atom != vm.wk.proto_key && !vm.shapes.is_dict(shape_id) && !is_proto && let Some(p) = pic {
                     let (kind, slot, aux_u32) = if desc.slot < inline_cap {
-                        (PIC_OWN_INLINE, desc.slot, 0)
+                        (PIC_OWN_INLINE, desc.slot, PicEntry::own_key(inline_cap))
                     } else {
                         (PIC_OWN_OVERFLOW, desc.slot - inline_cap, inline_cap)
                     };
@@ -282,6 +282,7 @@ pub(crate) fn set_property(
                     vm.shapes.bump_proto_epoch();
                     vm.sync_epoch_and_caches();
                 } else if can_pic_add && atom != vm.wk.proto_key
+                    && new_shape & 0xffff != PicEntry::own_key(0)
                     && let Some(p) = pic
                 {
                     let kind = if slot < inline_cap {

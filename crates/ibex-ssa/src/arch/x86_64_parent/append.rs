@@ -19,9 +19,9 @@ fn meta(id: u32) -> i32 {
 }
 
 fn own_site(e: PicEntry) -> bool {
-    matches!(e.kind_epoch & 255, PIC_OWN_INLINE | PIC_OWN_OVERFLOW)
-        && e.slot <= u16::MAX as u32
-        && e.aux_u32 <= u16::MAX as u32
+    let kind = e.kind_epoch & 255;
+    e.slot <= u16::MAX as u32
+        && (kind == PIC_OWN_INLINE || kind == PIC_OWN_OVERFLOW && e.aux_u32 <= u16::MAX as u32)
 }
 
 // parent_append_slots verifies any repeated final assignment and

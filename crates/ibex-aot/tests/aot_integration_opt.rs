@@ -1077,7 +1077,7 @@ print(cap(pdA, pdB, 0, 0, 1));
     assert!(!report.functions.iter().any(|f| f.name == "transfer"
         && f.counted_loops.iter().any(|lp| lp.kind == "affine_array")));
     let retry = report.functions.iter().find(|f| f.name == "retryShift").unwrap();
-    let signature = format!("_fn_{}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{", retry.fn_id);
+    let signature = format!("_fn_{}_body(VmState", retry.fn_id);
     let retry_c = c_src.split_once(&signature).unwrap().1.split("\n}").next().unwrap();
     assert!(retry_c.lines().collect::<Vec<_>>().windows(2).any(|pair| {
         pair[0].starts_with("L_pc_") && pair[1].starts_with("    _aff_miss_")

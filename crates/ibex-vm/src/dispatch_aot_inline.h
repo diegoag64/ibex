@@ -349,4 +349,16 @@ static inline uint32_t aot_skip_map_value_rejects(
     return count;
 }
 
+typedef AotRes (*IbexAotRegFn)(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+extern AotRes ibex_aot_reg_slow(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) IBEX_COLD;
+/* The register entry of a compiled closure of this module, or NULL. */
+IBEX_ALWAYS_INLINE IbexAotRegFn aot_reg_entry(const VmState *vm, const uint8_t *cage, const IbexAotRegFn *entries, uint64_t cv) {
+    if (__builtin_expect((cv & PTAG_MASK) != PTAG_OBJECT, 0)) return NULL;
+    uint64_t head; uint32_t module;
+    memcpy(&head, cage + (uint32_t)cv, 8);
+    if (__builtin_expect((uint8_t)head != CELL_CLOSURE, 0)) return NULL;
+    memcpy(&module, cage + (uint32_t)cv + 20u, 4);
+    return __builtin_expect(module == vm->cur_module_id, 1) ? entries[head >> 32] : NULL;
+}
+
 #endif /* IBEX_DISPATCH_AOT_INLINE_H */

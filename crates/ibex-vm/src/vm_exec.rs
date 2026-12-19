@@ -225,7 +225,7 @@ impl Vm {
         let frame_regs = num_regs.max(args.len());
         if frame_regs > u16::MAX as usize
             || reg_offset + frame_regs > self.roots.reg_stack.len()
-            || prev_active >= self.roots.frames.len()
+            || prev_active + 1 >= self.roots.frames.len()
             // Each host-to-JS entry consumes native stack, unlike JS frame pushes.
             || self.nested_rust_depth >= crate::vm::MAX_NATIVE_REENTRIES
         {

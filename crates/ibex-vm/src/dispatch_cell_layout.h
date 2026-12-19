@@ -431,4 +431,17 @@ static inline int ibex_is_array_hof(uint32_t bid) {
     return (bid >= BID_ARRAY_MAP && bid <= BID_ARRAY_FIND) || bid == BID_ARRAY_FIND_INDEX;
 }
 
+/* Register calling convention between compiled functions: value and DISPATCH_* status come back in
+ * registers. The caller writes the return half of the frame `fp + 1`, the callee writes the rest. */
+typedef struct { uint64_t value; int64_t status; } AotRes;
+/* First 8 bytes of a `PIC_OWN_INLINE` entry that matches an ordinary object with header `hdr`. */
+#define PIC_OWN_KEY(hdr) (((hdr) >> 32) | (((hdr) | 0xff00u) << 32))
+/* Helpers on hot paths of generated code keep most registers, so a rare call does not make its
+ * caller save and restore every live value. Only where Clang surely builds the runtime library too. */
+#if defined(__APPLE__) && defined(__aarch64__)
+#define IBEX_PRESERVE __attribute__((preserve_most))
+#else
+#define IBEX_PRESERVE
+#endif
+
 #endif /* IBEX_DISPATCH_CELL_LAYOUT_H */

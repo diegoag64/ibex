@@ -921,7 +921,7 @@ fn method_graph_stays_small_next_to_its_module() {
         source
     };
     assert_eq!(roots(&calls(4, 1)), 1);
-    assert_eq!(roots(&calls(4, 4)), 0);
+    assert_eq!(roots(&calls(8, 4)), 0);
     assert_eq!(roots(&calls(12, 1)), 0);
     assert_eq!(roots(&(calls(12, 4) + &unused())), 1);
     // Many small methods, each with a loop.
