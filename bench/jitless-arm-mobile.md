@@ -58,6 +58,19 @@ An on-device launcher timed each fresh process from before `fork` through `wait4
 
 [Per-launch data, hashes and paired estimates](results-android-jit-trial.json)
 
+### Android execution time inside the application
+
+The two workloads that benefited most from the experimental JIT also ran faster inside the application. In all 18 rounds on each phone, the geometric mean of the MiniSearch and Delaunay/RBush time ratios favored the JIT. For the Exact shop and React group, the interval includes both a gain and a loss on each phone. These results support keeping the interpreter for Exact rendering.
+
+| Experimental JIT change in time inside the app | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| All 13 applications | −5.1% (−10.0 to −3.5) | −1.2% (−8.8 to +3.9) |
+| MiniSearch and Delaunay/RBush | −35.6% (−37.0 to −33.6) | −30.2% (−35.7 to −23.9) |
+| Remaining 11 applications | +2.0% (−3.1 to +4.1) | +5.8% (−3.1 to +11.1) |
+| Exact shop, native React TSX and React server rendering | +6.9% (−0.8 to +12.1) | +7.1% (−6.4 to +14.3) |
+
+This follow-up uses the same 936 launches at `a803f777`. We selected the groups after the run. The last row is a subset of the preceding row. For each round and application, divide the JIT's `reportedMs` by the interpreter's. Take the geometric mean of those ratios within the group, giving each application equal weight, then the median across 18 rounds. The intervals use the same round bootstrap as the process measurements above. The applications time different amounts of work, and ten use integer millisecond clocks. These measurements exclude process startup and do not capture sustained frame times.
+
 ### Exact shop page on Android
 
 The [shop workload](apps/exact3-shop-page.js) processes a page of GraphQL data and builds keyed rows. The JIT probe compiled zero functions and generated zero bytes of code for it. Across the 18 pairs on each phone, the interpreter saved a median of **560 KiB on Pixel 5** and **622 KiB on Pixel 10a** in peak resident memory. Neither phone showed a clear improvement in whole-process time with the JIT.
