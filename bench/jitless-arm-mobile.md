@@ -2,6 +2,31 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Android at Exact’s Ibex pin on December 19
+
+**Keep the interpreter on Android.** On [Ibex `fc1c13a4`](https://github.com/expo/ibex/commit/fc1c13a4f6123d45f9f3cdc4b120db47ce20ca67), the Exact shop page, native React TSX and React server rendering again compiled zero functions. The experimental JIT increased CPU time and peak resident memory for these three workloads on both devices. Total elapsed time for the group increased on Pixel 10a. The Pixel 5 interval includes no change. MiniSearch and Delaunay/RBush account for the overall JIT gain.
+
+[Exact `d406b25c`](https://github.com/expo/exact/commit/d406b25c333dd73d9016b7ec9d51f2c050181ef1) pins this revision in both lockfiles. We checked the two Android packages and the iOS session using the locked dependency command below. All three kept host time zones, SIMD and web APIs and excluded the JIT, Node-API, libuv and the compiler. We also resolved the same runtime trees at [the proposed `d35921cb` pin](https://github.com/expo/exact/pull/6996). Only the Ibex revision changed.
+
+| Experimental JIT relative to the interpreter | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Exact shop and React, total elapsed time | +4.4% (−2.9 to +13.8) | +5.2% (+0.5 to +7.7) |
+| Exact shop and React, total CPU time | +5.1% (+1.1 to +12.3) | +4.9% (+1.1 to +7.0) |
+| Exact shop and React, mean peak resident memory | +6.6% (+6.3 to +6.7) | +6.7% (+6.7 to +6.9) |
+| Exact shop and React, in-app time | +3.9% (−0.2 to +13.4) | +5.1% (−0.1 to +6.9) |
+| MiniSearch and Delaunay/RBush, in-app time | −35.4% (−37.1 to −33.5) | −30.9% (−32.7 to −29.4) |
+| Remaining 11 applications, in-app time | +2.8% (−0.1 to +7.8) | +1.2% (−1.5 to +6.1) |
+| Remaining 11 applications, total elapsed time | +3.5% (+0.6 to +7.4) | +1.2% (−1.3 to +4.3) |
+| All 13 applications, total elapsed time | −5.7% (−8.3 to −3.0) | −4.2% (−7.8 to −3.0) |
+| All 13 applications, total CPU time | −6.2% (−8.0 to −2.4) | −4.8% (−7.6 to −2.9) |
+| All 13 applications, mean peak resident memory | +7.5% (+7.4 to +7.6) | +7.1% (+7.0 to +7.2) |
+
+The stripped interpreter runner was 3,773,368 bytes. The JIT runner was 4,872,456 bytes, an increase of 1,099,088 bytes. We reused the December 18 CLI build options, timer and 13 bytecode files. Both builds enabled web APIs and SIMD. The command-line runners omit Exact’s host time zone feature. These fresh-process measurements cannot establish the APK size difference, frame times or performance in a long-lived session.
+
+We chose the groups before the repeat. The rendering group is a subset of the 11 applications left after excluding MiniSearch and Delaunay/RBush. Each phone ran 36 paired rounds. With a new seed per phone, we randomized engine order per application at the start of each two-round block and reversed it in the second round. All 1,872 timed launches matched the reference answers and paired fuel counts. We discarded an interrupted attempt on both phones when the host ran out of disk space. We streamed the complete repeat to a separate machine. Battery temperatures were 23.9–24.2 °C on Pixel 5 and 41.1–41.3 °C on Pixel 10a.
+
+Entries show the median change across rounds, with a central 95% interval from 4,000 bootstrap resamples. Negative time changes favor the JIT. Each in-app comparison takes the geometric mean of the application time ratios within a round. Elapsed and CPU times use the ratio of sums. Memory uses the ratio of mean process peaks. See `exactPinRepeat` in the [per-launch data](results-android-jit-trial.json) for all 13 applications.
+
 ## Android interpreter and experimental JIT on December 18
 
 Keep the interpreter for the Exact mobile runtime. Across 13 applications the experimental JIT reduced total elapsed time on both phones. MiniSearch and Delaunay/RBush accounted for the gain. Excluding those two in a follow-up calculation, the remaining 11 together showed no clear improvement on either phone. The Exact shop page, native React TSX and React server rendering each compiled zero functions in the diagnostic runs.
