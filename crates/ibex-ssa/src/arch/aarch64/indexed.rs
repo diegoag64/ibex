@@ -174,7 +174,25 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         a.mov_imm64(X_TMP, VAL_FIRST_TAG_BITS);
         a.cmp_x(X_SCR0, X_TMP);
-        a.b_cond(ArmCond::Cs, miss);
+        if cfg!(target_os = "macos") && matches!(self.hir.inst(val).op, HirOp::LoadPackedValuesElem { .. }) {
+            // @ref LLP 0032.003#2.1 — a filter can write the same object
+            // back to its own slot. Compare the live destination, since the
+            // field read for the write can produce a different array.
+            let number = a.buf.new_label();
+            a.b_cond(ArmCond::Cc, number);
+            a.cbz_w(X_SCR3, miss);
+            a.cmp_pointer_tag(X_SCR0, X_TMP, VAL_PTAG_OBJECT);
+            a.b_cond(ArmCond::Ne, miss);
+            const { assert!(SV_TAG_OBJECT == 0) }
+            a.add_x_lsl(X_SCR2, X_SCR2, X_SCR1, 2);
+            a.ldr_w(X_SCR1, X_SCR2, SVA_OFF_DATA as u32);
+            a.cmp_w(X_SCR0, X_SCR1);
+            a.b_cond(ArmCond::Eq, done);
+            a.b(compact);
+            a.buf.bind(number);
+        } else {
+            a.b_cond(ArmCond::Cs, miss);
+        }
         a.cbnz_w(X_SCR3, values);
         a.add_x_lsl(X_SCR2, X_SCR2, X_SCR1, 3);
         let ordered = a.buf.new_label();
@@ -238,4 +256,80 @@ thread_local! {
     #[cfg(target_os = "macos")]
     pub(super) static CAPTURED_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn filter_keeps_the_loop_after_native_calls_and_replays_only_uncommitted_work() {
+    use ibex_compile::{CompileOptions, compile_source};
+    use ibex_vm::{RunOutcome, Vm, VmConfig};
+    let warmup = r#"
+        function exclude(q, needle) {
+            let dst = 0, gone = 0;
+            for (let i=0; i<q.items.length; ++i) {
+                const x = q.items[i];
+                if (x != needle) {
+                    q.items[dst] = x;
+                    ++dst;
+                } else ++gone;
+            }
+            for (let i=0; i<gone; ++i) q.items.pop();
+        }
+        const a = {}, b = {}, c = {}, q = {items:[]};
+        for (let i=0; i<48; ++i) {
+            q.items = [a,b,c,b,a];
+            exclude(q,b);
+            const v = q.items;
+            if (v.length!==3 || v[0]!==a || v[1]!==c || v[2]!==a) throw "move";
+        }
+    "#;
+    let changes = r#"
+        let gets = 0, calls = 0, conversions = 0;
+        q.items = [a,b,c,b];
+        const pop = Array.prototype.pop;
+        Object.defineProperty(q.items, "pop", {get() {
+            ++gets;
+            return function(){ ++calls; return pop.call(this); };
+        }});
+        exclude(q,b);
+        if (gets!==2 || calls!==2 || q.items.length!==2 || q.items[1]!==c) throw "method";
+        const item = {valueOf(){ ++conversions; return 7; }};
+        q.items = [item,8,item,8];
+        exclude(q,7);
+        if (conversions!==2 || q.items.length!==2 || q.items[1]!==8) throw "coercion";
+        let reads = 0;
+        const input = [a,b,c], output = [b,b,b];
+        exclude({get items(){ return ++reads===3 ? output : input; }}, b);
+        if (reads!==10 || input.length!==2 || input[1]!==c || output[0]!==a) throw "reload";
+    "#;
+    for (src, inspect) in [(warmup.to_owned(), true), (format!("{warmup}{changes}"), false)] {
+        let bc = compile_source(&src, &CompileOptions { is_script: true, ..Default::default() }).unwrap();
+        let run = |jit, step, stress| {
+            let mut vm = Vm::new(VmConfig { lockdown: false, fuel_budget: step, ..Default::default() }).unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            if jit {
+                crate::driver_jit::install_runtime_jit(&mut vm, Default::default(), 8);
+            }
+            let mut result = vm.run_module_stepped(bc.clone()).unwrap();
+            let mut fuel = Vec::new();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                assert!(fuel.len() < 2000);
+                fuel.push(vm.fuel_spent());
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            if inspect && jit && step == u64::MAX && !stress {
+                assert!(vm.modules[0].jit_fns[1].is_some());
+                assert!(vm.modules[0].jit_despec_pcs[1].is_empty());
+            }
+            fuel.push(vm.fuel_spent());
+            fuel
+        };
+        for step in [1, 7, u64::MAX] {
+            for stress in [false, true] {
+                assert_eq!(run(true, step, stress), run(false, step, stress));
+            }
+        }
+    }
 }

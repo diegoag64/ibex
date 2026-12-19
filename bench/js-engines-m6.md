@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, the macOS ARM64 JIT reduced time in an isolated object filter by 34% to 72% on three M6 Minis. Fixed DeltaBlue retired 0.38% to 0.49% fewer instructions. The timed DeltaBlue tests showed no clear speedup. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 2/13 in-app timings and 10/13 whole-process timings on M6. It led on 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Filter tests and full comparison](#filtering-packed-object-arrays-on-macos-arm64)
+
 On December 19, 2026, the Linux x86-64 build used **0.86% less CPU for RegExp** and spent **0.57% less time inside the position feed**. Against Bun 1.5.0 and Node 26.15.1, Ibex won 4/8 V8-v7 scores, 3/13 in-app timings and 13/13 process timings on Ryzen. On M6 it won 2/8, 2/13 and 9/13 respectively. [Results and controls](#copying-cached-json-text-after-a-key-match)
 
 
@@ -8621,3 +8623,82 @@ Each machine ran three rotations of the classic V8-v7 script and used 48 samples
 | server-position-feed | 1.474 | **0.994** | 1.717 | **23.419** | 32.889 | 55.265 |
 
 The correctness check covered nonfinite values, signed zero, mutation, getters, custom serialization and cycles. Both Ibex builds matched the peers on all 140 lines and used 611 fuel. They agreed on the output and exit status at 11 fuel limits. At the default JIT threshold the small check stayed interpreted. At a threshold of four, the larger probes compiled code in both builds. The collision test checks the bytes returned from each of the six possible slots as the output grows. [Measurements, hashes and output checks](results-js-engines-m6-jit.json) are under `deferredNumericPairText`.
+
+## Filtering packed object arrays on macOS ARM64
+
+The macOS ARM64 JIT now recognizes a loop that removes an object from an array by copying the other elements toward the front. It skips a store only if the writable destination already contains the same object. When an element moves, the normal array helper handles the write barrier. A native call such as `pop()` can return control to the interpreter while leaving the compiled loop available for the next invocation.
+
+On fixed-work DeltaBlue, the parent `ddecdd13` stopped trying to specialize the filter after ten failed number checks. With object comparisons enabled, the JIT first exited at a store. Once it could handle that store, it reached the native call. The new build handed off at that call 9,569 times on each Mini. It compiled eight functions and allocated 128 KiB for code, down from nine and 192 KiB. Each run consumed 312,885,625 fuel. The ARM64 executable’s text section grew by 2,496 bytes. The two Linux x86-64 executables were byte-for-byte identical. Changes in the Linux scores between runs reflect timing variation.
+
+### Filter timing and DeltaBlue
+
+Each Mini ran 18 alternating pairs of fresh processes per filter test, with a JIT threshold of eight. Each process ran a warmup and timed a second pass in JavaScript. We compared the output with Bun and Node, then checked Ibex fuel against the parent. Percentages give median paired changes with 95% bootstrap intervals over 4,000 resamples. Lower time and higher scores are better. The machines also ran other work.
+
+| Work per pass | Pairs | Change on M6 |
+|---|---:|---:|
+| Remove the last of 4 objects, 160,000 calls | 54 | −33.944% (−36.010 to −30.783) |
+| Remove the last of 257 objects, 4,096 calls | 54 | −71.115% (−71.993 to −70.586) |
+| Keep all 256 objects, 4,096 calls | 54 | −72.226% (−73.809 to −71.739) |
+| Fixed DeltaBlue CPU, original runs | 144 | −0.447% (−0.979 to +0.541) |
+| Fixed DeltaBlue CPU, Minis E and F | 96 | −0.511% (−1.014 to +0.499) |
+| Fixed DeltaBlue CPU, fresh run on D with E and F | 144 | −0.347% (−0.905 to +0.873) |
+| Fixed DeltaBlue CPU, same binary with filter on vs off | 156 | +0.244% (−0.228 to +1.511) |
+| V8-v7 score with only DeltaBlue selected | 72 | +1.427% (−1.922 to +5.666) |
+
+Disk cleanup on Mini D overlapped the first fixed-work run. We repeated all eight workloads and the additional DeltaBlue pairs on D. The eight together changed CPU time by −0.095% (−2.095 to +1.242) using the fresh run. The separate score test kept V8-v7’s warmup, timer and scoring formula.
+
+DeltaBlue retired 0.38% to 0.49% fewer instructions across the three Minis. Compared with the same release with `IBEX_JIT_NO_FILTER_ARRAY=1`, it retired 0.40% to 0.46% fewer. These are medians of four separate counter runs per version per machine. The timed DeltaBlue tests showed no clear speedup.
+
+Across 276 paired rounds of all 13 applications, total process CPU changed by −0.019% (−0.185 to +0.101). Execution time inside the Exact shop page changed by −0.012% (−0.396 to +0.419) over 456 pairs. GraphQL CPU changed by +0.513% (+0.234 to +0.787) in the first two batches combined. We selected it for further testing after seeing these results. In 900 additional rotations, GraphQL CPU changed by −0.099% (−0.504 to +0.395) versus the parent and −0.156% (−0.425 to +0.354) versus the same release with the filter disabled. The traces of both builds showed the same compiled functions and no indexed store from a packed array.
+
+In another 720 GraphQL rotations, two names for the identical new binary differed by −0.105% (−0.567 to +0.460) in CPU time. Across all 1,896 rounds, counting the new binary once per round, CPU changed by +0.229% (−0.023 to +0.507) and in-app time by +0.000% (+0.000 to +0.000) against the parent.
+
+The filter check covered 200 generated arrays, holes, frozen elements, conversions, getters, custom methods and a throw after a move. The interpreter, JIT and GC stress runs matched Bun and Node on all 217 lines and used 27,802 fuel. The builds agreed on exit status, output and fuel at 18 fuel limits. The stepped VM test also compared every refill with budgets of one and seven. [Measurements, source hashes and output checks](results-js-engines-m6-jit.json) are under `arm64ArrayFilter`.
+
+### Comparing the filter build with Bun 1.5.0 and Node 26.15.1
+
+Each machine ran three rotations of the classic V8-v7 script and used 48 samples per bundled workload and 36 per additional application. The M6 columns use medians over nine scores per engine and three host estimates per application. Ten apps use integer millisecond timers. Small differences can change the win count on another run. On M6, Ibex led both peers on 2/8 V8-v7 scores, 2/13 in-app timings and 10/13 whole-process timings. On Ryzen it led on 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. Counts use strict comparisons and exclude the overall score.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 8769 | **78815** | 69404 | **46020** | 45077 | 38952 |
+| DeltaBlue | 12893 | 116209 | **178823** | **95812** | 68465 | 90390 |
+| Crypto | 32764 | **101972** | 72147 | **59714** | 52989 | 48069 |
+| RayTrace | 26640 | **248266** | 197281 | 76145 | **109222** | 104338 |
+| EarleyBoyer | 22097 | 123599 | **128460** | 54975 | **71576** | 71136 |
+| RegExp | **38314** | 34071 | 22752 | 17966 | **18201** | 10525 |
+| Splay | 37942 | **49039** | 34960 | **45276** | 26022 | 43052 |
+| NavierStokes | **82659** | 57818 | 64851 | **68116** | 42993 | 48282 |
+| Score | 28749 | **87533** | 74843 | **52562** | 47477 | 47066 |
+
+| M6, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 9 | **6** | 12.5 | **12.2539** | 16.4762 | 38.9394 |
+| react-dom-ssr | 20 | **14.5** | 18 | **26.4805** | 31.4601 | 50.1216 |
+| edge-api-hono | 4 | 4 | 5 | **7.7878** | 14.5148 | 30.723 |
+| graphql-engine | 31 | **28** | 31 | **39.0397** | 50.0393 | 70.1192 |
+| search-etl-minisearch | 24 | **21** | 28.5 | **27.8205** | 31.3274 | 55.3156 |
+| css-linter-postcss | 17 | **9** | 10 | 21.157 | **20.002** | 37.3028 |
+| prettier-format-js | 64 | **38** | 40 | 72.0898 | **56.2249** | 73.0614 |
+| async-sse-pipeline | 4 | **2** | 3 | **6.3992** | 10.8787 | 26.7183 |
+| protocols-msgpack-xml-csv | 30 | **15** | 18 | 34.3536 | **26.0187** | 43.4497 |
+| spatial-delaunay-rbush | 20 | **12.5** | 17.5 | **23.4557** | 24.0832 | 43.5128 |
+| exact3-shop-page | **0.161** | 0.197 | 0.302 | **5.301** | 15.635 | 28.709 |
+| server-access-log | **0.391** | 0.405 | 0.717 | **8.487** | 16.731 | 33.37 |
+| server-position-feed | 0.598 | **0.495** | 0.77 | **9.879** | 16.973 | 35.331 |
+
+| Ryzen, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.9962** | 36.0798 | 62.1476 |
+| react-dom-ssr | 44 | **30** | 40 | **55.7742** | 63.5463 | 82.5343 |
+| edge-api-hono | 11 | **10** | 14 | **17.9175** | 31.6234 | 45.3238 |
+| graphql-engine | 47 | 47 | 51 | **61.7287** | 85.7409 | 102.1828 |
+| search-etl-minisearch | 45 | **42** | 57 | **51.7996** | 67.8741 | 94.3977 |
+| css-linter-postcss | 31 | **22** | 31 | **38.6326** | 47.7519 | 67.7867 |
+| prettier-format-js | 121 | 102.5 | **98.5** | **139.5547** | 149.1929 | 158.5491 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.8017** | 28.1157 | 45.3398 |
+| protocols-msgpack-xml-csv | 54 | **40** | 56 | **63.7422** | 68.8774 | 95.08 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.6499** | 44.4949 | 67.1216 |
+| exact3-shop-page | 0.464 | **0.445** | 0.752 | **10.628** | 26.414 | 40.867 |
+| server-access-log | **1.057** | 1.183 | 1.963 | **18.621** | 35.244 | 58.815 |
+| server-position-feed | 1.475 | **0.989** | 1.754 | **23.33** | 32.721 | 55.404 |

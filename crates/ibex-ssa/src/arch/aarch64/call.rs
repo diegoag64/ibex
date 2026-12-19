@@ -213,9 +213,16 @@ impl Arm64Emitter<'_> {
             self.store_gp(inst.val, 0);
             return;
         }
-        // @ref LLP 0032.001#2.2 — calling out of an admitted loop is independent of its guards.
-        let miss = if matches!(inst.op, HirOp::Call { .. })
-            && (self.cold_calls || self.indexed_calls || self.iterators && iteration::calls())
+        // @ref LLP 0032.003#2.1 — a trailing method may be native even
+        // after every guard in the in-place filter succeeded.
+        let filter_tail = cfg!(target_os = "macos")
+            && matches!(&inst.op, HirOp::CallProp { args, .. } if args.is_empty())
+            && self.hir.insts.iter().any(|i| !i.dead && i.bc_pc < inst.bc_pc
+                && matches!(i.op, HirOp::PutByVal { val, .. }
+                    if matches!(self.hir.inst(val).op, HirOp::LoadPackedValuesElem { .. })));
+        // @ref LLP 0032.001#2.2 — an unsupported call can leave the loop installed.
+        let miss = if filter_tail || (matches!(inst.op, HirOp::Call { .. })
+            && (self.cold_calls || self.indexed_calls || self.iterators && iteration::calls()))
         {
             self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP)
         } else {
