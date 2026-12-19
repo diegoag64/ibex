@@ -174,3 +174,60 @@ fn byte_strings_recheck_every_lookup_and_fuel_grant() {
         compare(&src);
     }
 }
+
+#[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn byte_reader_rechecks_captures_methods_storage_and_fuel() {
+    use super::packed::tests::run;
+    use crate::arch::byte_reader::EMITTED;
+
+    let start = r#"
+        (function() {
+            let empty = -1;
+            class Reader {
+                constructor(view) {
+                    this.a = 0; this.b = 1; this.c = 2; this.d = 3;
+                    this.view = view; this.cursor = 0; this.saved = empty;
+                }
+                next() {
+                    const value = this.view.getUint8(this.cursor);
+                    this.cursor++;
+                    return value;
+                }
+                peek() {
+                    if (this.saved === empty) this.saved = this.next();
+                    return this.saved;
+                }
+            }
+            const bytes = new Uint8Array([0, 7, 199, 0]);
+            const r = new Reader(new DataView(bytes.buffer, 1, 2));
+            let sum = 0;
+            for (let i = 0; i < 32; ++i) {
+                r.saved = empty; r.cursor = i & 1;
+                sum += r.peek() + r.peek();
+            }
+            print(sum, r.cursor);
+            empty = 199;
+            r.cursor = 0;
+            print(r.peek(), r.cursor);
+            r.saved = empty;
+    "#;
+    for tail in [
+        "r.cursor = 2; try { r.peek(); } catch (e) { print(e.name, r.cursor, r.saved); }",
+        "Reader.prototype.next = function() { ++this.cursor; return 73; }; print(r.peek(), r.cursor);",
+        "DataView.prototype.getUint8 = function() { this.x = 9; return 83; }; print(r.peek(), r.view.x);",
+        "Object.defineProperty(r, 'cursor', {get() { throw 43; }}); try { r.peek(); } catch (e) { print(e); }",
+        "Object.freeze(r); try { r.peek(); } catch (e) { print(e.name, r.cursor); }",
+    ] {
+        let src = format!("{start}{tail}}})();");
+        for step in [1, 7, 19, 53, u64::MAX] {
+            let expected = run(&src, step, false);
+            assert!(expected.0.contains("6592"));
+            EMITTED.set(false);
+            assert_eq!(run(&src, step, true), expected, "step {step}");
+            if step == u64::MAX && std::env::var_os("IBEX_JIT_NO_BYTE_READER").is_none() {
+                assert!(EMITTED.get());
+            }
+        }
+    }
+}

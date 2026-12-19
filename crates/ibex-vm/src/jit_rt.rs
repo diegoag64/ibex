@@ -89,7 +89,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + 7 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+    + 8 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -249,6 +249,8 @@ pub enum JitHelperId {
     AsciiScan,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     ByteString,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    ByteReader,
 }
 
 #[cfg(feature = "jit")]
@@ -261,19 +263,15 @@ mod string_fold;
 mod batch;
 #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
 mod tree;
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+mod byte_reader;
 #[cfg(feature = "jit")]
 pub(crate) use batch::BatchSample;
 
 /// @ref LLP 0032.003#2.3 — the batch owns all its references except
 /// intrinsic prototypes. Never collect while guest scratch is unpublished.
 #[cfg(feature = "jit")]
-unsafe extern "C" fn try_old_batch(
-    state: *mut VmState,
-    tag: u64,
-    prefix: u32,
-    suffix: u32,
-    bytes: u32,
-) -> u64 {
+unsafe extern "C" fn try_old_batch(state: *mut VmState, tag: u64, prefix: u32, suffix: u32, bytes: u32) -> u64 {
     let mut vm = unsafe { crate::slow::vm_from_state(state) };
     reserve_batch::<false>(&mut vm, Value(tag), prefix, suffix, bytes, true)
 }
@@ -1104,6 +1102,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(string_fold::ascii_scan as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(string_fold::byte_string as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(byte_reader::read as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

@@ -230,7 +230,7 @@ pub(super) unsafe extern "C" fn byte_string(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn chunk_limit(vm: &Vm, frame: &CallFrame, slot: u8, cell: bool) -> Option<i32> {
+pub(super) fn captured_smi(vm: &Vm, frame: &CallFrame, slot: u8, cell: bool) -> Option<i32> {
     use ibex_heap::{CellHeader, CellKind, ClosureCell, UpvalCell};
     use ibex_value::SmallValue;
 
@@ -286,7 +286,7 @@ fn collect_bytes(
         || vm.nested_rust_depth >= Vm::SPREAD_STACK_GUARD.1
         || vm.state.fast_array_valid_epoch != vm.shapes.proto_epoch
         || vm.state.array_push_clean_epoch != vm.shapes.proto_epoch
-        || (kind != 0 && chunk_limit(vm, frame, slot, kind == 2)? <= n as i32)
+        || (kind != 0 && captured_smi(vm, frame, slot, kind == 2)? <= n as i32)
     {
         return None;
     }
