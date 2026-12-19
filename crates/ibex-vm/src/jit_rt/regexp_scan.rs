@@ -392,7 +392,10 @@ fn scan(
     // @ref LLP 0030.003#2 — only the old step writes one into the
     // method temporary. IncDec leaves the preceding lookup visible.
     let compact = flags & 0x80 != 0;
-    let captured = flags & 0x7f;
+    // @ref LLP 0032.003#2.3 — a direct replacement may also load
+    // the method into a register before the call.
+    let explicit = flags & 0x40 != 0;
+    let captured = flags & 0x3f;
     let load = |r| {
         let v = read(r);
         if captured == 0 {
@@ -476,7 +479,7 @@ fn scan(
             *reg(limit) = Value::from_f64(f64::from(count)).raw();
             if !compact {
                 *reg(callee) = Value::from_f64(1.0).raw();
-            } else if captured != 0 {
+            } else if explicit {
                 // Direct CallProp2 has no explicit method temporary.
                 *reg(callee) = method.raw();
             }
