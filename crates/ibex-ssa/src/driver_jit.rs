@@ -47,7 +47,7 @@ pub struct JitEngine {
     // @ref LLP 0032.003#21-audited-method-accessor-getter--2-way-callback-inlining-build_inline_cfgrs-build_inline_helpersrs-build_inline_extrars-new-split-module — remember the first callback across one eviction
     #[cfg(all(unix, target_arch = "x86_64"))]
     callbacks: std::collections::HashMap<(u32, u32), u32>,
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
     deferred_feedback: Vec<(u32, u32)>,
     #[cfg(all(unix, target_arch = "x86_64"))]
     method_chain: method_chain::Plans,
@@ -107,7 +107,7 @@ impl JitEngine {
             paired: Default::default(),
             #[cfg(all(unix, target_arch = "x86_64"))]
             callbacks: std::collections::HashMap::new(),
-            #[cfg(all(unix, target_arch = "x86_64"))]
+            #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
             deferred_feedback: Vec::new(),
             #[cfg(all(unix, target_arch = "x86_64"))]
             method_chain: Default::default(),
@@ -124,7 +124,7 @@ impl JitEngine {
     }
 
     // @ref LLP 0032.003#2.3 — share bounded feedback delays across compilation tiers.
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
     fn defer_once(&mut self, key: (u32, u32)) -> bool {
         let cap = if std::env::var_os("IBEX_JIT_NO_MORE_FEEDBACK").is_none() { 16 } else { 8 };
         if self.deferred_feedback.len() >= cap || self.deferred(key) {
@@ -134,7 +134,7 @@ impl JitEngine {
         true
     }
 
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
     pub(crate) fn deferred(&self, key: (u32, u32)) -> bool {
         self.deferred_feedback.contains(&key)
     }
@@ -154,9 +154,10 @@ impl JitEngine {
         {
             self.paired = Default::default();
             self.callbacks.clear();
-            self.deferred_feedback.clear();
             self.method_chain.clear();
         }
+        #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
+        self.deferred_feedback.clear();
     }
 
     /// Free all retired slabs strictly when `vm.state.jit_depth == 0 && vm.roots.active_frames == 0`.
@@ -407,6 +408,16 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             } else {
                 CallProbe::Entry
             };
+            // @ref LLP 0032.002#2.4 — sample infrequent receivers before fixing slot guards.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if !recompiling && threshold.is_none() && env_max_fn.is_none() && env_only_fn.is_none()
+                && meta.exc_count == 0 && meta.num_ics > 32 && meta.code_len <= 1280
+                && crate::build_calls::factory_loop(&insts)
+                && vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?.defer_once((mod_id, fn_id))
+            {
+                vm.modules[mod_id as usize].jit_hotness[fn_id as usize] = 768;
+                return None;
+            }
             let mut try_ssa = finalized_record || force_ssa || (crate::build_cfg::quick_profitability_precheck(&insts)
                 && !(filter && call_heavy(&insts, probe)));
             // @ref LLP 0032.003#2.1 — two field selectors followed by an argument choice.

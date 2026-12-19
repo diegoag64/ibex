@@ -488,9 +488,25 @@ impl Arm64Emitter<'_> {
         } else {
             None
         };
-        // Only a same-module closure uses the ordinary guest-frame helper.
+        // @ref LLP 0032.002#2.4 — the hint names a PC, not an immutable target.
+        // Check the saved callee after argument evaluation, before moving SP.
+        #[cfg(target_os = "macos")]
+        let power = self.cold_calls && matches!(inst.op, HirOp::Call { .. }) && args.len() == 2
+            && self.hir.power_calls.contains(&bc_pc);
+        #[cfg(not(target_os = "macos"))]
+        let power = false;
+        if power {
+            #[cfg(all(test, target_os = "macos"))]
+            POWER_SITE.set(true);
+            // guard_native leaves the checked native cell in X_SCR2.
+            self.guard_native(5, crate::abi::BID_MATH_POW, miss);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            a.ldr_w(X_SCR1, X_SCR2, crate::abi::NF_OFF_BOUND_CAP as u32);
+            a.cbnz_w(X_SCR1, miss);
+        } else {
+            same_module_closure(&mut Arm64Asm::new(&mut self.buf), miss);
+        }
         let mut a = Arm64Asm::new(&mut self.buf);
-        same_module_closure(&mut a, miss);
         a.ldr_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
         a.cmp_w_imm(X_SCR1, C_AOT_MAX_DEPTH);
         a.b_cond(ArmCond::Cs, miss);
@@ -507,7 +523,7 @@ impl Arm64Emitter<'_> {
         } else {
             32 + 16 * (args.len() as u32).div_ceil(2)
         };
-        let direct = site.is_some() && !pair && std::env::var_os("IBEX_JIT_NO_ARM_ENTRY").is_none();
+        let direct = site.is_some() && !pair && !power && std::env::var_os("IBEX_JIT_NO_ARM_ENTRY").is_none();
         let done = self.buf.new_label();
         if direct {
             #[cfg(test)]
@@ -524,6 +540,13 @@ impl Arm64Emitter<'_> {
             self.load_gp(reg, arg);
         }
         let mut a = Arm64Asm::new(&mut self.buf);
+        if power {
+            a.mov_imm64(X_SCR1, VAL_FIRST_TAG_BITS);
+            for reg in [0, 1] {
+                a.cmp_x(reg, X_SCR1);
+                a.b_cond(ArmCond::Cs, miss);
+            }
+        }
         a.sub_x_imm(X_SP, X_SP, space);
         if pair {
             #[cfg(all(test, target_os = "macos"))]
@@ -633,6 +656,8 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(target_os = "macos")]
+    static POWER_SITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(target_os = "macos")]
     pub(super) static PAIR_SITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static TYPE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -953,5 +978,52 @@ fn compiled_field_calls_preserve_mutation_and_resume_boundaries() {
     }
     if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none() {
         assert_eq!(METHOD_ARITIES.get() & 3, 3);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn chained_calls_recheck_powers_and_resume_after_effects() {
+    use super::packed::tests::run;
+    let src = r#"
+        var calls=0, reads=0, builtin=Math.pow, key={}, other={tag:{}};
+        var ops={add:function(a,b){ ++calls; return a+b; }};
+        function calculate(item,other,ops,n) {
+            var sum=0;
+            for (var i=0;i<4;i++) {
+                if(item.tag!=other.tag) {
+                    item.y=ops.add(i,ops.add(n,ops.add(item.x,Math.pow(item.x,item.exp))));
+                    sum+=item.y;
+                }
+            }
+            return sum;
+        }
+        var a={tag:key, x:3, exp:3, y:0};
+        for (var n=0;n<40;n++) print(calculate(a,other,ops,n));
+        function replace(x,e){ ++reads; return x-e; }
+        Math.pow=builtin.bind(null,2);
+        print(calculate(a,other,ops,3));
+        Math.pow=builtin;
+        a.exp={valueOf:function(){ ++reads; throw 17; }};
+        try { calculate(a,other,ops,2); } catch (e) { print(e,calls,reads); }
+        a.exp=3;
+        var b={tag:key,x:3,get exp(){ Math.pow=replace; return 2; },y:0};
+        print(calculate(b,other,ops,2),reads);
+        Math.pow=builtin;
+        a.exp={valueOf:function(){ ++reads; return 2; }};
+        print(calculate(a,other,ops,2),reads);
+
+        other.tag=5;
+        a.tag={valueOf:function(){ ++reads; return 5; }};
+        print(calculate(a,other,ops,1),calls,reads);
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        POWER_SITE.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if ["IBEX_JIT_NO_FACTORY_LOOP", "IBEX_JIT_NO_ARM_COLD", "IBEX_JIT_NO_ARM_CALL"]
+        .iter().all(|key| std::env::var_os(key).is_none())
+    {
+        assert!(POWER_SITE.get());
     }
 }
