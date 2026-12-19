@@ -1,5 +1,23 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, we kept the existing property read after testing nine variants on M6 and three on Ryzen. The Ryzen trials reduced total application CPU time by 1.1% to 1.5% but slowed the Exact shop and RegExp. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 10/13 whole-process timings on M6 and 6/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#inline-and-overflow-property-reads-on-the-same-shape)
+
+On December 19, 2026, the macOS ARM64 JIT reduced time in an isolated object filter by 34% to 72% on three M6 Minis. Fixed DeltaBlue retired 0.38% to 0.49% fewer instructions. The timed DeltaBlue tests showed no clear speedup. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 2/13 in-app timings and 10/13 whole-process timings on M6. It led on 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Filter tests and full comparison](#filtering-packed-object-arrays-on-macos-arm64)
+
+On December 19, 2026, the Linux x86-64 build used **0.86% less CPU for RegExp** and spent **0.57% less time inside the position feed**. Against Bun 1.5.0 and Node 26.15.1, Ibex won 4/8 V8-v7 scores, 3/13 in-app timings and 13/13 process timings on Ryzen. On M6 it won 2/8, 2/13 and 9/13 respectively. [Results and controls](#copying-cached-json-text-after-a-key-match)
+
+
+On December 19, 2026, we tested nine RegExp changes and kept the existing engine. The [native call experiments](#native-calls-from-the-interpreter-and-compiled-code) include a Linux comparison with the build before the JSON change and results for the unshipped candidate against Bun 1.5.0 and Node 26.15.1.
+
+
+On December 19, 2026, the M6 position feed spent **2.14% less time in the application** across 2,844 pairs. Ibex with the JIT beat both Bun 1.5.0 and Node 26.15.1 on 2/8 V8-v7 scores, 2/13 in-app timings and 11/13 whole-process timings on M6. [Results and controls](#repeated-numeric-pairs-in-json)
+
+On December 19, 2026, the macOS ARM64 JIT build used **1.96% less CPU for the PostCSS linter** across 1,176 pairs. Ibex beat both Bun 1.5.0 and Node 26.15.1 on 2/8 V8-v7 scores, 2/13 in-app timings and 9/13 whole-process timings on M6. [Results and controls](#starting-a-small-array-with-a-string)
+
+On December 19, 2026, the macOS ARM64 JIT used **4.44% less CPU for protocol parsing** across 906 pairs. Ibex beat both Bun 1.5.0 and Node 26.15.1 on 2/8 V8-v7 scores, 2/13 in-app timings and 9/13 whole-process timings on M6. [Results and controls](#building-a-string-from-bytes-on-macos-arm64)
+
+On December 19, 2026, the macOS ARM64 JIT used **5.83% less CPU for RayTrace** across 204 pairs. Ibex beat both Bun 1.5.0 and Node 26.15.1 on 2/8 V8-v7 scores, 3/13 in-app timings and 10/13 whole-process timings on M6. [Results](#chained-method-calls-on-macos-arm64)
+
 On December 19, 2026, the macOS ARM64 JIT used **2.45% less CPU for RayTrace** across 192 pairs. Ibex beat both Bun 1.5.0 and Node 26.15.1 on 2/8 V8-v7 scores, 2/13 in-app timings and 10/13 whole-process timings on M6. [Results](#returning-a-record-before-filling-its-fields)
 
 On December 19, 2026, Ibex used **2.750% less CPU for protocol parsing on M6** and 0.435% less across 13 apps. Against Bun 1.5.0 and Node 26.15.1, Ibex won 1/8 V8-v7 scores, 2/13 in-app timings and 9/13 whole-process timings on M6 and 4/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Results and controls](#returning-early-after-a-limit-check).
@@ -7823,3 +7841,962 @@ Ibex with the JIT beat both engines on 2/8 V8-v7 scores, 2/13 in-app timings and
 | server-position-feed | 1.503 | **1.007** | 1.717 | **23.509** | 32.984 | 54.154 |
 
 See `earlyResultObject` in the [data](results-js-engines-m6-jit.json) for the per-host results, controls, CPU samples, instruction counts, hashes and fuel checks.
+
+## Chained method calls on macOS ARM64
+
+On December 19, 2026, we compared the patched JIT with the JIT at [5719c67d](https://github.com/expo/ibex/commit/5719c67d58053a4dc6af2d0dee730b469182275c). In RayTrace, the outer loop feeds method results into other methods. Compiling it early left repeated exits at field accesses. Waiting for more receiver samples and checking the live write cache removed those exits in the pilot. The compiler can also test object identity and call the existing numeric power helper after checking the saved function and both arguments. The regression test compares output and fuel pauses with the interpreter at five fuel settings, including a getter that replaces the callee and a conversion that throws. On mini D, the interpreter and the JIT with adaptive and fixed thresholds also matched Bun and Node on 143 power result classifications and four side-effect checks. The Ibex runs each used 3,800 fuel units.
+
+The three M6 Macs, labeled D, E and F, ran separate pilots. D reused the compact call helper, E emitted a separate call to the native helper and F tried a shorter sampling interval. We kept the compact call and the longer sampling interval. The short pilots ran on different machines, so the results cannot rank the three implementations reliably. The comparisons below exclude them.
+
+### Fixed work on shared M6 minis
+
+| Process CPU relative to baseline | Pairs | Median change and 95% interval |
+|---|---:|---:|
+| RayTrace within the full suite | 24 | −3.104% (−7.114 to +0.535) |
+| RayTrace, separate run | 108 | −6.435% (−7.719 to −3.702) |
+| RayTrace, confirmation | 72 | −5.947% (−6.713 to −5.242) |
+| RayTrace, all final build pairs | 204 | −5.831% (−6.699 to −4.998) |
+| RayTrace, same binary with the change disabled as baseline | 72 | −5.706% (−6.453 to −4.870) |
+| Eight V8-v7 workloads together | 24 | −2.130% (−3.519 to −0.574) |
+| All 13 applications | 96 | +0.546% (−0.162 to +1.447) |
+| All 13 applications, repeat | 180 | −0.403% (−0.642 to −0.127) |
+| All 13 applications, combined | 276 | −0.245% (−0.486 to +0.144) |
+| All 13 applications, same binary with the change disabled as baseline | 180 | −0.099% (−0.326 to +0.072) |
+| Exact shop page, combined | 276 | +0.285% (−0.904 to +2.085) |
+
+Negative changes favor the patch. Each round shuffled workloads and rotated the processes through all positions in randomized blocks. We sum times within each round for totals. The intervals use 4,000 bootstrap resamples of the paired ratios without adjusting for multiple comparisons. The same-binary control sets `IBEX_JIT_NO_FACTORY_LOOP=1`. All 21 outputs and fuel counts matched.
+
+| RayTrace on M6 | CPU time, 68 pairs per host | Retired instructions | Cycles | Peak footprint |
+|---|---:|---:|---:|---:|
+| D | −5.587% (−6.900 to −3.711) | −1.170% | −1.667% | +5.532% |
+| E | −7.168% (−8.162 to −5.645) | −1.187% | −8.951% | +4.025% |
+| F | −4.666% (−6.253 to −2.823) | −1.371% | −9.191% | +2.389% |
+
+The counters compare medians of six separate runs per build on each host with macOS `time -lp`. Across all 204 pairs, RayTrace elapsed time changed by −5.370% (−6.249 to −4.475). Median peak footprint rose by 0.27 to 0.60 MiB across the three hosts. In the fixed-input traces the JIT compiled the outer RayTrace method, then compiled it once more after a guard failed. The two versions together added 52,160 bytes of hot code and 113,332 bytes of out-of-line code. Compilation records for the other 20 workloads did not change.
+
+### Checks on individual workloads
+
+| M6 CPU time | First run | Repeat | Enabled vs. disabled in the repeat |
+|---|---:|---:|---:|
+| EarleyBoyer | +2.043% (+0.034 to +7.196) | −1.004% (−3.141 to +0.376) | +0.326% (−0.748 to +1.401) |
+| React server rendering | +1.832% (+0.018 to +5.273) | −0.542% (−0.968 to +0.188) | +0.400% (−0.118 to +1.298) |
+| Delaunay/RBush | +1.808% (+0.440 to +4.606) | −1.007% (−2.070 to −0.449) | −0.166% (−1.192 to +0.536) |
+
+The EarleyBoyer repeat used 90 pairs and the application repeat used 180. Across 114 pairs EarleyBoyer CPU time changed by −0.320% (−2.352 to +0.759). The two application increases from the first run did not persist across the combined 276 pairs. Neither the aggregate application result nor the comparison with the feature disabled shows a clear change in CPU time.
+
+On Linux x86-64, only two independent stores that clear JIT bookkeeping changed order in the machine code. A follow-up on this platform brought DeltaBlue to 68 pairs with a CPU change of +0.028% (−0.398 to +0.369) and the server access log to 128 pairs with a change of +1.886% (+0.568 to +2.787).
+
+The access log took 1.059 ms in the application on the original baseline and 1.086 ms on the candidate. Running through new names for each file preserved that gap. In a check with separate copies, in-app medians for identical copies of the baseline ranged from 1.059 to 1.133 ms. We then made 48 fresh pairs of files in randomized order and verified the bytes. Each pair ran 12 balanced rounds and contributed one ratio of medians. CPU time changed by +0.061% (−0.912 to +0.884) and in-app time by +0.001% (−0.118 to +0.351). The original difference did not hold across copies. The JIT compiled no functions for this input.
+
+### Comparison with Bun 1.5.0 and Node 26.15.1
+
+Ibex with the JIT beat both engines on 2/8 V8-v7 scores, 3/13 in-app timings and 10/13 whole-process timings on M6. On Ryzen it won 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. Higher V8-v7 scores and lower application times are better. Each engine ran once in each position per host. We report the median across nine runs per engine on M6 and three on Ryzen. For apps, we take the median of host medians from 48 samples per standalone workload and 36 for each of the three additional workloads. Host load varied during the rotations. We count only outright wins. Ibex tied for first on Hono on M6 and on React TSX and GraphQL on Ryzen for in-app time. Ibex loaded precompiled bytecode. Bun and Node loaded JavaScript. The process times include startup and shutdown.
+
+| V8-v7 | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 6884 | **72221** | 68069 | 45882 | **49486** | 35489 |
+| DeltaBlue | 9541 | 116255 | **172231** | **97134** | 66806 | 89669 |
+| Crypto | 28085 | **89100** | 68184 | **57955** | 53575 | 47995 |
+| RayTrace | 24149 | **203349** | 167312 | 77329 | **109518** | 105152 |
+| EarleyBoyer | 19052 | 90182 | **122508** | 55182 | **72813** | 72680 |
+| RegExp | **33582** | 27484 | 19820 | **18220** | 18165 | 10313 |
+| Splay | 30494 | **36719** | 29135 | **44433** | 25515 | 42864 |
+| NavierStokes | **72568** | 54206 | 64786 | **68937** | 43036 | 48282 |
+| Score | 21541 | **76029** | 65789 | **52756** | 48109 | 47464 |
+
+#### M6 application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 9 | **6** | 12 | **11.2298** | 14.9012 | 36.5598 |
+| react-dom-ssr | 17 | **12** | 16 | **22.3083** | 23.9864 | 43.2692 |
+| edge-api-hono | 4 | 4 | 4 | **6.8808** | 12.5848 | 27.5017 |
+| graphql-engine | 24 | **18.5** | 19 | **29.9541** | 33.9267 | 48.7073 |
+| search-etl-minisearch | **25** | 26 | 35.5 | **28.9429** | 38.6693 | 67.7757 |
+| css-linter-postcss | 20 | **11** | 13 | 23.9631 | **23.2638** | 42.5101 |
+| prettier-format-js | 65 | 36 | 36 | 72.6935 | **52.747** | 67.9689 |
+| async-sse-pipeline | 3 | **2** | 3 | **4.7778** | 8.9365 | 22.9597 |
+| protocols-msgpack-xml-csv | 39 | **23** | 26 | 45.1945 | **36.1588** | 57.8782 |
+| spatial-delaunay-rbush | 20 | **13** | 16.5 | **22.6694** | 23.286 | 43.5608 |
+| exact3-shop-page | **0.23** | 0.282 | 0.526 | **7.806** | 18.087 | 41.074 |
+| server-access-log | **0.362** | 0.459 | 0.761 | **8.595** | 16.998 | 38.001 |
+| server-position-feed | 0.614 | **0.519** | 0.917 | **10.64** | 17.687 | 39.084 |
+
+#### Ryzen application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 29 | **19.8517** | 36.0295 | 62.3023 |
+| react-dom-ssr | 44 | **31** | 40 | **55.6038** | 64.3753 | 81.8637 |
+| edge-api-hono | 11 | **10** | 14 | **18.1235** | 31.9398 | 46.409 |
+| graphql-engine | 47 | 47 | 50.5 | **61.4656** | 86.5025 | 102.0241 |
+| search-etl-minisearch | 44 | **43** | 56 | **51.7481** | 68.4129 | 94.5051 |
+| css-linter-postcss | 30.5 | **22** | 31 | **38.6752** | 47.4273 | 68.2936 |
+| prettier-format-js | 121 | 104 | **99** | **139.1758** | 149.7362 | 158.333 |
+| async-sse-pipeline | 8 | **6** | 10 | **15.8241** | 28.5947 | 45.4236 |
+| protocols-msgpack-xml-csv | 54 | **39.5** | 57 | **63.7638** | 68.0611 | 95.5447 |
+| spatial-delaunay-rbush | 27 | **22** | 35 | **33.4084** | 44.1185 | 68.3074 |
+| exact3-shop-page | 0.486 | **0.448** | 0.742 | **10.924** | 25.377 | 40.568 |
+| server-access-log | **1.088** | 1.205 | 1.966 | **18.861** | 35.425 | 59.364 |
+| server-position-feed | 1.491 | **1.001** | 1.768 | **23.46** | 32.852 | 54.147 |
+
+See `chainedCallsOnArm64` in the [data](results-js-engines-m6-jit.json) for the per-host results, controls, CPU samples, instruction counts, hashes and fuel checks.
+
+## String split and method cache experiments
+
+Neither experiment shipped. The split change increased Linux RegExp CPU time by 2.07%. The method cache change showed no clear timing improvement. We kept the expanded split and fuel regression test. All 263 Linux VM library tests passed with the original runtime.
+
+On December 19, 2026, we compared the experimental split build with [dc145196](https://github.com/expo/ibex/commit/dc14519686c166a1d62b86deb2b963c6b3d87ae5). A separate Linux trace found 404 failed probes in native React TSX and 395 in React server rendering after the VM had checked the built-in split method and species. The C matcher recognized one pattern by source text and gave up on any failed prefix. The experimental path used the existing DFA to continue searching. It also handled other patterns where the separator is exactly one capture. Both fields and captures used the same array allocator.
+
+### ARM64 interpreter on two M6 minis
+
+Both builds used `--no-default-features --features ibex-vm/web-apis` and produced 3,549,920-byte executables on both machines. Hono used `--no-lockdown` in both builds. These are macOS process measurements. The [Android JIT comparison](jitless-arm-mobile.md#android-interpreter-and-experimental-jit-on-december-18) used earlier builds on physical phones.
+
+| Paired workload | Pairs | CPU time | Elapsed time |
+|---|---:|---:|---:|
+| All 13 applications | 80 | −0.107% (−1.062 to +0.404) | −0.340% (−1.831 to +0.800) |
+| Two React workloads | 160 | −1.033% (−2.200 to +0.000) | −1.191% (−2.268 to +0.052) |
+| Two React workloads, repeat | 480 | −0.261% (−0.712 to +0.138) | −0.377% (−1.044 to +0.023) |
+| Native React TSX, repeat | 480 | −0.632% (−1.542 to +0.000) | −0.522% (−1.529 to +0.064) |
+| React server rendering, repeat | 480 | −0.460% (−1.197 to −0.057) | −0.586% (−1.185 to +0.074) |
+
+The combined effect was small and its interval included no change. Median retired instructions on D and F changed by −0.340% and −0.471% for native React TSX, and by −0.103% and −0.115% for server rendering. Separate `time -lp` runs supplied four measurements per binary and input.
+
+### Split change with the optional JIT
+
+| Paired workload | Pairs | CPU time | Elapsed time |
+|---|---:|---:|---:|
+| M6, all 13 applications | 108 | −0.035% (−1.167 to +0.547) | −0.807% (−1.549 to +0.213) |
+| M6, native React TSX | 108 | +0.562% (−0.615 to +3.824) | −0.084% (−2.788 to +2.166) |
+| M6, React server rendering | 108 | +0.078% (−3.732 to +2.135) | −0.005% (−3.174 to +2.327) |
+| M6, eight fixed V8-v7 workloads | 12 | −1.565% (−5.003 to +0.721) | −0.710% (−5.498 to +1.709) |
+| Ryzen, all 13 applications | 36 | −0.139% (−0.539 to +0.283) | −0.154% (−0.509 to +0.299) |
+| Ryzen, native React TSX | 36 | −1.519% (−5.186 to +0.823) | −1.474% (−5.243 to +0.824) |
+| Ryzen, React server rendering | 36 | −0.287% (−1.332 to +0.671) | −0.223% (−1.490 to +0.649) |
+| Ryzen, eight fixed V8-v7 workloads | 4 | −0.326% (−0.810 to +0.679) | −0.330% (−0.820 to +0.666) |
+
+Negative changes favor the patch. We summed times within each round for totals, shuffled workload order and reversed randomized process order within each pair of rounds. Changes are median paired ratios minus one. The 95% intervals use 4,000 bootstrap resamples of the pairs without adjustment for multiple comparisons. All paired Ibex comparisons checked output and fuel for the same input and build settings. Separate checks compared split output with Bun and Node on 1,176 pattern and input combinations, including a split limit and the final value of `lastIndex`.
+
+### Linux RegExp follow-up
+
+We declined the split patch because the fixed RegExp workload used **2.07% more CPU** across 32 independent pairs of executable copies. The extra cost held in 31 pairs, even though both React workloads improved in this check.
+
+| Ryzen workload | CPU change | Elapsed change |
+|---|---:|---:|
+| Native React TSX | −1.17% (−1.75 to −0.20) | −1.10% (−1.72 to −0.12) |
+| React server rendering | −0.74% (−0.97 to −0.45) | −0.78% (−0.99 to −0.42) |
+| Fixed RegExp | +2.07% (+1.75 to +2.43) | +2.08% (+1.82 to +2.41) |
+
+An initial 80-pair screen put React server rendering at +1.18% CPU. The full suite gave −0.29% and put fixed RegExp at +2.78% in four pairs. To check for effects of binary placement, we made fresh copies of each build under equal-length filenames in randomized order and verified the bytes before and after the runs. Each file ran ten rounds per React workload and two for RegExp. We compared the medians for the files in each pair and resampled the 32 pairs. These follow-up workloads were selected after the first results.
+
+The fixed RegExp run uses `--no-lockdown`. Only a locked realm can cache the species check that admits the new scan. The measurements leave the cause of the slowdown in the experimental binary unresolved.
+
+### Separate macOS ARM64 method experiment
+
+A separate JIT experiment kept the receiver in a register and read method cache fields in pairs. Across three minis, Richards retired 1.36–1.51% fewer instructions and DeltaBlue retired 0.57–0.66% fewer. Timing intervals included no change, so we left that experiment out of the release.
+
+| Workload | Pairs | CPU time |
+|---|---:|---:|
+| Richards | 138 | −0.625% (−1.367 to +0.221) |
+| DeltaBlue | 138 | −0.549% (−1.389 to +0.609) |
+| EarleyBoyer | 138 | +0.366% (−0.428 to +1.569) |
+| All 13 applications | 276 | −0.011% (−0.344 to +0.257) |
+
+### Experimental split build compared with Bun 1.5.0 and Node 26.15.1
+
+The experimental split build with the JIT beat both engines on 1/8 V8-v7 scores, 2/13 in-app timings and 10/13 whole-process timings on M6. On Ryzen it won 4/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. Higher V8-v7 scores and lower application times are better. Each engine ran once in each position per host. We report the median across nine runs per engine on M6 and three on Ryzen. For apps, we take the median of host medians from 48 samples per standalone workload and 36 for each of the three additional workloads. Host load varied during the rotations. We count only outright wins. Ibex tied Bun for first on Hono on M6 and on native React TSX and GraphQL on Ryzen for in-app time. Ibex loaded precompiled bytecode. Bun and Node loaded JavaScript. The process times include startup and shutdown.
+
+| V8-v7 | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 6803 | **83983** | 62728 | 46270 | **47407** | 37685 |
+| DeltaBlue | 9574 | 130504 | **174089** | **96684** | 68333 | 91600 |
+| Crypto | 29980 | **116791** | 64892 | **59002** | 53707 | 48067 |
+| RayTrace | 25974 | **253150** | 168495 | 76071 | **109296** | 104264 |
+| EarleyBoyer | 17364 | **119182** | 106345 | 55511 | 72429 | **74113** |
+| RegExp | 34891 | **38170** | 18384 | 17893 | **18056** | 10183 |
+| Splay | 35701 | **56033** | 46224 | **45415** | 26074 | 17624 |
+| NavierStokes | **79097** | 61438 | 55095 | **69085** | 42993 | 48182 |
+| Score | 23641 | **86215** | 69721 | **52977** | 47901 | 42830 |
+
+#### M6 application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 11 | **10** | 19.5 | **15.8765** | 24.5809 | 55.3201 |
+| react-dom-ssr | 26 | **21** | 29 | **34.6019** | 44.7552 | 75.215 |
+| edge-api-hono | 5 | 5 | 6 | **10.0001** | 18.71 | 37.6928 |
+| graphql-engine | 34 | **32** | 34 | **43.4566** | 57.2013 | 79.0656 |
+| search-etl-minisearch | **31.5** | 32 | 43 | **36.7311** | 47.7139 | 79.8915 |
+| css-linter-postcss | 25 | **20** | 20.5 | **30.5735** | 35.0038 | 63.7649 |
+| prettier-format-js | 85 | **71** | 72 | 103.4643 | **99.7666** | 129.9687 |
+| async-sse-pipeline | 4 | **3** | 4 | **7.6987** | 13.599 | 31.773 |
+| protocols-msgpack-xml-csv | 36 | **19** | 23 | 41.5004 | **32.8201** | 52.0771 |
+| spatial-delaunay-rbush | 19 | **12** | 16 | 22.3786 | **22.0759** | 41.6389 |
+| exact3-shop-page | 0.219 | **0.211** | 0.386 | **6.961** | 16.532 | 35.021 |
+| server-access-log | **0.366** | 0.418 | 0.827 | **9.174** | 17.981 | 37.429 |
+| server-position-feed | 0.664 | **0.49** | 0.894 | **11.153** | 18.405 | 37.33 |
+
+#### Ryzen application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.7297** | 36.417 | 61.8977 |
+| react-dom-ssr | 43 | **31** | 40 | **55.0454** | 64.5401 | 81.7629 |
+| edge-api-hono | 11 | **10** | 14 | **17.8631** | 31.7142 | 45.6174 |
+| graphql-engine | 47 | 47 | 50 | **61.4239** | 86.0046 | 101.5107 |
+| search-etl-minisearch | 44 | **42** | 56 | **51.6161** | 67.6982 | 93.4608 |
+| css-linter-postcss | 31 | **23** | 31 | **38.5759** | 48.1601 | 67.8664 |
+| prettier-format-js | 120 | 102 | **99** | **138.4968** | 149.5372 | 157.7292 |
+| async-sse-pipeline | 8 | **6** | 10 | **15.4507** | 28.7452 | 44.9117 |
+| protocols-msgpack-xml-csv | 54 | **40** | 57 | **63.7714** | 68.3987 | 95.8692 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.3956** | 44.1027 | 67.4552 |
+| exact3-shop-page | 0.459 | **0.447** | 0.751 | **10.18** | 26.276 | 41.372 |
+| server-access-log | **1.059** | 1.193 | 1.968 | **18.63** | 35.261 | 58.811 |
+| server-position-feed | 1.51 | **1.003** | 1.734 | **23.757** | 33.066 | 54.725 |
+
+See `fullCaptureSplitExperiment` in the [data](results-js-engines-m6-jit.json) for the per-host results, controls, CPU samples, instruction counts, hashes and fuel checks.
+
+### ARM64 field method calls after warmup
+
+We kept the [6003b47f](https://github.com/expo/ibex/commit/6003b47fdf2053aac750e83bc837c258b6d9baef) runtime. On an M6, a helper specialized for zero arguments used 2.68% less CPU in a 20-pair pilot on DeltaBlue. On the three machines together, 108 new pairs gave **−0.76%** (−1.15% to +0.28%). All three minis retired about 0.46% fewer instructions. Total CPU across 13 applications changed by −0.48% (−2.52% to +1.63%) over 36 rounds. Both repeat intervals include no change.
+
+The first experiment admitted additional methods to the ARM64 JIT and enabled the existing checked call path. The two field updates no longer fell back at the two-argument calls. The loop still fell back at a method lookup. The field helper experiments kept ordinary compilation decisions. Each cell below shows the median paired CPU change on one mini. The three columns tested different changes.
+
+| Experiment | D | E | F |
+|---|---:|---:|---:|
+| DeltaBlue, 12 pairs each | Field updates +4.87% | Loops +2.96% | Both plus caller +3.35% |
+| EarleyBoyer, 16 pairs each | Equality +0.55% | Recursive loop +4.57% | Three callees +0.39% |
+| DeltaBlue field helpers, 20 pairs each | Shorter argument list −2.68% | Inline helper −0.25% | Inline comparisons −0.34% |
+
+We checked omitted and extra arguments after warming the direct and forwarded methods. The ordinary and experimental builds each passed 213 SSA and 268 VM tests. The argument test also passed with field optimizations disabled.
+
+#### Unchanged release compared with Bun 1.5.0 and Node 26.15.1
+
+The machines were shared during the run. Ibex led the faster peer by less than 2% on Richards and RegExp on Linux. Those leads may change on repeat. The three M6 minis each ran the V8-v7 classic script three times per engine in rotating order, as did the Ryzen 5 3600. Application timings use 48 samples per standalone workload and 36 per additional workload. Only strict wins over both peers count.
+
+| Machine | V8-v7 | In-app time | Whole process |
+|---|---:|---:|---:|
+| M6 | 2/8 | 1/13 | 11/13 |
+| Ryzen | 6/8 | 1/13 | 13/13 |
+
+The access log was the only in-app win common to both platforms. Hono tied for first on M6. React TSX and GraphQL tied for first on Linux.
+
+The median one-minute system load at V8 launch was 7.6 on D, 11.5 on E and 7.5 on F. As a sensitivity check, D and F alone gave 2/8 V8-v7 wins, 2/13 in-app wins and 11/13 whole-process wins. The table includes all three machines.
+
+[Paired CPU times, counters, build hashes and peer scores](results-js-engines-m6-jit.json) are under `arm64FieldCallArity`. The freshly compiled standalone application files contained their temporary source paths. All 6,531 function bodies matched the original files on each host. Replacing just the path prefix in a separate copy reproduced all ten inputs byte for byte.
+
+## Building a string from bytes on macOS ARM64
+
+Across three M6 minis, the protocol application used **4.44% less CPU** than [Ibex 386dbe25](https://github.com/expo/ibex/commit/386dbe2541bad3500707b5976dab292d57f6ca47). The 630 comparisons with the shortcut disabled in the same binary showed a **4.42% reduction**. The change applies to the optional macOS ARM64 JIT. Mobile interpreter builds exclude it.
+
+The MessagePack decoder collects bytes in an array and spreads them into `String.fromCharCode`. When the guard checks pass, Ibex copies the bytes directly into one Latin-1 string. It rechecks the methods, array iteration, the input range and any live chunk limit. When the loop has a separate non-ASCII branch, a high byte returns control to the interpreter. The application still spent 2,064,669 fuel units on each run.
+
+### Process CPU time on M6
+
+| Workload and baseline | Pairs | Median change and 95% interval |
+|---|---:|---:|
+| Protocols in the application suite | 96 | −4.172% (−5.842 to −1.596) |
+| Protocols in the repeat | 180 | −3.761% (−4.309 to −3.163) |
+| Protocols alone | 630 | −4.804% (−5.256 to −4.310) |
+| Protocols across all three runs | 906 | −4.441% (−4.867 to −4.120) |
+| Protocols alone against the same binary with the shortcut disabled | 630 | −4.424% (−4.956 to −4.029) |
+| All 13 applications | 276 | −0.614% (−0.948 to −0.355) |
+| Exact shop page | 276 | −1.346% (−3.112 to +1.216) |
+| Eight fixed V8-v7 workloads together | 24 | −0.099% (−1.410 to +0.636) |
+
+Elapsed time for protocols changed by −4.403% (−4.724 to −3.907) across the 906 pairs. We kept a separate pilot of 48 pairs out of this estimate. Its CPU change was −2.458% (−5.249 to +3.777).
+
+| Protocols | CPU vs. previous build, 302 pairs per host | CPU vs. disabled, 210 pairs per host | Instructions retired vs. previous build |
+|---|---:|---:|---:|
+| D | −4.780% (−5.250 to −4.219) | −4.473% (−5.024 to −4.178) | −4.200% |
+| E | −4.152% (−4.882 to −3.713) | −3.640% (−4.773 to −2.738) | −4.262% |
+| F | −4.446% (−5.434 to −3.568) | −5.099% (−6.001 to −3.881) | −4.228% |
+
+Each machine ran the 13 applications for 32 rounds and repeated them for 60 more. A separate 210 rounds per machine rotated all three configurations, including the new executable with `IBEX_JIT_NO_CODE_UNITS=1`. Every process used identical bytecode and matched the reference result and fuel. Instruction counts compare medians of four separate runs per build per host with macOS `time -lp`.
+
+Negative changes favor the patch. We shuffled workloads, randomized process order per workload and rotated all positions within each block. We added CPU times within each round for totals. The intervals use 4,000 bootstrap resamples of the paired ratios, with equal weight per host and round. The machines were shared. Intervals are exploratory and apply separately to each row.
+
+### Checks on other applications
+
+The two application batches showed increases in PostCSS CPU time and in the access log’s in-app time. Neither trace contained a byte collector. We repeated each workload for 225 rounds per Mac with both builds, the new binary with the shortcut disabled and two copies of the original binaries with equal-length file names.
+
+| Metric | Full suite, 276 pairs | Separate run, 675 pairs | Same binary vs. disabled | Copies of both builds |
+|---|---:|---:|---:|---:|
+| PostCSS CPU | +0.824% (+0.032 to +1.569) | +0.011% (−0.286 to +0.187) | −0.135% (−0.291 to +0.149) | +0.255% (+0.045 to +0.432) |
+| Access log in-app time | +0.673% (+0.300 to +1.370) | −0.201% (−0.459 to +0.074) | +0.008% (−0.207 to +0.216) | +0.064% (−0.225 to +0.270) |
+
+The two primary repeats and same-binary comparisons include zero. The PostCSS increase was smaller and still measurable with the copies. The access-log copy of the new binary took 0.171% longer than the identical executable under its original name (0.011% to 0.383%). These results leave small effects unresolved.
+
+Linux x86-64 already had this optimization. Moving the selector left the x86-64 emitter in place. The new build on Ryzen showed −0.459% (−0.995 to −0.070) across 32 application rounds and −0.963% (−2.162 to −0.214) across eight fixed V8-v7 rounds. These comparisons do not isolate an x86-64 optimization.
+
+The M6 passed 482 compiler and VM tests. Ryzen passed 1,144. The new tests change array iteration, `push`, the global constructor, the static method and a captured limit after warmup. A separate test on D matched Bun and Node on 136 output lines, including subarrays and lengths around 128. We checked garbage collection stress and 11 explicit fuel grants. After a comment edit and a change to the test configuration, all three rebuilt M6 binaries matched the timed release. Linux had the same executable code. Only the build ID and a source line number differed.
+
+### Comparison with Bun 1.5.0 and Node 26.15.1
+
+Ibex with the JIT beat both engines on 2/8 V8-v7 scores, 2/13 in-app timings and 9/13 whole-process timings on M6. On Ryzen it won 5/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings. Higher V8-v7 scores and lower application times are better. Each engine ran the V8-v7 classic script once in each position per host. We report the median across nine runs per engine on M6 and three on Ryzen. For apps, we take the median of host medians from 48 samples per standalone workload and 36 for each of the three additional workloads. Host load varied during the rotations. We count only outright wins. React TSX on Ryzen tied at 13 ms. The first ten apps use an integer millisecond clock. Ibex loaded precompiled bytecode. Bun and Node loaded JavaScript. The process times include startup and shutdown.
+
+The median one-minute system load at V8 launch was 8.3 on D, 8.9 on E and 11.4 on F. Ibex's overall V8 score ranged from 18,717 to 33,482 on E. On M6, Hono tied at 4 ms and the two fastest whole-process medians for the spatial workload differed by less than 0.1 ms. The protocol improvement leaves Ibex at 33 ms in the application, compared with 17 ms for Bun and 21 ms for Node.
+
+| V8-v7 | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 6817 | **78635** | 65997 | **46164** | 44562 | 38642 |
+| DeltaBlue | 10619 | 105068 | **163642** | **96969** | 69331 | 88598 |
+| Crypto | 32079 | **101476** | 63501 | **57746** | 53137 | 47563 |
+| RayTrace | 26983 | **226955** | 177523 | 76959 | **109666** | 104190 |
+| EarleyBoyer | 20055 | 113054 | **122696** | 55575 | **71851** | 71289 |
+| RegExp | **38860** | 32126 | 21777 | 18147 | **18438** | 10484 |
+| Splay | 37518 | **45455** | 26974 | **45602** | 25971 | 43516 |
+| NavierStokes | **83104** | 56689 | 59330 | **68344** | 42950 | 48282 |
+| Score | 23720 | **78165** | 70730 | **52984** | 47788 | 47489 |
+
+#### M6 application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 10.5 | **9** | 18 | **15.2563** | 20.9045 | 50.6256 |
+| react-dom-ssr | 20 | **13** | 18 | **25.592** | 28.1385 | 47.9569 |
+| edge-api-hono | 4 | 4 | 4 | **7.6368** | 13.3776 | 29.314 |
+| graphql-engine | 23 | **19** | 20 | **29.3234** | 35.8287 | 51.537 |
+| search-etl-minisearch | 23 | **20.5** | 28 | **25.7317** | 30.598 | 54.4504 |
+| css-linter-postcss | 16 | **8** | 9 | 19.1631 | **18.197** | 35.1953 |
+| prettier-format-js | 55.5 | 33.5 | **31** | 62.8908 | **49.388** | 62.9485 |
+| async-sse-pipeline | 4 | **2.5** | 4 | **6.8344** | 11.7064 | 27.9126 |
+| protocols-msgpack-xml-csv | 33 | **17** | 21 | 37.9496 | **29.1504** | 48.5198 |
+| spatial-delaunay-rbush | 18 | **12** | 14 | 21.3459 | **21.273** | 39.8141 |
+| exact3-shop-page | **0.159** | 0.195 | 0.303 | **5.055** | 14.747 | 27.47 |
+| server-access-log | **0.348** | 0.39 | 0.716 | **7.821** | 16.265 | 33.287 |
+| server-position-feed | 0.576 | **0.385** | 0.678 | **8.959** | 16.927 | 29.56 |
+
+#### Ryzen application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 29 | **19.8388** | 35.7863 | 62.4947 |
+| react-dom-ssr | 44 | **31** | 40 | **55.4475** | 64.4779 | 82.2318 |
+| edge-api-hono | 11 | **10** | 13.5 | **18.4227** | 32.0101 | 45.4648 |
+| graphql-engine | **47** | 48 | 50 | **61.6357** | 86.3954 | 102.1567 |
+| search-etl-minisearch | 44 | **42** | 57 | **51.5989** | 68.2998 | 94.1881 |
+| css-linter-postcss | 30 | **22** | 31 | **38.4783** | 47.4917 | 67.7786 |
+| prettier-format-js | 120 | 102 | **98** | **138.4367** | 148.1032 | 157.2478 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.6549** | 28.2969 | 45.617 |
+| protocols-msgpack-xml-csv | 54 | **40** | 57 | **63.5777** | 69.4844 | 94.742 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.582** | 44.3999 | 66.3285 |
+| exact3-shop-page | 0.448 | **0.447** | 0.741 | **10.595** | 25.273 | 41.384 |
+| server-access-log | **1.05** | 1.22 | 1.966 | **18.545** | 35.817 | 59.394 |
+| server-position-feed | 1.491 | **0.997** | 1.691 | **23.558** | 32.845 | 54.214 |
+
+For the CPU samples, checks, input hashes and engine scores, see `arm64ByteStrings` in the [benchmark data](results-js-engines-m6-jit.json).
+
+## Starting a small array with a string
+
+The PostCSS tokenizer creates small arrays that often start with a string. Previously, a four-slot array reserved 48 bytes for doubles, then replaced that storage with a 32-byte value buffer on the first string push. The new path allocates the value buffer directly. Including the 24-byte array header, that reduces the nursery allocation from 104 to 56 bytes per hit. A second identical push can use the same initialization.
+
+The change applies to macOS ARM64 builds with JIT support. All three M6 minis produced identical release binaries with Rust 1.99.1. We compared them with [076b406b](https://github.com/expo/ibex/commit/076b406b7174343c8b69b02dac46c16e78e2d4f9) using the same bytecode and verified output and fuel for every run. Negative percentages favor the change.
+
+| Workload on M6 | Pairs | Median CPU change (95% interval) |
+|---|---:|---:|
+| PostCSS in the application suite | 96 | −1.850% (−2.229 to −1.559) |
+| PostCSS in the repeat | 180 | −1.809% (−2.191 to −1.131) |
+| PostCSS alone | 900 | −2.050% (−2.492 to −1.597) |
+| PostCSS across all three runs | 1,176 | −1.961% (−2.190 to −1.646) |
+| All 13 applications | 276 | −0.212% (−0.395 to −0.044) |
+| Exact shop page | 276 | −0.068% (−1.122 to +1.044) |
+| Eight fixed V8-v7 workloads together | 24 | +0.333% (−0.285 to +1.407) |
+
+Elapsed time for PostCSS changed by −1.853% (−2.115 to −1.573) across the 1,176 pairs. Each Mac ran 32 application rounds, 300 rounds of PostCSS alone and 60 more application rounds. We shuffled workloads, randomized process order per workload and rotated each binary through both positions. For totals we added CPU times within a round before forming ratios. We used 4,000 bootstrap resamples of the pairs with equal weight per host and round. The intervals apply separately to each row.
+
+| PostCSS | CPU vs. previous build, 392 pairs per host | Instructions retired | Peak resident MiB, one pass | Peak resident MiB, 30 passes |
+|---|---:|---:|---:|---:|
+| D | −3.225% (−4.246 to −2.191) | −1.458% | 13.91 → 13.67 | 17.72 → 18.41 |
+| E | −1.937% (−2.434 to −1.454) | −1.680% | 13.86 → 13.69 | 17.83 → 18.19 |
+| F | −1.531% (−1.790 to −1.267) | −1.376% | 13.91 → 13.67 | 17.82 → 18.06 |
+
+Instruction counts compare medians of four separate runs per binary and host. Peak resident memory uses six runs each. The single pass went from three minor collections to two. With 30 passes in a single process, minor collections went from 61 to 60 and major collections stayed at 29. Peak resident memory increased slightly on that longer workload. The first six pairs gave mixed timing results. In 144 more pairs with equal-length executable names, 30-pass CPU changed by −0.614% (−1.114 to +0.074) and peak resident memory by +1.395% (+1.158 to +1.615). The CPU interval includes zero. The median paired increase in peak memory was 256 KiB. Retired instructions increased by +0.112% (+0.106 to +0.118) on this longer run.
+
+### Checks for timing changes on other workloads
+
+The first 32 rounds per host suggested a small slowdown for the spatial benchmark. We also checked the access log, which showed a small increase in time inside the application. In 200 additional rounds per Mac we rotated the original executables and identical copies with equal-length names. The table shows CPU changes.
+
+| Workload | Main comparison, 276 pairs | Additional 600 pairs | Copies, 600 pairs |
+|---|---:|---:|---:|
+| css-linter-postcss | −1.844% (−2.146 to −1.537) | −1.618% (−1.858 to −1.362) | −1.454% (−1.769 to −1.195) |
+| spatial-delaunay-rbush | +0.137% (−0.247 to +0.440) | +0.120% (−0.035 to +0.332) | +0.317% (+0.076 to +0.523) |
+| server-access-log | +0.293% (−0.204 to +0.993) | +0.236% (−0.020 to +0.572) | +0.185% (−0.155 to +0.487) |
+
+The spatial CPU increase appeared with the copies. The other two intervals for that row include zero. In the main comparison, the access log took +0.309% (+0.020 to +0.848) longer in the application. In the additional rounds the in-app changes were +0.453% (+0.169 to +0.691) with the original filenames and +0.407% (+0.171 to +0.595) with the copies. These two additional comparisons give median paired increases of 1.51 and 1.39 microseconds per access-log iteration. On all three Macs, probes of the original build and the patch recorded the same set of compiled functions and code sizes.
+
+We tried moving the array initialization out of the dispatch loop. In 630 more rounds, the separate helper changed in-app access-log time by −0.118% (−0.248 to +0.064). PostCSS CPU changed by −0.849% (−0.983 to −0.678) with the separate helper and −1.632% (−1.730 to −1.532) with the inline version. Both increased spatial CPU time slightly, by +0.196% (+0.103 to +0.359) and +0.228% (+0.064 to +0.337) respectively.
+
+Over 72 more full application rounds, the separate helper changed CPU time by +0.265% (+0.090 to +0.416) relative to the inline version. Including these rounds, the inline version changed total application CPU time by −0.188% (−0.326 to −0.047) across 348 rounds. Access-log CPU time increased by +0.446% (+0.100 to +0.930). The spatial benchmark changed by +0.199% (−0.013 to +0.441).
+
+The 24 original fixed-work V8 rounds and nine additional rounds together showed +0.472% (+0.212 to +0.999) for the inline version. We repeated all eight workloads for 18 rounds per Mac with the equal-length names. The 54 new pairs showed −0.064% (−0.255 to +0.183), giving +0.182% (−0.069 to +0.340) across 87 pairs. The pooled interval includes zero. Richards CPU changed by −0.772% (−1.338 to −0.359) and RayTrace by +0.469% (+0.035 to +0.865). These are fixed amounts of work. The rotating V8-v7 scores below measure throughput over a time limit.
+
+We kept the inline version for its repeatable PostCSS gain and lower total application CPU time. The access-log and RayTrace costs and the higher memory peak over 30 passes remain tradeoffs. The overall V8 result is inconclusive.
+
+### Choosing the implementation
+
+On the three Macs, a version handling only cached literals changed PostCSS CPU by −1.098% (−1.310 to −0.846). Accepting strings from registers gave −1.234% (−1.403 to −1.032). Adding a second identical push gave −1.691% (−1.883 to −1.512). These 432 rounds rotated all four binaries. We excluded them and all other pilots from the main estimate. The selected pilot and tested release binary match byte for byte.
+
+The literal-only pilot on Ryzen changed CPU time by +0.943% (+0.606 to +1.262). The release guard kept the Linux binary identical to its baseline. Even with identical binaries, the Linux PostCSS comparison showed +0.305% (+0.146 to +0.482) across 332 pairs. Small effects can reflect the measurement setup.
+
+We also tried combining numeric comparisons and reversing a final property addition on deletion. The comparison results varied by implementation. The deletion versions delayed major collections, raising peak resident memory from about 19 MB to 64 MB over 30 passes on M6. Accounting for these deletions restored memory use on Ryzen but added 3.47% CPU in the single pass. We left both experiments out.
+
+The M6 passed 483 compiler and VM tests. Ryzen passed 1,145. We also ran the new regression under GC stress on both. It covers register aliases, a repeated push, a different second source, collection and resizing. A separate M6 check matched Bun and Node on 97 output lines, including mixed arrays and an observable getter. Five Ibex configurations agreed on results and fuel across 11 explicit fuel grants.
+
+### Comparison with Bun 1.5.0 and Node 26.15.1
+
+Ibex with the JIT beat both engines on 2/8 V8-v7 scores, 2/13 in-app timings and 9/13 whole-process timings on M6. On Ryzen it won 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. Higher V8-v7 scores and lower application times are better. Each engine ran the V8-v7 classic script once in each position per host. We report the median across nine runs per engine on M6 and three on Ryzen. For apps, we take the median of host medians from 48 samples per standalone workload and 36 for each of the three additional workloads. Host load varied during the rotations. We count only outright wins. The first ten apps use an integer millisecond clock. Ibex loaded precompiled bytecode. Bun and Node loaded JavaScript. The process times include startup and shutdown.
+
+The M6 PostCSS medians inside the application were 16.5 ms for Ibex, 9 ms for Bun and 10 ms for Node. Each host recompiled the ten standalone apps. All 6,531 function bodies matched the original inputs and normalizing the source paths reproduced the files byte for byte.
+
+| V8-v7 | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 7053 | **92788** | 81932 | **46101** | 44922 | 37537 |
+| DeltaBlue | 12794 | 136983 | **213488** | **97240** | 69794 | 90039 |
+| Crypto | 32449 | **121959** | 92407 | **59328** | 52295 | 47575 |
+| RayTrace | 29644 | **304209** | 211933 | 77033 | **108778** | 103302 |
+| EarleyBoyer | 26672 | **155454** | 142587 | 55568 | **73112** | 71620 |
+| RegExp | **47462** | 43545 | 24232 | 18220 | **18566** | 10414 |
+| Splay | 47770 | **58341** | 38562 | **44714** | 25903 | 17659 |
+| NavierStokes | **113526** | 66417 | 75536 | **68937** | 42888 | 48282 |
+| Score | 28453 | **106328** | 90349 | **52851** | 47627 | 42690 |
+
+#### M6 application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 7 | **4** | 9 | **8.5733** | 12.3534 | 29.3509 |
+| react-dom-ssr | 16 | **10** | 13 | **19.951** | 21.5437 | 36.9652 |
+| edge-api-hono | 3 | 3 | 3 | **5.0674** | 10.97 | 23.5101 |
+| graphql-engine | 20 | 14 | 14 | **24.9959** | 27.1663 | 39.825 |
+| search-etl-minisearch | 17 | **15** | 21 | **19.7092** | 23.3842 | 42.1251 |
+| css-linter-postcss | 16.5 | **9** | 10 | 19.7973 | **19.4731** | 35.1618 |
+| prettier-format-js | 69 | 44.5 | **41** | 79.7321 | **67.9473** | 79.0163 |
+| async-sse-pipeline | 3 | 3 | 4 | **7.4044** | 14.312 | 31.214 |
+| protocols-msgpack-xml-csv | 35.5 | **18.5** | 22 | 41.0894 | **32.3377** | 52.8277 |
+| spatial-delaunay-rbush | 19 | **11** | 13 | 21.4326 | **20.2158** | 36.4199 |
+| exact3-shop-page | **0.167** | 0.202 | 0.322 | **5.833** | 14.836 | 30.08 |
+| server-access-log | **0.351** | 0.379 | 0.703 | **7.675** | 16.444 | 32.851 |
+| server-position-feed | 0.61 | **0.482** | 0.778 | **10.301** | 18.052 | 34.695 |
+
+#### Ryzen application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 29 | **19.6986** | 35.8216 | 62.1071 |
+| react-dom-ssr | 44 | **31** | 40 | **55.3531** | 64.2984 | 82.2019 |
+| edge-api-hono | 11 | **10** | 14 | **18.4331** | 32.13 | 45.4539 |
+| graphql-engine | 47 | 47 | 50.5 | **61.5629** | 85.9155 | 101.9813 |
+| search-etl-minisearch | 44 | **42** | 57 | **51.8049** | 68.3995 | 94.7142 |
+| css-linter-postcss | 31 | **22** | 31 | **38.5598** | 46.9312 | 67.4302 |
+| prettier-format-js | 121 | 101.5 | **98** | **138.8358** | 147.539 | 157.6405 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.4674** | 28.0836 | 45.1995 |
+| protocols-msgpack-xml-csv | 54 | **40** | 58 | **63.7611** | 69.5791 | 96.8493 |
+| spatial-delaunay-rbush | 27 | **22** | 35 | **33.4085** | 44.1408 | 68.6751 |
+| exact3-shop-page | 0.453 | **0.443** | 0.747 | **9.8** | 26.064 | 41.585 |
+| server-access-log | **1.05** | 1.19 | 1.98 | **18.487** | 35.223 | 59.815 |
+| server-position-feed | 1.491 | **0.994** | 1.704 | **23.482** | 32.981 | 55.17 |
+
+For the CPU samples, checks, input hashes and engine scores, see `arm64StringArrays` in the [benchmark data](results-js-engines-m6-jit.json).
+
+## Repeated numeric pairs in JSON
+
+The live vehicle feed builds twelve map responses. They contain 4,717 coordinate pairs, of which 643 are distinct. Many pairs occur in several responses, each time in a fresh array. The compact JSON writer caches the decimal text and checks both binary64 words before reusing it. It can now try six slots instead of two, using the same 64 KiB table. A hit resets the miss counter. Once 64 slot probes have failed since the last hit, subsequent pairs in that walk go straight to the number formatter.
+
+We reconstructed all 656,606 bytes of response text. The digest of that text and its accumulated length check matched all three engines. Replaying the coordinates from an empty table with no intervening resets predicts 403 replacements on a second pass with two slots and two with the new policy. The corresponding predicted hits are 4,157 and 4,491. These are counts from a model of the lookups. The timings below use the VM.
+
+We compared release builds against [838638dd](https://github.com/expo/ibex/commit/838638ddd7e06ded02b67fce0d9c0ab5ddb701de) on three shared M6 minis and a Ryzen 5 3600. The Macs independently produced identical binaries with Rust 1.99.1. In each paired comparison, both builds ran identical bytecode with matching output checks and fuel. Negative percentages indicate a time saving.
+
+| Position feed | Pairs | In-app time change (95% interval) | Process CPU change (95% interval) |
+|---|---:|---:|---:|
+| M6 | 2,844 | −2.142% (−2.554 to −1.723) | −1.342% (−1.679 to −1.025) |
+| Ryzen | 948 | −0.851% (−0.919 to −0.768) | −0.389% (−0.646 to +0.039) |
+
+Elapsed process time for the feed changed by −1.106% (−1.503 to −0.746) on M6 and −0.360% (−0.637 to +0.066) on Ryzen. Each host ran the feed alone for 300 rounds, then all 13 applications for 48 rounds and eight fixed V8 workloads for 12 rounds. We warmed both binaries, randomized workload order and reversed the process order for each workload in the second round of each pair. We repeated the feed alone for another 600 rounds per host after the peer comparisons and tests. The two executable names had equal length. We added CPU times within a round before forming ratios for totals. Each interval comes from 4,000 bootstrap resamples of the paired ratios, with equal weight per host and round. The intervals apply to individual comparisons.
+
+The first 1,044 M6 pairs changed in-app time by −2.485% (−3.902 to −0.922). The additional 1,800 gave −2.066% (−2.410 to −1.698). On Ryzen the corresponding changes were −0.864% (−1.002 to −0.762) and −0.825% (−0.920 to −0.736).
+
+| M6 host | Feed in-app time, 948 pairs | Process CPU | Instructions retired |
+|---|---:|---:|---:|
+| D | −1.883% (−2.892 to −1.092) | −1.024% (−1.721 to −0.286) | −0.76% |
+| E | −1.346% (−2.130 to −0.557) | −0.642% (−1.530 to +0.203) | −0.81% |
+| F | −2.747% (−3.228 to −2.219) | −1.832% (−2.213 to −1.471) | −0.82% |
+
+Instruction counts compare medians of four separate runs of each binary per host. The following table shows total CPU changes and any individual workloads whose CPU intervals excluded zero on either platform.
+
+| Process CPU | M6 | Ryzen |
+|---|---:|---:|
+| **All applications** | +0.020% (−0.530 to +0.698) | +0.293% (−0.049 to +0.672) |
+| css-linter-postcss | +1.368% (−1.955 to +4.060) | +0.497% (+0.019 to +0.971) |
+| react-tsx-native | +2.059% (+0.353 to +6.294) | −0.040% (−1.245 to +1.390) |
+| search-etl-minisearch | −2.090% (−4.591 to −0.120) | +0.001% (−0.529 to +0.703) |
+| server-position-feed | −4.944% (−10.230 to −1.422) | +0.357% (−1.112 to +1.678) |
+| **Eight fixed V8 workloads** | −1.402% (−2.188 to +0.028) | −0.083% (−0.307 to +1.024) |
+| fixed-eb | −4.322% (−7.367 to −0.743) | −0.117% (−0.732 to +0.273) |
+| fixed-regexp | −0.805% (−2.434 to +1.229) | +1.570% (+1.241 to +2.241) |
+
+We repeated the workloads other than the feed whose CPU intervals excluded zero. The first column of changes below uses only the extra rounds. The second includes the original comparison. We chose the workloads after seeing the first results, so these checks are exploratory.
+
+| Workload | Extra pairs | Repeat CPU | Combined CPU |
+|---|---:|---:|---:|
+| M6 native React TSX | 360 | −0.306% (−0.985 to +0.447) | +0.247% (−0.536 to +1.045) |
+| M6 MiniSearch | 360 | −0.602% (−1.408 to +0.170) | −0.839% (−1.652 to −0.120) |
+| M6 fixed EarleyBoyer | 60 | +0.934% (−1.520 to +6.078) | −0.917% (−3.315 to +1.803) |
+| Ryzen PostCSS | 180 | +0.268% (−0.032 to +0.594) | +0.290% (+0.064 to +0.630) |
+| Ryzen fixed RegExp | 60 | +1.579% (+1.351 to +1.947) | +1.579% (+1.384 to +1.914) |
+
+The native React slowdown and EarleyBoyer gain on M6 did not repeat. On Ryzen, the RegExp cost persisted. The extra PostCSS interval includes zero, while the combined result shows a small increase. We kept the change for its consistent feed improvement and lower cost on large arrays of distinct pairs. The effect on total application CPU is inconclusive on both platforms. We are [tracking both Ryzen increases](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md).
+
+### Limiting the cost of unsuccessful lookups
+
+In early trials, checking six slots gave the largest observed reduction in feed time among the numeric alternatives. A second optimization also cached a field name and quoted value together. We fixed a failure when starting a new walk with the same shape cache, then tested the corrected version separately. We dropped the field change because it slowed records with distinct short strings.
+
+Across 1,176 M6 pairs the combined version changed feed CPU by −2.829% (−3.183 to −2.465). In a separate three-way trial, the short-string input changed by +13.011% (+6.940 to +20.447) with both changes on M6 and +8.761% (+8.299 to +9.335) on Ryzen. The numeric change alone, with a cutoff after 64 failed pairs, changed feed CPU by −2.146% (−2.536 to −1.660) on M6 across 1,536 pairs.
+
+The six-slot search can do more work when nearly all pairs differ. We tested the two cutoffs side by side. The first counts an unsuccessful pair once, even after inspecting six occupied slots. The second counts every unsuccessful slot. Each percentage compares one cutoff with the original two-slot build.
+
+| In-app serialization time | M6, count pairs | M6, count slots | Ryzen, count pairs | Ryzen, count slots |
+|---|---:|---:|---:|---:|
+| Feed, JIT | −4.022% (−8.486 to −1.618) | −4.529% (−7.104 to +0.431) | −3.491% (−3.870 to −3.078) | −2.367% (−2.877 to −1.623) |
+| Feed, interpreter | −2.281% (−6.340 to +0.312) | −3.488% (−6.371 to −1.883) | −2.643% (−3.188 to −2.190) | −1.316% (−2.293 to −0.645) |
+| 4,096 different pairs, JIT | +4.499% (+2.090 to +6.867) | −10.115% (−12.682 to −8.419) | +1.295% (+1.039 to +1.718) | −8.872% (−9.021 to −8.480) |
+| 4,096 different pairs, interpreter | +2.446% (+0.320 to +5.047) | −10.676% (−12.192 to −9.187) | +1.503% (+0.997 to +1.732) | −8.823% (−9.233 to −8.663) |
+| 2,048 short-string records, JIT | +7.521% (+0.878 to +12.980) | −0.331% (−4.788 to +4.536) | +0.126% (−0.389 to +0.594) | +0.124% (−0.354 to +0.512) |
+| 2,048 short-string records, interpreter | −2.501% (−8.586 to +3.872) | +1.050% (−5.462 to +6.187) | +0.196% (−0.267 to +0.520) | +0.082% (−0.140 to +0.316) |
+
+Each process built the data before timing. We verified the entire serialized output and accumulated lengths against Bun and Node, warmed 12 batches and timed 200 batches for the feed or 220 for the other inputs. Each distinct-pair batch repeated the same large array. Each host rotated the three builds through all positions over 36 rounds per input and mode. Interpreter runs omitted `--jit` in the same binary. These diagnostics are separate from the application results.
+
+The release passed 483 SSA and VM library tests on M6 and 1,145 on Ryzen. Both hosts repeated the ten JSON tests under GC stress. A separate Mac ran 214 VM tests with web APIs and host time zones enabled and JIT disabled. On all four hosts, five configurations agreed at 11 fuel grants. The full program also matched Bun and Node on 140 lines, including mutated coordinates, nonfinite numbers, escapes, getters and cycles.
+
+### Peer measurements after the numeric change
+
+Ibex with the JIT beat both Bun 1.5.0 and Node 26.15.1 on 2/8 V8-v7 scores, 2/13 in-app timings and 11/13 whole-process timings on M6 and 4/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. Higher V8-v7 scores and lower application times are better. The fixed-work CPU results above and the time-limited V8-v7 scores below measure different quantities.
+
+Each engine ran the classic script in all three process positions per host. We took the median of nine scores per engine on M6 and three on Ryzen. Apps use the median of host medians from 48 samples per standalone workload and 36 per additional workload. The first ten apps use an integer millisecond clock. Only outright wins count. Machine load varied between rotations. Process times include startup and shutdown. Ibex loaded precompiled bytecode and the other engines loaded JavaScript. Recompiling the standalone apps reproduced all 6,531 function bodies and the same files after normalizing paths.
+
+| V8-v7 | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 8656 | **74431** | 66693 | 45910 | **46528** | 38730 |
+| DeltaBlue | 10962 | 112460 | **192251** | **96486** | 65496 | 88763 |
+| Crypto | 33570 | **92307** | 78845 | **59201** | 53043 | 47492 |
+| RayTrace | 26096 | 201351 | **219037** | 76441 | **108778** | 102784 |
+| EarleyBoyer | 21542 | 115757 | **132589** | 55390 | **72402** | 70909 |
+| RegExp | **41541** | 31247 | 21707 | 17764 | **17855** | 10313 |
+| Splay | 37649 | **43850** | 32881 | **44893** | 25852 | 17196 |
+| NavierStokes | **100318** | 56632 | 66862 | **68412** | 42950 | 48230 |
+| Score | 26874 | **74118** | 73930 | **52971** | 47172 | 42486 |
+
+#### M6 application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 9 | **6** | 12 | **11.8828** | 17.2152 | 38.2569 |
+| react-dom-ssr | 17 | **11** | 15.5 | **22.6662** | 24.9913 | 42.586 |
+| edge-api-hono | 4 | 4 | 4 | **7.7357** | 15.1768 | 30.3418 |
+| graphql-engine | 27 | 21 | 21 | **33.9115** | 39.7469 | 54.7205 |
+| search-etl-minisearch | 20 | 20 | 27 | **23.2314** | 29.5938 | 51.9432 |
+| css-linter-postcss | 15 | **8** | 9 | **18.2159** | 18.3676 | 34.0223 |
+| prettier-format-js | 58 | 33 | **32.5** | 65.1628 | **49.9826** | 62.2411 |
+| async-sse-pipeline | 4 | **2** | 4 | **6.9412** | 11.7283 | 27.9302 |
+| protocols-msgpack-xml-csv | 33 | **17** | 20 | 37.8712 | **30.1227** | 47.008 |
+| spatial-delaunay-rbush | 20 | **13** | 17 | **23.5743** | 25.3425 | 46.3017 |
+| exact3-shop-page | **0.159** | 0.209 | 0.33 | **5.819** | 16.132 | 30.764 |
+| server-access-log | **0.358** | 0.452 | 0.723 | **7.905** | 17.023 | 33.692 |
+| server-position-feed | 0.753 | **0.516** | 0.898 | **11.677** | 21.723 | 38.948 |
+
+#### Ryzen application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 29.5 | **19.9349** | 36.1568 | 62.3316 |
+| react-dom-ssr | 44 | **32** | 40 | **55.5753** | 64.6668 | 82.0683 |
+| edge-api-hono | 11 | **9.5** | 14 | **18.2349** | 31.6867 | 45.6443 |
+| graphql-engine | 47 | **46** | 50.5 | **61.175** | 85.2412 | 101.753 |
+| search-etl-minisearch | 44.5 | **42** | 56 | **51.8675** | 68.0137 | 94.0704 |
+| css-linter-postcss | 31 | **22** | 31 | **38.8498** | 47.7401 | 67.5282 |
+| prettier-format-js | 121 | 102.5 | **98** | **138.8825** | 149.7903 | 157.5715 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.4489** | 28.4439 | 45.0489 |
+| protocols-msgpack-xml-csv | 54 | **40** | 58 | **63.9524** | 69.2095 | 95.9975 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.5266** | 44.1189 | 67.3348 |
+| exact3-shop-page | 0.452 | **0.443** | 0.746 | **10.046** | 26.07 | 40.42 |
+| server-access-log | **1.069** | 1.183 | 1.962 | **18.619** | 35.84 | 59.218 |
+| server-position-feed | 1.479 | **1.002** | 1.711 | **23.45** | 33.201 | 54.395 |
+
+For the CPU samples, checks, input hashes and engine scores, see `compactJsonNumericPairs` in the [benchmark data](results-js-engines-m6-jit.json).
+
+## Native calls from the interpreter and compiled code
+
+We kept the existing native call handler. After selecting the inlining change, we measured **0.17% less CPU on fixed RegExp** across 546 comparisons on three M6 minis. The interval included a slowdown. The initial result of 0.75% less CPU did not hold up in the repeats.
+
+In `crates/ibex-vm/src/slow_calls.rs`, the interpreter publishes a bytecode address for a native call. Only this entry can prove that the caller discards the result. A helper or compiled caller always receives the full result. We asked Rust to inline the common call handler into the two entry points so each has a constant answer to the caller check. We applied `#[inline(always)]` to `call_native` in the JIT build. All arity, register, prototype, `lastIndex` and fuel checks stayed in place.
+
+We compared release JIT builds against [064c69f4](https://github.com/expo/ibex/commit/064c69f476afb072f4f26f76b9639f83ac91bd9f) on three shared M6 minis and a Ryzen 5 3600. The paired Ibex processes used identical bytecode. We verified answers and fuel, including 356,668,085 fuel per fixed RegExp run. We warmed every binary, shuffled the workloads and rotated the binary order from a random start. Negative changes indicate lower process CPU. The 95% intervals resample paired rounds 4,000 times and apply to one comparison at a time.
+
+| Fixed RegExp on M6 | Comparisons | CPU change |
+|---|---:|---:|
+| First comparison of the two candidates with the parent | 180 | −0.745% (−1.063 to −0.394) |
+| Full suite and first repeat | 186 | −0.172% (−0.893 to +0.484) |
+| Further repeat | 360 | −0.169% (−0.905 to +0.506) |
+| Both repeats together | 546 | −0.169% (−0.636 to +0.302) |
+| Both repeats on Mac D | 182 | −0.674% (−1.467 to −0.068) |
+| Both repeats on Mac E | 182 | +1.253% (−0.201 to +2.637) |
+| Both repeats on Mac F | 182 | −0.289% (−0.927 to +0.448) |
+
+In the final repeat the candidate retired 0.53%, 0.57% and 0.45% fewer instructions than the parent on D, E and F respectively. These are medians of six separate runs of each executable. For the last repeat we limited inlining to JIT builds on macOS ARM64. That release matched the earlier candidate byte for byte on all three Macs. The hosts also ran other work.
+
+Across 276 pairs of complete application suites, the sum of child CPU times changed by +0.088% (−0.148 to +0.171). We repeated GraphQL, PostCSS and the position feed for another 396 pairs each. In the combined results, GraphQL changed by +0.424% (+0.074 to +0.939), PostCSS by +0.058% (−0.445 to +0.392) and the position feed by −0.781% (−1.155 to −0.183). We selected these workloads after seeing the results.
+
+In the initial screening, we tried nine changes separately. The second candidate reused charges for batches of 64 to 512 old strings in calls to `replace` with an empty literal. It changed RegExp CPU by −0.695% (−0.937 to −0.463) in the first 180 comparisons. We left the batch cache unchanged.
+
+On the Ryzen, unrestricted inlining changed RegExp CPU by +1.679% (+1.379 to +1.955) over 60 comparisons. The macOS-only build has the same Linux machine code as the parent. The two Linux files differ in 33 bytes outside the executable text.
+
+### Separating JSON costs from Linux code layout
+
+We rebuilt [838638dd](https://github.com/expo/ibex/commit/838638ddd7e06ded02b67fce0d9c0ab5ddb701de), the release before the numeric-pair change, and matched its original executable hash. A diagnostic build recorded whether the numeric-pair writer ran. The position feed entered it. Fixed RegExp and the PostCSS linter did not. The measurements below use ordinary releases without the diagnostic.
+
+Before testing changes, we collected 18,891 timer samples from the Linux RegExp run. The native call handler accounted for 10.02% of the samples and the cached charge lookup for 5.54%. The two releases had equal-sized text segments. We found 61 unique 32-byte blocks from the handler and 11 from the lookup 352 bytes later in the newer release. The corresponding blocks from the interpreter dispatch loop stayed at the same offsets. This identifies a change in code placement. It does not establish how much time that change cost.
+
+We ran three comparisons at once, each pinned to a different physical core. Every round rotated four executables with equal-length names. The main measurement compares the average CPU time of two byte-identical copies of `064c69f4` against `838638dd`. The two right columns compare identical copies with each other and the macOS-only change with their average. The latter three binaries share the same executable text.
+
+| Linux process CPU | Rounds | Main versus previous release | Copy versus original | Restricted build versus main |
+|---|---:|---:|---:|---:|
+| fixed-regexp | 84 | +1.439% (+1.308 to +1.576) | +0.297% (+0.198 to +0.459) | +0.048% (−0.071 to +0.163) |
+| css-linter-postcss | 192 | −0.177% (−0.354 to −0.025) | +0.663% (+0.439 to +0.818) | −0.458% (−0.567 to −0.349) |
+
+The RegExp slowdown reproduced on all three cores. The difference between the two identical copies was smaller than the slowdown. For PostCSS the copies differed by more than the change between releases, and the change reversed direction from the earlier result. We cannot attribute the PostCSS timing to the JSON change. The Linux RegExp slowdown remains open as a P0.
+
+For the position feed, the in-app timer changed by −0.819% (−0.932 to −0.652) over 132 comparisons of the same two releases. Preparing the data before timing and checking every serialized byte against Bun and Node gave the following results in 36 rotations of the three releases.
+
+| Isolated JSON serialization | Time change for `064c69f4` versus `838638dd` |
+|---|---:|
+| Twelve map responses | −2.582% (−3.007 to −2.228) |
+| 4,096 different coordinate pairs | −8.953% (−9.180 to −8.804) |
+| 2,048 short-string records | −0.099% (−0.423 to +0.266) |
+
+### Native call trial against Bun and Node
+
+The following results describe the unshipped candidate. Each host rotated the candidate, Bun 1.5.0 and Node 26.15.1 through three rounds of the classic V8-v7 script. The application harnesses used 48 samples per bundled workload and 36 per additional workload. For the Macs, use the median across all nine V8 results per engine and the median of the three host estimates per application. On M6, Ibex led both peers on 2/8 V8-v7 scores, 1/13 in-app timings and 10/13 whole-process timings. On the Ryzen, the corresponding counts were 4/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. These counts use strict comparisons and exclude the overall score.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 7237 | **73096** | 67476 | 46164 | **46299** | 37353 |
+| DeltaBlue | 10248 | 109531 | **186056** | **97412** | 69146 | 84598 |
+| Crypto | 29689 | **109082** | 79468 | **59824** | 53761 | 48078 |
+| RayTrace | 23069 | **243086** | 187587 | 76293 | **108926** | 104708 |
+| EarleyBoyer | 22220 | 118060 | **137570** | 55460 | **72064** | 71412 |
+| RegExp | **40266** | 38496 | 20729 | 17893 | **17966** | 10294 |
+| Splay | 35538 | **48407** | 35082 | **44861** | 26100 | 43272 |
+| NavierStokes | **80136** | 59212 | 57966 | **69154** | 42888 | 48182 |
+| Score | 23753 | **89303** | 78973 | **52839** | 47488 | 46941 |
+
+| M6, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 9 | **6** | 12 | **11.5684** | 16.1842 | 36.835 |
+| react-dom-ssr | 24 | **18** | 25 | **32.1664** | 37.4023 | 64.3681 |
+| edge-api-hono | 4 | 4 | 4 | **7.5586** | 14.1302 | 29.9812 |
+| graphql-engine | 27 | 22 | **21** | **33.7744** | 38.7561 | 53.2898 |
+| search-etl-minisearch | 23 | **20** | 27 | **26.4915** | 30.7922 | 53.661 |
+| css-linter-postcss | 17 | **9** | 10.5 | 21.4342 | **20.2323** | 38.4094 |
+| prettier-format-js | 79 | **50** | 52 | 88.6388 | **77.8993** | 96.0085 |
+| async-sse-pipeline | 4 | **3** | 4 | **7.2126** | 13.351 | 29.2494 |
+| protocols-msgpack-xml-csv | 37 | **23** | 25 | 42.9958 | **37.9652** | 56.1096 |
+| spatial-delaunay-rbush | 17 | **11** | 14 | **19.9475** | 21.3756 | 39.1124 |
+| exact3-shop-page | **0.159** | 0.199 | 0.302 | **4.964** | 14.187 | 27.039 |
+| server-access-log | 0.397 | **0.393** | 0.726 | **8.466** | 16.582 | 34.375 |
+| server-position-feed | 0.783 | **0.564** | 1.125 | **13.179** | 22.677 | 44.462 |
+
+| Ryzen, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 29 | **19.7374** | 35.8099 | 61.7769 |
+| react-dom-ssr | 44 | **31** | 40 | **55.6647** | 63.8124 | 81.8565 |
+| edge-api-hono | 11 | **10** | 14 | **17.9957** | 32.0654 | 45.41 |
+| graphql-engine | 47 | 47 | 51 | **61.3079** | 86.7835 | 102.6271 |
+| search-etl-minisearch | 44.5 | **42** | 56 | **51.7907** | 67.8756 | 94.0665 |
+| css-linter-postcss | 31 | **22** | 31 | **38.4866** | 47.8962 | 67.7349 |
+| prettier-format-js | 121 | 102 | **98** | **139.145** | 148.4882 | 157.5342 |
+| async-sse-pipeline | 8 | **6** | 10 | **15.4603** | 28.2448 | 45.3017 |
+| protocols-msgpack-xml-csv | 54 | **40** | 57 | **63.7449** | 68.7208 | 95.426 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.5382** | 44.0519 | 67.5955 |
+| exact3-shop-page | 0.448 | **0.445** | 0.745 | **9.403** | 25.394 | 39.877 |
+| server-access-log | **1.054** | 1.182 | 1.979 | **18.145** | 35.039 | 59.476 |
+| server-position-feed | 1.48 | **0.995** | 1.699 | **23.603** | 33.092 | 54.862 |
+
+[Measurements, build hashes and output checks](results-js-engines-m6-jit.json) are under `nativeCallDispatch`. The dispatch check mixes used and discarded results, changes the prototype and throws from a custom method. We checked output against both peers and compared the parent and candidate at six fuel budgets in each of five configurations, including GC stress. The small test stayed interpreted on M6. A separate Linux test compiled the caller twice in each build and matched both peers on the result. Both Ibex builds used 394,239 fuel.
+
+## Copying cached JSON text after a key match
+
+On the Ryzen 5 3600, deferring the copy of cached JSON text cut position-feed execution time by **0.57%** and fixed-work RegExp CPU by **0.86%**. The Linux build recovered part of the [earlier RegExp regression](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md). RegExp still used 0.89% more CPU than before bounded probing. On M6, the repeat showed no clear change in the position feed or overall application CPU.
+
+The numeric pair cache stores two binary64 words, a length and up to 47 bytes of decimal text. In the Linux x86-64 build, the compiler copied the text to the stack before testing each occupied slot. Moving the copy into a function called only on a hit reduced the lookup and copy code from 979 to 826 bytes. We verified the machine code in the timed release against the build with symbols. Only Linux x86-64 asks Rust to keep the function separate. The M6 compiler also changed the generated code, reducing its text section by 64 bytes.
+
+We compared release JIT builds with [3eeb5733](https://github.com/expo/ibex/commit/3eeb5733a8f6f07ec2b5166afda74b133f85ce51) using Rust 1.99.1. Each process used the same bytecode as its peers. We checked output and fuel, warmed each binary, shuffled the workloads and rotated the binary order from a random start. Negative changes indicate less time. The 95% intervals resample paired rounds 4,000 times and describe one comparison at a time. The four machines were shared.
+
+| Candidate relative to main | M6 pairs | M6 change | Ryzen pairs | Ryzen change |
+|---|---:|---:|---:|---:|
+| Position feed, in app | 348 | −0.078% (−0.999 to +0.980) | 116 | −0.789% (−1.001 to −0.624) |
+| Position feed, CPU | 348 | −0.258% (−1.515 to +0.621) | 116 | −0.691% (−1.484 to +0.061) |
+| PostCSS, CPU | 348 | +0.242% (−0.637 to +1.256) | 116 | +0.025% (−0.441 to +0.375) |
+| Fixed RegExp, CPU | 186 | −0.268% (−2.531 to +0.728) | 62 | −0.897% (−1.091 to −0.574) |
+| All eight fixed workloads, CPU | 24 | +0.212% (−1.012 to +0.858) | 8 | −1.624% (−2.430 to +0.153) |
+| All 13 applications, CPU | 96 | +0.135% (−0.168 to +1.050) | 32 | +0.661% (+0.159 to +0.930) |
+
+In a separate 180-pair M6 repeat across 13 apps, total CPU changed by +0.583% (−0.191 to +1.474). Across both rounds of testing the change was +0.390% (−0.074 to +1.149).
+
+CPU time for the spatial workload changed by +0.947% (+0.260 to +1.608) in the combined M6 run. We repeated all 13 applications using two copies of the parent in 324 rotations across the three Minis. Across 18 groups of fresh executables, total CPU changed by −0.097% (−0.749 to +0.382) relative to the mean of both copies. The spatial result was −0.371% (−0.960 to +0.398). Comparing identical copies gave −0.045% (−2.012 to +0.214) for that input.
+
+### Controlling for identical executables on Linux
+
+In the first Linux comparison a different implementation of the loop appeared to cost 5.25% on RegExp, even though its executable code matched the parent byte for byte. Across 15 sets of fresh files the difference fell to +0.313% (−0.496 to +0.440). We used the same control to check the selected change.
+
+Each of three physical cores ran six groups. Each group copied four binaries to fresh files with randomized equal-length names. The table compares the candidate with the mean of two identical copies of main and with [838638dd](https://github.com/expo/ibex/commit/838638ddd7e06ded02b67fce0d9c0ab5ddb701de), the version before bounded probing. The control compares one copy of main with the other. We took the median within each group and resampled the 18 group medians.
+
+| Linux comparison | Rotations | Candidate vs main | Candidate vs 838638dd | Identical copies |
+|---|---:|---:|---:|---:|
+| Position feed, in app | 576 | −0.569% (−0.638 to −0.474) | −1.246% (−1.376 to −1.117) | −0.073% (−0.170 to +0.036) |
+| Position feed, CPU | 576 | −0.394% (−0.548 to −0.298) | −0.799% (−1.040 to −0.746) | −0.062% (−0.124 to +0.051) |
+| PostCSS, CPU | 576 | −0.001% (−0.239 to +0.094) | −0.134% (−0.299 to +0.086) | −0.196% (−0.404 to +0.141) |
+| Fixed RegExp, CPU | 144 | −0.855% (−1.143 to −0.456) | +0.893% (+0.535 to +1.365) | +0.047% (−0.160 to +0.189) |
+| All 13 apps, CPU | 288 | −0.079% (−0.225 to +0.221) | +0.139% (−0.015 to +0.254) | +0.134% (−0.162 to +0.287) |
+| protocols-msgpack-xml-csv, CPU | 288 | −0.060% (−0.361 to +0.181) | +0.319% (+0.182 to +0.407) | +0.063% (−0.184 to +0.423) |
+| search-etl-minisearch, CPU | 288 | −0.114% (−0.314 to +0.148) | +0.067% (−0.280 to +0.317) | +0.065% (−0.381 to +0.427) |
+
+The initial 0.66% increase in Linux application CPU did not repeat. Over 288 rotations the change was −0.08% (−0.23% to +0.22%). For every app, the lower bound of the interval against main was below zero. Against the older revision, Hono (+0.37%), protocol parsing (+0.32%) and React server rendering (+0.43%) still took more CPU. Those comparisons include both changes to pair lookup.
+
+RegExp and PostCSS bypass this cache on the measured inputs. The Linux address of `cached_cost` moved 160 bytes earlier. Code placement remains a possible explanation for the RegExp change. [Previous investigation](#separating-json-costs-from-linux-code-layout)
+
+### Time in JSON serialization alone
+
+We built each input once, warmed it 12 times and timed repeated serialization in 36 rotations per machine. Each version had to match the complete output from Bun and Node as well as the fuel consumed by Ibex.
+
+| Prebuilt input | M6 vs main | Ryzen vs main | Ryzen vs 838638dd |
+|---|---:|---:|---:|
+| 12 position feed responses | −0.003% (−0.737 to +0.699) | −1.183% (−1.354 to −0.920) | −3.937% (−4.205 to −3.732) |
+| 4,096 distinct pairs | −2.404% (−3.470 to −0.519) | −2.357% (−2.643 to −1.572) | −9.270% (−9.361 to −8.899) |
+| 2,048 short-string records | +0.305% (−0.705 to +1.090) | −3.219% (−3.407 to −2.979) | −3.113% (−3.376 to −2.938) |
+
+We also tested eight other lookup and warmup changes on the Minis. Across 1,152 feed rotations, skipping warmup when the cache was already populated changed in-app time by −0.030% (−0.566 to +0.389). Reducing warmup to two pairs gave −0.022% (−0.455 to +0.470). We kept the original policy.
+
+### Comparing the JSON change with Bun 1.5.0 and Node 26.15.1
+
+Each machine ran three rotations of the classic V8-v7 script and used 48 samples per bundled workload and 36 per additional application. The M6 columns use medians over nine scores per engine and three host estimates per application. Ten apps use integer millisecond timers. Small differences can change the win count on another run. On M6, Ibex led both peers on 2/8 V8-v7 scores, 2/13 in-app timings and 9/13 whole-process timings. On Ryzen it led on 4/8 V8-v7 scores, 3/13 in-app timings and 13/13 whole-process timings. Counts use strict comparisons and exclude the overall score.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 6506 | 59166 | **64539** | 46076 | **46193** | 37978 |
+| DeltaBlue | 9342 | 97874 | **159179** | **97101** | 69093 | 88783 |
+| Crypto | 27059 | **88427** | 62642 | **59386** | 53149 | 48222 |
+| RayTrace | 24445 | **182703** | 158284 | 76811 | **109444** | 104042 |
+| EarleyBoyer | 17979 | 96732 | **108717** | 55390 | 72676 | **72687** |
+| RegExp | **34037** | 28940 | 21504 | 17984 | **18638** | 10455 |
+| Splay | 34772 | **44686** | 34971 | **45545** | 25307 | 43671 |
+| NavierStokes | **71611** | 54650 | 60635 | **68789** | 42950 | 48230 |
+| Score | 23373 | **67461** | 65218 | **52984** | 47883 | 47619 |
+
+| M6, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 9 | **6** | 12 | **11.5312** | 15.9607 | 36.194 |
+| react-dom-ssr | 20 | **13** | 18 | **26.2016** | 27.0762 | 48.1365 |
+| edge-api-hono | 4 | 4 | 5 | **6.7941** | 13.4555 | 29.7106 |
+| graphql-engine | 29 | **20** | 21 | **34.9699** | 37.363 | 54.087 |
+| search-etl-minisearch | 25 | **21** | 30 | **28.0361** | 31.6335 | 57.5984 |
+| css-linter-postcss | 17 | **9** | 10 | 20.282 | **19.5946** | 36.8008 |
+| prettier-format-js | 74 | 45.5 | **43.5** | 83.353 | **66.844** | 79.2833 |
+| async-sse-pipeline | 4 | **3** | 4 | **7.4187** | 13.3106 | 30.2526 |
+| protocols-msgpack-xml-csv | 34 | **18** | 21 | 38.5896 | **30.3387** | 49.5374 |
+| spatial-delaunay-rbush | 19 | **12** | 14 | 22.8152 | **21.6889** | 40.011 |
+| exact3-shop-page | **0.223** | 0.23 | 0.36 | **6.537** | 17.54 | 32.764 |
+| server-access-log | **0.354** | 0.427 | 0.673 | **7.663** | 20.172 | 32.209 |
+| server-position-feed | 0.718 | **0.625** | 1.095 | **12.417** | 23.03 | 45.457 |
+
+| Ryzen, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 29 | **19.4202** | 35.966 | 61.7653 |
+| react-dom-ssr | 44 | **31.5** | 40 | **55.4147** | 64.3079 | 82.6307 |
+| edge-api-hono | 11 | **10** | 14 | **18.122** | 31.8195 | 45.0356 |
+| graphql-engine | **47** | 48 | 50 | **61.5071** | 86.5365 | 102.3751 |
+| search-etl-minisearch | 45 | **42** | 55 | **51.9497** | 67.6799 | 93.5121 |
+| css-linter-postcss | 31 | **22** | 31 | **38.7079** | 47.3992 | 66.2485 |
+| prettier-format-js | 121 | 103 | **98** | **138.9336** | 149.1835 | 156.8149 |
+| async-sse-pipeline | 8 | **6** | 10 | **15.377** | 28.3408 | 45.0039 |
+| protocols-msgpack-xml-csv | 54 | **40** | 57 | **64.1669** | 68.5553 | 96.1652 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.4945** | 44.1578 | 67.7414 |
+| exact3-shop-page | **0.445** | 0.447 | 0.752 | **9.489** | 26.205 | 40.723 |
+| server-access-log | **1.089** | 1.203 | 2.004 | **18.645** | 35.297 | 58.896 |
+| server-position-feed | 1.474 | **0.994** | 1.717 | **23.419** | 32.889 | 55.265 |
+
+The correctness check covered nonfinite values, signed zero, mutation, getters, custom serialization and cycles. Both Ibex builds matched the peers on all 140 lines and used 611 fuel. They agreed on the output and exit status at 11 fuel limits. At the default JIT threshold the small check stayed interpreted. At a threshold of four, the larger probes compiled code in both builds. The collision test checks the bytes returned from each of the six possible slots as the output grows. [Measurements, hashes and output checks](results-js-engines-m6-jit.json) are under `deferredNumericPairText`.
+
+## Filtering packed object arrays on macOS ARM64
+
+The macOS ARM64 JIT now recognizes a loop that removes an object from an array by copying the other elements toward the front. It skips a store only if the writable destination already contains the same object. When an element moves, the normal array helper handles the write barrier. A native call such as `pop()` can return control to the interpreter while leaving the compiled loop available for the next invocation.
+
+On fixed-work DeltaBlue, the parent `ddecdd13` stopped trying to specialize the filter after ten failed number checks. With object comparisons enabled, the JIT first exited at a store. Once it could handle that store, it reached the native call. The new build handed off at that call 9,569 times on each Mini. It compiled eight functions and allocated 128 KiB for code, down from nine and 192 KiB. Each run consumed 312,885,625 fuel. The ARM64 executable’s text section grew by 2,496 bytes. The two Linux x86-64 executables were byte-for-byte identical. Changes in the Linux scores between runs reflect timing variation.
+
+### Filter timing and DeltaBlue
+
+Each Mini ran 18 alternating pairs of fresh processes per filter test, with a JIT threshold of eight. Each process ran a warmup and timed a second pass in JavaScript. We compared the output with Bun and Node, then checked Ibex fuel against the parent. Percentages give median paired changes with 95% bootstrap intervals over 4,000 resamples. Lower time and higher scores are better. The machines also ran other work.
+
+| Work per pass | Pairs | Change on M6 |
+|---|---:|---:|
+| Remove the last of 4 objects, 160,000 calls | 54 | −33.944% (−36.010 to −30.783) |
+| Remove the last of 257 objects, 4,096 calls | 54 | −71.115% (−71.993 to −70.586) |
+| Keep all 256 objects, 4,096 calls | 54 | −72.226% (−73.809 to −71.739) |
+| Fixed DeltaBlue CPU, original runs | 144 | −0.447% (−0.979 to +0.541) |
+| Fixed DeltaBlue CPU, Minis E and F | 96 | −0.511% (−1.014 to +0.499) |
+| Fixed DeltaBlue CPU, fresh run on D with E and F | 144 | −0.347% (−0.905 to +0.873) |
+| Fixed DeltaBlue CPU, same binary with filter on vs off | 156 | +0.244% (−0.228 to +1.511) |
+| V8-v7 score with only DeltaBlue selected | 72 | +1.427% (−1.922 to +5.666) |
+
+Disk cleanup on Mini D overlapped the first fixed-work run. We repeated all eight workloads and the additional DeltaBlue pairs on D. The eight together changed CPU time by −0.095% (−2.095 to +1.242) using the fresh run. The separate score test kept V8-v7’s warmup, timer and scoring formula.
+
+DeltaBlue retired 0.38% to 0.49% fewer instructions across the three Minis. Compared with the same release with `IBEX_JIT_NO_FILTER_ARRAY=1`, it retired 0.40% to 0.46% fewer. These are medians of four separate counter runs per version per machine. The timed DeltaBlue tests showed no clear speedup.
+
+Across 276 paired rounds of all 13 applications, total process CPU changed by −0.019% (−0.185 to +0.101). Execution time inside the Exact shop page changed by −0.012% (−0.396 to +0.419) over 456 pairs. GraphQL CPU changed by +0.513% (+0.234 to +0.787) in the first two batches combined. We selected it for further testing after seeing these results. In 900 additional rotations, GraphQL CPU changed by −0.099% (−0.504 to +0.395) versus the parent and −0.156% (−0.425 to +0.354) versus the same release with the filter disabled. The traces of both builds showed the same compiled functions and no indexed store from a packed array.
+
+In another 720 GraphQL rotations, two names for the identical new binary differed by −0.105% (−0.567 to +0.460) in CPU time. Across all 1,896 rounds, counting the new binary once per round, CPU changed by +0.229% (−0.023 to +0.507) and in-app time by +0.000% (+0.000 to +0.000) against the parent.
+
+The filter check covered 200 generated arrays, holes, frozen elements, conversions, getters, custom methods and a throw after a move. The interpreter, JIT and GC stress runs matched Bun and Node on all 217 lines and used 27,802 fuel. The builds agreed on exit status, output and fuel at 18 fuel limits. The stepped VM test also compared every refill with budgets of one and seven. [Measurements, source hashes and output checks](results-js-engines-m6-jit.json) are under `arm64ArrayFilter`.
+
+### Comparing the filter build with Bun 1.5.0 and Node 26.15.1
+
+Each machine ran three rotations of the classic V8-v7 script and used 48 samples per bundled workload and 36 per additional application. The M6 columns use medians over nine scores per engine and three host estimates per application. Ten apps use integer millisecond timers. Small differences can change the win count on another run. On M6, Ibex led both peers on 2/8 V8-v7 scores, 2/13 in-app timings and 10/13 whole-process timings. On Ryzen it led on 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. Counts use strict comparisons and exclude the overall score.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 8769 | **78815** | 69404 | **46020** | 45077 | 38952 |
+| DeltaBlue | 12893 | 116209 | **178823** | **95812** | 68465 | 90390 |
+| Crypto | 32764 | **101972** | 72147 | **59714** | 52989 | 48069 |
+| RayTrace | 26640 | **248266** | 197281 | 76145 | **109222** | 104338 |
+| EarleyBoyer | 22097 | 123599 | **128460** | 54975 | **71576** | 71136 |
+| RegExp | **38314** | 34071 | 22752 | 17966 | **18201** | 10525 |
+| Splay | 37942 | **49039** | 34960 | **45276** | 26022 | 43052 |
+| NavierStokes | **82659** | 57818 | 64851 | **68116** | 42993 | 48282 |
+| Score | 28749 | **87533** | 74843 | **52562** | 47477 | 47066 |
+
+| M6, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 9 | **6** | 12.5 | **12.2539** | 16.4762 | 38.9394 |
+| react-dom-ssr | 20 | **14.5** | 18 | **26.4805** | 31.4601 | 50.1216 |
+| edge-api-hono | 4 | 4 | 5 | **7.7878** | 14.5148 | 30.723 |
+| graphql-engine | 31 | **28** | 31 | **39.0397** | 50.0393 | 70.1192 |
+| search-etl-minisearch | 24 | **21** | 28.5 | **27.8205** | 31.3274 | 55.3156 |
+| css-linter-postcss | 17 | **9** | 10 | 21.157 | **20.002** | 37.3028 |
+| prettier-format-js | 64 | **38** | 40 | 72.0898 | **56.2249** | 73.0614 |
+| async-sse-pipeline | 4 | **2** | 3 | **6.3992** | 10.8787 | 26.7183 |
+| protocols-msgpack-xml-csv | 30 | **15** | 18 | 34.3536 | **26.0187** | 43.4497 |
+| spatial-delaunay-rbush | 20 | **12.5** | 17.5 | **23.4557** | 24.0832 | 43.5128 |
+| exact3-shop-page | **0.161** | 0.197 | 0.302 | **5.301** | 15.635 | 28.709 |
+| server-access-log | **0.391** | 0.405 | 0.717 | **8.487** | 16.731 | 33.37 |
+| server-position-feed | 0.598 | **0.495** | 0.77 | **9.879** | 16.973 | 35.331 |
+
+| Ryzen, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.9962** | 36.0798 | 62.1476 |
+| react-dom-ssr | 44 | **30** | 40 | **55.7742** | 63.5463 | 82.5343 |
+| edge-api-hono | 11 | **10** | 14 | **17.9175** | 31.6234 | 45.3238 |
+| graphql-engine | 47 | 47 | 51 | **61.7287** | 85.7409 | 102.1828 |
+| search-etl-minisearch | 45 | **42** | 57 | **51.7996** | 67.8741 | 94.3977 |
+| css-linter-postcss | 31 | **22** | 31 | **38.6326** | 47.7519 | 67.7867 |
+| prettier-format-js | 121 | 102.5 | **98.5** | **139.5547** | 149.1929 | 158.5491 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.8017** | 28.1157 | 45.3398 |
+| protocols-msgpack-xml-csv | 54 | **40** | 56 | **63.7422** | 68.8774 | 95.08 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.6499** | 44.4949 | 67.1216 |
+| exact3-shop-page | 0.464 | **0.445** | 0.752 | **10.628** | 26.414 | 40.867 |
+| server-access-log | **1.057** | 1.183 | 1.963 | **18.621** | 35.244 | 58.815 |
+| server-position-feed | 1.475 | **0.989** | 1.754 | **23.33** | 32.721 | 55.404 |
+
+## Inline and overflow property reads on the same shape
+
+We kept the existing property read. None of the nine M6 trials clearly reduced CPU time across the 13 applications. Each Linux trial reduced total application CPU time but slowed the Exact shop page and fixed-work RegExp.
+
+The timings and cache trace predate [the AOT call changes](https://github.com/expo/ibex/pull/123). At the measured revision, an inline entry had zero in `aux_u32`. The AOT change uses that field for a header key on ordinary objects. The two trials that always added it to the slot would now compute the wrong address. Only the overflow entry uses that field as a slot offset.
+
+In a separate diagnostic build, the narrow property read `GetById8` accounted for 38.2% of recorded interpreter dispatches in Richards, 22.0% in DeltaBlue and 22.9% in the Exact shop. We counted transfers through the dispatch table at sites with at least eight hits. The timing builds omitted the counters.
+
+We compared each trial with [f08b7a1f](https://github.com/expo/ibex/commit/f08b7a1fe65f269400d45a8bbc445cdf8c09265b) using Rust 1.99.1 and the release JIT build. Each fresh process ran the same bytecode and had to match the output and fuel. We rotated the order of the executables. Negative values mean less time. Parentheses give 95% intervals from 4,000 bootstrap resamples of paired rounds, one comparison at a time. All machines ran other work.
+
+| Machine | Change to the property read | Paired rounds | Total CPU for 13 applications |
+|---|---|---:|---:|
+| M6 D | Check inline kind and capacity together | 20 | +0.566% (−1.724 to +2.798) |
+| M6 D | Always add the cached slot offset | 22 | +1.575% (−3.847 to +3.184) |
+| M6 D | Inline expansion for objects, strings and integers | 28 | +0.147% (−0.471 to +0.594) |
+| M6 E | Share one read across both storage kinds | 20 | +0.062% (−2.210 to +4.029) |
+| M6 E | Select among the remaining three shapes | 22 | +1.548% (−3.866 to +6.674) |
+| M6 E | Predict inline storage in the shared read | 28 | +0.903% (−0.217 to +2.254) |
+| M6 F | Group the first shape, kind and capacity checks | 20 | +1.259% (−1.024 to +4.373) |
+| M6 F | Branch directly to a following conditional jump | 22 | +0.243% (−2.707 to +2.364) |
+| M6 F | Select storage before expanding the value | 28 | +1.202% (−0.985 to +3.541) |
+| Ryzen | Share one read across both storage kinds | 20 | −1.127% (−1.349 to −0.827) |
+| Ryzen | Always add the cached slot offset | 22 | −1.428% (−2.411 to −1.328) |
+| Ryzen | Select storage before expanding the value | 28 | −1.462% (−1.978 to −0.976) |
+
+On Ryzen, sharing the read saved CPU time on four large applications combined. In 36 additional rotations of GraphQL, Prettier, protocols and React DOM the change was −2.082% (−2.396 to −2.025). Adding the cached offset unconditionally gave −3.048% (−3.221 to −2.811). Across 216 rotations on three cores, the same trials increased time inside the Exact shop by +4.337% (+4.065 to +4.495) and +3.160% (+2.974 to +3.379). We chose these workloads for follow-up after the initial runs.
+
+### Repeating the Linux comparison with identical copies
+
+We used three new sets of executable files on each of three cores. Each set randomly assigned names to two identical copies of the parent and the three trials. Each trial is compared with the mean of the parents in its rotation. The last row compares the two parents directly. The apps ran for 90 rotations and fixed-work RegExp ran for 45.
+
+| Ryzen | Exact shop in-app time | GraphQL CPU | RegExp CPU |
+|---|---:|---:|---:|
+| Share one read across both storage kinds | +4.568% (+4.162 to +4.974) | −0.037% (−0.224 to +0.146) | +3.006% (+2.888 to +3.172) |
+| Always add the cached slot offset | +3.187% (+2.979 to +3.585) | −0.833% (−1.022 to −0.530) | +3.734% (+3.370 to +3.975) |
+| Select storage before expanding the value | +2.241% (+2.065 to +2.717) | −0.460% (−0.731 to −0.189) | +0.954% (+0.766 to +1.204) |
+| Identical copies | −0.102% (−0.487 to +0.280) | −0.245% (−0.346 to −0.136) | −0.205% (−0.438 to +0.056) |
+
+We also timed 160,000 iterations of four property reads in the interpreter, after an equal warmup. In 15 Ryzen rotations, sharing the read reduced time for four overflow fields by 1.88% but increased it for inline fields by 3.37%. With the unconditional offset, overflow improved by 2.55% and inline slowed by 2.03%. All three trials slowed the loop that followed each field to another object by 3.65% to 6.39%. These isolated timings do not establish which instructions slowed RegExp.
+
+The new VM test alternates two receivers with the same shape. A separate trace on M6 confirmed that both `GetById8` sites read objects with inline capacities of 4 and 14. The first cached overflow slot 9 with a base of 4. The second cached inline slot 13. Both returned the right values with a fuel budget of one and with GC stress.
+
+The interpreter, default JIT settings and a JIT threshold of four produced the same 248 lines as Bun and Node in a separate check covering getters, deletion, proxy traps and primitive receivers. All builds spent 458 fuel and matched each other at 20 fuel limits. The [data](results-js-engines-m6-jit.json) under `sharedOwnSlotReads` includes the source of the check, per-workload estimates and hashes.
+
+After merging the AOT changes at [29f6e16a](https://github.com/expo/ibex/commit/29f6e16ade110c3d5007e4a73da749a128dab25e), we repeated the Linux correctness checks. The output and fuel still matched. All 1,145 release tests in the VM and SSA libraries passed, including the test that warms the two layouts in opposite orders.
+
+### Retained property read against Bun 1.5.0 and Node 26.15.1
+
+Each machine ran three rotations of the classic V8-v7 script and used 48 samples per bundled workload and 36 per additional application. The M6 columns use medians over nine scores per engine and three host estimates per application. Ten apps use integer millisecond timers. Small differences can change the win count on another run. On M6, Ibex led both peers on 2/8 V8-v7 scores, 1/13 in-app timings and 10/13 whole-process timings. On Ryzen it led on 6/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings. Counts use strict comparisons and exclude the overall score.
+
+The timed Ibex executables, Bun, Node and the V8-v7 script had the same hashes as in the [filter comparison](#filtering-packed-object-arrays-on-macos-arm64). Ryzen RegExp and GraphQL now edged ahead of both peers, while the M6 Exact shop fell behind Bun. Those changes in rank show run-to-run variation.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 7060 | **76005** | 66230 | **45999** | 45342 | 36696 |
+| DeltaBlue | 10414 | 114629 | **184172** | **97478** | 67910 | 89180 |
+| Crypto | 31381 | **98745** | 72063 | **59567** | 53911 | 48145 |
+| RayTrace | 25974 | **235243** | 185071 | 77033 | **110110** | 103672 |
+| EarleyBoyer | 22018 | 129121 | **138740** | 55382 | **72620** | 71303 |
+| RegExp | **38587** | 35402 | 19951 | **18092** | 17711 | 9971 |
+| Splay | 36431 | **48756** | 30200 | **45513** | 25653 | 17406 |
+| NavierStokes | **83698** | 59745 | 73088 | **69154** | 42993 | 48230 |
+| Score | 24035 | **84942** | 77995 | **53232** | 47525 | 42044 |
+
+| M6, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | **11** | 22 | **18.6714** | 29.7614 | 64.3723 |
+| react-dom-ssr | 22.5 | **16.5** | 22.5 | **33.4151** | 36.0802 | 59.5653 |
+| edge-api-hono | 4 | 4 | 4 | **7.7105** | 15.1213 | 30.3719 |
+| graphql-engine | 26 | 20 | 20 | **32.0977** | 36.7 | 52.8909 |
+| search-etl-minisearch | 25 | **23** | 31 | **28.5472** | 34.8515 | 60.3951 |
+| css-linter-postcss | 19 | **11** | 12 | 23.3985 | **22.9932** | 41.3044 |
+| prettier-format-js | 70 | **40.5** | 41.5 | 78.7243 | **60.4365** | 76.7895 |
+| async-sse-pipeline | 3 | **2** | 3 | **6.2869** | 11.4526 | 26.0289 |
+| protocols-msgpack-xml-csv | 31 | **15** | 18 | 35.0209 | **27.2165** | 44.1457 |
+| spatial-delaunay-rbush | 17 | **11** | 14 | **20.177** | 21.8199 | 39.3247 |
+| exact3-shop-page | 0.227 | **0.218** | 0.326 | **6.31** | 19.344 | 31.291 |
+| server-access-log | **0.414** | 0.481 | 0.861 | **8.578** | 21.508 | 43.465 |
+| server-position-feed | 0.667 | **0.519** | 1.049 | **11.245** | 22.129 | 44.291 |
+
+| Ryzen, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.7997** | 36.0419 | 62.1921 |
+| react-dom-ssr | 44 | **31.5** | 40 | **55.4454** | 65.4995 | 81.6916 |
+| edge-api-hono | 11 | **9** | 14 | **18.2799** | 31.7076 | 45.2331 |
+| graphql-engine | **47** | 49 | 51 | **61.5374** | 88.194 | 102.9513 |
+| search-etl-minisearch | 44 | **42** | 57 | **51.703** | 67.4094 | 94.1881 |
+| css-linter-postcss | 31 | **22.5** | 31 | **38.9276** | 47.9511 | 68.053 |
+| prettier-format-js | 122 | 101.5 | **98** | **139.8927** | 149.4252 | 158.6091 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.4084** | 28.5629 | 44.7689 |
+| protocols-msgpack-xml-csv | 54 | **40** | 57 | **64.0851** | 68.8258 | 96.9787 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.726** | 44.2632 | 67.339 |
+| exact3-shop-page | 0.445 | **0.441** | 0.765 | **9.959** | 25.553 | 41.228 |
+| server-access-log | **1.056** | 1.193 | 1.983 | **18.906** | 35.238 | 58.715 |
+| server-position-feed | 1.474 | **0.997** | 1.695 | **23.154** | 32.935 | 54.615 |

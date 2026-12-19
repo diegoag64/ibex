@@ -204,4 +204,32 @@ The stack limit counts every activation, also a closure that calls itself last, 
 
 ### 11.7 Compile time
 
-The graph is limited by C text: 30,000 bytes plus half of the module's ordinary C, not counting the first 1,800 bytes of each function. A body counts twice for its two copies, however many roots share it, and a copy that starts at loop headers counts 1.7 times. An indirect call reaches only the functions that are in the graph for another reason: adding every function it might reach put 273 of them behind four roots of a React bundle, 8.5% of its C. A root whose only calls are such calls gets no graph, since it would leave at nearly every one. Some scripts with 200 or more global functions refuse every entry for a reason not yet known, for example one with two classes of four methods and 200 small functions. They still pay for compiling the graph. The roots with more callees come first, then those with indirect calls, then module order, and a function that is left out runs as ordinary code. A build with several C files compiles the graph in one of them. Reports do not emit graphs.
+The graph is limited by C text: 30,000 bytes plus half of the module's ordinary C, not counting the first 3,200 bytes of each function. A body counts twice for its two copies, however many roots share it, and a copy that starts at loop headers counts 1.7 times. An indirect call reaches only the functions that are in the graph for another reason: adding every function it might reach put 273 of them behind four roots of a React bundle, 8.5% of its C. A root whose only calls are such calls gets no graph, since it would leave at nearly every one. Some scripts with 200 or more global functions refuse every entry for a reason not yet known, for example one with two classes of four methods and 200 small functions. They still pay for compiling the graph. The roots with more callees come first, then those with indirect calls, then module order, and a function that is left out runs as ordinary code. A build with several C files compiles the graph in one of them. Reports do not emit graphs.
+
+## 12. Calls, captures and property access in ordinary code (2026-12-18)
+
+On application code such as a React list, server rendering and an HTTP router, most time of ordinary AOT code went to the cost of simple operations: entering a function, copying its captured values and reading named properties. These changes make those operations cheaper for every function. They need no types and assume nothing about the program.
+
+### 12.1 Register entries
+
+Every compiled function has a body that Clang inlines into one `_run` function, and two ways in. The runtime calls the plain entry with a frame that is ready. Compiled code calls the `_reg` entry with the closure, `this` and up to four arguments in registers, and gets the value and the status back in registers. The caller writes the half of the next frame that describes the return: destination, argument count, saved PC, registers and caches. The callee writes the rest, because it knows its own register count. The frames array has one spare record, so the caller may write before the callee checks the limit.
+
+A table of register entries per module, indexed by function id, replaces the load of `aot_fn` at a call site. The site checks that the value is a closure of the current module. A missing entry, as for natives, proxies, class constructors, interpreted functions and other modules, goes through `ibex_aot_reg_slow`, which has the same signature. The entry itself goes there when the stack, the depth or the fuel does not allow a direct start. Frames, fuel and the depth limit are the same as before. A frame has at least four registers, so a program of very small functions can fill the register stack up to three slots per call earlier.
+
+The table is fixed when the module is built. A host that leaves `aot_fn` empty for a function keeps the runtime from entering its native code, but compiled callers still call it directly.
+
+Calls with more than four arguments keep the older path.
+
+Calls from compiled code through `map`, `some`, `call` and similar natives used to lose their fast path after 64 nested native frames. React server rendering nests deeper than that and gains 7 to 8% from keeping the fast path up to the limit of 256, which applies to every compiled call. Results, fuel and the depth of the `RangeError` do not change. On macOS ARM64 254 levels of `map` and `call` fit in a native stack of 192 KB, as before.
+
+### 12.2 Captures are read where they are used
+
+A function used to copy all its captured values to registers at entry. On the React list 84% of them were never read on the path that ran. A capture slot does not change after its closure is created, so a register that holds one capture for the whole function can be read from the closure at each use. It then needs no spills or reloads. Only cells and objects are decoded in place, because a function can read its captures in hundreds of places.
+
+A register qualifies if its only definition is a capture load in the entry block, and neither a loop nor a call that takes its arguments from the frame reads it. Before the interpreter takes over a frame, for a fuel pause or a call that it has to finish, the skipped captures are written to the frame. Async functions and generators keep the copy at entry, and so do the copies of a function that resume after a graph exit.
+
+### 12.3 Property access
+
+The first cache entry of a read or a write of an own inline slot is checked with one 64-bit comparison of the shape, the entry kind and the cell kind. Large functions now have this check inline, with the store and the other cases in shared helpers. On Apple ARM64 those helpers preserve most registers, so a rare call does not make its caller save every live value. Other targets use the normal convention, because the runtime library may come from another compiler there.
+
+A read such as `exports[key]` that finds a getter in the cache calls the getter directly instead of entering the runtime. Such a getter call is free of fuel, as in the interpreter. With limited fuel the read stays in the runtime, so a fuel slice never ends inside the getter. Without a limit an interrupt can still pause the program there, as it can in a getter behind `o.x`.

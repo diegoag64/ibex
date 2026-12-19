@@ -20,6 +20,8 @@ pub mod emit_ic;
 pub mod fast_leaf;
 pub mod leaf_cache;
 mod leaf_link;
+mod entries;
+mod lazy_captures;
 mod literal;
 mod map_filter;
 mod edit_distance;
@@ -76,7 +78,7 @@ const DISPATCH_AOT_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_aot
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
 /// @ref LLP 0031.020#revised-ownership-boundary — v9 places the private bounds before the JIT tables
-pub const IBEX_AOT_ABI_VERSION: u32 = 9;
+pub const IBEX_AOT_ABI_VERSION: u32 = 10;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -151,8 +153,8 @@ impl PreparedModule<'_> {
             &self.view,
             &self.compiled,
             |fa| emit::has_special_loop(self, fa, prefix),
-            // The first 1,800 bytes of a function are declarations, which compile in no time.
-            || self.analyses.iter().flatten().map(|fa| emit(fa, Some(self)).len().saturating_sub(1800)).sum(),
+            // The first 3,200 bytes of a function are declarations and entries, which compile in no time.
+            || self.analyses.iter().flatten().map(|fa| emit(fa, Some(self)).len().saturating_sub(3200)).sum(),
             |id, start| {
                 let mut fa = analyze::analyze_function(&self.view, id).expect("analyzed for the tier");
                 fa.start = start;
@@ -388,6 +390,18 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
         }
     }
     let _ = writeln!(out, "}};\n");
+    let callable = |&id: &u32| {
+        prep.compiled[id as usize]
+            && prep.view.function_meta(id).is_some_and(|m| m.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR == 0)
+    };
+    for id in (0..nf).filter(callable) {
+        let _ = writeln!(out, "extern __attribute__((visibility(\"hidden\"))) AotRes {prefix}_fn_{id}_reg(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);");
+    }
+    let _ = writeln!(out, "__attribute__((visibility(\"hidden\"))) const IbexAotRegFn {prefix}_reg_fns[] = {{");
+    for id in 0..nf {
+        let _ = if callable(&id) { writeln!(out, "    {prefix}_fn_{id}_reg,") } else { writeln!(out, "    NULL,") };
+    }
+    let _ = writeln!(out, "}};");
     let _ = writeln!(out, "const uint64_t {prefix}_ibc_hash = UINT64_C(0x{hash:016x});");
     let _ = writeln!(out, "const uint32_t {prefix}_abi_version = {IBEX_AOT_ABI_VERSION}u;");
     let _ = writeln!(out, "const size_t {prefix}_num_fns = {nf}u;\n");
@@ -506,7 +520,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         direct_call::emit_numeric_twin_decl(&mut out, twin, prefix);
     }
     out.push('\n');
-    emit_ic::emit_cold_ic_helpers(&mut out, prefix, has_dispatch_leaves, has_dispatch_ctors);
+    emit_ic::emit_cold_ic_helpers(&mut out, prefix, has_dispatch_ctors);
     for &(lid, _, ib) in &prep.num_leaves {
         if let Some(fa) = prep.analyses[lid as usize].as_ref() {
             loop_opt_call::emit_pure_numeric_leaf(&mut out, &prep.view, fa, prefix);
@@ -917,7 +931,7 @@ fn compile_aot_sharded(
     if prep.numeric_twins.iter().any(|t| t.is_some()) {
         direct_call::emit_numeric_twin_ctx_typedef(&mut hdr, prefix);
     }
-    emit_ic::emit_cold_ic_helpers(&mut hdr, prefix, has_dispatch_leaves, has_dispatch_ctors);
+    emit_ic::emit_cold_ic_helpers(&mut hdr, prefix, has_dispatch_ctors);
     for &(lid, _, ib) in &prep.num_leaves {
         if let Some(fa) = prep.analyses[lid as usize].as_ref() {
             loop_opt_call::emit_pure_numeric_leaf(&mut hdr, &prep.view, fa, prefix);

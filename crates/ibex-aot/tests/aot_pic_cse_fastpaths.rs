@@ -1,7 +1,7 @@
 //! Targeted AOT + VM regression tests for 2-way inline PIC (`PIC_OWN_OVERFLOW`/`PIC_ABSENT`),
 //! unified `GetById`+`PutById` Shape CSE + invalidation, `ta_opt` non-TypedArray & string-keyed
 //! `GetByVal` fallback, `NewRestArray` nursery fast path, inline `Object.is`/`Array.isArray`,
-//! register-ABI `compact_call_reg`, 2-phase `GetUpval` devirtualization, and sharded AOT builds.
+//! register calls, 2-phase `GetUpval` devirtualization, and sharded AOT builds.
 
 use ibex_aot::{
     CompileAotOptions, EmitOptions, IcFeedbackKind, PgoFeedback, compile_aot_binary_with_emit,
@@ -140,7 +140,7 @@ fn find_fn_id(ibc: &[u8], name: &str) -> u32 {
 }
 
 fn extract_fn_body(c_src: &str, fid: u32) -> String {
-    let marker = format!("ibex_aot_fn_{fid}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{");
+    let marker = format!("ibex_aot_fn_{fid}_body(VmState");
     let start = c_src.find(&marker).expect("missing emitted fn body");
     let rest = &c_src[start..];
     let body = &rest[marker.len()..];
@@ -599,7 +599,7 @@ console.log(checkAll());
 #[test]
 fn aot_compact_call_reg_upval_devirt_and_sharded_build() {
     // >50 functions to exercise sharded AOT compilation, hoisted closure upvalue devirtualization,
-    // widened fast_leaf eligibility, and register-ABI compact_call_reg (argc 0/1/2).
+    // widened fast_leaf eligibility, and register calls.
     let mut src = String::from("\"use strict\";\n");
     for i in 0..55 {
         src.push_str(&format!(
@@ -613,7 +613,7 @@ function makeUpvalCaller() {
   function callZero() { return target(0, 0); }
   function callOne(x) { return target(x, 1); }
   function callTwo(x, y) {
-    // >= 10 calls -> compact_calls = true -> exercises compact_call_reg
+    // >= 10 calls -> compact_calls = true -> exercises register calls
     let a = target(x, y);
     a += helper_0(a, 1);
     a += helper_1(a, 2);
@@ -639,7 +639,7 @@ console.log(acc);
 "#,
     );
     let c_src = verify_aot_parity("sharded_reg_upval", &src, 37);
-    assert!(c_src.contains("_compact_call_reg("));
+    assert!(c_src.contains("aot_reg_entry(vm"));
 }
 
 #[test]
@@ -706,11 +706,11 @@ console.log(acc);
         let full_body = extract_fn_body(&full_c, hot_fid);
         assert!(full_body.contains("#define inline_truthy"));
         assert!(!full_body.contains("_cse_hdr_0"));
-        assert!(full_body.contains("_compact_call_reg("));
+        assert!(full_body.contains("aot_reg_entry(vm"));
     }
 
     // 2. Selective AOT subset (65 fns: > 64 to exercise sharded build, and 65 * 2 <= nf):
-    //    hotUpdate gets full inline PIC, unified CSE, and inline call (no compact_call_reg).
+    //    hotUpdate gets full inline PIC, unified CSE, and inline call (no register call).
     let mut mask = vec![false; nf];
     mask[hot_fid as usize] = true;
     let mut selected = 1usize;
@@ -733,7 +733,7 @@ console.log(acc);
     assert!(!sel_body.contains("#define inline_truthy"));
     assert!(sel_body.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
     assert!(sel_body.contains("PIC_OWN_OVERFLOW && _ic == _pe->aux_u32"));
-    assert!(!sel_body.contains("_compact_call_reg("));
+    assert!(!sel_body.contains("aot_reg_entry(vm"));
 
     // 3. PGO feedback: hotUpdate (populated ICs) skips compact/OOL, while coldUpdate (only
     //    in verified_fns + Cold IC) and mismatched-hash feedback stay compact/OOL.
@@ -760,12 +760,12 @@ console.log(acc);
     assert!(!pgo_hot_body.contains("#define inline_truthy"));
     assert!(pgo_hot_body.contains("_cse_o_0 = _o; _cse_hdr_0 = _hdr;"));
     assert!(pgo_hot_body.contains("PIC_OWN_OVERFLOW && _ic == _pe->aux_u32"));
-    assert!(!pgo_hot_body.contains("_compact_call_reg("));
+    assert!(!pgo_hot_body.contains("aot_reg_entry(vm"));
 
     let pgo_cold_body = extract_fn_body(&pgo_c, cold_fid);
     assert!(pgo_cold_body.contains("#define inline_truthy"));
     assert!(!pgo_cold_body.contains("_cse_hdr_0"));
-    assert!(pgo_cold_body.contains("_compact_call_reg("));
+    assert!(pgo_cold_body.contains("aot_reg_entry(vm"));
 
     let bad_fb = Arc::new(PgoFeedback {
         module_hash: 0xdead_beef_cafe_babe,

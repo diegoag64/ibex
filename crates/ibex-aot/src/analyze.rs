@@ -294,7 +294,7 @@ pub enum StringByteKind {
 }
 
 /// Where the emitted code of a function starts. The copies serve frames that leave a method graph.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Start {
     Entry,
     /// At one of these PCs. A backedge moves on to the `Headers` copy.
@@ -303,6 +303,7 @@ pub enum Start {
     Headers(BTreeSet<usize>),
 }
 
+#[derive(Clone)]
 pub struct FuncAnalysis {
     pub fn_id: u32,
     pub meta: FunctionMeta,

@@ -809,7 +809,7 @@ uint64_t ibex_aot_call_native_or_hof(
     uint32_t argc
 ) {
     uint8_t *cage = vm->cage_base;
-    if (__builtin_expect((callee & PTAG_MASK) == PTAG_OBJECT && vm->fp != NULL && vm->aot_depth < 64u, 1)) {
+    if (__builtin_expect((callee & PTAG_MASK) == PTAG_OBJECT && vm->fp != NULL && vm->aot_depth < IBEX_AOT_MAX_DEPTH, 1)) {
         const uint8_t *nf = cage + (uint32_t)callee;
         uint64_t nhdr; memcpy(&nhdr, nf, 8);
         if (((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN) {

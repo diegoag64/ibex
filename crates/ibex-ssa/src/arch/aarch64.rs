@@ -143,6 +143,7 @@ pub fn emit_aarch64(
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
             && (result_branch || indexed::reads_call_result(hir)
+                || hir.factory_loop && crate::build_calls::nested_calls(hir)
                 // @ref LLP 0032.002#2.1 — keep saved calls feeding a construction in native code.
                 || cfg!(target_os = "macos") && crate::build_calls::returns_derived_record(hir)
                 || crate::build_cfg::compares_records(hir)
@@ -1032,7 +1033,8 @@ impl<'a> Arm64Emitter<'a> {
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::PutById { obj, atom, ic, val, deopt }
-                if self.direct_stores || self.result_branch && self.can_store_field(*deopt) => {
+                if self.direct_stores || (self.result_branch || self.cold_calls && self.hir.factory_loop)
+                    && self.can_store_field(*deopt) => {
                 self.cached_store(*obj, *atom, *ic, *val, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]

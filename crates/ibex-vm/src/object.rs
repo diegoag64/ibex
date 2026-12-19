@@ -654,7 +654,7 @@ fn get_prop_result_with_getter(
                 let inline_cap = hdr.aux() as u32;
                 if atom != vm.wk.proto_key && !vm.shapes.is_dict(shape_id) && let Some(p) = pic {
                     let (kind, slot, aux_u32) = if desc.slot < inline_cap {
-                        (PIC_OWN_INLINE, desc.slot, 0)
+                        (PIC_OWN_INLINE, desc.slot, PicEntry::own_key(inline_cap))
                     } else {
                         (PIC_OWN_OVERFLOW, desc.slot - inline_cap, inline_cap)
                     };

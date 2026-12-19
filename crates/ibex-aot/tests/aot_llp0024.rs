@@ -614,7 +614,7 @@ console.log(checks.join("|"));
                 .is_some_and(|se| !se.is_two_byte && se.raw == b"setSlot")
         })
         .expect("find setSlot fn_id");
-    let fn_marker = format!("ibex_aot_fn_{set_slot_fid}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{");
+    let fn_marker = format!("ibex_aot_fn_{set_slot_fid}_body(VmState");
     let fn_start = c_src.find(&fn_marker).expect("find setSlot C body");
     let fn_body = &c_src[fn_start..c_src[fn_start + fn_marker.len()..].find("\nIBEX_AOT_FN_LINK ").map(|d| fn_start + fn_marker.len() + d).unwrap_or(c_src.len())];
     assert!(fn_body.contains("_hit = aot_store_slot(vm, cage, _off"), "expected setSlot to emit inline aot_store_slot");

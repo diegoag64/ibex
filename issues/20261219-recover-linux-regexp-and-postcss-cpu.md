@@ -1,0 +1,29 @@
+# Recover Linux RegExp and PostCSS CPU after JSON pair probing
+
+**Status:** Open
+**Systems:** VM, JIT, Linux x86-64
+**Author:** Codex
+**Date:** 2026-12-19
+**Severity:** P0
+
+On Linux x86-64, fixed-work RegExp used 1.579% more process CPU than at `838638dd` in 72 paired runs on a Ryzen 5 3600 (95% interval +1.384% to +1.914%). The initial 12 pairs and the additional 60 agreed. PostCSS used 0.290% more CPU over 228 pairs (+0.064% to +0.630%). The PostCSS repeat alone included zero. Both workloads were selected for follow-up after the initial suite.
+
+The comparison isolates a change of binary. It does not establish that the slower workloads execute the numeric pair cache. Check the execution paths and code layout before attributing these changes to extra lookups. Preserve the position feed gains and retest the large array of 4,096 distinct pairs.
+
+Build both revisions with Rust 1.99.1 and `cargo build --locked --release -p ibex-cli --features jit --bin ibex3`. Run the same bytecode with `--jit --print-fuel`, adding `--no-lockdown --max-heap-mb 512` for fixed RegExp. Use fresh processes and equal-length executable names, warm both binaries, randomize order and reverse it every second round. Require matching output and fuel. See the [measurements](../bench/js-engines-m6.md#repeated-numeric-pairs-in-json) and `compactJsonNumericPairs.linux.rechecks` in the [data](../bench/results-js-engines-m6-jit.json).
+
+## Follow-up on December 19
+
+**RegExp remains open.** On three physical cores, the mean CPU time of two byte-identical copies of `064c69f4` exceeded `838638dd` by 1.439% over 84 rotations (+1.308% to +1.576%). The copies differed by 0.297%. Unconditional inlining of the native call handler made RegExp slower. We discarded that trial.
+
+**PostCSS is inconclusive.** Across 192 rotations the change was −0.177% (−0.354% to −0.025%). The two copies differed by +0.663% (+0.439% to +0.818%). Use the identical-copy control again when evaluating a fix.
+
+An instrumented build entered `write_pair` for the position feed and skipped it for both affected inputs. Comparing the text sections located code from `call_native` and `cached_cost` 352 bytes later in the newer release. Check how code placement affects the hot calls before changing the JSON algorithm. The position feed retained its in-app gain and the isolated 4,096-distinct-pair case improved by 8.95%. See the [controlled runs](../bench/js-engines-m6.md#separating-json-costs-from-linux-code-layout) and `nativeCallDispatch.linux.cores` in the data.
+
+## Copying numeric text only after a match
+
+Across 144 RegExp rotations on Linux, the smaller numeric pair lookup used **0.855% less CPU** than the mean of two copies of `3eeb5733` (95% interval −1.143% to −0.456%). It still used **0.893% more** than `838638dd` (+0.535% to +1.365%). Keep the issue open. The identical copies differed by +0.047% (−0.160% to +0.189%). Each comparison uses the median of 18 group medians from fresh executables on three physical cores.
+
+Over 576 rotations, PostCSS used −0.134% CPU relative to `838638dd` (−0.299% to +0.086%). The position feed took 1.246% less time inside the app, and serializing 4,096 distinct pairs took 9.270% less time in 36 isolated rounds. Preserve both gains when investigating the remaining RegExp difference. See the [measurements](../bench/js-engines-m6.md#copying-cached-json-text-after-a-key-match) and `deferredNumericPairText.linux.controlled` in the data.
+
+Across 288 rotations of the full application suite, CPU changes for Hono, protocol parsing and React server rendering all had intervals that included zero relative to `3eeb5733`. Against `838638dd` the increases were +0.374%, +0.319% and +0.429% respectively. Recheck these three alongside RegExp. The older comparison includes two changes to the pair lookup.

@@ -334,6 +334,8 @@ pub(crate) fn record_by_val_get_from_pic(
         if rsl <= 0x00ff_ffff {
             record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_PROTO_OVERFLOW << 24) | rsl, e.aux_u32);
         }
+    } else if k == crate::abi::PIC_OWN_GETTER && e.slot <= 0x00ff_ffff {
+        record_by_val_get(vm, sh, key_ptr, (crate::abi::PIC_OWN_GETTER << 24) | e.slot, 0);
     } else if k == crate::abi::PIC_ABSENT {
         // @ref LLP 0007.027#3-settled-design — skip polluting by_val_get with empty Object.create(null) misses
         if sh != 0 && sh == vm.state.null_proto_shape_id {

@@ -605,9 +605,16 @@ fn capturing_split_cost_is_independent_of_allocation_path() {
                 'a `long unclosed span', '#INC-1'.repeat(32)]) {
             out += text.split(re).join('|') + ';';
         }
+        const ids = /(@[0-9]+)/g;
+        ids.lastIndex = 5;
+        for (const text of ['@no @21ok@', '@@1@2', '@1'.repeat(31), '@2'.repeat(32),
+                'é@12ü', 'λ@13', 'nomatch']) out += text.split(ids).join('|') + ';';
+        out += ids.lastIndex + ';' + 'x:y:'.split(/(:)/).join('|') + ';';
+        out += 'abc'.split(/(z*)/).join('|') + ';';
+        out += 'aa@1@2'.split(ids, 2).join('|');
         globalThis.answer = out;
     "#;
-    check_regexp_charge(src, &["a|#INC-42|b"]);
+    check_regexp_charge(src, &["a|#INC-42|b", "@no |@21|ok@", "é|@12|ü", "5;x|:|y|:|;a||b||c;aa|@1"]);
 }
 
 fn check_regexp_charge(src: &str, expected: &[&str]) {
@@ -633,8 +640,8 @@ fn check_regexp_charge(src: &str, expected: &[&str]) {
 
 #[test]
 fn narrow_property_read_mixes_shapes_overflow_and_a_getter() {
-    // @ref LLP 0030.002#2 — the fifth shape at the same narrow site must
-    // preserve the receiver and charge exactly one entry per getter.
+    // @ref LLP 0030.002#4 — warm two sites in opposite orders. The same
+    // shape can store item inline in a literal and out of line after growth.
     let code = ibex_compile::compile_source(
         r#"
         let hits = 0, sum = 0;
@@ -645,8 +652,12 @@ fn narrow_property_read_mixes_shapes_overflow_and_a_getter() {
         large.a=1; large.b=2; large.c=3; large.d=4; large.e=5;
         large.f=6; large.g=7; large.h=8; large.i=9; large.j=10;
         large.k=11; large.l=12; large.m=13; large.item=3;
+        const literal = {a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:9,j:10,k:11,l:12,m:13,item:7};
+        const pair = [large, literal];
         const objects = [{item:1}, {other:0, item:2}, large, child];
         for (let i = 0; i < 32; ++i) {
+            if (pair[i & 1].item !== (i & 1 ? 7 : 3)) throw "overflow first";
+            if (pair[1 - (i & 1)].item !== (i & 1 ? 3 : 7)) throw "inline first";
             if (i === 16) objects[0] = {last:0, item:5};
             sum += objects[i & 3].item;
         }
@@ -1203,6 +1214,10 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
             if (w.equal() !== (w.k === 1) || w.different() !== (w.k === 0)) throw 15;
             if (w.pick() !== (w.k ? 3 : 4) || w.size() !== 3 || w.at(0) !== 1.5) throw 1;
         }
+        // A missing index is the key "undefined", even after warming both length paths.
+        list.data.undefined = 47;
+        if (list.at() !== 47 || w.at() !== 47 || w.size(0) !== 3) throw 53;
+        delete list.data.undefined;
         // Fill each branch's cache in a different order with the same four receivers.
         var pick = Wrapper.prototype.pick;
         var rows = [{a: w, b: 10, k: 1, pick}, {b: 11, k: 0, pick, a: w},
@@ -1266,6 +1281,9 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
             if (s.add(obj) !== undefined || s.items.length !== 1) throw 41;
             if (s.take() !== obj || s.items.length || s.take() !== undefined) throw 42;
         }
+        // Omitted and surplus arguments still perform exactly one mutation per call.
+        s.add();
+        if (s.items.length !== 1 || !(0 in s.items) || s.take(1) !== undefined || s.items.length) throw 54;
         s.items = new Array();
         for (var k = 0; k < 36; ++k) {
             var item = {value:k};

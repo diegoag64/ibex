@@ -7,8 +7,7 @@
 //! @ref LLP 0029#32-explicit-deopt-trampoline-osr-entry-leaf-entry-fuel--jit_depth-fallback — explicit deopt trampoline
 
 use crate::abi::{
-    CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR,
-    VmState,
+    CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR, VmState,
 };
 #[cfg(feature = "jit")]
 use crate::abi::IbexAotFn;
@@ -90,13 +89,12 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + 6 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+    + 7 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
 
-/// Number of position-independent shared x86-64 VM stub entries exposed in `VmState::jit_stubs`
-/// (`LLP 0032.001` §2.3, unified across Arm A `.o` and Arm B runtime W^X JIT).
+/// Shared x86-64 stubs in `VmState::jit_stubs` (LLP 0032.001 §2.3, AOT and JIT).
 pub const JIT_STUB_COUNT: usize = 13;
 
 /// Fixed indices into `VmState::jit_stubs` (`*const *const core::ffi::c_void`).
@@ -249,6 +247,8 @@ pub enum JitHelperId {
     NullishScan,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     AsciiScan,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    ByteString,
 }
 
 #[cfg(feature = "jit")]
@@ -257,7 +257,6 @@ pub(crate) mod regexp_scan;
 mod scans;
 #[cfg(feature = "jit")]
 mod string_fold;
-
 #[cfg(feature = "jit")]
 mod batch;
 #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
@@ -1103,6 +1102,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(scans::ibex_jit_nullish_scan as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(string_fold::ascii_scan as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(string_fold::byte_string as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }
@@ -1402,9 +1403,8 @@ fn string_ctor_decimal_matches_vm_and_retries_before_allocating() {
     small.state.jit_stubs = core::ptr::null();
 }
 
-/// Visit a live normal JIT entry on the VM thread. The callback's first value
-/// is the entry for this invocation. Its second value requests publication
-/// of that entry for later calls.
+/// Visit a live JIT entry on the VM thread. The callback returns the entry
+/// to invoke and whether to publish it for later calls.
 ///
 /// # Safety
 /// `state` belongs to the executing VM. The callback may publish immutable

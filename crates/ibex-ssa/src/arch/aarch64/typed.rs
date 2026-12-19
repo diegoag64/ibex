@@ -153,3 +153,24 @@ fn ascii_scans_preserve_partial_writes_getters_and_fuel() {
         }
     }
 }
+
+#[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn byte_strings_recheck_every_lookup_and_fuel_grant() {
+    use super::packed::tests::run;
+    use crate::arch::code_units::{CHUNKED, EMITTED, lookup_cases};
+
+    let compare = |src: &str| {
+        for step in [1, 5, 11, 19, 29, u64::MAX] {
+            EMITTED.set(false);
+            assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+            if step == u64::MAX && std::env::var_os("IBEX_JIT_NO_CODE_UNITS").is_none() {
+                assert!(EMITTED.get(), "missed byte loop in {src}");
+            }
+        }
+    };
+    compare(CHUNKED);
+    for src in lookup_cases() {
+        compare(&src);
+    }
+}

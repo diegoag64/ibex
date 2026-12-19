@@ -91,6 +91,7 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) glicm_plan: GlobalLicmPlan,
     pub(crate) ta_plan: TaOptPlan,
     pub(crate) entry_upval_regs: Option<[Option<(u8, u32)>; 256]>,
+    pub(crate) lazy: &'a crate::lazy_captures::LazyCaptures,
 }
 
 /// Use the preceding load as a code-size hint. The generated C checks the actual callee.
@@ -378,6 +379,9 @@ pub(super) fn emit_function_inner(
     feedback: Option<&crate::pgo_feedback::PgoFeedback>,
     module: Option<&crate::PreparedModule<'_>>,
 ) {
+    // A copy starts from a frame that already holds the captures.
+    let planned = if fa.start == Start::Entry { crate::lazy_captures::plan(fa) } else { None };
+    let (fa, lazy) = planned.as_ref().map_or((fa, const { &crate::lazy_captures::LazyCaptures::new() }), |(fa, lazy)| (fa, lazy));
     let fn_id = fa.fn_id;
     let start = out.len();
     let mut helpers = crate::loop_opt::LoopHelpers { fn_id, code: String::new() };
@@ -393,11 +397,11 @@ pub(super) fn emit_function_inner(
     };
     let _ = writeln!(
         out,
-        "IBEX_AOT_FN_LINK {cold_attr}int32_t {prefix}_{}_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{",
+        "{} {{",
         match fa.start {
-            Start::Entry => "fn",
-            Start::Exits(_) => "resume",
-            Start::Headers(_) => "loop",
+            Start::Entry => format!("static inline __attribute__((always_inline)) int32_t {prefix}_fn_{fn_id}_body(VmState *vm, CallFrame *fp, uint64_t *out_ret, UNUSED uint64_t a0, UNUSED uint64_t a1, UNUSED uint64_t a2, UNUSED uint64_t a3)").replace("UNUSED", "__attribute__((unused))"),
+            Start::Exits(_) => format!("IBEX_AOT_FN_LINK {cold_attr}int32_t {prefix}_resume_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret)"),
+            Start::Headers(_) => format!("IBEX_AOT_FN_LINK {cold_attr}int32_t {prefix}_loop_{fn_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret)"),
         }
     );
     if fa.start == Start::Entry && let Some(&sample_calls) = hints.graph_roots.get(&fn_id) {
@@ -431,11 +435,13 @@ pub(super) fn emit_function_inner(
         // Declare scalar locals: load entry-live registers from fp->regs and initialize
         // dead-on-entry slots to ETAG_UNDEFINED so no uninitialized local can exist.
         let entry_live = fa.live_in.first().copied().unwrap_or(RegSet::EMPTY);
-        if !entry_live.is_empty() {
+        if entry_live.iter().any(|r| r >= 4 || fa.start != Start::Entry) {
             let _ = writeln!(out, "    uint64_t *_init_r = fp->regs;");
         }
         for r in 0..nregs {
-            if entry_live.contains(r as u8) {
+            if entry_live.contains(r as u8) && r < 4 && fa.start == Start::Entry {
+                let _ = writeln!(out, "    uint64_t r{r} = a{r};");
+            } else if entry_live.contains(r as u8) {
                 let _ = writeln!(out, "    uint64_t r{r} = _init_r[{r}];");
             } else {
                 let _ = writeln!(out, "    uint64_t r{r} = ETAG_UNDEFINED;");
@@ -550,6 +556,7 @@ pub(super) fn emit_function_inner(
         glicm_plan,
         ta_plan,
         entry_upval_regs: emit_call::compute_entry_upval_regs(fa),
+        lazy,
     };
 
     let starts = match &fa.start {
@@ -694,18 +701,24 @@ pub(super) fn emit_function_inner(
             // Every cache above is still empty here, which its users check.
             let _ = writeln!(out, "start_{pc}: ;");
         }
+        let uses_at = out.len();
+        let mut uses_end = inst_idx + 1;
         if literal_end.is_none() {
             literal_end = crate::literal::emit_group(out, fa, inst_idx);
+            uses_end = literal_end.unwrap_or(uses_end);
         }
-        if crate::literal::emit_branch(out, view, fa, inst_idx, false) {
-            continue;
-        }
-        if runs_left > 0 && inst_idx >= run_end
+        let branch = crate::literal::emit_branch(out, view, fa, inst_idx, false);
+        if !branch && runs_left > 0 && inst_idx >= run_end
             && (call_count > 0 || inst_idx == 0)
             && let Some(end) = crate::num_opt::emit_numeric_run(out, &ctx, inst_idx)
         {
             run_end = end;
+            uses_end = uses_end.max(end);
             runs_left -= 1;
+        }
+        out.insert_str(uses_at, &crate::lazy_captures::decode(lazy, &fa.insts[inst_idx..uses_end], fa.meta.num_regs));
+        if branch {
+            continue;
         }
         emit_inst(out, &ctx, inst_idx, pc, inst.len, &inst.op);
         if inst_idx + 1 == run_end {
@@ -767,6 +780,9 @@ pub(super) fn emit_function_inner(
         }
     }
     let _ = writeln!(out, "}}\n");
+    if fa.start == Start::Entry {
+        crate::entries::emit(out, prefix, fa, lazy, cold_attr);
+    }
     if !helpers.code.is_empty() {
         out.insert_str(start, &helpers.code);
     }
@@ -1150,15 +1166,8 @@ fn emit_inst(
         DecodedOp::SetClosureUpval { cl, idx, val } => {
             ctx.store_slot(out, inst_idx, pc, live_in, cl, 24 + usize::from(idx) * 4, val);
         }
-        DecodedOp::GetUpval { dst, idx } => {
-            let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); r{dst} = unpack_sv(cage, _sv); }}");
-        }
-        DecodedOp::GetUpvals { dst, start, count } => {
-            for i in 0..(count as usize) {
-                let (d, idx) = (dst as usize + i, start as usize + i);
-                let _ = writeln!(out, "    {{ uint32_t _sv; memcpy(&_sv, cage + (uint32_t)fp->closure + 24 + (size_t){idx}u * 4u, 4); r{d} = unpack_sv(cage, _sv); }}");
-            }
-        }
+        DecodedOp::GetUpval { dst, idx } => crate::lazy_captures::load_others(out, ctx.lazy, dst, idx, 1),
+        DecodedOp::GetUpvals { dst, start, count } => crate::lazy_captures::load_others(out, ctx.lazy, dst, start, count),
         DecodedOp::NewCell { dst, src } => {
             ctx.alloc(out, inst_idx, pc, live_after, dst, &format!("ibex_aot_try_new_cell(vm, cage, r{src}, &_r)"), &format!("ibex_slow_new_cell(vm, r{src})"));
         }
@@ -1203,6 +1212,7 @@ fn emit_inst(
             if bid == 254 && argc == 3 {
                 let _ = write!(out, "    if ((r{base} & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)r{base}] == CELL_CLOSURE) {{ ");
                 ctx.spill(out, live_in, pc);
+                crate::lazy_captures::store_all(out, ctx.lazy);
                 let _ = writeln!(out, " return ibex_aot_finish_interpreted(vm, out_ret); }}");
             }
             if matches!(bid, 412 | 413 | 415) && argc >= 2 {
@@ -1210,6 +1220,7 @@ fn emit_inst(
                 let receiver = base + 1;
                 let _ = write!(out, "    if ((r{receiver} & PTAG_MASK) == PTAG_OBJECT) {{ ");
                 ctx.spill(out, live_in, pc);
+                crate::lazy_captures::store_all(out, ctx.lazy);
                 let _ = writeln!(out, " return ibex_aot_finish_interpreted(vm, out_ret); }}");
             }
             if bid == 550 && argc == 2 {
@@ -1294,7 +1305,7 @@ fn emit_inst(
                 let _ = write!(out, " SAVE_BUDGET(); uint64_t _r = ibex_slow_call_builtin(vm, 572u, &fp->regs[{base}u], 3u); budget = vm->fuel_budget_left; ");
                 ctx.check_slow(out, inst_idx, pc, live_after);
                 let _ = writeln!(out, " r{dst} = _r; }} }}");
-            } else if matches!(bid, 170 | 250 | 410 | 411 | 412 | 502 | 568 | 571 | 574) && argc <= 3 {
+            } else if matches!(bid, 14 | 170 | 250 | 410 | 411 | 412 | 502 | 568 | 571 | 574 | 575) && argc <= 3 {
                 let mut arg_init = String::new();
                 for i in 0..argc {
                     let _ = write!(arg_init, "r{}, ", base + i);
@@ -1415,9 +1426,9 @@ fn emit_inst(
             let _ = writeln!(out, " }} }}");
         }
         DecodedOp::In { dst, key, obj } => {
-            let _ = write!(out, "    if (__builtin_expect(inline_in_dense_array(vm, cage, r{key}, r{obj}), 1)) {{ r{dst} = ETAG_TRUE; }} else {{ ");
+            let _ = write!(out, "    {{ uint64_t _ir; if (__builtin_expect(ibex_try_in_obj_str_fast(vm, cage, r{key}, r{obj}, &_ir), 1)) {{ r{dst} = _ir; }} else if (inline_in_dense_array(vm, cage, r{key}, r{obj})) {{ r{dst} = ETAG_TRUE; }} else {{ ");
             ctx.slow_assign(out, inst_idx, pc, live_after, &format!("uint32_t _r = ibex_slow_in(vm, r{key}, r{obj});"), &format!("r{dst} = ETAG_BOOL | _r;"));
-            let _ = writeln!(out, " }}");
+            let _ = writeln!(out, " }} }}");
         }
         DecodedOp::ThrowError { kind, msg } => {
             let _ = write!(out, "    {{ ");
