@@ -74,7 +74,6 @@ impl Arm64Emitter<'_> {
         let field = |s: u16| OBJ_OFF_SLOTS as u32 + 4 * u32::from(s);
         let slow = self.buf.new_label();
         let again = self.buf.new_label();
-        let advance = self.buf.new_label();
         let yes = self.bb_labels[w.yes];
         let no = self.bb_labels[w.no];
         self.load_gp(0, p.receiver);
@@ -141,12 +140,11 @@ impl Arm64Emitter<'_> {
         } else {
             a.orr_w(7, 7, 8);
         }
-        a.cbnz_w(7, advance);
-        a.b(no);
+        a.cbz_w(7, no);
 
         // A miss here still owes the original read, write and backedge.
-        a.buf.bind(advance);
-        a.cmp_w_imm(4, 1);
+        // Preserve the published budget until the cursor write succeeds.
+        a.subs_w_imm(4, 4, 1);
         a.b_cond(ArmCond::Ls, yes);
         a.ldr_w(7, 3, field(w.source));
         a.cbz_w(7, yes);
@@ -178,7 +176,6 @@ impl Arm64Emitter<'_> {
         a.and_w(8, 8, 2);
         a.cbnz_w(8, yes);
         a.str_w(7, 3, field(w.dest));
-        a.sub_w_imm(4, 4, 1);
         a.str_w(4, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
         a.mov_w(0, 7);
         a.movk_x(0, (VAL_PTAG_OBJECT >> 48) as u16, 48);
@@ -226,6 +223,8 @@ fn predicate_walk_replays_before_or_after_the_charge() {
     for condition in [
         "(this.x & mask)!=0 || this.x==limit",
         "(this.x & mask)==0 && this.x!=limit",
+        "this.x < limit || this.x >= mask",
+        "this.x <= limit && this.x > mask",
     ] {
         for change in [
             "mask=3;limit=-1;head.next.x=0.25;",

@@ -349,20 +349,14 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Cs, slow);
         a.ldr_x(ENTRY, X_VM, VM_OFF_JIT_FNS as u32);
         a.cbz_x(ENTRY, slow);
+        a.ldr_x(FUNCS, X_VM, VM_OFF_FUNCS as u32);
+        // @ref LLP 0032.002#2.2 — form 48 * id as (3 * id) << 4 while
+        // the live entry loads. The checked ID is zero-extended.
+        const { assert!(SIZE_FUNC_EXEC_META == 48) }
+        a.add_x_lsl(META, FID, FID, 1);
+        a.add_x_lsl(META, FUNCS, META, 4);
         a.ldr_x_scaled(ENTRY, ENTRY, FID);
         a.cbz_x(ENTRY, slow);
-        a.ldr_x(FUNCS, X_VM, VM_OFF_FUNCS as u32);
-        a.mov_imm64(REGS, SIZE_FUNC_EXEC_META as u64);
-        a.madd_x(META, FID, REGS, FUNCS);
-        a.ldr_x(REGS, META, FM_OFF_CODE as u32);
-        a.cbz_x(REGS, slow);
-        a.ldr_x(REGS, META, FM_OFF_AOT_FN as u32);
-        a.cbnz_x(REGS, slow);
-        a.ldrh_w(REGS, META, FM_OFF_FLAGS as u32);
-        // Shift out every flag except the low constructor bit.
-        const { assert!(C_FUNC_FLAG_CLASS_CTOR == 1) }
-        a.lsl_w_imm(REGS, REGS, 31);
-        a.cbnz_w(REGS, slow);
         a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
         a.cmp_w_imm(2, C_AOT_MAX_DEPTH);
         a.b_cond(ArmCond::Cs, slow);
@@ -373,6 +367,15 @@ impl Arm64Emitter<'_> {
         a.ldr_x(2, X_VM, VM_OFF_FRAMES_END as u32);
         a.cmp_x(CHILD, 2);
         a.b_cond(ArmCond::Cs, slow);
+        a.ldr_x(REGS, META, FM_OFF_CODE as u32);
+        a.cbz_x(REGS, slow);
+        a.ldr_x(REGS, META, FM_OFF_AOT_FN as u32);
+        a.cbnz_x(REGS, slow);
+        a.ldrh_w(REGS, META, FM_OFF_FLAGS as u32);
+        // Shift out every flag except the low constructor bit.
+        const { assert!(C_FUNC_FLAG_CLASS_CTOR == 1) }
+        a.lsl_w_imm(REGS, REGS, 31);
+        a.cbnz_w(REGS, slow);
         const COUNT: u32 = META;
         a.ldrh_w(COUNT, META, FM_OFF_NUM_REGS as u32);
         if argc != 0 {
@@ -748,13 +751,15 @@ fn odd_argument_tail_survives_refills_and_callee_replacement() {
             }
         }
         function fewer(a) { return a; }
+        class NeedsNew {}
         for (var n = 0; n < 72; ++n) {
-            try { fill(n === 55 ? fewer : part, n, last); }
-            catch (e) { print(e === last, calls); }
+            var op = n === 55 ? fewer : n === 57 ? NeedsNew : part;
+            try { fill(op, n, last); }
+            catch (e) { print(e === last, e instanceof TypeError, calls); }
             if (n >= 52) print(out.join(), calls);
         }
     "#;
-    for step in [1, 7, 53, u64::MAX] {
+    for step in [1, 2, 3, 7, 53, u64::MAX] {
         reset_call_arities();
         assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
     }
