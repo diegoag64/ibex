@@ -10285,3 +10285,41 @@ Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app ti
 | exact3-shop-page | 0.451 | **0.44** | 0.76 | **9.704** | 25.69 | 41.994 |
 | server-access-log | **1.017** | 1.214 | 1.963 | **18.185** | 35.472 | 59.504 |
 | server-position-feed | 1.419 | **0.995** | 1.707 | **22.571** | 32.87 | 54.715 |
+
+## Two decimal places on the Exact shop page
+
+**December 19, 2026. We kept the existing formatter.** Writing two digits at once made the shop page faster on M6. It also raised CPU time on fixed RegExp, Prettier and interpreter-only PostCSS. The page still took longer than Bun. The new regression test covers rounding, a change in output width, fractional precision arguments and replacement of the method.
+
+The experiment reused the decimal pairs from integer concatenation when `toFixed` requested two places and the rounded magnitude was below 100. It wrote two whole digits, a point and two fractional digits, then selected the first digit and optional sign before copying eight initialized bytes. It left ambiguous midpoints and negative values rounding to zero on the existing fallback. The parent was [b23b7317](https://github.com/expo/ibex/commit/b23b731717e92028c9ad545ffb35fc49faeb8f2b). The [fixedDecimals results](results-js-engines-m6-jit-followup.json) include the candidate and parent hashes, paired observations, hardware counters and engine runs.
+
+### The shop page and the cost elsewhere
+
+These are median percentage changes against the parent. Negative values mean less time. Parentheses give individual 95% bootstrap intervals over host-round pairs. We used three M6 Mac minis and one Ryzen 5 3600. Each fresh process ran the same precompiled workload. The runner verified output and fuel, shuffled workloads and balanced executable order.
+
+| Machine and build | Workload | Pairs | In-app time | Process CPU time |
+|---|---|---:|---:|---:|
+| M6 JIT enabled | Shop page | 372 | −1.037% (−1.257 to −0.802) | −0.680% (−0.960 to −0.341) |
+| M6 JIT enabled | Shop page, 160 iterations | 204 | −1.216% (−1.405 to −1.081) | −1.153% (−1.277 to −1.066) |
+| M6 interpreter only | Shop page | 90 | −1.262% (−1.954 to −0.563) | −0.292% (−0.962 to +0.271) |
+| M6 interpreter only | Shop page, 160 iterations | 204 | −1.016% (−1.195 to −0.866) | −0.959% (−1.174 to −0.776) |
+| Ryzen JIT enabled | Shop page | 136 | −0.127% (−1.814 to +2.108) | +0.433% (−2.163 to +2.506) |
+| Ryzen JIT enabled | Shop page, 160 iterations | 68 | −0.685% (−0.961 to −0.344) | −0.847% (−1.081 to −0.408) |
+| M6 JIT enabled | Fixed RegExp | 102 | — | +0.313% (+0.173 to +0.530) |
+| M6 JIT enabled | Prettier | 336 | +0.000% (+0.000 to +0.000) | +0.122% (+0.033 to +0.189) |
+| M6 JIT enabled | Hono | 588 | +0.000% (+0.000 to +0.000) | +0.162% (+0.022 to +0.292) |
+| M6 interpreter only | PostCSS repeat | 408 | — | +0.500% (+0.354 to +0.612) |
+
+The standard shop comparison pools the full and focused runs and keeps the usual eight timed iterations after two warmups. The longer run uses 160 timed iterations. The JIT compiled zero functions for the standard shop workload. On M6, retired instructions fell 1.07%. Summed CPU time for all 13 applications changed by +0.043% (−0.010 to +0.085) on M6 and +0.260% (−0.192 to +0.532) on Ryzen with JIT enabled. The interpreter-only M6 CLI stayed at 3,334,832 bytes. These measurements do not cover a phone or an Exact binary.
+
+The RegExp, Prettier and Hono rows include a targeted repeat after the first run. The two interpreter-only PostCSS builds also ran 136 extra pairs per mini. The in-app timers in the ten bundled apps report whole milliseconds. In another run with byte-identical copies of both executables, fixed RegExp took 0.54% and 0.37% more CPU time in the two comparisons. Prettier took 0.12% and 0.07% more. Interpreter-only PostCSS took 0.54% and 0.58% more. The Hono intervals included zero in both comparisons. These runs measure the cost of the builds and do not establish which instructions caused the differences.
+
+### Comparison with other engines for the rejected build
+
+We used [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0) and [Node 26.15.1](https://nodejs.org/dist/v26.15.1/). The candidate led both on 2/8 V8-v7 scores, 1/13 in-app timings and 9/13 whole-process timings on M6 and 5/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings on Ryzen. V8-v7 used three engine rotations on each host. Application medians used 48 samples per bundled workload and 36 for the additional workloads per host. We repeated the shop page alone with three engine rotations and 48 samples per engine per rotation.
+
+| Shop page, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| M6, full run | 0.153 | **0.15** | 0.232 | **4.179** | 12.349 | 22.538 |
+| M6, separate repeat | 0.153 | **0.149** | 0.231 | **4.403** | 11.544 | 22.482 |
+| Ryzen, full run | 0.452 | **0.442** | 0.746 | **10.551** | 25.529 | 40.882 |
+| Ryzen, separate repeat | 0.448 | **0.443** | 0.746 | **9.626** | 26.049 | 40.885 |

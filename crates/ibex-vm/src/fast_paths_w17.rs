@@ -77,6 +77,36 @@ mod wave17_tests {
     }
 
     #[test]
+    fn two_decimal_places_preserve_width_rounding_and_dispatch() {
+        let src = r#"
+            function format(x, digits) { return x.toFixed(digits); }
+            let ok = true;
+            for (const [value, expected] of [
+                [-0, '0.00'], [-0.001, '-0.00'], [0.07, '0.07'], [0.125, '0.13'],
+                [1.005, '1.00'], [9.994, '9.99'], [9.999, '10.00'], [10.01, '10.01'],
+                [99.99, '99.99'], [99.999, '100.00'], [-99.99, '-99.99'],
+                [99999.01, '99999.01'], [-99999.01, '-99999.01']
+            ]) {
+                const text = format(value, 2);
+                ok = ok && text === expected && text.length === expected.length;
+            }
+            let calls = 0;
+            const digits = { valueOf() { calls++; return 2; } };
+            ok = ok && format(4.5, digits) === '4.50' && calls === 1
+                && format(7.5, 2.9) === '7.50' && format(2.5, 3) === '2.500';
+            const saved = Number.prototype.toFixed;
+            Number.prototype.toFixed = function(n) { return 'custom' + n; };
+            ok = ok && format(8.42, 2) === 'custom2' && saved.call(8.42, 2) === '8.42';
+            Number.prototype.toFixed = saved;
+            globalThis.__out = ok && format(8.42, 2) === '8.42' ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            let out = run_vm(src, stress);
+            assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
     fn wave17_to_fixed_search_locale_compare_trim_start_and_add_str_i32() {
         let src = r#"
             const tfOk = (12.3456).toFixed(2) === '12.35'
