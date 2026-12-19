@@ -605,9 +605,16 @@ fn capturing_split_cost_is_independent_of_allocation_path() {
                 'a `long unclosed span', '#INC-1'.repeat(32)]) {
             out += text.split(re).join('|') + ';';
         }
+        const ids = /(@[0-9]+)/g;
+        ids.lastIndex = 5;
+        for (const text of ['@no @21ok@', '@@1@2', '@1'.repeat(31), '@2'.repeat(32),
+                'é@12ü', 'λ@13', 'nomatch']) out += text.split(ids).join('|') + ';';
+        out += ids.lastIndex + ';' + 'x:y:'.split(/(:)/).join('|') + ';';
+        out += 'abc'.split(/(z*)/).join('|') + ';';
+        out += 'aa@1@2'.split(ids, 2).join('|');
         globalThis.answer = out;
     "#;
-    check_regexp_charge(src, &["a|#INC-42|b"]);
+    check_regexp_charge(src, &["a|#INC-42|b", "@no |@21|ok@", "é|@12|ü", "5;x|:|y|:|;a||b||c;aa|@1"]);
 }
 
 fn check_regexp_charge(src: &str, expected: &[&str]) {
