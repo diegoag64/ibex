@@ -743,6 +743,7 @@
         goto L_call_native_slow;
     }
 
+    OP_LABEL(OP_CALL_THIS1, call_this1) {
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0007.019#2.2 — keep the evaluated receiver, argument and callee on a miss. */
 #define TRY_SAVED_FIELD() do { \
@@ -755,7 +756,6 @@
 #else
 #define TRY_SAVED_FIELD() ((void)0)
 #endif
-    OP_LABEL(OP_CALL_THIS1, call_this1) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
         uint64_t a0 = regs[ip[4]];
@@ -813,6 +813,7 @@
 
 #undef TRY_SAVED_FIELD
 
+    OP_LABEL(OP_CALL_THIS2, call_this2) {
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 #define TRY_ARG_SELECT() do { \
     if (_fm->init_kind == ARG_SELECT && budget > 2u && \
@@ -836,7 +837,6 @@
 #define TRY_ARG_SELECT() ((void)0)
 #define TRY_ARG_COMPARE() ((void)0)
 #endif
-    OP_LABEL(OP_CALL_THIS2, call_this2) {
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
 #ifdef IBEX_JIT
