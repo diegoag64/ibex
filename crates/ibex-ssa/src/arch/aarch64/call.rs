@@ -840,27 +840,40 @@ fn repeated_bounds_keep_the_saved_method_through_argument_effects() {
         }
         var x={value:function(){ return 2; }}, skip={};
         var a=new Bag([x,skip]), b=new Bag([skip,x]);
-        var sink={total:0,add:function(n){ this.total+=n; }};
+        var proto={add:function(n){ this.total+=n; }};
+        var sink=Object.create(proto);
+        sink.total=0;
         for(var i=0;i<40;i++) visit(a,b,skip,sink);
         a.items[0]={value:function(){
-            sink.add=function(n){ this.total+=10*n; };
+            proto.add=function(n){ this.total+=10*n; };
             return 3;
         }};
         print(visit(a,b,skip,sink),sink.total);
         b.items[1]={value:function(){ throw 97; }};
         try { visit(a,b,skip,sink); } catch(e) { print(e,sink.total); }
+        var reads=0;
+        Object.defineProperty(sink,"add",{get:function(){ reads++; throw 95; }});
+        try { visit(a,b,skip,sink); } catch(e) { print("getter",e,reads,sink.total); }
     "#;
     SAVED_VISIT.set(false);
-    for step in [1, 7, 17, 19, 53, u64::MAX] {
-        let expected = run(src, step, false);
-        assert!(expected.0.contains("183") && expected.0.contains("213"));
-        assert_eq!(run(src, step, true), expected, "step {step}");
+    super::fields::EMITTED.set(0);
+    let own = src.replace("Object.create(proto)", "proto");
+    for program in [src, own.as_str()] {
+        for step in [1, 7, 17, 19, 53, u64::MAX] {
+            let expected = run(program, step, false);
+            assert!(expected.0.contains("183") && expected.0.contains("213"));
+            assert!(expected.0.contains("getter 95 1 213"));
+            assert_eq!(run(program, step, true), expected, "step {step}");
+        }
     }
     if ["IBEX_JIT_NO_REPEATED_BOUNDS", "IBEX_JIT_NO_ARM_COLD", "IBEX_JIT_NO_ARM_CALL",
         "IBEX_JIT_NO_INDEX_EQ", "IBEX_JIT_NO_ARRAY_ACCESSOR"]
         .iter().all(|name| std::env::var_os(name).is_none())
     {
         assert!(SAVED_VISIT.get());
+        if super::fields::enabled() && std::env::var_os("IBEX_JIT_NO_ARM_METHOD_PIC").is_none() {
+            assert_ne!(super::fields::EMITTED.get() & 64, 0);
+        }
     }
 }
 

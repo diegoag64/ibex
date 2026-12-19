@@ -82,12 +82,18 @@ impl Arm64Emitter<'_> {
 
     pub(super) fn cached_field(&mut self, dst: ValId, obj: ValId, atom: u16, ic: u8, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
-        // @ref LLP 0032.002#2.3 — capture the live next property once.
-        // The iterator step checks the captured value before using it.
-        if self.iterators
-            && self.method_pic(ic)
-            && matches!(self.hir.inst(obj).op, HirOp::IterOpen { .. })
-        {
+        // @ref LLP 0032.002#2.3 — a nearby use predicts a method read.
+        // Capture the current value here, before evaluating any arguments.
+        let next = self.hir.val_to_inst[dst.0 as usize].0 as usize + 1;
+        let saved_method = self.hir.insts[next..].iter().take(16).any(|i| {
+            !i.dead && matches!(i.op, HirOp::Call { callee, this_val, .. } if callee == dst && this_val == obj)
+        });
+        let iterator_next = self.iterators && matches!(self.hir.inst(obj).op, HirOp::IterOpen { .. });
+        if (saved_method || iterator_next) && self.method_pic(ic) {
+            #[cfg(test)]
+            if saved_method {
+                EMITTED.set(EMITTED.get() | 64);
+            }
             self.method(obj, atom, ic, miss);
             self.store_gp(dst, 5);
             return;
