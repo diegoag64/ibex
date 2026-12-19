@@ -560,6 +560,18 @@ int32_t ibex_jit_pair_site(
 int32_t ibex_jit_compact_construct(VmState *vm, CallFrame *fp, FuncExecMeta *fm,
     uint32_t pc, uint32_t post_pc, uint64_t cv, const uint64_t *args, uint32_t argc,
     uint8_t dst, uint64_t *out_ret) {
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    if (argc == 3u) {
+        uint32_t off = ibex_init_triple(vm, fp, cv, args);
+        if (off) {
+            vm->fp = fp;
+            vm->cur_ip = fm->code + pc;
+            vm->fuel_budget_left -= 2u;
+            *out_ret = PTAG_OBJECT | off;
+            return DISPATCH_OK;
+        }
+    }
+#endif
     return ibex_aot_compact_parent(vm, fp, fm, pc, post_pc, cv, args, argc, dst, out_ret, NULL);
 }
 

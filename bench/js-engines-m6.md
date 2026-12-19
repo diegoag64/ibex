@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, forwarding three constructor arguments in the macOS ARM64 JIT reduced CPU time on fixed-work RayTrace by **3.23%** across 60 pairs. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 2/13 in-app timings and 10/13 whole-process timings on M6 and 6/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#forwarding-three-constructor-arguments-on-macos-arm64)
+
 On December 19, 2026, we kept the existing property read after testing nine variants on M6 and three on Ryzen. The Ryzen trials reduced total application CPU time by 1.1% to 1.5% but slowed the Exact shop and RegExp. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 10/13 whole-process timings on M6 and 6/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#inline-and-overflow-property-reads-on-the-same-shape)
 
 On December 19, 2026, the macOS ARM64 JIT reduced time in an isolated object filter by 34% to 72% on three M6 Minis. Fixed DeltaBlue retired 0.38% to 0.49% fewer instructions. The timed DeltaBlue tests showed no clear speedup. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 2/13 in-app timings and 10/13 whole-process timings on M6. It led on 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Filter tests and full comparison](#filtering-packed-object-arrays-on-macos-arm64)
@@ -8800,3 +8802,112 @@ The timed Ibex executables, Bun, Node and the V8-v7 script had the same hashes a
 | exact3-shop-page | 0.445 | **0.441** | 0.765 | **9.959** | 25.553 | 41.228 |
 | server-access-log | **1.056** | 1.193 | 1.983 | **18.906** | 35.238 | 58.715 |
 | server-position-feed | 1.474 | **0.997** | 1.695 | **23.154** | 32.935 | 54.615 |
+
+## Forwarding three constructor arguments on macOS ARM64
+
+In 60 paired runs on three M6 Minis, the macOS ARM64 JIT used **3.23% less CPU time on fixed-work RayTrace**. Each run spent 113,424,041 fuel. A separate diagnostic build counted 13,141,375 calls that forwarded three fields with numeric defaults. The Linux x86-64 rebuild with the shared field packing matched the parent executable byte for byte. The new entry only runs in a macOS ARM64 JIT build.
+
+A compiled caller can now run a verified forwarding constructor such as `function Point(){ this.init.apply(this, arguments) }` before entering the general constructor helper. It checks the current method, `apply` and field additions, then uses the existing code to pack the three values. A miss restores the allocation cursor. The caller can still run the original code with the same arguments and budget. See [LLP 0007.019 §2.2](../llp/0007.019-wave17-apply-super-assign-hofs-builtins.rfc.md) for the guards.
+
+We compared release JIT builds against [f94cace0](https://github.com/expo/ibex/commit/f94cace0c960dddc95e256d242babc54fd7ec644) using Rust 1.99.1. We kept bytecode fixed, checked output and fuel, and rotated which fresh process ran first. All four hosts were shared. Negative changes mean less work or time. Parentheses show the middle 95% of 4,000 bootstrap medians of paired changes for each comparison.
+
+| Fixed-work RayTrace | Pairs | CPU time | Elapsed time | Instructions retired |
+|---|---:|---:|---:|---:|
+| M6 D | 20 | −4.157% (−7.518 to −0.139) | −4.136% (−7.879 to −0.095) | −4.45% |
+| M6 E | 20 | −3.234% (−5.219 to +3.842) | −2.730% (−5.391 to +3.392) | −4.52% |
+| M6 F | 20 | −1.615% (−4.853 to +1.359) | −4.653% (−8.546 to +7.577) | −4.50% |
+| All three | 60 | −3.234% (−4.754 to −0.838) | −4.073% (−5.468 to −0.931) | |
+
+Each Mac ran six pairs of all eight fixed workloads, 14 further pairs of RayTrace, 48 pairs of all 13 applications and 96 additional pairs of React server rendering and protocol parsing. Instruction counts come from four more runs per binary for RayTrace. All three final executables matched. We excluded one extra batch on Mac E because its build cache had reused a different trial, then rebuilt it and verified its hash before repeating the comparison.
+
+### Checks for slowdowns
+
+The first version handled only numeric defaults. It repeated checks when the initializer copied fields directly. Sharing the packing code fixed that issue. Another trial used four slots per receiver. It reduced memory use but gave no clear timing improvement, so the final version keeps twelve. Forcing compilation of additional call patterns also failed to improve RayTrace.
+
+With the shared packing code, the earlier entry reduced RayTrace CPU time by 4.113% across 78 pairs. Crypto looked slower in the first 18 pairs. After 72 more pairs its combined change was +0.830% (−0.390 to +1.798). The 13 applications together showed +0.213% (−0.018 to +0.399) over 168 pairs.
+
+Two apps looked slower even though neither used the new entry in a separate trace. We repeated the tests in four groups per Mac with two identical copies of each build. Each group randomly assigned filenames, rotated all four executables and compared the two means within each round. We moved the C function for the new entry from before the interpreter loop to after it in the source file and ran fresh comparisons. The timings alone cannot isolate the effect of code placement.
+
+| CPU time | Earlier entry with duplicate controls | Final entry |
+|---|---:|---:|
+| React server rendering | +0.477% (+0.309 to +0.679) | +0.417% (+0.135 to +0.725) |
+| Protocol parsing | +0.361% (+0.125 to +0.587) | −0.009% (−0.282 to +0.343) |
+| 13 apps combined | +0.156% (+0.022 to +0.231) | −0.046% (−0.132 to +0.073) |
+
+The two individual apps each have 384 earlier rounds and 432 final pairs. The totals use 144 rounds per version. The earlier controls compared identical parent copies at +0.075% (−0.076 to +0.177) across the 13 apps. The final change in time inside the Exact shop was +0.136% (−0.555 to +0.586). The combined CPU change for the eight fixed workloads was −0.621% (−1.404 to +0.018).
+
+In the first full run DeltaBlue and native React also looked slower, while the position feed and Hono looked faster. We checked these alongside React server rendering with three fresh groups of duplicate binaries on each host. Each group rotates all four executables through every position. Each round compares the means of each pair of copies. The last column uses the nine group medians as the units of comparison. The repeated cases were selected after the first run.
+
+| CPU time | First comparison | Repeat by round | Repeat by group |
+|---|---:|---:|---:|
+| DeltaBlue | +1.587% (+0.047 to +5.830) | −0.354% (−0.821 to +0.606) | −0.158% (−0.616 to +0.755) |
+| Native React | +0.373% (+0.061 to +0.581) | +0.207% (−0.094 to +0.495) | +0.036% (−1.058 to +0.499) |
+| React server rendering | +0.417% (+0.135 to +0.725) | +0.200% (−0.043 to +0.423) | +0.337% (−0.221 to +1.347) |
+| Position feed | −0.547% (−0.781 to −0.014) | −0.013% (−0.378 to +0.347) | +0.396% (−0.499 to +1.562) |
+| Hono | −0.606% (−1.129 to −0.064) | +0.032% (−0.374 to +0.397) | +0.080% (−0.834 to +0.797) |
+
+Each repeated application had 432 rounds. DeltaBlue had 36. All five workloads had repeat intervals that included zero. React server rendering still had a positive CPU estimate in both runs, so a small cost remains possible. Total CPU time across the 13 applications showed no clear change.
+
+### What the constructor saves
+
+Each loop warms up with 6,000 calls, then times 180,000 calls while retaining the last 64 objects. We ran 32 pairs per Mac and checked each result against Bun and Node.
+
+| Time in the loop | 96 pairs |
+|---|---:|
+| Fractional values with defaults | −8.426% (−8.983 to −8.019) |
+| Zero, integer and fraction with defaults | −9.781% (−10.422 to −8.946) |
+| Fractional values copied directly | −8.805% (−9.670 to −8.093) |
+
+The regression test replaces the initializer after warmup, adds a throwing setter and overrides `apply`. It covers both signs of infinity, NaN and signed zero. It checks the interpreter and JIT output and every fuel pause at five budgets, including a run with no room for extra JIT roots. A separate test exercised all eight default masks. Its 57 output lines agreed with Bun and Node, and the interpreter and JIT agreed at 25 fuel limits. The [data](results-js-engines-m6-jit.json) under `arm64ForwardedTriples` includes the individual trials, sources for the loops and checks, release hashes and timing estimates.
+
+### Forwarded constructors against Bun 1.5.0 and Node 26.15.1
+
+The classic V8-v7 scores measure throughput. The matched runs above hold work constant. Despite the improvement in fixed-work RayTrace, Ibex still trails both engines on the standard RayTrace benchmark. All engines ran on shared machines and their load varied during the comparison.
+
+The Exact shop took 0.166 ms in the M6 release with the JIT enabled and 0.163 ms with the JIT switched off in that same executable. On Ryzen the corresponding times were 0.453 ms and 0.585 ms. The [Android device comparison](jitless-arm-mobile.md#android-interpreter-and-experimental-jit-on-december-18) used separate interpreter and JIT builds.
+
+Each machine ran three rotations of the classic V8-v7 script and used 48 samples per bundled workload and 36 per additional application. The M6 columns use medians over nine scores per engine and three host estimates per application. Ten apps use integer millisecond timers. Small differences can change the win count on another run. On M6, Ibex led both peers on 2/8 V8-v7 scores, 2/13 in-app timings and 10/13 whole-process timings. On Ryzen it led on 6/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. Counts use strict comparisons and exclude the overall score.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 6556 | **81406** | 61761 | **45970** | 45229 | 39344 |
+| DeltaBlue | 10552 | 125366 | **142960** | **97815** | 70092 | 91236 |
+| Crypto | 30594 | **110876** | 64418 | **59701** | 53796 | 48196 |
+| RayTrace | 26808 | **227251** | 166276 | 76441 | **109666** | 104042 |
+| EarleyBoyer | 20797 | 115348 | **134144** | 55564 | 72299 | **73849** |
+| RegExp | **35003** | 30670 | 18657 | **17764** | 17655 | 10393 |
+| Splay | 32067 | **44584** | 34554 | **45056** | 25279 | 17472 |
+| NavierStokes | **76350** | 56039 | 60338 | **69016** | 42993 | 48282 |
+| Score | 24409 | **83817** | 68199 | **52982** | 47637 | 43648 |
+
+| M6, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 9 | **7** | 13 | **12.5052** | 17.1576 | 39.0795 |
+| react-dom-ssr | 19 | **12** | 17 | **24.8546** | 25.2487 | 45.1017 |
+| edge-api-hono | 4 | 4 | 4 | **7.0668** | 12.6522 | 28.1317 |
+| graphql-engine | 24 | **18** | 18.5 | **30.167** | 34.0702 | 48.6435 |
+| search-etl-minisearch | 22 | **20** | 27 | **25.7807** | 29.3879 | 52.8602 |
+| css-linter-postcss | 14 | 8 | 8 | 16.1426 | **15.7617** | 31.0257 |
+| prettier-format-js | 71 | **43** | 46 | 81.5058 | **64.508** | 84.5007 |
+| async-sse-pipeline | 4 | **3** | 4 | **7.1222** | 14.0684 | 32.6205 |
+| protocols-msgpack-xml-csv | 30 | **15** | 18 | 33.354 | **25.5221** | 42.694 |
+| spatial-delaunay-rbush | 19 | **12** | 15 | **21.7222** | 21.8508 | 40.5976 |
+| exact3-shop-page | **0.166** | 0.192 | 0.317 | **5.263** | 14.757 | 28.446 |
+| server-access-log | **0.362** | 0.433 | 0.709 | **8.198** | 16.081 | 34.651 |
+| server-position-feed | 0.599 | **0.474** | 0.807 | **10.137** | 17.74 | 35.126 |
+
+| Ryzen, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 29.5 | **19.8813** | 35.9943 | 61.7259 |
+| react-dom-ssr | 44 | **31** | 40 | **55.7532** | 63.8185 | 82.2467 |
+| edge-api-hono | 11 | **10** | 14 | **18.6094** | 31.8684 | 45.4478 |
+| graphql-engine | 47 | 47 | 51 | **62.4616** | 86.131 | 102.7509 |
+| search-etl-minisearch | 45 | **42** | 56 | **52.1765** | 68.0895 | 93.7956 |
+| css-linter-postcss | 31 | **22** | 31 | **38.7913** | 47.6128 | 67.8174 |
+| prettier-format-js | 122 | 102 | **98** | **140.3086** | 148.2713 | 157.4175 |
+| async-sse-pipeline | 8 | **6** | 10 | **15.5942** | 28.6826 | 45.508 |
+| protocols-msgpack-xml-csv | 54 | **40** | 58 | **63.9411** | 69.0953 | 96.8142 |
+| spatial-delaunay-rbush | 27 | **22** | 35 | **33.5228** | 44.2117 | 68.5843 |
+| exact3-shop-page | 0.453 | **0.447** | 0.765 | **10.147** | 26.558 | 40.079 |
+| server-access-log | **1.063** | 1.189 | 1.995 | **18.396** | 35.578 | 59.757 |
+| server-position-feed | 1.47 | **0.992** | 1.797 | **23.329** | 32.954 | 55.576 |

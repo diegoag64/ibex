@@ -1480,3 +1480,10 @@ L_call_jit_slow: {
 }
 #endif
 }
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* Keep the compact JIT entry separate from the interpreter dispatch loop. */
+uint32_t ibex_init_triple(VmState *vm, CallFrame *fp, uint64_t cv, const uint64_t *args) {
+    return init_triple(vm, fp, cv, args);
+}
+#endif

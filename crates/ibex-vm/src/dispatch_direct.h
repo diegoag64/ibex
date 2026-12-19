@@ -142,6 +142,10 @@ IBEX_ALWAYS_INLINE int ibex_init_pair(
     return 1;
 }
 
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+uint32_t ibex_init_triple(VmState *vm, CallFrame *fp, uint64_t cv, const uint64_t *args);
+#endif
+
 int ibex_init_factory(VmState *vm, uint8_t *cage, const FuncExecMeta *f, CallFrame *frame,
                       uint64_t *args, uint64_t *result);
 

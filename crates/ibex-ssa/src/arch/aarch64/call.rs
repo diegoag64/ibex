@@ -775,6 +775,45 @@ fn derived_record_keeps_saved_callees_and_resumes_after_effects() {
     }
 }
 
+// @ref LLP 0007.019#2.2 — keep both entry charges and recheck the
+// forwarded method, its apply lookup and all three field transitions.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn forwarded_triples_preserve_defaults_hooks_and_pauses() {
+    use super::packed::tests::run;
+    let src = r#"
+      function Point(){ this.init.apply(this,arguments); }
+      Point.prototype.init=function(x,y,z){ this.x=x||0; this.y=y||0; this.z=z||0; };
+      function scale(p,b){ return new Point(p.x*b,p.y*b,p.z*b); }
+      var p={x:1.25,y:-2.5,z:0.125}, sum=0, calls=0;
+      for(var i=1;i<=80;i++){
+        var a=scale(p,i);
+        sum+=a.x+a.y+a.z;
+      }
+      var b=scale({x:-0,y:NaN,z:Infinity},1);
+      print(sum,Object.is(b.x,0),b.y,b.z,a.x,a.y,a.z);
+      Point.prototype.init=function(x,y,z){ this.x=x; this.y=y; this.z=z; };
+      for(var j=0;j<40;j++) sum+=scale(p,j).z;
+      var c=scale({x:-0,y:NaN,z:-Infinity},1);
+      print(sum,Object.is(c.x,-0),Number.isNaN(c.y),c.z);
+      Object.defineProperty(Point.prototype,"z",{set:function(v){ ++calls; throw this.y+v; }});
+      try{ scale(p,2); }catch(e){ print(e,calls); }
+      Point.prototype.init.apply=function(obj,args){ ++calls; obj.x=args[2]+10; };
+      print(scale(p,3).x,calls,b.y,a.z);
+    "#;
+    CONSTRUCT_ARITIES.set(0);
+    for step in [1, 7, 19, 53, u64::MAX] {
+        let expected = run(src, step, false);
+        assert!(expected.0.contains("10.375"));
+        assert_eq!(run(src, step, true), expected, "step {step}");
+    }
+    if std::env::var_os("IBEX_JIT_NO_NUMERIC_FACTORY").is_none()
+        && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+    {
+        assert_ne!(CONSTRUCT_ARITIES.get() & (1 << 3), 0);
+    }
+}
+
 #[test]
 fn direct_fill_preserves_arguments_and_frame_bounds() {
     let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());

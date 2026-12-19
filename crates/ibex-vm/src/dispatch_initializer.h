@@ -234,6 +234,66 @@ IBEX_ALWAYS_INLINE const FuncExecMeta *init_forward_plan(
     return init_forward_uncached(vm, cage, ctor, shape, argc, remaining, final_shape);
 }
 
+IBEX_ALWAYS_INLINE uint32_t init_forward_fields(
+    VmState *vm, uint8_t *cage, const FuncExecMeta *target, uint8_t *inst, uint32_t shape,
+    const uint64_t *args, uint32_t argc
+) {
+    uint32_t values[8];
+    /* The only consumer of the fresh arguments object is the checked apply.
+     * Its dense slots would contain the incoming values in exactly this order.
+     * Allocate only the surviving field boxes. A miss can still discard them. */
+    if (target->init_data == (1u << argc) - 1u) {
+        /* @ref LLP 0007.019#2.2 — unroll packing and publication for three
+         * numeric fields. A miss can still use per-field reservations. */
+        int packed = argc == 3 ? init_numbers(vm, cage, args, 3, inst, shape)
+                               : init_numbers(vm, cage, args, argc, inst, shape);
+        if (packed) return 2;
+    }
+    uint32_t saved = vm->nursery_ptr;
+    for (uint32_t i = 0; i < argc; ++i) {
+        uint64_t v = args[i];
+        if ((v & PTAG_MASK) == PTAG_CELL || v == ETAG_EMPTY) goto retry;
+        if (target->init_data & (1u << i)) {
+            if (v >= FIRST_TAG_BITS) goto retry;
+            double n = u64_to_f64(v);
+            if (n == 0.0 || n != n) v = 0;
+        }
+        if (!try_pack_sv_fast(vm, cage, v, &values[i])) goto retry;
+    }
+    memcpy(inst + 16, values, argc * 4u);
+    memcpy(inst + 4, &shape, 4);
+    return 2;
+retry:
+    vm->nursery_ptr = saved;
+    return 0;
+}
+
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0007.019#2.2 — reserve the ordinary receiver and all
+ * three possible boxes. A miss can discard the entire reservation. */
+IBEX_ALWAYS_INLINE uint32_t init_triple(VmState *vm, CallFrame *fp, uint64_t cv, const uint64_t *args) {
+    uint8_t *cage = vm->cage_base;
+    uint32_t off = vm->nursery_ptr;
+    if (!off || off > vm->nursery_end || vm->nursery_end - off < 64u + 3u * SIZE_BOXED_DOUBLE_CELL ||
+        vm->fuel_budget_left <= 2u || vm->aot_depth >= IBEX_AOT_MAX_DEPTH || !vm->jit_fns ||
+        fp + 1 >= vm->frames_end) return 0;
+    uint32_t id, shape, proto;
+    const FuncExecMeta *ctor = ctor_target(vm, cage, cv, &id, &shape, &proto);
+    if (!ctor || ctor->init_kind != INIT_FORWARD || ctor->aot_fn || !ctor->code || vm->jit_fns[id]) return 0;
+    size_t need = ctor->num_regs < 3u ? 3u : ctor->num_regs;
+    size_t avail = (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs));
+    if (avail < need) return 0;
+    uint32_t final_shape;
+    const FuncExecMeta *target = init_forward_plan(vm, cage, ctor, shape, fp + 1, 3u,
+                                                   avail - need, vm->fuel_budget_left, &final_shape);
+    if (!target || target->init_kind == INIT_NESTED) return 0;
+    uint8_t *inst = ctor_allocate(vm, cage, final_shape, proto);
+    if (init_forward_fields(vm, cage, target, inst, final_shape, args, 3u)) return off;
+    vm->nursery_ptr = off;
+    return 0;
+}
+#endif
+
 IBEX_ALWAYS_INLINE uint32_t init_global_ctor(
     VmState *vm, uint8_t *cage, const Pic4 *ics, uint32_t count
 ) {
@@ -526,36 +586,7 @@ __attribute__((noinline)) uint32_t ibex_initialize_general(
                                      remaining - target->num_regs, budget - 1);
         return ticks ? ticks + 1 : 0;
     }
-    shape = final_shape;
-
-    uint32_t values[8];
-    /* The only consumer of the fresh arguments object is the checked apply.
-     * Its dense slots would contain the incoming values in exactly this order.
-     * Allocate only the surviving field boxes. A miss can still discard them. */
-    if (target->init_data == (1u << argc) - 1u) {
-        /* @ref LLP 0007.019#2.2 — unroll packing and publication for three
-         * numeric fields. A miss can still use per-field reservations. */
-        int packed = argc == 3 ? init_numbers(vm, cage, args, 3, inst, shape)
-                               : init_numbers(vm, cage, args, argc, inst, shape);
-        if (packed) return 2;
-    }
-    uint32_t saved = vm->nursery_ptr;
-    for (uint32_t i = 0; i < argc; ++i) {
-        uint64_t v = args[i];
-        if ((v & PTAG_MASK) == PTAG_CELL || v == ETAG_EMPTY) goto retry;
-        if (target->init_data & (1u << i)) {
-            if (v >= FIRST_TAG_BITS) goto retry;
-            double n = u64_to_f64(v);
-            if (n == 0.0 || n != n) v = 0;
-        }
-        if (!try_pack_sv_fast(vm, cage, v, &values[i])) goto retry;
-    }
-    memcpy(inst + 16, values, argc * 4u);
-    memcpy(inst + 4, &shape, 4);
-    return 2;
-retry:
-    vm->nursery_ptr = saved;
-    return 0;
+    return init_forward_fields(vm, cage, target, inst, final_shape, args, argc);
 }
 
 /* @ref LLP 0007.019#2.2 — for an arbitrary initializer keep both guest
