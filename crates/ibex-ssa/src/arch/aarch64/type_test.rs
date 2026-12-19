@@ -2,7 +2,46 @@
 use super::*;
 use ibex_bc::spec::*;
 
+// @ref LLP 0032.001#2.1 — only the branch may consume the comparison.
+// Count snapshot uses too. Moving the test past a live instruction could lose the operand.
+pub(super) fn nullish_branches(hir: &HirFunction) -> Vec<Option<ValId>> {
+    let mut result = Vec::new();
+    let mut counts = None;
+    for (bi, block) in hir.blocks.iter().enumerate() {
+        let Terminator::Branch { cond, .. } = block.term else { continue };
+        if !matches!(hir.inst(cond).op, HirOp::TaggedIsNullish(_)) {
+            continue;
+        }
+        let last = block.insts.iter().rev().map(|id| &hir.insts[id.0 as usize]).find(|i| !i.dead);
+        if last.map(|i| i.val) != Some(cond) {
+            continue;
+        }
+        let (uses, edges) = counts.get_or_insert_with(|| {
+            let (mut uses, edges) = hir.value_use_counts();
+            for state in &hir.deopts {
+                for &(_, v) in &state.reg_map {
+                    uses[v.0 as usize] += 1;
+                }
+            }
+            (uses, edges)
+        });
+        if uses[cond.0 as usize] == 0 && edges[cond.0 as usize] == 1 {
+            result.resize(bi + 1, None);
+            result[bi] = Some(cond);
+        }
+    }
+    result
+}
+
 impl Arm64Emitter<'_> {
+    pub(super) fn branch_if_present(&mut self, cond: ValId, target: Label) {
+        let HirOp::TaggedIsNullish(value) = self.hir.inst(cond).op else { unreachable!() };
+        self.load_gp(X_SCR0, value);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.test_nullish(X_SCR0, X_SCR1);
+        a.b_cond(ArmCond::Ne, target);
+    }
+
     pub(super) fn type_test(&mut self, dst: ValId, val: ValId, tag: u8) {
         self.load_gp(X_SCR0, val);
         test(&mut Arm64Asm::new(&mut self.buf), tag);
@@ -97,6 +136,57 @@ fn object(a: &mut Arm64Asm<'_>, kind: u8, negate: bool) {
     a.buf.bind(yes);
     a.mov_imm64(X_SCR0, u64::from(!negate));
     a.buf.bind(done);
+}
+
+#[cfg(all(test, unix, feature = "jit", target_arch = "aarch64"))]
+#[test]
+fn nullish_mask_checks_every_tag_and_the_payload() {
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let mut buf = CodeBuf::new();
+    let mut a = Arm64Asm::new(&mut buf);
+    a.test_nullish(0, 1);
+    a.cset_w(0, ArmCond::Eq);
+    a.ret();
+    let entry = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+    // SAFETY: this AAPCS64 leaf touches only X0, X1 and flags. The engine owns its code.
+    let probe: unsafe extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute(entry) };
+    let check = |bits| {
+        let expected = bits == VAL_ETAG_NULL || bits == VAL_ETAG_UNDEFINED;
+        assert_eq!(unsafe { probe(bits) }, u64::from(expected), "{bits:#018x}");
+    };
+    for tag in 0..(1u64 << 17) {
+        check(tag << 47);
+        check((tag << 47) | 1);
+    }
+    for bit in 0..64 {
+        check(VAL_ETAG_UNDEFINED ^ (1 << bit));
+        check(VAL_ETAG_NULL ^ (1 << bit));
+    }
+}
+
+#[cfg(all(test, unix, feature = "jit", target_arch = "aarch64"))]
+#[test]
+fn nullish_branches_preserve_falsy_values_and_loop_fuel() {
+    use super::packed::tests::run;
+    let src = r#"
+        function visit(x) {
+            let n = 0;
+            while (x != null) {
+                n = (n + 1) | 0;
+                x = x.next;
+            }
+            return n;
+        }
+        let total = 0;
+        const values = [null, undefined, 0, false, "", NaN, -0, {next:{next:null}}];
+        for (let i = 0; i < 80; ++i) total += visit(values[i % values.length]);
+        print(total);
+    "#;
+    for step in [u64::MAX, 1, 7, 19, 53] {
+        let expected = run(src, step, false);
+        assert_eq!(expected.0.trim(), "70");
+        assert_eq!(run(src, step, true), expected, "step {step}");
+    }
 }
 
 // @ref LLP 0032.002#2.4 — skipping the object arm can change fuel alone.

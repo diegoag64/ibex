@@ -263,6 +263,21 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x7217_041F | (rn << 5));
     }
 
+    // @ref LLP 0032.001#2.1 — bias undefined to zero and null to bit 47.
+    // TST Xtmp, #0xffff7fffffffffff checks every other bit, including the payload.
+    pub fn test_nullish(&mut self, value: u32, tmp: u32) {
+        use crate::abi::{VAL_ETAG_NULL, VAL_ETAG_UNDEFINED};
+        const BIAS: u64 = VAL_ETAG_UNDEFINED.wrapping_neg();
+        const {
+            assert!(BIAS == 13 << 47);
+            assert!(VAL_ETAG_NULL.wrapping_add(BIAS) == 1 << 47);
+        }
+        debug_assert_ne!(value, tmp);
+        self.mov_imm64(tmp, BIAS >> 47);
+        self.add_x_lsl(tmp, value, tmp, 47);
+        self.ins(0xF250_F81F | (tmp << 5));
+    }
+
     // ANDS WZR, Wn, Wm
     pub fn tst_w(&mut self, rn: u32, rm: u32) {
         self.ins(0x6A00_001F | (rm << 16) | (rn << 5));

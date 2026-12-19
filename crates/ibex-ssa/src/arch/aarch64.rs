@@ -152,8 +152,9 @@ pub fn emit_aarch64(
                 || packed_doubles() && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
     };
     em.emit_prologue();
+    let nullish = type_test::nullish_branches(hir);
     for bi in 0..hir.blocks.len() {
-        em.emit_block(bi)?;
+        em.emit_block(bi, nullish.get(bi).copied().flatten())?;
     }
     let deopt_stubs = em.emit_all_deopt_stubs();
     let (bytes, hot_len) = em.buf.finish()?;
@@ -619,7 +620,7 @@ impl<'a> Arm64Emitter<'a> {
         self.buf.bind(lbl_done);
     }
 
-    fn emit_block(&mut self, bi: usize) -> Result<(), String> {
+    fn emit_block(&mut self, bi: usize, nullish: Option<ValId>) -> Result<(), String> {
         self.buf.set_section(Section::Hot);
         let lbl = self.bb_labels[bi];
         self.buf.bind(lbl);
@@ -640,7 +641,7 @@ impl<'a> Arm64Emitter<'a> {
         let inst_ids = self.hir.blocks[bi].insts.clone();
         for (at, iid) in inst_ids.iter().enumerate() {
             let inst = self.hir.insts[iid.0 as usize].clone();
-            if !inst.dead {
+            if !inst.dead && Some(inst.val) != nullish {
                 self.emit_inst(&inst, &inst_ids[..at])?;
             }
         }
@@ -677,9 +678,13 @@ impl<'a> Arm64Emitter<'a> {
                 then_backedge,
                 else_backedge,
             } => {
-                self.load_gp(X_SCR0, cond);
                 let lbl_else = self.buf.new_label();
-                Arm64Asm::new(&mut self.buf).cbz_w(X_SCR0, lbl_else);
+                if nullish == Some(cond) {
+                    self.branch_if_present(cond, lbl_else);
+                } else {
+                    self.load_gp(X_SCR0, cond);
+                    Arm64Asm::new(&mut self.buf).cbz_w(X_SCR0, lbl_else);
+                }
                 self.emit_edge_moves(then_bb.0 as usize, &then_args);
                 if then_backedge {
                     let target_pc = self.hir.blocks[then_bb.0 as usize].bc_pc;
@@ -1346,13 +1351,8 @@ impl<'a> Arm64Emitter<'a> {
             HirOp::TaggedIsNullish(val) => {
                 self.load_gp(X_SCR0, *val);
                 let mut a = Arm64Asm::new(&mut self.buf);
-                a.mov_imm64(X_SCR1, VAL_ETAG_UNDEFINED);
-                a.cmp_x(X_SCR0, X_SCR1);
-                a.cset_w(X_SCR2, ArmCond::Eq);
-                a.mov_imm64(X_SCR1, VAL_ETAG_NULL);
-                a.cmp_x(X_SCR0, X_SCR1);
+                a.test_nullish(X_SCR0, X_SCR1);
                 a.cset_w(X_SCR0, ArmCond::Eq);
-                a.orr_w(X_SCR0, X_SCR0, X_SCR2);
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::ToTruthy(val) => {
