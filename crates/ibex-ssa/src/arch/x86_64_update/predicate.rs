@@ -31,22 +31,16 @@ impl X64Emitter<'_> {
         slot: u16,
         again: Label,
         reservation: Option<Resume>,
-        keep_field: bool,
     ) {
         use Gpr::Rdi;
         let slow = self.bb_labels[w.yes];
         let reserved = reservation.is_some();
         let off = |n: u16| OBJ_OFF_SLOTS as i32 + 4 * i32::from(n);
-        // A reserved advance can keep the next packed field in SCR2
-        // through the tag and fuel checks. Load the owner at the store.
-        if !keep_field {
-            self.load_gp(SCR2, w.owner);
-        }
+        // Keep the owner available for the store while checking the next link.
+        self.load_gp(SCR2, w.owner);
         self.load_gp(Rdi, receiver);
         let mut a = X64Asm::new(&mut self.buf);
-        if !keep_field {
-            a.mov32_rr(SCR2, SCR2);
-        }
+        a.mov32_rr(SCR2, SCR2);
         a.mov32_rr(Rdi, Rdi);
         a.mov_rm32_sib(SCR1, R_CAGE, Rdi, 1, off(w.source));
         a.test32_ri(SCR1, SV_TAG_MASK);
@@ -69,12 +63,7 @@ impl X64Emitter<'_> {
             // Validate the next predicate before committing the advance.
             // The owner cannot alias a link. A miss takes the original
             // true arm without charging either the backedge or predicate.
-            if keep_field {
-                a.mov_rm32_sib(SCR2, R_CAGE, SCR1, 1, off(slot));
-                a.mov32_rr(Rdi, SCR2);
-            } else {
-                a.mov_rm32_sib(Rdi, R_CAGE, SCR1, 1, off(slot));
-            }
+            a.mov_rm32_sib(Rdi, R_CAGE, SCR1, 1, off(slot));
             a.and32_ri(Rdi, SV_TAG_MASK);
             a.cmp32_ri(Rdi, SV_TAG_SMI as i32);
             a.jcc(Cc::Ne, slow);
@@ -101,15 +90,7 @@ impl X64Emitter<'_> {
             a.jcc(Cc::Be, slow);
             a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
         }
-        if keep_field {
-            self.load_gp(Rdi, w.owner);
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov32_rr(Rdi, Rdi);
-            a.mov_mr32_sib(R_CAGE, Rdi, 1, off(w.dest), SCR1);
-        } else {
-            a.mov_mr32_sib(R_CAGE, SCR2, 1, off(w.dest), SCR1);
-        }
-        let mut a = X64Asm::new(&mut self.buf);
+        a.mov_mr32_sib(R_CAGE, SCR2, 1, off(w.dest), SCR1);
         a.mov_ri64(Rdi, VAL_PTAG_OBJECT);
         a.or_rr(Rdi, SCR1);
         // The backedge and the repeated shape checks produce exactly
@@ -117,9 +98,9 @@ impl X64Emitter<'_> {
         self.store_gp(w.cursor, Rdi);
         self.store_gp(receiver, Rdi);
         let mut a = X64Asm::new(&mut self.buf);
-        if !keep_field {
-            a.mov_rm32_sib(SCR2, R_CAGE, SCR1, 1, off(slot));
-        }
+        // The owner has a distinct shape and no safepoint intervened.
+        // The reserved path already validated this word before committing.
+        a.mov_rm32_sib(SCR2, R_CAGE, SCR1, 1, off(slot));
         a.jmp(again);
     }
 
@@ -241,25 +222,16 @@ impl X64Emitter<'_> {
             } else {
                 (yes_lbl, no_lbl)
             };
-            let keep_field =
-                reservation.is_some() && std::env::var_os("IBEX_JIT_NO_WALK_VALUE").is_none();
             let first = left.flags(&mut a, SCR3, and);
             a.jcc(first, take);
-            if keep_field {
-                // The true edge falls through for both conjunction and disjunction.
-                let reject = right.flags(&mut a, SCR0, true);
-                a.jcc(reject, no_lbl);
-            } else {
-                let second = right.flags(&mut a, SCR0, and);
-                a.jcc(second, take);
-                a.jmp(other);
-            }
+            let second = right.flags(&mut a, SCR0, and);
+            a.jcc(second, take);
+            a.jmp(other);
             self.buf.bind(yes_lbl);
-            self.emit_walk(w, receiver, slot, again, reservation, keep_field);
+            self.emit_walk(w, receiver, slot, again, reservation);
             if let Some((d, entry)) = dispatch {
                 self.buf.bind(no_lbl);
-                let value = if keep_field { receiver } else { w.cursor };
-                self.emit_dispatch(d, w, entry.start, value);
+                self.emit_dispatch(d, w, entry.start);
                 if let Some(((resume, normal), saved)) = entry.resume.zip(d.resume) {
                     self.buf.bind(resume);
                     self.resume_walk(
@@ -1075,6 +1047,8 @@ fn forwarded_walk_reloads_global_and_observes_child_mutation() {
         "trip=true;zzGate=6;",
         "head.task.route=function(){zzGate=6;head.next.next.task=new Sink(null);return this.next;};",
         "zzGate=8; head.next.next.x=0.25;",
+        "head.next.x=0;head.next.next.x=1;head.next.next.next.x=0;",
+        "limit=8;head.next.x=-268435456;head.next.next.x=268435455;",
         "Object.defineProperty(head,'key',{get(){++hits;head.x=2.25;return 3;}});",
         "Object.defineProperty(Sink.prototype,'route',{get(){hits++;throw 11;}});",
         "head.next.next.task.route=function(){Sink.prototype.route=function(){hits+=9;return null;};return this.next;};",

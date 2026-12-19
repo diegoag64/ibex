@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, a fixed amount of Richards used **7.93% less CPU time on Ryzen** and **1.14% less on M6**. The Ryzen lead over Bun in the full suite did not hold in isolated runs. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 11/13 whole-process timings on M6 and 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#richards-and-guarded-field-stores)
+
 On December 19, 2026, the macOS ARM64 JIT used **3.834% less CPU time** on the MessagePack, XML and CSV workload across 648 paired runs. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 10/13 whole-process timings on M6 and 4/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#cached-byte-reads-on-macos-arm64)
 
 On December 19, 2026, the macOS ARM64 JIT used **2.755% less CPU time** on fixed-work DeltaBlue across 45 matched runs. Its isolated DeltaBlue score changed by +3.087% (−1.917 to +5.545). Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 3/13 in-app timings and 11/13 whole-process timings on M6 and 4/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#repeated-collection-bounds-on-macos-arm64)
@@ -9195,3 +9197,132 @@ Each machine ran three rotations of the classic V8-v7 script and used 48 samples
 | exact3-shop-page | 0.466 | **0.448** | 0.75 | **10.752** | 26.175 | 40.37 |
 | server-access-log | **1.069** | 1.182 | 1.984 | **18.89** | 34.794 | 59.738 |
 | server-position-feed | 1.473 | **0.995** | 1.743 | **23.463** | 33.028 | 55.149 |
+
+## Richards and guarded field stores
+
+The new JIT used **7.93% less CPU time on Ryzen** and **1.14% less on the three M6 Minis** for a fixed amount of Richards. The standard V8-v7 score measures throughput over a time limit. In the full suite Ibex edged out Bun on Ryzen by 420 points. Bun led in the longer isolated comparison. On M6 both peers remained much faster.
+
+On x86-64, a loop following object links keeps the owner ready for the store and reloads the next integer field. Both comparisons branch in the same direction. Before committing a reserved step, the loop checks the field and the remaining fuel. The owner and cursor have different shapes and no call or safepoint intervenes before the reload. Dispatch reads the rooted cursor. See [LLP 0032.003 §2.2](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md).
+
+On ARM64, field stores use immediate comparisons when the constants fit and defer zero extension of the receiver until the helper needs it. A packed integer read uses an immediate tag mask. The macOS numeric store path now checks for an exact tagged null before trying a number conversion. A match can store compact null directly after the receiver checks. See [LLP 0032.001 §2.3](../llp/0032.001-ssa-compile-cost-collapse-and-compact-exits.rfc.md).
+
+### Fixed work and application checks
+
+We used Rust 1.99.1 in release mode with the JIT and compared against [fcaa7734](https://github.com/expo/ibex/commit/fcaa7734b8c4479f8c576a4198f24164b9062991). Every fresh process had to match output and fuel on identical bytecode. Each fixed Richards run used 104,262,006 fuel. After one warmup, we shuffled workloads and rotated the order of the executables. The tables give median paired percentage changes and individual 95% intervals from 4,000 bootstrap resamples of rounds. Negative times favor the change. Instruction counts compare medians of three additional runs per build on each Mac.
+
+| Fixed Richards | Pairs | CPU time | Elapsed time | Instructions retired |
+|---|---:|---:|---:|---:|
+| M6 D | 48 | −1.652% (−2.452 to −0.761) | −1.757% (−3.120 to −0.874) | −2.005% |
+| M6 E | 48 | −0.952% (−1.133 to −0.786) | −0.957% (−1.127 to −0.742) | −2.011% |
+| M6 F | 48 | −1.223% (−2.134 to −0.213) | −1.230% (−2.131 to −0.223) | −2.011% |
+| M6 pooled | 144 | −1.140% (−1.309 to −0.927) | −1.097% (−1.339 to −0.889) |  |
+| Ryzen 5 3600 | 90 | −7.930% (−8.378 to −7.588) | −7.924% (−8.346 to −7.593) |  |
+
+Each host ran six pairs of all eight fixed workloads and 24 pairs of all 13 applications. The Richards table includes 42 additional pairs per Mac and 84 on Ryzen. For each group below, we summed the times within each round before forming ratios.
+
+| Total CPU time | M6 | Ryzen |
+|---|---:|---:|
+| Eight fixed workloads | −0.094% (−0.892 to +1.417) | −0.790% (−1.261 to +2.649) |
+| Thirteen applications | +0.066% (−0.080 to +0.128) | −0.165% (−0.738 to +0.140) |
+
+On M6 the initial change in position feed CPU time was +0.279% (+0.022 to +0.752). In a separate 540-pair repeat, 180 per Mini, the change was −0.030% (−0.119 to +0.134). The initial increase did not repeat.
+
+### Choosing the generated instructions
+
+Disabling the existing packed link walk increased CPU time by 402.8% on Ryzen and 6.9% on Mini F in the first fixed-work checks. On Ryzen, disabling the part that carried the next field across the store saved 7.63% in a 64-round repeat. That switch also changed the second branch and the source of the dispatch value. We separated the three choices in a diagnostic build. Each row compares against the same binary with all three changes off. We rotated the eight configurations over 24 fixed rounds and eight separate rounds using the isolated Richards scoring harness. Positive score changes favor the change.
+
+| x86-64 change | Fixed CPU time | Isolated score |
+|---|---:|---:|
+| Branch direction | −5.105% (−6.426 to −4.064) | −0.286% (−0.458 to +0.070) |
+| Reload field | −7.586% (−8.403 to −6.945) | +0.231% (−0.876 to +0.869) |
+| Read rooted cursor | −0.289% (−0.943 to +1.436) | −0.191% (−0.761 to +0.508) |
+| Branch and reload | −8.234% (−9.123 to −6.865) | +0.567% (−0.244 to +1.126) |
+| Branch and cursor | −5.243% (−6.487 to −4.289) | −0.741% (−1.095 to +0.639) |
+| Reload and cursor | −7.702% (−8.670 to −6.378) | −0.244% (−1.006 to +0.917) |
+| All three | −8.168% (−8.711 to −7.443) | +0.168% (−0.671 to +1.279) |
+
+On fixed work, the field reload alone saved 7.59% CPU time. In the timed harness every interval for the score change included zero. In separate Ryzen traces, only function 31 changed between the previous and new builds. Its generated code occupied 18,864 bytes in the fixed driver and 18,768 bytes in the timed one. In each driver 1,882 bytes differed between builds. The first difference was at offset 3,150 in the fixed driver and 3,106 in the timed one. The traces establish different instruction positions across drivers. They do not establish why the speedup differs.
+
+The three Minis tried different ARM64 changes in parallel. Each row is an exploratory comparison with the parent on one machine. We kept the store changes tested on Mini E, extended the immediate comparisons to overflow storage, and retested the release on all three.
+
+| ARM64 trial | Mini | Pairs | Fixed CPU time | Retired instructions |
+|---|---|---:|---:|---:|
+| Direct null store | D | 16 | −1.108% (−1.659 to −0.534) | −0.751% |
+| Immediate comparisons and deferred extension | E | 16 | −0.176% (−0.427 to +0.137) | −1.119% |
+| Combined header check | F | 16 | −0.392% (−3.017 to +2.203) | −0.775% |
+| Compare packed fields directly | D | 20 | −0.454% (−3.509 to +4.352) | −0.681% |
+| Move owner checks and fuel load out of the loop | E | 20 | +0.317% (+0.099 to +0.611) | +0.191% |
+| Packed comparisons and moved checks | F | 20 | −2.315% (−8.172 to +1.586) | −0.615% |
+| Store changes and packed comparisons | D | 24 | +1.915% (−2.773 to +8.453) | −2.651% |
+| Null store, immediate comparisons and integer tag mask | E | 24 | −1.323% (−1.612 to −0.956) | −2.010% |
+| Null store and packed comparisons | F | 24 | −0.925% (−4.774 to +0.523) | −1.474% |
+
+### Richards under the V8-v7 timer
+
+For this separate test, we restricted the list of suites to Richards immediately before `RunSuites`. The benchmark body, warmup and scoring stayed intact. Each round launched the previous Ibex, new Ibex, Bun and Node in fresh processes. Every four rounds each executable appeared once in each position. The score columns are medians. Changes are medians of paired ratios, so their signs can differ from comparing the two independent medians on shared hosts.
+
+| Host | Rounds | Previous | New | Bun | Node | New vs previous | New vs Bun | New vs Node | Wins over both |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| M6 | 24 | 11791 | 11671 | 92359 | 78051 | +1.659% (+0.650 to +2.713) | −87.323% (−87.684 to −87.132) | −85.108% (−85.655 to −84.796) | 0 |
+| Ryzen | 16 | 46058.5 | 46316 | 47096.5 | 38233.5 | +0.489% (−0.341 to +0.992) | −3.259% (−5.747 to −0.423) | +20.793% (+19.831 to +23.666) | 4 |
+
+The isolated score improved in the paired M6 runs. The Ryzen interval includes no change. Separate traces on Mini D and Ryzen show what the JIT compiled and how often the code returned to the interpreter through a deoptimization exit. The timer lets the amount of work vary. Only the fixed driver guarantees the same amount of work.
+
+| Trace | Functions compiled, previous / new | Deoptimizations, previous / new |
+|---|---:|---:|
+| M6 D, fixed | 17 / 17 | 1 / 1 |
+| M6 D, timed | 18 / 18 | 23 / 23 |
+| Ryzen, fixed | 17 / 17 | 1489 / 1489 |
+| Ryzen, timed | 18 / 18 | 18199 / 17556 |
+
+Release tests covered changes to the next link, signed integer boundaries, alternating references and nulls, frozen receivers and setters. The affected tests also passed with GC stress enabled. The JIT-free VM tests on M6 used `web-apis` and `host-time-zone`.
+
+The `linkedFieldReads` entry in [the results file](results-js-engines-m6-jit.json) includes the raw rounds, checksums, machine counters, control settings and isolated runs.
+
+### Results against Bun 1.5.0 and Node 26.15.1
+
+Each machine ran three rotations of the classic V8-v7 script and used 48 samples per bundled workload and 36 per additional application. The M6 columns use medians over nine scores per engine and three host estimates per application. Ten apps use integer millisecond timers. Small differences can change the win count on another run. On M6, Ibex led both peers on 2/8 V8-v7 scores, 1/13 in-app timings and 11/13 whole-process timings. On Ryzen it led on 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. Counts use strict comparisons and exclude the overall score.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 11650 | **100625** | 73841 | **45762** | 45342 | 38599 |
+| DeltaBlue | 14857 | 142669 | **183464** | **97108** | 65873 | 92446 |
+| Crypto | 41318 | **127996** | 98385 | **59450** | 53556 | 47962 |
+| RayTrace | 39145 | **315901** | 232135 | 76811 | **108926** | 104042 |
+| EarleyBoyer | 28698 | 156768 | **196923** | 55653 | 72222 | **73734** |
+| RegExp | **46005** | 34128 | 27548 | 18147 | **18201** | 10455 |
+| Splay | 44706 | **52161** | 48471 | **45602** | 25759 | 17635 |
+| NavierStokes | **112042** | 67455 | 84588 | **69164** | 42950 | 48182 |
+| Score | 32654 | **106854** | 91240 | **52902** | 47536 | 42922 |
+
+| M6, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 6 | **4** | 9 | **8.4586** | 12.6169 | 29.171 |
+| react-dom-ssr | 15 | **9** | 12 | **19.1055** | 20.331 | 35.7566 |
+| edge-api-hono | 3 | 3 | 3 | **4.8505** | 10.766 | 22.6251 |
+| graphql-engine | 20 | 14 | 14 | **24.6136** | 26.3669 | 39.4039 |
+| search-etl-minisearch | 17 | **14** | 19 | **19.0857** | 22.1692 | 39.772 |
+| css-linter-postcss | 13 | 8 | 8 | **16.2402** | 16.9145 | 30.4546 |
+| prettier-format-js | 55 | 33 | **30.5** | 61.3541 | **49.7266** | 60.1785 |
+| async-sse-pipeline | 3 | **2** | 3 | **4.9566** | 10.2391 | 23.7383 |
+| protocols-msgpack-xml-csv | 26 | **13** | 16 | 29.3766 | **23.6181** | 38.4889 |
+| spatial-delaunay-rbush | 15 | **9** | 11 | **16.7525** | 17.0569 | 31.2968 |
+| exact3-shop-page | **0.156** | 0.162 | 0.235 | **4.25** | 13.001 | 23.416 |
+| server-access-log | 0.333 | **0.327** | 0.541 | **6.681** | 17.181 | 27.351 |
+| server-position-feed | 0.542 | **0.377** | 0.668 | **8.667** | 17.406 | 28.902 |
+
+| Ryzen, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.7092** | 36.0733 | 61.665 |
+| react-dom-ssr | 44 | **31** | 40 | **55.3217** | 63.8131 | 81.9112 |
+| edge-api-hono | 11 | **10** | 14 | **18.2253** | 31.5536 | 45.8032 |
+| graphql-engine | 47 | 47 | 50.5 | **61.4055** | 86.3552 | 102.4776 |
+| search-etl-minisearch | 44 | **42** | 56 | **51.5894** | 67.5416 | 94.3644 |
+| css-linter-postcss | 31 | **22** | 31 | **38.5843** | 47.0208 | 66.9948 |
+| prettier-format-js | 121 | 103.5 | **98** | **138.6936** | 149.6674 | 157.1488 |
+| async-sse-pipeline | 8 | **6** | 10 | **15.3804** | 28.4718 | 45.5174 |
+| protocols-msgpack-xml-csv | 54 | **40** | 58 | **63.885** | 68.836 | 96.2806 |
+| spatial-delaunay-rbush | 27 | **21.5** | 35 | **33.5474** | 43.9973 | 67.6619 |
+| exact3-shop-page | 0.455 | **0.441** | 0.738 | **9.408** | 26.209 | 40.171 |
+| server-access-log | **1.06** | 1.192 | 1.975 | **18.571** | 35.046 | 59.885 |
+| server-position-feed | 1.444 | **0.994** | 1.727 | **23.096** | 33.13 | 54.44 |

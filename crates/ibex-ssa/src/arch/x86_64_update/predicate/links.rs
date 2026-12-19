@@ -167,11 +167,9 @@ enum Inputs {
 }
 
 impl X64Emitter<'_> {
-    pub(super) fn emit_dispatch(&mut self, d: Dispatch, w: Walk, entry: Label, receiver: ValId) {
+    pub(super) fn emit_dispatch(&mut self, d: Dispatch, w: Walk, entry: Label) {
         let slow = self.bb_labels[w.no];
-        // The ordinary-object check makes the guarded receiver and
-        // cursor interchangeable until the reservation ends.
-        self.load_gp(SCR0, receiver);
+        self.load_gp(SCR0, w.cursor);
         self.load_gp(SCR3, w.owner);
         let mut a = X64Asm::new(&mut self.buf);
         // The guard can have returned a function's property storage.
