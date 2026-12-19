@@ -142,7 +142,43 @@ fn shared_argument_survives_nested_construction_and_replay() {
     check_traversal(src, 3, &["RECORD_REBUILD", "RECORD_CONTEXT"]);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+// @ref LLP 0032.002#2.4 — both arms can rebuild a pair before the outer allocation.
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[test]
+fn nested_record_calls_preserve_field_order_and_resume_once() {
+    let src = r#"
+        function Pair(head, tail) { this.head = head; this.tail = tail }
+        var calls = 0;
+        function lift(x) { ++calls; return x + 1 }
+        function copy(p) {
+            if (p === null) return null;
+            let h = p.head;
+            let a = h instanceof Pair ? new Pair(lift(h.head), lift(h.tail)) : h;
+            let t = p.tail;
+            return new Pair(a, t === null ? null : new Pair(lift(t.head), lift(t.tail)));
+        }
+        let a = new Pair(1,2), b = new Pair(3,4), p = new Pair(a,b);
+        for (let i=0; i<20; ++i) {
+            let q = copy(p);
+            if (q===p || q.head===a || q.tail===b || q.head.tail!==3 || q.tail.head!==4) throw 1;
+        }
+        let reads = 0;
+        Object.defineProperty(a, "tail", {get() {
+            if (++reads===2) throw 77;
+            b.head = 20;
+            return 8;
+        }});
+        let q = copy(p);
+        if (q.head.tail!==9 || q.tail.head!==21) throw 2;
+        try { copy(p); throw 3 } catch (e) { if (e!==77) throw e }
+        p.head = 5; p.tail = null;
+        q = copy(p);
+        if (q.head!==5 || q.tail!==null || reads!==2 || calls!==85 || copy(null)!==null) throw 4;
+    "#;
+    check_traversal(src, 3, &["RECORD_REBUILD", "NESTED_RECORD"]);
+}
+
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub(crate) fn check_traversal(src: &str, id: usize, switches: &[&str]) {
     use ibex_compile::{CompileOptions, compile_source};
     use ibex_vm::{RunOutcome, Vm, VmConfig};

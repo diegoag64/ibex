@@ -232,10 +232,15 @@ pub(crate) fn compares_records(hir: &HirFunction) -> bool {
     )).nth(1).is_some()
 }
 
-// @ref LLP 0032.002#2.4 — two calls transform fields for the inner constructor.
+// @ref LLP 0032.002#2.4 — a nested record in the head can require a third
+// construction. Count the live sites after inlining, including the type test.
 pub(crate) fn rebuilds_pair(hir: &HirFunction) -> bool {
     use crate::hir::HirOp::*;
-    hir.insts.iter().filter(|i| !i.dead && matches!(i.op, Construct { .. })).count() == 2
+    let constructors = hir.insts.iter().filter(|i| !i.dead && matches!(i.op, Construct { .. })).count();
+    let nested = constructors == 3 && !hir.has_exc_handlers
+        && hir.insts.iter().any(|i| !i.dead && matches!(i.op, TaggedInstanceOf { .. }))
+        && std::env::var_os("IBEX_JIT_NO_NESTED_RECORD").is_none();
+    (constructors == 2 || nested)
         && hir.insts.iter().filter(|i| !i.dead && matches!(i.op, LoadObjSlot { .. })).nth(1).is_some()
         && hir.insts.iter().any(|i| !i.dead && rebuild::field_calls(hir, &i.op))
         && std::env::var_os("IBEX_JIT_NO_RECORD_REBUILD").is_none()
