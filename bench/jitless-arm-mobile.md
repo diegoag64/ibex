@@ -25,7 +25,14 @@ We grouped the Exact shop and two React workloads after the run to assess render
 
 Six applications compiled zero functions in the probes on both phones. They were the Exact shop, the two React workloads, Hono, SSE and the access log. Grouping those six after the experiment, the JIT build increased mean peak resident memory by **4.8%** on Pixel 5 (4.5% to 5.1%) and **4.5%** on Pixel 10a (4.3% to 4.9%). The intervals for total elapsed time included no change on both devices. These estimates use the same paired rounds and bootstrap procedure as the table. The probes ran separately from the timed processes.
 
-[Exact at `16034edd`](https://github.com/expo/exact/commit/16034eddb8b45a17245ef83e42a9e3da18efe226) pins [Ibex `d07aba29`](https://github.com/expo/ibex/commit/d07aba293d9c898803c5cb2e89c149897d5e2394). Its locked runtime dependency trees for `exact-android`, `exact-android-session` and `exact-apple-session` with `--no-default-features --features ibex-carrier` exclude JIT, Node-API, libuv and the compiler. The timings and byte sizes in this comparison describe the standalone runners built from the earlier `a803f777` revision.
+[Exact at `899edda1`](https://github.com/expo/exact/commit/899edda13aef8940094c45ab2673ae8ff6569c60) pins [Ibex `d07aba29`](https://github.com/expo/ibex/commit/d07aba293d9c898803c5cb2e89c149897d5e2394). The timings and byte sizes above describe the standalone runners built from the earlier `a803f777` revision.
+
+On December 19 we checked the locked runtime dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. All three enable `default,host-time-zone,laser-vm-simd,web-apis` on `ibex-vm` and exclude JIT, Node-API, libuv and the compiler. To repeat the check in Exact, set `package` and `target` to each pair above and run
+
+```sh
+cargo tree --locked -p "$package" --target "$target" --edges normal \
+  --no-default-features --features ibex-carrier --format '{p} [{f}]'
+```
 
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|
