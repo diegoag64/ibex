@@ -267,6 +267,32 @@ mod tests {
     }
 
     #[test]
+    fn for_in_to_object_preserves_keys_and_side_effects() {
+        let src = r#"
+            function keys(value) {
+                let result = "";
+                for (const key in value) result += key;
+                return result;
+            }
+            let reads = 0, traps = 0;
+            const obj = { get a() { reads++; return 1; } };
+            const child = Object.create({ p: 2 });
+            child.b = 3;
+            const proxy = new Proxy(obj, {
+                ownKeys() { traps++; return ["a"]; }
+            });
+            globalThis.__out = [
+                keys(obj), keys(child), keys(proxy), keys([1, 2]), keys("abc"),
+                keys(null), keys(undefined), reads, traps
+            ].join("|");
+        "#;
+        for gc_stress in [false, true] {
+            let (mut vm, val) = run_vm(src, gc_stress);
+            assert_eq!(vm.format_value(val), "a|bp|a|01|012|||0|1", "gc_stress={gc_stress}");
+        }
+    }
+
+    #[test]
     fn object_assign_copies_own_props_from_closures_arrays_and_typed_arrays() {
         let src = r#"
             const sym = Symbol("tag");

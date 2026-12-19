@@ -99,6 +99,36 @@ fn object(a: &mut Arm64Asm<'_>, kind: u8, negate: bool) {
     a.buf.bind(done);
 }
 
+// @ref LLP 0032.002#2.4 — skipping the object arm can change fuel alone.
+#[cfg(all(test, unix, feature = "jit", target_arch = "aarch64"))]
+#[test]
+fn object_branch_preserves_loop_charges_across_refills() {
+    use super::packed::tests::{run, run_checked};
+
+    // Both arms return zero. Only the object arm takes the backedges.
+    let src = r#"
+        function scan(value, n) {
+            if (!value || typeof value !== "object") return 0;
+            var sum = 0;
+            for (var i = 0; i < n; ++i) sum = (sum + i - 1) | 0;
+            return sum;
+        }
+        var record = {}, total = 0;
+        for (var k = 0; k < 48; ++k)
+            total += scan(k % 2 ? record : 1, 3);
+        print(total);
+    "#;
+    for step in [u64::MAX, 1, 7, 19, 53] {
+        let expected = run(src, step, false);
+        let actual = run_checked(src, step, true, |vm| {
+            if step == u64::MAX {
+                assert!(vm.modules[0].jit_fns[1].is_some(), "scan did not compile");
+            }
+        });
+        assert_eq!(actual, expected, "step {step}");
+    }
+}
+
 #[cfg(all(test, unix, feature = "jit", target_arch = "aarch64"))]
 #[test]
 fn branch_tags_distinguish_objects_callables_and_immediates() {

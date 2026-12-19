@@ -218,3 +218,123 @@ fn selecting_an_argument_requires_original_arguments_and_exact_branches() {
     bad[10] = 0;
     assert_eq!(plan(&bad), None);
 }
+
+pub(super) const LIMIT_GUARD: u8 = 27;
+
+// @ref LLP 0007.019#2.2 — the fallthrough reads no captures. A class
+// method's restrictions on construction do not affect a property call.
+pub(super) fn limit_guard(f: &FuncExecMeta, code: &[u8]) -> bool {
+    let allowed = ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
+    f.num_params == 1 && f.num_ics >= 3 && f.flags & !allowed == 0
+        && returns_within_limit(code)
+        && std::env::var_os("IBEX_JIT_NO_LIMIT_GUARD").is_none()
+}
+
+fn returns_within_limit(code: &[u8]) -> bool {
+    let Some(ins) = decode(code) else { return false };
+    let [load, field, add, child, limit, check, jump, .., ret] = ins.as_slice() else { return false };
+    let LoadThis(this) = load.op else { return false };
+    let GetById { dst: pos, obj, ic: 0, .. } = field.op else { return false };
+    let Add { dst: sum, a, b: 0 } = add.op else { return false };
+    let GetById { dst: owner, obj: from, ic: 1, .. } = child.op else { return false };
+    let GetById { dst: len, obj: base, ic: 2, .. } = limit.op else { return false };
+    this != 0 && pos != 0 && this != pos && this != sum && owner != sum && len != sum
+        && (obj, a, from, base) == (this, pos, this, owner)
+        && matches!(check.op, JLess { a, b, .. } if (a, b) == (len, sum))
+        && matches!(jump.op, Jmp { target } if target == ret.pc)
+        && matches!(ret.op, RetUndef)
+        && ibex_bc::decode::distinct_inline_caches(code, &ins)
+}
+
+#[test]
+fn limit_guard_requires_live_inputs_private_caches_and_a_forward_return() {
+    use Opcode as Op;
+    let code = [
+        Op::LoadThis as u8, 5,
+        Op::GetById8 as u8, 2, 5, 3, 0,
+        Op::Add as u8, 1, 2, 0,
+        Op::GetById8 as u8, 3, 5, 2, 1,
+        Op::GetById8 as u8, 2, 3, 5, 2,
+        Op::JLess8 as u8, 2, 1, 6,
+        Op::Jmp8 as u8, 8,
+        Op::CallProp1_8 as u8, 2, 5, 1, 9, 3,
+        Op::RetUndef as u8,
+    ];
+    assert!(returns_within_limit(&code));
+    for (offset, value) in [
+        (1, 0), (3, 0), (3, 5), (4, 1), (6, 1), (8, 5), (9, 3), (10, 4),
+        (12, 1), (13, 2), (15, 2), (17, 1), (18, 5), (20, 1), (22, 3),
+        (23, 3), (26, 2), (32, 0), (32, 1), (32, 2),
+    ] {
+        let mut bad = code;
+        bad[offset] = value;
+        assert!(!returns_within_limit(&bad), "byte {offset}");
+    }
+}
+
+#[test]
+fn limit_guard_respects_growth_coercion_getters_and_fuel() {
+    use crate::{RunOutcome, Vm, VmConfig};
+    let src = r#"
+        class Writer {
+          check(n) {
+            const end = this.pos + n;
+            if (this.view.byteLength < end) this.grow(end);
+          }
+          grow(n) { this.need = n; }
+        }
+        const w = new Writer(), buf = new ArrayBuffer(16);
+        w.pos = 7; w.view = new DataView(buf); w.need = 0;
+        for (let i = 0; i < 80; ++i) if (w.check(9) !== undefined) throw 1;
+        if (w.need) throw 2;
+        w.check(10);
+        if (w.need !== 17) throw 3;
+        let reads = 0;
+        Object.defineProperty(DataView.prototype, "byteLength", {
+          get() { ++reads; return 6; }
+        });
+        w.check(1);
+        if (reads !== 1 || w.need !== 8) throw 4;
+        w.view = { byteLength: 10 };
+        for (let i = 0; i < 40; ++i) w.check(3);
+        w.check(3.5);
+        if (w.need !== 10.5) throw 5;
+        w.check({ valueOf() { ++reads; w.view = { byteLength: 0 }; return 2; } });
+        if (reads !== 2 || w.need !== 9) throw 6;
+        w.check(NaN);
+        if (w.need !== 9) throw 7;
+        Object.defineProperty(w, "pos", { get() { ++reads; throw 8; } });
+        try { w.check(1); throw 9; } catch (e) { if (e !== 8 || reads !== 3) throw e; }
+        Writer.prototype.check = function () { return 11; };
+        globalThis.answer = w.check(5);
+    "#;
+    let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
+        .unwrap();
+    for step in [1, 2, 7, u64::MAX] {
+        let run = |classify| {
+            let mut vm = Vm::new(VmConfig {
+                lockdown: false,
+                fuel_budget: step,
+                ..VmConfig::default()
+            }).unwrap();
+            if classify {
+                vm.jit_hotness_threshold = 2;
+                vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
+            }
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut stops = Vec::new();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                stops.push(vm.fuel_spent());
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(11.0));
+            assert_eq!(
+                vm.modules[0].funcs.iter().filter(|f| f.pad0 == LIMIT_GUARD).count(),
+                usize::from(classify && std::env::var_os("IBEX_JIT_NO_LIMIT_GUARD").is_none())
+            );
+            (stops, vm.fuel_spent())
+        };
+        assert_eq!(run(true), run(false));
+    }
+}

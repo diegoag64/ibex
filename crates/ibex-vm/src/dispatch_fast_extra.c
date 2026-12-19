@@ -762,6 +762,11 @@ int ibex_try_call_builtin_extra2(
     uint32_t argc,
     uint64_t *out_val
 ) {
+    // @ref LLP 0007.016#2.3 — With no source arguments, ToObject preserves even a proxy unchanged.
+    if (bid == BID_OBJECT_ASSIGN && argc == 1u && (args[0] & PTAG_MASK) == PTAG_OBJECT) {
+        *out_val = args[0];
+        return 1;
+    }
     if ((bid == BID_COPY_DATA_PROPERTIES && argc == 2u) || bid == BID_OBJECT_ASSIGN) {
         return ibex_try_object_assign_fast(vm, cage, args, argc, out_val);
     }

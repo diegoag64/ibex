@@ -77,6 +77,43 @@ IBEX_ALWAYS_INLINE int pop_array_element(uint8_t *cage, uint32_t off, uint64_t *
     return 1;
 }
 
+#ifdef IBEX_JIT
+/* @ref LLP 0007.019#2.2 — no JavaScript and no allocation. A miss
+ * must leave the entire call available for normal execution. */
+static __attribute__((unused, noinline)) int try_unary_predicate(
+    VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint64_t arg, uint64_t *out
+) {
+    uint64_t value;
+    uint32_t answer;
+    if (f->init_data == 0) {
+        if (!inline_pic_get_own_props(cage, vm->global_obj, f->ics, &value) ||
+            !ibex_rt_instanceof_fast(vm, cage, arg, value, &answer)) return 0;
+    } else {
+        uint32_t lit = vm->mod_strings[f->init_data - 1u];
+        if (!lit) return 0;
+        if (arg == ETAG_NULL || arg == ETAG_UNDEFINED) {
+            value = ETAG_UNDEFINED;
+        } else {
+            uint32_t shape;
+            if ((arg & PTAG_MASK) == PTAG_OBJECT) {
+                uint64_t hdr;
+                memcpy(&hdr, cage + (uint32_t)arg, 8);
+                if ((uint8_t)hdr != CELL_OBJECT) return 0;
+                shape = (uint32_t)(hdr >> 32);
+            } else if (arg < FIRST_TAG_BITS) shape = SYNTH_SHAPE_NUMBER;
+            else if ((arg & PTAG_MASK) == PTAG_STRING) shape = SYNTH_SHAPE_STRING;
+            else if ((arg & ETAG_MASK) == ETAG_BOOL) shape = SYNTH_SHAPE_BOOLEAN;
+            else return 0;
+            if (!inline_pic_get_proto_synth(vm, cage, shape, f->ics, &value)) return 0;
+        }
+        uint64_t tag = inline_typeof_val(vm, cage, value);
+        answer = (uint32_t)tag == lit || dispatch_str_strict_eq(vm, cage, tag, PTAG_STRING | lit);
+    }
+    *out = ETAG_BOOL | answer;
+    return 1;
+}
+#endif
+
 /* @ref LLP 0001#3.4 — a chain of own object reads starting at a global.
  * Keep intermediate receivers in registers for any later call or miss.
  * A closure's own slots belong to its separate properties object. */
@@ -498,6 +535,30 @@ static __attribute__((noinline)) int select_argument(
     return 1;
 }
 
+/* @ref LLP 0007.019#2.2 — only own data fields and a live numeric limit. */
+IBEX_ALWAYS_INLINE int within_limit(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint32_t receiver, uint64_t arg
+) {
+    if (arg >= FIRST_TAG_BITS) return 0;
+    const uint8_t *slot = own_inline_slot(cage + receiver, ics);
+    if (!slot) return 0;
+    uint32_t pos, shape;
+    memcpy(&pos, slot, 4);
+    if ((pos & STAG_MASK) != STAG_SMI) return 0;
+    uint32_t owner = field_object(cage, receiver, ics + 1);
+    if (!owner) return 0;
+    uint8_t *child = cage + owner;
+    uint64_t len;
+    if (*child != CELL_OBJECT) return 0;
+    memcpy(&shape, child + 4, 4);
+    const PicEntry *e = ics[2].entries;
+    if (shape == e->shape_id && (e->kind_epoch & 0xffu) == PIC_DATAVIEW_BYTE_LEN) {
+        if (shape != vm->dataview_shape_id ||
+            ibex_try_getter_entry(vm, cage, child, e, &len) != 1) return 0;
+    } else if (!inline_pic_get_own_props(cage, owner, ics + 2, &len)) return 0;
+    return len < FIRST_TAG_BITS && u64_to_f64(len) >= (double)((int32_t)pos >> 3) + u64_to_f64(arg);
+}
+
 __attribute__((noinline)) uint32_t ibex_try_field_read(
     VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t id,
     uint64_t receiver, uint32_t argc, uint64_t arg, uint32_t budget,
@@ -506,6 +567,11 @@ __attribute__((noinline)) uint32_t ibex_try_field_read(
     if (budget <= 1u || (receiver & PTAG_MASK) != PTAG_OBJECT || argc != f->num_params ||
         f->aot_fn || !vm->jit_fns || vm->jit_depth >= IBEX_AOT_MAX_DEPTH ||
         vm->jit_fns[id] || vm->jit_hotness[id] != 0xffffu) return 0;
+    if (f->init_kind == LIMIT_GUARD) {
+        if (!within_limit(vm, cage, f->ics, (uint32_t)receiver, arg)) return 0;
+        *out = ETAG_UNDEFINED;
+        return 1;
+    }
     if (f->init_kind >= FIELD_CHOICE && f->init_kind <= FIELD_NOT) {
         return try_field_comparison(vm, cage, f, (uint32_t)receiver, out);
     }

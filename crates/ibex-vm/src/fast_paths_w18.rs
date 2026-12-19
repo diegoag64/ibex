@@ -338,7 +338,7 @@ pub(crate) fn record_gen_proto_cache(
 #[inline]
 pub(crate) fn note_pic_entry(vm: &Vm, e: PicEntry) {
     let ns = vm.heap.nursery_start;
-    let ne = vm.heap.nursery_end;
+    let ne = vm.heap.old_start_for(false);
     let is_n = |off: u32| off >= ns && off < ne;
     let k = e.kind_epoch & 0xff;
     let holder_n = matches!(
@@ -362,7 +362,7 @@ pub(crate) fn note_pic_entry(vm: &Vm, e: PicEntry) {
 /// @ref LLP 0007.024#21-minor-gc-tenured-cache--pic-survival — selective minor-GC cache sweep
 pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
     let ns = vm.heap.nursery_start;
-    let ne = vm.heap.nursery_end;
+    let ne = vm.heap.old_start_for(false);
     let is_n = |off: u32| off >= ns && off < ne;
     let dirty = vm.caches_dirty;
     if (dirty & 1) != 0 {

@@ -18,6 +18,81 @@ impl HeapLayout {
             self.old_a_start
         }
     }
+
+    /// Move both old spaces up by `extra` bytes of untouched nursery space, if the cage has room.
+    const fn reserve_nursery(mut self, extra: u32) -> Self {
+        if self.cage_len <= (u32::MAX - extra) as usize {
+            self.old_a_start += extra;
+            self.old_b_start += extra;
+            self.cage_len += extra as usize;
+        }
+        self
+    }
+}
+
+/// Largest size an adaptive nursery can reach. It bounds the longest minor pause.
+const ADAPTIVE_NURSERY_BYTES: u32 = 32 << 20;
+
+impl super::Heap {
+    /// Reserve up to one eighth of the heap cap for the nursery without touching its pages.
+    /// @ref LLP 0004#adaptive-nursery — start at the default size and keep both semispace sizes
+    pub fn adaptive_layout(max_heap_bytes: usize) -> Result<HeapLayout, &'static str> {
+        let layout = Self::compute_layout(max_heap_bytes)?;
+        let extra = ((layout.old_space_size / 8) & !4095)
+            .min(ADAPTIVE_NURSERY_BYTES)
+            .saturating_sub(super::DEFAULT_NURSERY_BYTES);
+        Ok(layout.reserve_nursery(extra))
+    }
+
+    pub fn new_with_adaptive_nursery(max_heap_bytes: usize) -> Result<Self, &'static str> {
+        let mut heap = Self::new_from_layout(Self::adaptive_layout(max_heap_bytes)?, false)?;
+        heap.adaptive_nursery = true;
+        Ok(heap)
+    }
+
+    /// Double the nursery after three minors of a half-full nursery or more that each copied
+    /// little, but not nearly nothing.
+    /// Return to the default size as soon as half of it survives.
+    pub(super) fn adapt_nursery(&mut self, previous_top: u32, scan_start: u32) {
+        // Copying less than this is already cheap.
+        const MIN_PROMOTED: u32 = 48 << 10;
+        if !self.adaptive_nursery {
+            return;
+        }
+        let promoted = self.old_ptr - scan_start;
+        let size = self.nursery_end - self.nursery_start;
+        if promoted < size / 8 {
+            let used = previous_top - self.nursery_start;
+            self.low_survival += u8::from(promoted >= MIN_PROMOTED && used >= size / 2);
+            if self.low_survival == 3 {
+                self.nursery_end = self.old_a_start.min(self.nursery_end + size);
+                self.low_survival = 0;
+            }
+            return;
+        }
+        self.low_survival = 0;
+        let end = self.nursery_start + super::DEFAULT_NURSERY_BYTES;
+        if promoted >= size / 2 && self.nursery_end > end {
+            self.nursery_end = end;
+            if self.nursery_hwm > end {
+                self.cage.advise_dontneed(end as usize, (self.nursery_hwm - end) as usize);
+                self.nursery_hwm = end;
+            }
+        }
+    }
+
+    pub(super) fn reset_growth_after_compaction(&mut self) {
+        self.nursery_end = self.old_a_start.min(self.nursery_start + super::DEFAULT_NURSERY_BYTES);
+        self.low_survival = 0;
+        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.moderate_survival = false;
+            self.old_reserved = 0;
+            if self.old_gc_target != 0 {
+                self.enable_old_growth_gc();
+            }
+        }
+    }
 }
 
 #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
@@ -86,11 +161,8 @@ impl super::Heap {
         // The separate old-generation collection target need not be active.
         const WIDE: u32 = 8 * super::DEFAULT_NURSERY_BYTES;
         const EXTRA: u32 = WIDE - super::DEFAULT_NURSERY_BYTES;
-        if WIDE <= layout.old_space_size / 8 && layout.cage_len <= (u32::MAX - EXTRA) as usize {
-            // Both starts are below cage_len. No page is touched by the reservation.
-            layout.old_a_start += EXTRA;
-            layout.old_b_start += EXTRA;
-            layout.cage_len += EXTRA as usize;
+        if WIDE <= layout.old_space_size / 8 {
+            layout = layout.reserve_nursery(EXTRA);
         }
         Ok(layout)
     }
@@ -102,7 +174,7 @@ impl super::Heap {
 
     /// @ref LLP 0029#3.5 — sample only completed, almost full minor collections.
     pub(super) fn consider_nursery_growth(&mut self, previous_top: u32, scan_start: u32) {
-        if self.nursery_end == self.old_a_start {
+        if self.adaptive_nursery || self.nursery_end == self.old_a_start {
             return;
         }
         let used = previous_top - self.nursery_start;
@@ -118,15 +190,6 @@ impl super::Heap {
             self.nursery_end = self.old_a_start;
         }
         self.moderate_survival = moderate;
-    }
-
-    pub(super) fn reset_growth_after_compaction(&mut self) {
-        self.nursery_end = self.old_a_start.min(self.nursery_start + super::DEFAULT_NURSERY_BYTES);
-        self.moderate_survival = false;
-        self.old_reserved = 0;
-        if self.old_gc_target != 0 {
-            self.enable_old_growth_gc();
-        }
     }
 }
 

@@ -1,6 +1,7 @@
 # ARM64 JIT drops two fuel ticks when forced to compile a protocol helper
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** The ARM64 typeof fix in 1669f1dc preserves the object branch and its backedges. All 31 fixed thresholds and forced adaptive entry now match the interpreter on both protocol inputs.
 **Systems:** VM, JIT, ARM64
 **Author:** Codex
 **Date:** 2026-12-17
@@ -18,4 +19,6 @@ IBEX_JIT_TRACE_DEOPT=1 IBEX_JIT_ONLY_FN=394 target/release/ibex3 --jit --print-f
 
 In the forced run the JIT logged 18 exits at PC 7, a template allocation. The unmodified build compiled the function twice and took nine exits per compilation. The prototype compiled it once and took nine exits, with the same two missing ticks. Compare fuel at entry, each interpreter resumption and any retirements before changing admission. The trace alone does not establish which path missed a charge.
 
-The same 31 fixed JIT call thresholds on mini D with `0ec54732` and mini F with `bbc74b2c` gave identical results. For every tested threshold from 1 through 2,048, the trace showed 18 exits at PC 7. The deficit varied between two and three ticks. At 5,000 and 10,000 the helper stayed interpreted and the charge matched. See `arm64RepeatedLiterals.forcedThresholds` in the [data](../bench/results-js-engines-m6-jit.json).
+The same 31 fixed JIT call thresholds on mini D with `0ec54732` and mini F with `bbc74b2c` gave identical results. For every tested threshold from 1 through 2,048, the trace showed 18 exits at PC 7. The deficit varied between two and three ticks. At 5,000 and 10,000 the helper stayed interpreted and the charge matched. See `arm64RepeatedLiterals.forcedThresholds` in the [data](../../bench/results-js-engines-m6-jit.json).
+
+On December 19 we reproduced the deficit using the original binary and bytecode on three M6 minis. At PC 3, `JTypeOf8` tests tag 1. Before [1669f1dc](https://github.com/expo/ibex/commit/1669f1dcd79a2ba4209f852c8407c26421cccd3c) the ARM64 emitter returned false for that test on ordinary objects. The helper returned an empty object at PC 7 and skipped the loop. With the correct test it reaches PC 17. Restoring only the former object test in `70b721d9` reproduced every deficit on mini F. The [replay](../../bench/js-engines-m6.md#arm64-object-branches-and-loop-fuel) covers the original and current bytecode. The regression test `object_branch_preserves_loop_charges_across_refills` checks both the total and the pause sequence.
