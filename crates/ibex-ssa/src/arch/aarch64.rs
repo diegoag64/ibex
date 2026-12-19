@@ -144,12 +144,12 @@ pub fn emit_aarch64(
         cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
             && (result_branch || indexed::reads_call_result(hir)
                 || hir.factory_loop && crate::build_calls::nested_calls(hir)
-                // @ref LLP 0032.002#2.1 — keep saved calls feeding a construction in native code.
-                || cfg!(target_os = "macos") && crate::build_calls::returns_derived_record(hir)
+                // @ref LLP 0032.002#2.1 — saved calls in construction and collection loops.
+                || cfg!(target_os = "macos") && (crate::build_calls::returns_derived_record(hir)
+                    || hir.num_ics >= 4 && crate::build_calls::repeated_collection_reads(hir))
                 || crate::build_cfg::compares_records(hir)
                 || crate::build_cfg::updates_fields(hir) || crate::build_cfg::rebuilds_pair(hir)
-                || packed_doubles()
-                && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
+                || packed_doubles() && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
     };
     em.emit_prologue();
     for bi in 0..hir.blocks.len() {

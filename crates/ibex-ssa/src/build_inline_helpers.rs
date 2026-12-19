@@ -1315,7 +1315,7 @@ fn paired_selectors_guard_the_unseen_branch_of_an_inherited_method() {
     assert_eq!(run(true, true), expected);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 #[test]
 fn repeated_bounds_recheck_method_and_storage_after_callback() {
     let source = r#"

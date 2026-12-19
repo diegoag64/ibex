@@ -475,6 +475,10 @@ impl Arm64Emitter<'_> {
             } if (self.cold_calls && args.len() <= 5 || self.indexed_calls && args.len() <= 6
                 || iterator_call && args.len() <= 8)
                 && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
+                #[cfg(all(test, target_os = "macos"))]
+                if self.cold_calls && args.len() == 1 && crate::build_calls::repeated_collection_reads(self.hir) {
+                    SAVED_VISIT.set(true);
+                }
                 self.load_gp(5, *callee);
                 (Some(*this_val), args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)
             }
@@ -697,6 +701,8 @@ impl Arm64Emitter<'_> {
 #[cfg(test)]
 thread_local! {
     #[cfg(target_os = "macos")]
+    static SAVED_VISIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(target_os = "macos")]
     static BIT_UPDATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(target_os = "macos")]
     static POWER_SITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -807,6 +813,54 @@ fn derived_record_keeps_saved_callees_and_resumes_after_effects() {
     {
         assert_ne!(CALL_ARITIES.get() & (1 << 2), 0);
         assert_ne!(CONSTRUCT_ARITIES.get() & (1 << 2), 0);
+    }
+}
+
+// @ref LLP 0032.003#2.1 — a callback can change the next lookup, but
+// the enclosing call still uses the method saved before the callback.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn repeated_bounds_keep_the_saved_method_through_argument_effects() {
+    use super::packed::tests::run;
+    let src = r#"
+        function Bag(a){ this.items=a; }
+        Bag.prototype.count=function(){ return this.items.length; };
+        Bag.prototype.get=function(i){ return this.items[i]; };
+        function visit(first,second,skip,sink) {
+            var n=0;
+            for(var i=0;i<first.count();++i){
+                var a=first.get(i);
+                if(a!=skip){ sink.add(a.value()); ++n; }
+            }
+            for(var j=0;j<second.count();++j){
+                var b=second.get(j);
+                if(b!=skip){ sink.add(b.value()); ++n; }
+            }
+            return n;
+        }
+        var x={value:function(){ return 2; }}, skip={};
+        var a=new Bag([x,skip]), b=new Bag([skip,x]);
+        var sink={total:0,add:function(n){ this.total+=n; }};
+        for(var i=0;i<40;i++) visit(a,b,skip,sink);
+        a.items[0]={value:function(){
+            sink.add=function(n){ this.total+=10*n; };
+            return 3;
+        }};
+        print(visit(a,b,skip,sink),sink.total);
+        b.items[1]={value:function(){ throw 97; }};
+        try { visit(a,b,skip,sink); } catch(e) { print(e,sink.total); }
+    "#;
+    SAVED_VISIT.set(false);
+    for step in [1, 7, 17, 19, 53, u64::MAX] {
+        let expected = run(src, step, false);
+        assert!(expected.0.contains("183") && expected.0.contains("213"));
+        assert_eq!(run(src, step, true), expected, "step {step}");
+    }
+    if ["IBEX_JIT_NO_REPEATED_BOUNDS", "IBEX_JIT_NO_ARM_COLD", "IBEX_JIT_NO_ARM_CALL",
+        "IBEX_JIT_NO_INDEX_EQ", "IBEX_JIT_NO_ARRAY_ACCESSOR"]
+        .iter().all(|name| std::env::var_os(name).is_none())
+    {
+        assert!(SAVED_VISIT.get());
     }
 }
 
