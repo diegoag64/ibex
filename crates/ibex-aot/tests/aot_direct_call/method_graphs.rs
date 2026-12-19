@@ -770,19 +770,41 @@ fn method_graph_waits_for_long_loops() {
     "#);
     let long = "for (var i = 0; i < 200; i++) s += new C(0).run(2000);";
     let short = "for (var i = 0; i < 60000; i++) s += new C(0).run(3);";
+    let paid = "for (var i = 0; i < 30000; i++) s += new C(0).run(40);";
+    // Fill the nursery, so that a minor collection moves the global object out of it.
+    let promote = "for (var i = 0; i < 400000; i++) new C(i);";
+    // A function that calls itself, with about a hundred witnesses for calls it never makes.
+    let classes: String = (0..12).map(|c| format!("function K{c}() {{ this.k{c} = 1; }} K{c}.prototype.m{c} = function() {{ return 1; }};\n")).collect();
+    let rare: String = (0..12).map(|c| format!("new K{c}().m{c}();")).collect();
+    let wide = format!("{classes} function g(o, n) {{ while (n > 0) {{ if (n > 100) return g(o, n - 100); n = n - 1; o.inc(); if (o.v < 0) {{ {rare} }} }} return o.v; }} {}", unused());
     // The graph cannot hold 0.5, so it leaves at the first store.
     let misses = "for (var i = 0; i < 200; i++) s += new C(0.5).run(2000);";
     for (name, calls, entered) in [
         ("graph_long", long.to_owned(), 150..200),
-        ("graph_short", short.to_owned(), 1..12),
+        ("graph_short", short.to_owned(), 1..40),
         ("graph_misses", misses.to_owned(), 1..12),
-        ("graph_long_later", format!("{short}{misses}{long}{long}{long}"), 60..600),
+        // Short runs that pay for themselves, and ones that long runs pay for.
+        ("graph_short_paid", format!("{promote}{paid}"), 15000..30000),
+        ("graph_short_later", format!("{long}{short}"), 300..2000),
+        // While a witness lives in the nursery, and when two VMs take turns, each entry checks everything again.
+        ("graph_short_nursery", paid.replace("40", "20"), 1..100),
+        ("graph_short_vms", format!("{promote}{}", paid.replace("40", "20")), 1..100),
+        // A function that calls itself samples its calls, which can be much shorter than a slice.
+        ("graph_short_calls", "function f(o, n) { while (n > 0) { if (n > 100) return f(o, n - 100); n = n - 1; o.inc(); } return o.v; }
+            var c = new C(0); for (var i = 0; i < 60000; i++) s += f(c, 1);".to_owned(), 1..800),
+        // Each of its tries checks all witnesses again, as long as the global object is in the nursery.
+        ("graph_short_calls_wide", format!("{wide} var c = new C(0); for (var i = 0; i < 60000; i++) s += g(c, 1);"), 1..45),
+        ("graph_mixed", "for (var i = 0; i < 200; i++) s += new C(0).run(2000) + new C(0).run(1) + new C(0).run(1);".to_owned(), 450..600),
+        ("graph_long_later", format!("{short}{misses}{long}{long}{long}"), 400..650),
     ] {
         let ibc = compile_script(&source(&calls));
         let c = ibex_aot::emit_c_module(&ibc).unwrap();
         let call = "    TyRet t=ty_";
-        assert_eq!(c.matches(call).count(), 1, "{name}");
+        assert_eq!(c.matches(call).count(), if name == "graph_short_calls_wide" { 2 } else { 1 }, "{name}");
         let c = format!("#include <stdio.h>\n{}", c.replace(call, &format!("    fputs(\"try\\n\", stderr);\n{call}")));
+        let allowed = "uint32_t serial = ibex_aot_ty_allowed(vm, TY_ARGS);";
+        assert_eq!(c.matches(allowed).count(), 1);
+        let c = if name == "graph_short_vms" { c.replace(allowed, &format!("{allowed} static uint32_t turn; serial += turn++ & 1u;")) } else { c };
         let dir = TempDir::new(name);
         let bin = dir.path().join("wait").with_extension(EXE_EXTENSION);
         ibex_aot::link_c_with_runtime(&c, 0, &bin, &ensure_aot_rt_lib(), &CompileAotOptions::default()).unwrap();
@@ -813,6 +835,22 @@ fn method_graph_leaves_specialized_loops_to_ordinary_code() {
     "#);
     assert!(has_graph(&source("s = s + 1;")));
     assert!(!has_graph(&source("s = 0; for (var i = 0; i < m; i = i + 1) s = s + a[i];")));
+}
+
+// @ref LLP 0024#11-typed-tier-2026-12-12 — a callback alone does not bring functions into the graph
+#[test]
+fn method_graph_needs_more_than_an_indirect_call() {
+    let source = |more: &str| format!(r#"
+        function R() {{ this.i = 0; this.v = 0; }}
+        R.prototype.add = function(x) {{ this.v = this.v + x; }};
+        R.prototype.run = function(n, f) {{ while (this.i < n) {{ this.i = this.i + 1; f(this.i); {more} }} return this.v; }};
+        function seen(x) {{ return x; }}
+        console.log(new R().run(300, seen));
+    "#) + &unused();
+    assert!(!has_graph(&source("")));
+    let c = ibex_aot::emit_c_module(&compile_script(&source("this.add(1);"))).unwrap();
+    // `add`, `run` and `seen` are functions 2, 3 and 4.
+    assert_eq!([2, 3, 4].map(|f| c.contains(&format!("TyRet ty_{f}("))), [true, true, false]);
 }
 
 // @ref LLP 0024#11-typed-tier-2026-12-12 — a check chain stops at four classes

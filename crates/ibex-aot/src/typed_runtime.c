@@ -414,8 +414,12 @@ static uint32_t ty_where(const uint8_t *cage, uint32_t obj, uint32_t slot) {
 #define TY_W(i, addr) do { uint32_t a_ = (addr); if (a_) { ty_wa[i] = a_; ty_wv[i] = rd_u32(cage + a_); } } while (0)
 /* Check that the program still is what the typed code was compiled against: constants hold
    their values and every class still has the module's functions on its prototype. Nothing
-   typed code does can change any of that, so one check per entry covers the whole call tree. */
+   typed code does can change any of that, so one check per entry covers the whole call tree.
+   It repeats at every entry while a witness lives in the nursery and whenever VMs take turns, so
+   the entry owes its time too, about 4 ns for each witness. */
+static uint32_t ty_owed;
 static TY_COLD int ty_enter(VmState *vm) {
+    ty_owed += 4u * TY_NW;
     uint8_t *cage = vm->cage_base;
     ty_ok = 0;
     memset(ty_wa, 0, sizeof ty_wa);
@@ -566,7 +570,8 @@ IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, 
     if (__builtin_expect(serial != ty_serial || vm->cur_module_id != ty_module, 0)) {
         /* What follows was learned from another VM or another instance of this module. */
         ty_ok = 0; ty_interned = 0;
-        memset(ty_prkey, 0, sizeof ty_prkey); memset(ty_stat, 0, sizeof ty_stat);
+        memset(ty_prkey, 0, sizeof ty_prkey);
+        for (unsigned r = 0; r < sizeof ty_stat / sizeof *ty_stat; r++) ty_stat[r].general = 0u;
         ty_serial = serial; ty_module = vm->cur_module_id;
     }
     uint32_t lim = 256u;
@@ -823,7 +828,25 @@ static TY_COLD int32_t ty_resume(VmState *vm, CallFrame *entry, uint64_t *out_re
     if (st == DISPATCH_OK) *out_ret = ret;
     return st;
 }
-/* An entry that left on a wrong guess, or did too little work to pay for the checks, makes the
-   function wait for this many refills at its loops. */
-#define TY_HOLD 16u
-static void ty_hold(FuncExecMeta *fm) { if (!fm->init_kind) fm->init_data = TY_HOLD + 1u; }
+/* An entry that left on a wrong guess, or entries that on average do too little work to pay for
+   themselves, make the function wait for 16 refills at its loops or 1024 calls, and longer after
+   a full check. An entry takes about 30 ns and 0.6 ns for each witness. The graph wins 30 ns back
+   in 10 units of fuel where ordinary code is slow and in 33 in a list walk, where it is fast.
+   A refill in a long run makes the next one try, which may be short, so a function may owe a few
+   entries. It may bank the work of one slice.
+   shortcut: witnesses are not charged, since no measured program lost by it, charge them if one does. */
+#define TY_HOLD (16u * TY_REFILL)
+#define TY_PAYS 28
+#define TY_OWE (8 * TY_PAYS)
+#define TY_BANK 16384
+static uint64_t ty_fuel(const VmState *vm) { return vm->fuel_spent + vm->fuel_slice_granted - vm->fuel_budget_left; }
+static void ty_settle(FuncExecMeta *fm, int32_t st, uint64_t work) {
+    int64_t c = ty_cur->credit + (int64_t)work - TY_PAYS - ty_owed;
+    uint32_t wait = TY_HOLD + 4u * ty_owed;
+    if (wait > UINT16_MAX - 1u) wait = UINT16_MAX - 1u;
+    ty_owed = 0u;
+    ty_cur->credit = c < TY_BANK ? (int32_t)c : TY_BANK;
+    if (st != INT32_MIN && !ty_cur->misses && c >= -TY_OWE) return;
+    ty_cur->credit = 0;
+    if (!fm->init_kind) fm->init_data = wait + 1u;
+}

@@ -3,8 +3,10 @@
    the function, which AOT code leaves unused. It only affects speed: every path has the same effects,
    fuel and stack limit. */
 #define TY_HOT(fm) ((fm).init_data == 1u)
+/* A refill shortens the wait as much as this many calls. */
+#define TY_REFILL 64u
 static inline void ty_refill(FuncExecMeta *fm) {
-    if (!fm->init_kind) fm->init_data = fm->init_data > 1u ? fm->init_data - 1u : 1u;
+    if (!fm->init_kind) fm->init_data = fm->init_data > TY_REFILL ? fm->init_data - TY_REFILL : 1u;
 }
 /* Short recursive and indirect calls can use most of a slice without a
    refill in this frame. Sample them on entry too, using the same cooldown. */

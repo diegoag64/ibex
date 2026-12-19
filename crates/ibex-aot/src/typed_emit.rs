@@ -204,8 +204,9 @@ static const uint16_t ty_fo[TY_NC+1]={{{fo}}};
 #define TY_NONE UINT64_C(0xffffffff00000000)
 static uint64_t ty_s[TY_NC+1], ty_gkey, ty_pkey[TY_NC+1];
 static uint32_t ty_gslot[TY_NG+1], ty_mslot[TY_NM+1], ty_epoch, ty_gc_epoch;
-/* Exits on a wrong guess per root, and whether it runs the general functions. */
-typedef struct {{ uint32_t misses, general; }} TyStat;
+/* Exits on a wrong guess per root, whether it runs the general functions, and the fuel its
+   entries earned beyond their cost. */
+typedef struct {{ uint32_t misses, general; int32_t credit; }} TyStat;
 static TyStat ty_stat[{nroots}], *ty_cur = ty_stat;
 /* Where each global's value lives during one typed activation: cell and byte offset. */
 static uint32_t ty_gc[TY_NG+1], ty_go[TY_NG+1];
@@ -492,19 +493,16 @@ static CallFrame *ty_top;
             deps.iter().map(|w| format!("{w},")).collect::<String>(),
             deps.len()
         );
-        // Fuel that pays for the checks of an entry.
-        let pays = 128 + 8 * deps.len();
         let _ = writeln!(graph.decls, "IBEX_AOT_FN_LINK int32_t {prefix}_ty_root_{id}(VmState *, CallFrame *, uint64_t *);");
         let _ = writeln!(
             out,
             "static int32_t ty_try_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret);
 IBEX_AOT_FN_LINK __attribute__((noinline)) int32_t {prefix}_ty_root_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{
     if(!TY_LOCK())return INT32_MIN;
-    uint32_t budget=vm->fuel_budget_left;
-    uint64_t spent=vm->fuel_spent;
+    uint64_t fuel=ty_fuel(vm);
     ty_cur=&ty_stat[{r}]; ty_cur->misses=0u;
     int32_t st=ty_try_{id}(vm,fp,out_ret);
-    if(st==INT32_MIN||ty_cur->misses||(vm->fuel_spent==spent&&budget-vm->fuel_budget_left<{pays}u))ty_hold(&vm->funcs[{id}]);
+    ty_settle(&vm->funcs[{id}],st,ty_fuel(vm)-fuel);
     TY_UNLOCK();
     return st==TY_EXIT?ty_resume(vm,fp,out_ret):st;
 }}"
@@ -1334,7 +1332,8 @@ pub(crate) fn helpers(
         .copied()
         .filter(|&id| {
             let fa = all[id as usize].as_ref().unwrap();
-            fa.has_loops && fa.counted_loops.is_empty()
+            // Its indirect calls bring no targets into the graph, so it would usually leave there.
+            fa.has_loops && fa.counted_loops.is_empty() && !(bodies[&id].has_dyn && bodies[&id].callees.is_empty())
         })
         .collect();
     let root_set: BTreeSet<u32> = roots.iter().copied().collect();
@@ -1429,7 +1428,7 @@ pub(crate) fn helpers(
             (id, (text, cost))
         })
         .collect();
-    let (roots, live) = affordable(&plan, &bodies, &copies, roots, 30_000 + ordinary() / 2);
+    let (roots, live) = affordable(&bodies, &copies, roots, 30_000 + ordinary() / 2);
     let cert = infer_cert(view, &all, &plan, &bodies, &roots);
     let cbodies: Option<BTreeMap<u32, Body>> = cert.as_ref().and_then(|cp| {
         let body = |&id: &u32| Some((id, plan.body(all[id as usize].as_ref().unwrap(), Some(cp)).filter(|b| !b.unproven)?));
@@ -1441,23 +1440,15 @@ pub(crate) fn helpers(
 /// The roots whose call trees fit into `left` bytes of C. Measured with Clang: next to a byte of
 /// ordinary C, a byte of the tier takes up to 1.5 times as long to compile, and a byte of a loop
 /// that starts in the middle up to 2.5 times. An empty module takes as long as 60,000 bytes.
-fn affordable(plan: &Plan<'_, '_>, bodies: &BTreeMap<u32, Body>, copies: &BTreeMap<u32, (String, usize)>, roots: Vec<u32>, mut left: usize) -> (Vec<u32>, BTreeSet<u32>) {
+fn affordable(bodies: &BTreeMap<u32, Body>, copies: &BTreeMap<u32, (String, usize)>, roots: Vec<u32>, mut left: usize) -> (Vec<u32>, BTreeSet<u32>) {
     // Each predicted cell target is already an edge in Body::callees.
     // Other live functions remain available to the checked
     // dispatch. Calls outside this set leave at the original call PC.
     let cost_of = |f: &u32| 2 * bodies[f].code.len() + copies.get(f).map_or(0, |c| c.1);
-    let fits = bodies.keys().map(cost_of).sum::<usize>() <= left;
-    let dynamic: BTreeSet<u32> = if fits {
-        bodies.keys().copied().filter(|id| !plan.owner.contains_key(id)).collect()
-    } else {
-        BTreeSet::new()
-    };
     // Put call chains before independent loops. Stable ordering keeps
     // equally connected roots in module order.
     let mut roots = roots;
-    if !fits {
-        roots.sort_by_key(|id| std::cmp::Reverse((bodies[id].callees.len(), bodies[id].has_dyn)));
-    }
+    roots.sort_by_key(|id| std::cmp::Reverse((bodies[id].callees.len(), bodies[id].has_dyn)));
     let mut live = BTreeSet::new();
     let roots = roots
         .into_iter()
@@ -1468,9 +1459,6 @@ fn affordable(plan: &Plan<'_, '_>, bodies: &BTreeMap<u32, Body>, copies: &BTreeM
                     continue;
                 }
                 todo.extend(&bodies[&f].callees);
-                if bodies[&f].has_dyn {
-                    todo.extend(&dynamic);
-                }
                 // Each body is emitted twice, for small integers and for every value.
                 cost += cost_of(&f);
                 if cost > left {
