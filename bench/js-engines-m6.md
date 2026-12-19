@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, the vehicle position feed used **3.70% less in-app time** in a macOS ARM64 JIT build across 792 pairs. The isolated NavierStokes score fell 0.84%. The Linux x86-64 executable stayed byte-for-byte identical. In the standard run against Bun 1.5.0 and Node 26.15.1, Ibex led on 1/8 V8-v7 scores, 3/13 in-app timings and 11/13 whole-process timings on M6 and 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#numeric-filters-and-single-argument-array-push)
+
 On December 19, 2026, a fixed amount of Richards used **7.93% less CPU time on Ryzen** and **1.14% less on M6**. The Ryzen lead over Bun in the full suite did not hold in isolated runs. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 11/13 whole-process timings on M6 and 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#richards-and-guarded-field-stores)
 
 On December 19, 2026, the macOS ARM64 JIT used **3.834% less CPU time** on the MessagePack, XML and CSV workload across 648 paired runs. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 10/13 whole-process timings on M6 and 4/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#cached-byte-reads-on-macos-arm64)
@@ -9326,3 +9328,166 @@ Each machine ran three rotations of the classic V8-v7 script and used 48 samples
 | exact3-shop-page | 0.455 | **0.441** | 0.738 | **9.408** | 26.209 | 40.171 |
 | server-access-log | **1.06** | 1.192 | 1.975 | **18.571** | 35.046 | 59.885 |
 | server-position-feed | 1.444 | **0.994** | 1.727 | **23.096** | 33.13 | 54.44 |
+
+## Numeric filters and single-argument array push
+
+The server position feed used **3.70% less in-app time** in the macOS ARM64 JIT build. In 792 pairs, the median in-app time fell from 0.547 to 0.527 ms. All three Minis improved. The isolated V8-v7 NavierStokes score fell 0.84%. The Linux x86-64 binary was byte-for-byte identical to the parent after we removed experimental changes that slowed other workloads.
+
+The feed filters 1,024 vehicles and builds, serializes and samples twelve responses per call. Separate timers showed that building the responses accounted for most of the gap with Bun. The new build reduced construction time by 7.42% on M6. The change in serialization time was inconclusive.
+
+The C interpreter in the macOS ARM64 JIT build can now continue from a present object in an array into a short sequence of numeric tests. It checks each live own field and publishes each result before looking ahead. If it encounters a getter or conversion, execution resumes at that instruction. Backedges keep the original fuel and loop entry checks. See [LLP 0001 §3.4](../llp/0001-ibex3-vm-architecture.rfc.md).
+
+For a one-argument method call that resolves to native `Array.prototype.push`, the same build dispatches directly to the existing guarded helper. The caller retains the evaluated callee, receiver and argument for a miss and calls the Rust implementation once. See [LLP 0007.019 §2.5](../llp/0007.019-wave17-apply-super-assign-hofs-builtins.rfc.md).
+
+### Timings against the parent
+
+We built [e7629351](https://github.com/expo/ibex/commit/e762935143bdc71281dfd0ce3265ac1f8479eaec) and the new version with Rust 1.99.1 in release mode. The fixed-work and application pairs used `--jit`, identical precompiled bytecode, matching output and equal fuel. The position feed used 175,790 fuel per process. Each host ran one warmup, then alternated process order within each pair of rounds from a random start. We shuffled workloads each round. Changes are median paired percentages with individual 95% intervals from 4,000 bootstrap resamples of rounds. Negative times favor the change. The machines were shared.
+
+| Position feed | Pairs | In-app time | Process CPU | Elapsed time | Retired instructions |
+|---|---:|---:|---:|---:|---:|
+| M6 D | 264 | −3.622% (−4.380 to −2.466) | −3.212% (−4.580 to −2.031) | −2.107% (−4.172 to −1.168) | −2.765% |
+| M6 E | 264 | −3.817% (−4.026 to −3.598) | −2.834% (−3.111 to −2.614) | −2.503% (−2.833 to −2.255) | −2.867% |
+| M6 F | 264 | −3.574% (−3.838 to −3.063) | −2.480% (−2.998 to −1.623) | −2.162% (−2.873 to −1.339) | −2.550% |
+| M6 pooled | 792 | −3.696% (−3.878 to −3.548) | −2.828% (−3.040 to −2.548) | −2.389% (−2.773 to −2.100) |  |
+| Ryzen, identical binaries | 264 | −0.031% (−0.181 to +0.251) | +0.290% (−0.801 to +0.931) | +0.361% (−0.720 to +0.959) |  |
+
+Each machine ran 240 pairs of the position feed alone, 24 pairs of all 13 applications and six pairs of the eight fixed V8-v7 workloads. The instruction counts compare medians of three additional runs per build on each Mac. We summed CPU times within each round before forming ratios for the groups below.
+
+| Total CPU time | Three M6 Minis | Ryzen, identical binaries |
+|---|---:|---:|
+| Eight fixed workloads | +0.230% (−2.808 to +1.353) | +0.136% (−0.112 to +0.450) |
+| Thirteen applications | −0.494% (−0.977 to +0.357) | −0.480% (−0.761 to +0.016) |
+
+The first M6 comparison had two apparent slowdowns. We separately repeated those two tests with the same binaries.
+
+| CPU time on M6 | Initial change | Repeat pairs | Repeat change |
+|---|---:|---:|---:|
+| async-sse-pipeline | +2.887% (+0.401 to +5.597) | 1080 | +0.406% (+0.064 to +0.780) |
+| fixed-navier-stokes | +1.145% (+0.181 to +4.097) | 336 | +0.711% (+0.535 to +0.911) |
+
+### Time spent building the responses
+
+In a separate copy of the input we timed each phase within every poll. We used the original two warmups and eight timed calls, verified the original digest and divided the stage totals by eight. Each host rotated four engines over 48 rounds using the high-resolution Ibex or host timer. These diagnostic medians include timer overhead and stay separate from the peer tables.
+
+| M6 phase, ms per call | Parent | New | Bun | Node | Paired Ibex time change |
+|---|---:|---:|---:|---:|---:|
+| Filter and build | 0.2812 | 0.2603 | 0.2307 | 0.1319 | −7.416% (−7.759 to −6.977) |
+| Serialize | 0.2559 | 0.2549 | 0.2886 | 0.6129 | +0.178% (−0.438 to +0.572) |
+| Sample output | 0.0067 | 0.0063 | 0.0378 | 0.0173 | −3.947% (−4.927 to −3.327) |
+
+### Trials on the four machines
+
+The exploratory trials below compare against the parent on the same host. In the third trial on each Mac, a missed direct native call went straight to the normal Rust builtin. We kept the version tested on Mini F. Copying two packed slots into a new object required more guards and gave no clear advantage over that version. On Ryzen, routing `push` directly cost 2.03% more total CPU in four rounds of the fixed workloads. We kept the existing Linux code.
+
+| Trial | Host | Pairs | In-app time on the position feed |
+|---|---|---:|---:|
+| Numeric filters | D | 90 | −2.291% (−2.488 to −2.130) |
+| Numeric filters and two-field copy | D | 126 | −3.682% (−3.919 to −3.262) |
+| Direct push with a single fallback | D | 168 | −1.979% (−2.094 to −1.790) |
+| Copy two fields | E | 90 | −0.697% (−1.007 to −0.483) |
+| Direct push helper | E | 126 | −2.653% (−2.724 to −2.402) |
+| Direct push, numeric filters and two-field copy | E | 168 | −4.399% (−5.791 to −2.904) |
+| Continue into the next object literal | F | 90 | −0.063% (−0.316 to +0.265) |
+| Inline an object append | F | 126 | −2.749% (−2.915 to −2.599) |
+| Direct push and numeric filters | F | 168 | −3.979% (−5.276 to −3.412) |
+| Array iteration and numeric literal reads | R | 90 | −0.307% (−0.536 to −0.047) |
+| Array changes, numeric filters and two-field copy | R | 126 | −0.414% (−0.586 to −0.173) |
+| Direct push with a single fallback | R | 168 | −0.689% (−1.036 to −0.558) |
+
+A separate differential test checked push return values, growth, negative zero, frozen arrays, inherited setters, proxies, replacing the method while evaluating its argument, numeric coercion and throwing getters. The output matched Node and Bun on all four machines. Both Ibex builds used 7,632 fuel with the interpreter, JIT and GC stress. The VM regression test also runs with budgets of one, three and seventeen ticks and with unrestricted fuel.
+
+### Checks with fresh copies of the executables
+
+On each Mini we made five sets of executables. Each set had two copies of the parent and one copy of the proposed build with randomly assigned filenames of equal length. We verified their hashes, rotated process order and shuffled the workloads. The first column of changes compares CPU time with the mean of both parent copies in that round. The last column compares the two identical parent copies.
+
+| Workload | Rounds | New vs parent | Parent vs identical copy |
+|---|---:|---:|---:|
+| async-sse-pipeline | 180 | −0.010% (−0.819 to +0.823) | +0.067% (−0.627 to +0.816) |
+| fixed-navier-stokes | 135 | +0.852% (+0.619 to +1.104) | −0.477% (−0.705 to −0.048) |
+| prettier-format-js | 180 | −0.701% (−0.903 to −0.407) | −0.061% (−0.329 to +0.131) |
+| server-position-feed | 180 | −2.737% (−3.384 to −2.258) | +0.075% (−0.591 to +0.652) |
+| spatial-delaunay-rbush | 180 | +0.059% (−0.222 to +0.424) | +0.156% (−0.314 to +0.480) |
+
+The position feed improvement held up. The smaller async pipeline slowdown from the repeat did not persist across fresh copies. NavierStokes used 0.85% more CPU for fixed work, with a 0.48% difference even between the two identical controls. We also ran just NavierStokes using the classic V8-v7 timer. We set `BenchmarkSuite.suites = [NavierStokes]` before calling `RunSuites` in a separate copy of the script. Over 96 pairs, 32 per Mini, the median paired score change was −0.839% (−0.895 to −0.719). Higher scores are better. We kept the change because the feed gain held across machines and Ibex still led both peers on NavierStokes. We are [tracking the slowdown](../issues/20261219-recover-navierstokes-performance-on-macos-arm64.md).
+
+### Rotating the engines on short applications
+
+On shared machines, separate batches can see different loads. We repeated the three short applications with both builds, Bun and Node in rotating order. Each engine ran once in each position per block of four rounds. Each machine ran 48 rounds after one warmup process per engine and workload. Every process used the same two warmup calls, eight measured calls and expected output. Times are medians across processes. Paired percentages compare engines within each round and can differ from ratios of medians.
+
+| Application, ms per call | Parent | New | Bun | Node | New vs parent | New vs Bun |
+|---|---:|---:|---:|---:|---:|---:|
+| M6 server-position-feed | 0.5761 | 0.5432 | 0.4878 | 0.7471 | −3.985% (−4.456 to −3.611) | +28.333% (+19.167 to +34.443) |
+| M6 exact3-shop-page | 0.1588 | 0.1586 | 0.1859 | 0.303 | −0.139% (−0.758 to +0.757) | −3.097% (−9.731 to +1.077) |
+| M6 server-access-log | 0.3433 | 0.3461 | 0.4055 | 0.698 | +0.754% (+0.135 to +0.982) | −1.255% (−8.951 to +0.743) |
+| Ryzen server-position-feed | 1.4429 | 1.4456 | 1.0093 | 1.7559 | +0.218% (−0.299 to +0.967) | +43.544% (+42.269 to +44.817) |
+| Ryzen exact3-shop-page | 0.4833 | 0.4789 | 0.4461 | 0.7456 | −1.552% (−6.941 to +6.304) | +8.191% (+3.770 to +11.813) |
+| Ryzen server-access-log | 1.0552 | 1.0571 | 1.1902 | 1.9904 | +0.447% (−0.189 to +0.730) | −11.388% (−11.698 to −10.717) |
+
+On M6, the standard run below put Ibex ahead on all three. With rotation, Bun led on the feed and the paired intervals for the shop and access log included a tie with Bun. The access log took 0.75% longer than the parent in this check. On Ryzen, Bun led on the feed and shop and Ibex led on the access log.
+
+### Where Prettier spends time
+
+We instrumented a separate copy of Prettier 3.10.3 with the same plugins, input of 32 functions and options. Each host rotated four engines for 24 rounds after a warmup. Every output matched all 17,270 bytes from the unmodified library on Node. The two Ibex runs used the same executable with and without `--jit`. These timings include the extra clock reads. Totals include setup, AST preprocessing and checking the output line count. Each column gives an independent median.
+
+| Prettier, ms | Parse | Embedded languages | Build document | Lay out text | Total |
+|---|---:|---:|---:|---:|---:|
+| M6 Ibex JIT | 12.80 | 4.77 | 32.39 | 13.60 | 63.87 |
+| M6 Ibex interpreter | 12.63 | 4.82 | 33.80 | 12.87 | 65.52 |
+| M6 Bun | 7.86 | 3.41 | 15.95 | 7.09 | 37.50 |
+| M6 Node | 8.40 | 2.66 | 15.68 | 7.50 | 36.91 |
+| Ryzen Ibex JIT | 32.97 | 8.08 | 55.49 | 23.39 | 120.64 |
+| Ryzen Ibex interpreter | 34.31 | 14.56 | 93.95 | 38.92 | 182.68 |
+| Ryzen Bun | 21.92 | 12.03 | 46.19 | 18.74 | 102.46 |
+| Ryzen Node | 23.32 | 9.89 | 41.91 | 20.93 | 99.34 |
+
+Building the formatting document accounted for the largest time difference with both peers on both platforms. On M6 this stage took 32.39 ms in Ibex with JIT, 15.95 ms in Bun and 15.68 ms in Node.
+
+The `arrayFiltersAndPush` entry in [the results file](results-js-engines-m6-jit.json) includes raw rounds, hashes, counter readings and controls.
+
+### Results against Bun 1.5.0 and Node 26.15.1
+
+Each machine ran three rotations of the classic V8-v7 script and used 48 samples per bundled workload and 36 per additional application. The M6 columns use medians over nine scores per engine and three host estimates per application. Ten apps use integer millisecond timers. Small differences can change the win count on another run. On M6, Ibex led both peers on 1/8 V8-v7 scores, 3/13 in-app timings and 11/13 whole-process timings. On Ryzen it led on 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. Counts use strict comparisons and exclude the overall score.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 11611 | **76775** | 69739 | **46034** | 45995 | 36989 |
+| DeltaBlue | 12701 | 114556 | **189117** | **97471** | 68511 | 87659 |
+| Crypto | 35503 | **98861** | 76446 | **59784** | 53470 | 48020 |
+| RayTrace | 32264 | **264768** | 205569 | 75183 | **109592** | 104486 |
+| EarleyBoyer | 27143 | 149174 | **151106** | 55673 | 70836 | **72919** |
+| RegExp | 42088 | **42907** | 24688 | 17820 | **18074** | 10525 |
+| Splay | 44779 | **61420** | 47428 | **44759** | 26059 | 17472 |
+| NavierStokes | **105259** | 70568 | 71826 | **69006** | 42950 | 48230 |
+| Score | 32540 | **99011** | 83450 | **52819** | 47559 | 42499 |
+
+| M6, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 7 | **5** | 10.5 | **8.9886** | 14.0718 | 32.9112 |
+| react-dom-ssr | 15 | **9.5** | 13 | **19.1338** | 20.3491 | 36.0957 |
+| edge-api-hono | 3 | 3 | 3 | **5.1103** | 10.8596 | 23.504 |
+| graphql-engine | 28 | 22 | 22 | **34.3025** | 38.8012 | 55.0877 |
+| search-etl-minisearch | 21 | **19.5** | 27 | **24.4025** | 29.8407 | 52.5217 |
+| css-linter-postcss | 16.5 | **9** | 11 | **20.2122** | 20.7418 | 37.2665 |
+| prettier-format-js | 71.5 | 44.5 | **43.5** | 80.4098 | **63.9172** | 78.3442 |
+| async-sse-pipeline | 4 | **3** | 4 | **7.5921** | 13.9222 | 31.4199 |
+| protocols-msgpack-xml-csv | 32 | **18** | 21.5 | 37.0357 | **30.6716** | 49.4042 |
+| spatial-delaunay-rbush | 20 | **13** | 17.5 | **23.8966** | 24.9483 | 45.1586 |
+| exact3-shop-page | **0.201** | 0.212 | 0.319 | **6.297** | 14.94 | 31.562 |
+| server-access-log | **0.362** | 0.49 | 0.878 | **10.135** | 21.264 | 41.615 |
+| server-position-feed | **0.7** | 0.761 | 1.447 | **14.158** | 25.529 | 55.394 |
+
+| Ryzen, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.8432** | 36.1951 | 62.6844 |
+| react-dom-ssr | 44 | **31.5** | 40 | **55.4207** | 64.3606 | 82.4941 |
+| edge-api-hono | 11 | **10** | 14 | **18.4027** | 31.9881 | 45.1585 |
+| graphql-engine | 47 | 47 | 51 | **61.3603** | 85.6936 | 102.5555 |
+| search-etl-minisearch | 44 | **42** | 56 | **51.4508** | 67.7565 | 94.1329 |
+| css-linter-postcss | 31 | **22** | 31 | **38.6181** | 47.4178 | 68.1017 |
+| prettier-format-js | 120 | 102 | **98** | **138.5474** | 148.7094 | 158.1494 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.5931** | 28.7378 | 45.0496 |
+| protocols-msgpack-xml-csv | 54 | **39.5** | 57 | **64.0874** | 68.4025 | 94.8091 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.5503** | 44.2751 | 67.736 |
+| exact3-shop-page | 0.451 | **0.444** | 0.745 | **10.15** | 25.762 | 41.521 |
+| server-access-log | **1.06** | 1.188 | 1.989 | **18.59** | 34.807 | 59.254 |
+| server-position-feed | 1.444 | **0.989** | 1.711 | **23.167** | 32.571 | 54.037 |

@@ -1429,9 +1429,9 @@ L_call_native_slow: {
         }
     }
 #ifdef IBEX_JIT
-/* @ref LLP 0003#2 — the fixed-arity matcher already declined this
+/* @ref LLP 0003#2 — the fixed-arity helper already declined this
  * native call. Publish the call site and enter Rust exactly once. */
-L_dispatch_regexp_miss:
+L_dispatch_native_miss:
 #endif
     PREP_SLOW(); vm->fuel_budget_left = budget;
     uint64_t res = ibex_slow_call_native_dispatch(vm, slow_callee, slow_this, slow_args, slow_argc);

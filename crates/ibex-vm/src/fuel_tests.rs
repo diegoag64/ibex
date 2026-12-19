@@ -1395,30 +1395,26 @@ fn array_literals_and_iteration_resume_at_observable_reads() {
         if (read(r).join() !== "1.25,2,8") throw 4;
         Object.defineProperty(r, "z", {get() { ++hits; throw 17; }});
         try { read(r); throw 5; } catch (e) { if (e !== 17) throw e; }
+        function select(list, low) {
+            var out = [];
+            for (var v of list) {
+                if (v.x + low > 8 || v.y < low || v.y > low + 0.5) continue;
+                if (out.push(v) !== out.length) throw 6;
+            }
+            return out.length;
+        }
+        var p = {x: 2, y: 1.25}, list = [p, {x: 10}, {x: 2, y: 0}];
+        for (var i = 0; i < 10; ++i) if (select(list, 1) !== 1) throw 7;
+        p.x = {valueOf() { ++hits; return 3; }};
+        Object.defineProperty(p, "y", {get() { ++hits; return 1.5; }});
+        if (select(list, 1) !== 1 || hits !== 7) throw 8;
+        var target = [];
+        function change() { target.push = () => 99; ++hits; return p; }
+        if (target.push(change()) !== 1 || target[0] !== p || target.push(1) !== 99) throw 9;
+        try { Object.freeze([]).push(p); throw 10; } catch (e) { if (!(e instanceof TypeError)) throw e; }
         globalThis.answer = hits;
     "#;
-    let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
-        .unwrap();
-    let mut total = None;
-    for stress in [false, true] {
-        for step in [1, 3, u64::MAX] {
-            let mut vm = Vm::new(VmConfig {
-                fuel_budget: step,
-                lockdown: false,
-                ..VmConfig::default()
-            })
-            .unwrap();
-            vm.heap.gc_stress = stress;
-            vm.state.gc_stress = u32::from(stress);
-            let mut result = vm.run_module_stepped(code.clone()).unwrap();
-            while matches!(result, RunOutcome::OutOfFuel) {
-                result = vm.resume_with_fuel(step).unwrap();
-            }
-            assert!(matches!(result, RunOutcome::Completed(_)));
-            assert_eq!(vm.get_global("answer").as_f64(), Some(4.0));
-            assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
-        }
-    }
+    check_array_effects(src, 8.0);
 }
 
 // @ref LLP 0001#3.4 — retain the exact read or call at the first observable operation.
@@ -1473,6 +1469,10 @@ fn forward_index_and_view_calls_preserve_lookup_order_and_fuel() {
         try{put(v,0,9);throw 16;}catch(e){if(e!==71 || effects!==4 || get(v,0)!==7) throw 17;}
         globalThis.answer = visits + effects;
     "#;
+    check_array_effects(src, 7.0);
+}
+
+fn check_array_effects(src: &str, answer: f64) {
     let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
         .unwrap();
     let mut total = None;
@@ -1491,7 +1491,7 @@ fn forward_index_and_view_calls_preserve_lookup_order_and_fuel() {
                 result = vm.resume_with_fuel(step).unwrap();
             }
             assert!(matches!(result, RunOutcome::Completed(_)));
-            assert_eq!(vm.get_global("answer").as_f64(), Some(7.0));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(answer));
             assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
         }
     }

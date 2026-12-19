@@ -776,6 +776,20 @@
                     NEXT_AT(ip + OP_LEN_CALL_THIS1);
                 }
             }
+            /* @ref LLP 0007.019#2.5 — use the evaluated method and argument.
+             * The helper may already have reserved a box on a miss, so go
+             * straight to the normal Rust call without a second attempt. */
+            if ((uint8_t)header == CELL_NATIVE_FN && bid == BID_ARRAY_PUSH) {
+                uint64_t result;
+                if (ibex_try_array_push_fast(vm, cage, this_v, &a0, 1, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+                slow_callee = callee_v; slow_this = this_v;
+                slow_abuf[0] = a0; slow_args = slow_abuf; slow_argc = 1u;
+                slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS1;
+                goto L_dispatch_native_miss;
+            }
 #endif
             if (__builtin_expect((uint8_t)header == CELL_NATIVE_FN
                     && (uint32_t)(header >> 32) == BID_REGEXP_EXEC, 0) && !vm->no_regexp_route) {
@@ -787,7 +801,7 @@
                     regs[dst] = result;
                     NEXT_AT(ip + OP_LEN_CALL_THIS1);
                 }
-                goto L_dispatch_regexp_miss;
+                goto L_dispatch_native_miss;
             }
         }
 #endif
@@ -880,7 +894,7 @@
                     regs[dst] = result;
                     NEXT_AT(ip + OP_LEN_CALL_THIS2);
                 }
-                goto L_dispatch_regexp_miss;
+                goto L_dispatch_native_miss;
             }
         }
 #endif

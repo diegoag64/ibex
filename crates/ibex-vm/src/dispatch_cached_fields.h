@@ -405,9 +405,9 @@ static __attribute__((noinline)) const uint8_t *forward_index(
 }
 
 /* @ref LLP 0001#3.4 — GetLength has already published the length.
- * Only skip a comparison known to fall through and an own object read. */
+ * Start with an in-range fallthrough and an own object read. */
 static __attribute__((noinline)) const uint8_t *next_array_object(
-    const uint8_t *cage, uint64_t *regs, const uint8_t *ip,
+    const VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip,
     const uint8_t *arr, uint32_t meta, uint32_t len
 ) {
     const uint8_t *test = ip + OP_LEN_GET_LENGTH;
@@ -436,6 +436,40 @@ static __attribute__((noinline)) const uint8_t *next_array_object(
             regs[next[1]] = regs[next[2]];
             next += OP_LEN_MOV;
         }
+    }
+    /* @ref LLP 0001#3.4 — continue a numeric filter after the array
+     * read. Each instruction sees the current register file. A miss
+     * resumes at its own bytecode before any coercion or getter. */
+    while (*next == OP_GET_BY_ID8) {
+        uint64_t src = regs[next[2]];
+        if ((src & PTAG_MASK) != PTAG_OBJECT) break;
+        const uint8_t *slot = own_inline_slot(cage + (uint32_t)src, ics + next[4]);
+        if (!slot) break;
+        uint32_t field;
+        memcpy(&field, slot, 4);
+        if ((field & STAG_MASK) != STAG_BOXED_DOUBLE && (field & STAG_MASK) != STAG_SMI) break;
+        regs[next[1]] = unpack_sv(cage, field);
+        next += OP_LEN_GET_BY_ID8;
+        if (*next == OP_LOAD_CONST_F64) {
+            regs[next[1]] = f64_to_u64(vm->consts[rd_u16(next + 2)]);
+            next += OP_LEN_LOAD_CONST_F64;
+        }
+        if (*next == OP_ADD || *next == OP_ADD_N) {
+            uint64_t a = regs[next[2]], b = regs[next[3]];
+            if (a >= FIRST_TAG_BITS || b >= FIRST_TAG_BITS) break;
+            regs[next[1]] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+            next += OP_LEN_ADD;
+        }
+        if (*next == OP_LOAD_I8) {
+            regs[next[1]] = f64_to_u64((double)(int8_t)next[2]);
+            next += OP_LEN_LOAD_I8;
+        }
+        /* Leave backedges and the JIT entry for an 'in' loop to dispatch. */
+        if (*next != OP_JLESS8 || (int8_t)next[3] <= 0 || next[next[3]] == OP_IN) break;
+        uint64_t a = regs[next[1]], b = regs[next[2]];
+        if (a >= FIRST_TAG_BITS || b >= FIRST_TAG_BITS) break;
+        if (u64_to_f64(a) < u64_to_f64(b)) return next + next[3];
+        next += OP_LEN_JLESS8;
     }
     return next;
 }

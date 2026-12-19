@@ -25,9 +25,9 @@ We grouped the Exact shop and two React workloads after the run to assess render
 
 Six applications compiled zero functions in the probes on both phones. They were the Exact shop, the two React workloads, Hono, SSE and the access log. Grouping those six after the experiment, the JIT build increased mean peak resident memory by **4.8%** on Pixel 5 (4.5% to 5.1%) and **4.5%** on Pixel 10a (4.3% to 4.9%). The intervals for total elapsed time included no change on both devices. These estimates use the same paired rounds and bootstrap procedure as the table. The probes ran separately from the timed processes.
 
-[Exact at `899edda1`](https://github.com/expo/exact/commit/899edda13aef8940094c45ab2673ae8ff6569c60) pins [Ibex `d07aba29`](https://github.com/expo/ibex/commit/d07aba293d9c898803c5cb2e89c149897d5e2394). The timings and byte sizes above describe the standalone runners built from the earlier `a803f777` revision.
+[Exact’s next update](https://github.com/expo/exact/commit/34ceb6a896196cbaa4ca64040e0c28b9732d052d) pinned the workspace and Test262 to [Ibex `838638dd`](https://github.com/expo/ibex/commit/838638ddd7e06ded02b67fce0d9c0ab5ddb701de). The timings and byte sizes above describe the standalone runners built from the earlier `a803f777` revision.
 
-On December 19 we checked the locked runtime dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. All three enable `default,host-time-zone,laser-vm-simd,web-apis` on `ibex-vm` and exclude JIT, Node-API, libuv and the compiler. To repeat the check in Exact, set `package` and `target` to each pair above and run
+On December 19 we checked [Exact at `7226f136`](https://github.com/expo/exact/commit/7226f13653d5888c00d78aae9d78400e0e268a3d) with this pin. We inspected the locked runtime dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. All three enable `default,host-time-zone,laser-vm-simd,web-apis` on `ibex-vm` and exclude JIT, Node-API, libuv and the compiler. To repeat the check in Exact, set `package` and `target` to each pair above and run
 
 ```sh
 cargo tree --locked -p "$package" --target "$target" --edges normal \

@@ -456,7 +456,7 @@
                     NEXT_AT(next);
                 }
                 if (ip[OP_LEN_GET_LENGTH] == OP_JLE_N) {
-                    const uint8_t *next = next_array_object(cage, regs, ip, obj, meta, len);
+                    const uint8_t *next = next_array_object(vm, cage, ics, regs, ip, obj, meta, len);
                     NEXT_AT(next);
                 }
 #endif
