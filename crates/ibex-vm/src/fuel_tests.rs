@@ -1210,6 +1210,10 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
             if (w.equal() !== (w.k === 1) || w.different() !== (w.k === 0)) throw 15;
             if (w.pick() !== (w.k ? 3 : 4) || w.size() !== 3 || w.at(0) !== 1.5) throw 1;
         }
+        // A missing index is the key "undefined", even after warming both length paths.
+        list.data.undefined = 47;
+        if (list.at() !== 47 || w.at() !== 47 || w.size(0) !== 3) throw 53;
+        delete list.data.undefined;
         // Fill each branch's cache in a different order with the same four receivers.
         var pick = Wrapper.prototype.pick;
         var rows = [{a: w, b: 10, k: 1, pick}, {b: 11, k: 0, pick, a: w},
@@ -1273,6 +1277,9 @@ fn field_reads_preserve_call_pauses_and_observable_lookups() {
             if (s.add(obj) !== undefined || s.items.length !== 1) throw 41;
             if (s.take() !== obj || s.items.length || s.take() !== undefined) throw 42;
         }
+        // Omitted and surplus arguments still perform exactly one mutation per call.
+        s.add();
+        if (s.items.length !== 1 || !(0 in s.items) || s.take(1) !== undefined || s.items.length) throw 54;
         s.items = new Array();
         for (var k = 0; k < 36; ++k) {
             var item = {value:k};
