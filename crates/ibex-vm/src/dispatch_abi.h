@@ -1303,11 +1303,7 @@ extern int ibex_call_cap_fast_ool(
 );
 
 IBEX_ALWAYS_INLINE int inline_pic_get_obj(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint64_t ov,
-    const Pic4 *pic,
-    uint64_t *out_callee
+    const VmState *vm, const uint8_t *cage, uint64_t ov, const Pic4 *pic, uint64_t *out_callee
 ) {
     if (__builtin_expect((ov & PTAG_MASK) != PTAG_OBJECT, 0)) {
         return ibex_pic_get_obj_non_obj_ool(vm, cage, ov, pic, out_callee);
@@ -1326,8 +1322,12 @@ IBEX_ALWAYS_INLINE int inline_pic_get_obj(
         else if (e[3].shape_id == sh) e += 3;
         else return 0;
     }
-    uint32_t ke = e->kind_epoch, pkind = ke & 0xffu, sv;
+    uint32_t ke = e->kind_epoch, pkind = ke & 0xffu, sv; /* @ref LLP 0030.002#4 — packed method guard. */
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    if (__builtin_expect(ke == ((vm->proto_epoch << 8) | PIC_PROTO_INLINE), 1)) {
+#else
     if (__builtin_expect(pkind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu), 1)) {
+#endif
         memcpy(&sv, cage + e->aux_u32 + OFF_OBJ_SLOTS + e->slot * 4u, 4);
         if (__builtin_expect((sv & STAG_MASK) == STAG_OBJECT, 1)) {
             *out_callee = PTAG_OBJECT | (uint64_t)(sv & ~7u);

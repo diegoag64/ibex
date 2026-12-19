@@ -52,6 +52,53 @@ fn full_property_cache_rechecks_a_missing_key_after_prototype_changes() {
 }
 
 #[test]
+fn cached_reads_and_method_calls_follow_prototype_changes() {
+    // @ref LLP 0030.002#4 — keep the receiver and recheck the prototype
+    // after shadowing, replacing a method in place and installing getters.
+    let src = r#"
+        let calls = 0;
+        const obj = {a:1, b:2, c:3, x:0};
+        const values = [obj, "text", 1.25, -0, NaN, true, undefined, Symbol("x"), null];
+        function read(o) { return o.x; }
+        for (let i = 0; i < 72; ++i) {
+            const v = values[i % values.length];
+            obj.x = v;
+            if (!Object.is(read(obj), v)) throw "own";
+        }
+        const proto = {x:23, f() { return this.x; }};
+        Object.setPrototypeOf(obj, proto);
+        function call(o) { return o.f(); }
+        for (let i = 0; i < 12; ++i) {
+            if (read(obj) !== null || call(obj) !== null) throw "own null";
+        }
+        delete obj.x;
+        if (read(obj) !== 23 || call(obj) !== 23) throw "inherited";
+        proto.f = function() { return this.a; };
+        if (call(obj) !== 1) throw "replacement";
+        Object.defineProperty(proto, "x", {get() { ++calls; return this.c; }});
+        if (read(obj) !== 3) throw "getter";
+        Object.defineProperty(obj, "x", {get() { ++calls; throw this.b; }});
+        try { read(obj); throw "missing throw"; } catch (e) { if (e !== 2) throw e; }
+        globalThis.answer = calls;
+    "#;
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let mut ticks = None;
+    for stress in [false, true] {
+        for step in [1, 7, u64::MAX] {
+            let mut vm = Vm::new(VmConfig { fuel_budget: step, ..Default::default() }).unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            while matches!(result, crate::RunOutcome::OutOfFuel) {
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert_eq!(vm.get_global("answer").as_f64(), Some(2.0));
+            assert_eq!(vm.fuel_spent(), *ticks.get_or_insert(vm.fuel_spent()));
+        }
+    }
+}
+
+#[test]
 fn literal_branches_preserve_string_values_and_backedge_fuel() {
     // @ref LLP 0001#3.4 — cached strings compare by value. A backward jump still pays its tick.
     let src = r#"

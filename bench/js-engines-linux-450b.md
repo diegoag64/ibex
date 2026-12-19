@@ -1,5 +1,7 @@
 # JavaScript engines on the 450b
 
+On December 19, 2026, the latest [four-host comparison](./js-engines-m6.md#checking-the-prototype-method-cache-on-macos-arm64) gave Ibex **5 of 8 V8-v7 tests**, **2 of 13 in-app times** and **13 of 13 whole-process times** with precompiled bytecode. Bun led Richards by 81 points this time. The same binaries ran in the two previous comparisons, both of which favored Ibex on Richards.
+
 On December 19, 2026, the Linux JIT built from [`f70d0655`](https://github.com/expo/ibex/commit/f70d06559fd583717030490d21ebc3d9250d8e9d) beat Bun 1.5.0 and Node 26.15.1 on **6 of 8 V8-v7 tests**. RayTrace and EarleyBoyer still trail both engines. Ibex led on **2 of 13 applications** by execution time and **13 of 13** by whole-process time with precompiled bytecode. The macOS constructor change left the Linux binary byte-identical. The [four-host comparison](./js-engines-m6.md#packing-three-numbers-in-forwarded-constructors-on-macos-arm64) includes five unsuccessful EarleyBoyer experiments on 450b.
 
 On December 19 the default JIT at `adb853d0` beat both Bun 1.5.0 and Node 26.15.1 on **5 of 8 V8-v7 tests**, **2 of 13 applications** by execution time and **13 of 13** by process wall time with precompiled bytecode. We kept that build after two experiments slowed RegExp. [Measurements, scores and build hashes](#packed-link-predicates-on-linux)
