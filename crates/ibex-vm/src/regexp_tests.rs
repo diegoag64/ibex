@@ -2,6 +2,75 @@ use super::*;
 #[cfg(feature = "jit")]
 use crate::regexp_exec::Trial;
 
+// @ref LLP 0001#3.4 — a literal can feed a cached lookup, a getter or a throw.
+#[test]
+fn literal_reads_resume_at_mutated_prototypes() {
+    use crate::{RunOutcome, Vm, VmConfig};
+
+    let src = r#"
+        function probe(value) { return /abc/g.exec(value); }
+        function text(key) { return "cab".replace(key, "!"); }
+        function last() { return /abc/g.lastIndex; }
+        function make() { return /abc/g; }
+        function missing() { return /abc/g.unset; }
+        var count = 0, calls = 0, saw = 0;
+        for (var i = 0; i < 40; ++i) {
+            if (probe("zabc").index !== 1 || text("a") !== "c!b" || last() !== 0 || missing() !== undefined) throw 1;
+            var a = make(), b = make();
+            a.lastIndex = 5;
+            if (a === b || b.lastIndex !== 0) throw 2;
+        }
+        var original = String.prototype.replace;
+        Object.defineProperty(String.prototype, "replace", { configurable:true, get() {
+            count++;
+            if (count === 2) throw 77;
+            return function(k, v) { return this + k + v; };
+        }});
+        if (text("a") !== "caba!") throw 3;
+        try { text("a"); throw 4; } catch (e) { if (e !== 77) throw e; }
+        Object.defineProperty(String.prototype, "replace", {value:original, configurable:true, writable:true});
+        if (text("a") !== "c!b") throw 5;
+        var builtin = RegExp.prototype.exec;
+        var previous;
+        Object.defineProperty(RegExp.prototype, "exec", {configurable:true, get() {
+            calls++;
+            if (previous === this || this.lastIndex !== 0) throw 6;
+            previous = this;
+            this.lastIndex = 1;
+            if (calls === 3) throw 78;
+            return builtin;
+        }});
+        if (probe("zabc").index !== 1 || probe("abc") !== null) throw 7;
+        try { probe("abc"); throw 8; } catch(e) { if(e !== 78) throw e; }
+        Object.defineProperty(RegExp.prototype, "exec", {value:builtin, configurable:true, writable:true});
+        Object.defineProperty(RegExp.prototype, "unset", {configurable:true, get() { ++saw; return this.source; }});
+        if (missing() !== "abc" || last() !== 0 || probe("zabc").index !== 1) throw 9;
+        globalThis.answer = count * 100 + calls * 10 + saw;
+    "#;
+    let bytes =
+        ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script()).unwrap();
+    let mut total = None;
+    for stress in [false, true] {
+        for step in [1, 3, 17, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                lockdown: false,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut outcome = vm.run_module_stepped(bytes.clone()).unwrap();
+            while matches!(outcome, RunOutcome::OutOfFuel) {
+                outcome = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(outcome, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(231.0));
+            assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
+        }
+    }
+}
+
 // @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — charge each committed flat scan once.
 #[test]
 fn short_suffix_replacement_charges_hits_misses_and_empty_inputs() {

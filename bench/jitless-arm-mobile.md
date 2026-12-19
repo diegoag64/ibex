@@ -34,6 +34,8 @@ cargo tree --locked -p "$package" --target "$target" --edges normal \
   --no-default-features --features ibex-carrier --format '{p} [{f}]'
 ```
 
+We repeated the dependency check after [Exact updated both lockfiles](https://github.com/expo/exact/commit/703a4369c7355a920f6c6b461d3612f3844827e9) to [Ibex `34bd14e1`](https://github.com/expo/ibex/commit/34bd14e1638f8827318c77ece9a74f1c4de1c6e3). All three mobile targets retained the same VM features and exclusions. The phone timings below still refer to the December 18 runners.
+
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|
 | `async-sse-pipeline` | 0 | -3.1% (-7.3 to +2.3) | +9.2% (-2.1 to +22.3) |

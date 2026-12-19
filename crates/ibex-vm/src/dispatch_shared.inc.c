@@ -32,6 +32,12 @@ L_load_str_body: {
     if (__builtin_expect(sp != 0u, 1)) {
         uint64_t lit = PTAG_STRING | (uint64_t)sp;
         regs[ip[1]] = lit;
+#if defined(IBEX_JIT) && ((defined(__x86_64__) && defined(__linux__)) || \
+    (defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)))
+        if (*sh_next == OP_LOAD_STR8 || *sh_next == OP_GET_BY_ID8) {
+            NEXT_AT(after_string_literal(vm, cage, ics, regs, sh_next, ip[1]));
+        }
+#endif
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
         /* @ref LLP 0024.002#2.1 — load both operands after the assignment.
          * The largest possible cached string must fit on both sides of the cursor. */

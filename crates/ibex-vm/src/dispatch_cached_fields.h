@@ -244,6 +244,45 @@ IBEX_ALWAYS_INLINE int append_object(
 }
 #endif
 
+#if defined(IBEX_JIT) && ((defined(__x86_64__) && defined(__linux__)) || \
+    (defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)))
+/* @ref LLP 0001#3.4 — the first string load has committed. Stop at
+ * the first missing literal, constructor miss or uncached property. */
+IBEX_ALWAYS_INLINE const uint8_t *after_string_literal(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *next, uint8_t dst
+) {
+    uint32_t shape = SYNTH_SHAPE_STRING;
+    if (*next == OP_LOAD_STR8) {
+        uint32_t sp = vm->mod_strings[next[2]];
+        if (!sp) return next;
+        regs[next[1]] = PTAG_STRING | (uint64_t)sp;
+        next += OP_LEN_LOAD_STR8;
+        /* @ref LLP 0003#2 — the ordinary helper allocates a fresh RegExp
+         * with its default prototype, no own property table and lastIndex zero. */
+        if (*next != OP_CALL_BUILTIN || rd_u16(next + 2) != BID_REGEXP_CTOR || next[5] != 2)
+            return next;
+        uint64_t result;
+        if (!ibex_try_call_builtin_extra(vm, cage, BID_REGEXP_CTOR, regs + next[4], 2, &result))
+            return next;
+        dst = next[1];
+        regs[dst] = result;
+        next += OP_LEN_CALL_BUILTIN;
+        shape = SYNTH_SHAPE_REGEXP;
+    }
+    uint64_t value;
+    if (*next != OP_GET_BY_ID8 || next[2] != dst ||
+        !inline_pic_get_proto_synth(vm, cage, shape, ics + next[4], &value))
+        return next;
+    regs[next[1]] = value;
+    next += OP_LEN_GET_BY_ID8;
+    if (*next == OP_LOAD_STR8 && vm->mod_strings[next[2]]) {
+        regs[next[1]] = PTAG_STRING | (uint64_t)vm->mod_strings[next[2]];
+        next += OP_LEN_LOAD_STR8;
+    }
+    return next;
+}
+#endif
+
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 #include "dispatch_map_lookup.h"
 

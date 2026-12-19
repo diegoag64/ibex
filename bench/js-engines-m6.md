@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, cached property reads after string literals and RegExp construction reduced fixed RegExp CPU time by **2.70% on M6** and **3.28% on Ryzen**. On M6 the access log was 2.31% faster in-app and the Exact shop was 1.13% slower. In the full run against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 2/13 in-app timings and 11/13 whole-process timings on M6 and 6/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#string-literals-and-regexp-construction)
+
 On December 19, 2026, the vehicle position feed used **3.70% less in-app time** in a macOS ARM64 JIT build across 792 pairs. The isolated NavierStokes score fell 0.84%. The Linux x86-64 executable stayed byte-for-byte identical. In the standard run against Bun 1.5.0 and Node 26.15.1, Ibex led on 1/8 V8-v7 scores, 3/13 in-app timings and 11/13 whole-process timings on M6 and 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#numeric-filters-and-single-argument-array-push)
 
 On December 19, 2026, a fixed amount of Richards used **7.93% less CPU time on Ryzen** and **1.14% less on M6**. The Ryzen lead over Bun in the full suite did not hold in isolated runs. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 11/13 whole-process timings on M6 and 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#richards-and-guarded-field-stores)
@@ -9491,3 +9493,182 @@ Each machine ran three rotations of the classic V8-v7 script and used 48 samples
 | exact3-shop-page | 0.451 | **0.444** | 0.745 | **10.15** | 25.762 | 41.521 |
 | server-access-log | **1.06** | 1.188 | 1.989 | **18.59** | 34.807 | 59.254 |
 | server-position-feed | 1.444 | **0.989** | 1.711 | **23.167** | 32.571 | 54.037 |
+
+## String literals and RegExp construction
+
+The JIT builds for macOS ARM64 and Linux x86-64 now skip interpreter dispatches when JavaScript immediately reads a property on a string literal or a newly constructed regular expression. The fixed RegExp workload used **2.70% less CPU on M6** and **3.28% less on Ryzen**. In a separate M6 control, in-app time fell 2.31% on the access log and rose 1.13% on the Exact shop. The initial comparison of total CPU time across all 13 apps and across all eight fixed workloads was inconclusive on each platform.
+
+After a cached string load, the interpreter can follow a short named property read on that string through the existing prototype cache. A second cached string load can supply a flag string for a regular expression. The existing constructor helper allocates a fresh object. The next property read can use its default prototype. A missing literal, stale cache or getter resumes normal execution at that instruction. See [LLP 0001 §3.4](../llp/0001-ibex3-vm-architecture.rfc.md).
+
+### RegExp at fixed work
+
+We compared release builds against [d1ebb73a](https://github.com/expo/ibex/commit/d1ebb73a55964a6ebe168be059ea29e5805b4948) on three shared M6 Minis and one Ryzen 5 3600. All hosts used Rust 1.99.1 and `--jit`. Each process used the same precompiled input as its partner and we checked output and fuel, including 356,668,085 fuel on fixed RegExp. We warmed up each build, shuffled workloads each round and alternated process order within each pair of rounds from a random start. All three Macs produced identical executables.
+
+We ran 96 pairs of RegExp alone and six as part of the full fixed suite on each machine. Changes are median paired percentages with individual 95% intervals from 4,000 bootstrap resamples of rounds. Negative time changes favor the new build. The counts compare median instructions retired across three additional processes per build on each Mac.
+
+| Machine | Pairs | Parent CPU, ms | New CPU, ms | CPU change | Elapsed time change | Instructions |
+|---|---:|---:|---:|---:|---:|---:|
+| M6 D | 102 | 86.177 | 83.778 | −2.714% (−2.846 to −2.500) | −2.641% (−2.904 to −2.496) | −1.981% |
+| M6 E | 102 | 87.137 | 84.800 | −2.793% (−2.901 to −2.655) | −2.758% (−2.899 to −2.647) | −2.024% |
+| M6 F | 102 | 116.490 | 113.880 | −2.397% (−3.418 to −1.417) | −2.583% (−3.451 to −1.576) | −2.016% |
+| M6 pooled | 306 | 87.236 | 84.892 | −2.701% (−2.817 to −2.579) | −2.696% (−2.833 to −2.556) |  |
+| Ryzen | 102 | 260.036 | 251.512 | −3.283% (−3.398 to −3.151) | −3.266% (−3.427 to −3.143) |  |
+
+### Isolated V8-v7 RegExp scores
+
+For this separate test we kept only RegExp in the suite list just before calling `RunSuites`. The program and timer were unchanged. Each host rotated four engines in 16 rounds after a warmup, with each engine appearing once per position in every block of four rounds. Scores are medians, higher is better. The paired comparisons use the new score divided by the parent or Bun score in the same round.
+
+| Machine | Parent | New | Bun | Node | Change vs parent | New vs Bun |
+|---|---:|---:|---:|---:|---:|---:|
+| M6 D | 47029 | 49487 | 44525 | 25547.5 | +3.527% (+0.781 to +11.702) | +12.604% (+7.950 to +18.756) |
+| M6 E | 51308 | 52108 | 46414 | 24824 | +2.740% (−4.177 to +4.583) | +12.933% (+9.627 to +17.119) |
+| M6 F | 50716 | 49396 | 42862 | 25171.5 | +5.176% (−0.138 to +7.658) | +13.727% (+10.956 to +21.193) |
+| M6 pooled | 48983.5 | 50104 | 44525 | 25209 | +3.710% (+2.329 to +5.527) | +12.933% (+11.754 to +14.428) |
+| Ryzen | 17655 | 18419 | 18947 | 10067 | +4.288% (+4.020 to +4.638) | −2.633% (−3.187 to −1.662) |
+
+The new build outscored the parent by 3.71% in the paired M6 runs and 4.29% on Ryzen. On M6 it also beat both peers. On Ryzen it beat Node but trailed Bun by 2.63% in isolation, even though it beat both in the full suite below. The Ryzen comparison with Bun depends on how the workload runs.
+
+### Checks for application regressions
+
+We ran all 13 applications for 24 pairs per host. We repeated them with fresh copies of the parent, the selected build and one alternative, with equal length executable names. We rotated the three builds in random blocks for 75 rounds per Mac and 45 on Ryzen. We also ran 24 such rounds of fixed RegExp per machine. The alternative on M6 omitted the RegExp lookup. On Ryzen it combined paired loads with only the string lookup. The table shows changes in process CPU time against the parent. Totals sum all times within each round before forming ratios. Individual intervals do not account for the number of comparisons.
+
+| Machine and workload | First run | Repeat | Alternative in repeat |
+|---|---:|---:|---:|
+| M6, fixed RegExp | −2.704% (−2.995 to −2.158) | −2.816% (−2.937 to −2.633) | −2.939% (−3.103 to −2.801) |
+| M6, all 13 apps | +0.171% (−0.009 to +0.296) | +0.113% (+0.029 to +0.203) | +0.073% (−0.027 to +0.179) |
+| M6, css-linter-postcss | +0.714% (+0.291 to +0.973) | +0.639% (+0.379 to +0.874) | +0.264% (+0.066 to +0.600) |
+| M6, edge-api-hono | +0.780% (+0.238 to +1.248) | +0.345% (−0.083 to +0.729) | +0.279% (−0.018 to +0.796) |
+| M6, exact3-shop-page | +1.037% (−0.343 to +1.942) | +0.689% (+0.067 to +1.421) | +0.735% (+0.034 to +1.534) |
+| M6, protocols-msgpack-xml-csv | −0.014% (−0.276 to +0.158) | +0.419% (+0.162 to +0.644) | +0.531% (+0.379 to +0.735) |
+| M6, react-dom-ssr | +0.620% (+0.260 to +0.884) | +0.535% (+0.305 to +0.749) | +0.042% (−0.108 to +0.179) |
+| M6, react-tsx-native | +0.263% (−0.084 to +0.836) | +0.483% (+0.185 to +0.717) | +0.323% (−0.075 to +0.669) |
+| M6, search-etl-minisearch | −0.277% (−0.421 to −0.024) | −0.245% (−0.391 to −0.026) | −0.374% (−0.598 to −0.245) |
+| M6, server-access-log | −1.050% (−1.683 to −0.577) | −1.367% (−1.762 to −0.972) | −1.565% (−1.937 to −1.263) |
+| Ryzen, fixed RegExp | −3.102% (−4.275 to −2.807) | −2.693% (−3.092 to −2.267) | −3.432% (−3.609 to −2.738) |
+| Ryzen, all 13 apps | −0.258% (−0.723 to +0.208) | +0.227% (+0.021 to +0.326) | +0.403% (+0.167 to +0.649) |
+| Ryzen, async-sse-pipeline | −2.324% (−6.537 to +1.565) | +3.685% (+0.984 to +5.661) | +2.437% (+1.489 to +5.748) |
+| Ryzen, exact3-shop-page | −4.403% (−16.712 to −0.076) | +2.860% (+0.064 to +7.748) | +1.017% (−5.811 to +3.009) |
+| Ryzen, prettier-format-js | +0.724% (+0.244 to +1.227) | −0.383% (−0.737 to −0.186) | −0.147% (−0.522 to +0.023) |
+| Ryzen, server-access-log | −4.404% (−7.202 to +1.784) | +1.318% (−1.862 to +1.898) | −1.805% (−3.094 to −1.318) |
+| Ryzen, server-position-feed | −0.927% (−3.444 to +1.471) | −0.213% (−1.408 to +2.177) | +0.799% (−1.134 to +2.806) |
+
+On M6 the 225 repeat rounds showed a small 0.113% increase in total CPU time. The interval for total elapsed time included zero. Both variants slowed the Exact shop in-app and sped up the access log. The selected build had the best total for the eight fixed workloads in the final Mac trials. See the [open P0](../issues/20261219-recover-application-time-after-cached-string.md) for the application costs.
+
+The 45 Ryzen repeat rounds showed a 0.227% increase in total CPU. Prettier and Exact shop CPU changes reversed direction. In-app time increased 7.34% on the shop and 0.76% on the position feed and fell 1.00% on the access log. The alternative had a larger fixed RegExp gain and a larger total application cost.
+
+We followed up on five applications and fixed RegExp with two copies of each build on the Macs. Every copy ran once per round and once per position in each block of four rounds. We compared the sum of the two new times against the sum of the two parent times in each round. The last two columns compare the second copy of each executable to its identical first copy. There were 300 application rounds and 72 fixed RegExp rounds across the three hosts.
+
+| M6, metric | New vs parent | Parent copies | New copies |
+|---|---:|---:|---:|
+| fixed-regexp, CPU | −2.832% (−2.944 to −2.687) | +0.069% (−0.123 to +0.214) | +0.049% (−0.153 to +0.280) |
+| css-linter-postcss, CPU | +0.601% (+0.492 to +0.687) | −0.089% (−0.296 to +0.095) | −0.095% (−0.240 to +0.135) |
+| exact3-shop-page, CPU | +0.571% (+0.260 to +0.807) | −0.264% (−0.571 to +0.108) | +0.103% (−0.190 to +0.353) |
+| react-dom-ssr, CPU | +0.542% (+0.471 to +0.623) | +0.043% (−0.076 to +0.187) | +0.030% (−0.098 to +0.119) |
+| server-access-log, CPU | −1.383% (−1.525 to −1.247) | +0.129% (−0.088 to +0.309) | +0.020% (−0.197 to +0.177) |
+| server-position-feed, CPU | −0.105% (−0.210 to +0.015) | +0.023% (−0.099 to +0.155) | −0.062% (−0.222 to +0.138) |
+| exact3-shop-page, in-app | +1.132% (+0.796 to +1.389) | −0.157% (−0.516 to +0.069) | +0.038% (−0.237 to +0.343) |
+| server-access-log, in-app | −2.311% (−2.383 to −2.175) | +0.007% (−0.148 to +0.152) | −0.015% (−0.198 to +0.126) |
+| server-position-feed, in-app | −0.078% (−0.160 to −0.027) | −0.021% (−0.170 to +0.087) | +0.066% (−0.095 to +0.170) |
+
+On Ryzen we used the same design with 80 rounds per application and 12 on fixed RegExp. We included SSE and Prettier in place of PostCSS and React.
+
+| Ryzen, metric | New vs parent | Parent copies | New copies |
+|---|---:|---:|---:|
+| fixed-regexp, CPU | −3.102% (−3.257 to −2.801) | +0.488% (+0.088 to +1.111) | +0.044% (−0.754 to +0.463) |
+| async-sse-pipeline, CPU | +0.108% (−2.227 to +3.445) | −0.811% (−2.735 to +0.801) | +1.033% (−1.130 to +2.455) |
+| exact3-shop-page, CPU | +2.696% (−0.407 to +4.631) | −0.273% (−1.826 to +3.560) | +0.750% (−1.685 to +2.232) |
+| prettier-format-js, CPU | +0.367% (+0.128 to +0.482) | −0.729% (−0.958 to −0.448) | +0.080% (−0.267 to +0.239) |
+| server-access-log, CPU | −1.559% (−2.649 to −0.873) | +1.142% (−0.718 to +2.969) | −0.549% (−2.146 to +0.614) |
+| server-position-feed, CPU | +0.221% (−1.236 to +2.191) | +1.952% (+0.394 to +3.860) | −0.169% (−1.499 to +1.242) |
+| exact3-shop-page, in-app | +3.885% (+1.020 to +6.306) | +0.271% (−1.255 to +3.411) | +1.650% (−1.777 to +3.729) |
+| server-access-log, in-app | −2.334% (−2.791 to −2.260) | +1.328% (+1.051 to +1.648) | −0.189% (−0.381 to +0.269) |
+| server-position-feed, in-app | +0.835% (+0.624 to +1.026) | +0.017% (−0.489 to +0.388) | −0.088% (−0.373 to +0.172) |
+
+On the Macs every comparison of identical executables in the table included zero. On Ryzen several differed, including Prettier CPU and in-app time on the access log. Treat their changes cautiously. The Ryzen shop took 3.89% longer in-app and the position feed took 0.84% longer. The in-app controls for those two workloads included zero.
+
+These controls cannot distinguish changes in code layout from changes in the work performed. The desktop builds here use `--jit`. [Exact on Android and iOS](jitless-arm-mobile.md) uses the interpreter without this change.
+
+### Candidate comparisons
+
+We ran these experiments separately from the release comparisons. Each row gives the paired CPU change on fixed RegExp, except for the first trial on F, which used fixed DeltaBlue. The initial scan trial tried to avoid constructing a temporary RegExp in a loop when the receiver and call result could never escape. It increased CPU time on Ryzen. The selected implementation uses the normal constructor and preserves the identity of every object.
+
+| Host | Experiment | Pairs | CPU change |
+|---|---|---:|---:|
+| D | Scan discarded calls on a temporary RegExp | 60 | −0.729% (−0.870 to −0.536) |
+| D | Scan, string lookup and paired loads | 56 | −2.773% (−2.951 to −2.558) |
+| D | String lookup and paired loads without RegExp lookup | 56 | −3.096% (−3.247 to −2.843) |
+| E | Load two strings and try the constructor | 64 | −1.146% (−1.305 to −0.999) |
+| E | Paired loads, construction and RegExp lookup | 56 | −2.410% (−2.568 to −2.262) |
+| E | Both lookups in a separate helper | 56 | −1.799% (−1.914 to −1.679) |
+| F | Combine equality and a branch on DeltaBlue | 14 | +4.184% (+3.954 to +4.388) |
+| F | String lookup and the next literal | 56 | −1.532% (−1.719 to −1.365) |
+| F | Both lookups in an inline helper | 56 | −2.785% (−2.968 to −2.650) |
+| R | Scan discarded calls on a temporary RegExp | 60 | +0.486% (+0.284 to +0.653) |
+| R | Paired loads and string lookup | 56 | −4.745% (−4.875 to −4.597) |
+
+Each final Mac trial ran on a separate host with 12 application rounds and four rounds of all eight fixed workloads. We then tested the inline helper from F on all four machines.
+
+A separate JavaScript check covered fresh object identity, `lastIndex`, changes to String and RegExp methods, throwing getters, an absent property that becomes a getter and Unicode matching. Both builds agreed with Node and Bun. Ibex consumed 700 fuel with the interpreter, JIT and JIT under GC stress on every machine. The VM test repeats the prototype mutations with one, three and seventeen ticks per slice and with unrestricted fuel.
+
+### Where DeltaBlue falls back to the interpreter
+
+The stock binaries compiled ten functions on M6 and 36 on Ryzen in the fixed run. To count interpreter dispatches we instrumented `NEXT_AT` in separate builds and grouped visits by function and bytecode offset. We omitted sites visited five times or fewer. Minis D and E each recorded 207,571,419 dispatches. Ryzen recorded 3,044,365. The four functions below accounted for 53.6% of the Mac count. The counts exclude work in generated code and helpers. A dispatch count alone cannot establish the time spent there.
+
+| Function index | M6 dispatches per host | Ryzen dispatches |
+|---|---:|---:|
+| 85 | 33,969,601 | 23,906 |
+| 58 | 33,079,202 | 18,993 |
+| 73 | 25,250,325 | 683 |
+| 39 | 18,931,201 | 31,592 |
+
+We then selected one of these four functions at a time with `IBEX_JIT_ONLY_FN`. That setting bypasses normal admission checks and excludes the other functions. All four compiled on every Mac, with a second compilation after dropping a specialization. For function 85 the request to enter generated code at loop offset 20 still returned `NotWorthCompiling`. On Ryzen all four compiled, two of them twice. Each run spent 312,885,625 fuel. Compiling a function on request does not establish that enabling it by default would save time.
+
+The `literalPropertyDispatch` entry in [the results file](results-js-engines-m6-jit.json) records the inputs, engine hashes, paired timings, counters and controls.
+
+### Results against Bun 1.5.0 and Node 26.15.1
+
+Each machine ran three rotations of the classic V8-v7 script and used 48 samples per bundled workload and 36 per additional application. The M6 columns use medians over nine scores per engine and three host estimates per application. Ten apps use integer millisecond timers. Small differences can change the win count on another run. On M6, Ibex led both peers on 2/8 V8-v7 scores, 2/13 in-app timings and 11/13 whole-process timings. On Ryzen it led on 6/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. Counts use strict comparisons and exclude the overall score.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 11268 | **101716** | 89540 | **46563** | 46136 | 37364 |
+| DeltaBlue | 13660 | 141122 | **224550** | **97431** | 66991 | 85841 |
+| Crypto | 41308 | **165522** | 112310 | **59851** | 53094 | 47861 |
+| RayTrace | 35371 | **316567** | 220665 | 76145 | **110406** | 104856 |
+| EarleyBoyer | 27943 | 147623 | **163983** | 53530 | **72744** | 71922 |
+| RegExp | **53930** | 42725 | 25275 | **18529** | 17564 | 10313 |
+| Splay | 49359 | **63278** | 37915 | **45211** | 25784 | 43492 |
+| NavierStokes | **109668** | 65527 | 75832 | **68641** | 42950 | 48230 |
+| Score | 33323 | **107968** | 89361 | **53164** | 47385 | 47308 |
+
+| M6, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 8 | **6** | 11 | **10.7901** | 14.8842 | 35.3935 |
+| react-dom-ssr | 15 | **10** | 13 | **19.2972** | 20.8641 | 36.4619 |
+| edge-api-hono | 3 | 3 | 3 | **4.8957** | 10.6704 | 23.0524 |
+| graphql-engine | 20 | 14 | 14 | **24.8689** | 26.9223 | 39.7809 |
+| search-etl-minisearch | 18 | **15** | 21.5 | **20.4516** | 23.6738 | 45.8933 |
+| css-linter-postcss | 13 | 8 | 8 | **16.0214** | 16.6745 | 30.5182 |
+| prettier-format-js | 65 | 38 | **33.5** | 73.0026 | **55.7989** | 67.4354 |
+| async-sse-pipeline | 3.5 | **2** | 3 | **6.7274** | 11.7654 | 27.4067 |
+| protocols-msgpack-xml-csv | 25 | **13** | 15.5 | 28.9452 | **22.9231** | 38.1169 |
+| spatial-delaunay-rbush | 15 | **10** | 12 | **17.0618** | 17.5608 | 32.5485 |
+| exact3-shop-page | **0.16** | 0.167 | 0.256 | **4.582** | 12.137 | 24.374 |
+| server-access-log | **0.341** | 0.365 | 0.616 | **7.327** | 18.695 | 30.512 |
+| server-position-feed | 0.555 | **0.46** | 0.765 | **9.603** | 21.027 | 33.553 |
+
+| Ryzen, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **20.0637** | 35.6995 | 62.5626 |
+| react-dom-ssr | 44 | **30.5** | 40 | **55.8147** | 63.3936 | 82.2019 |
+| edge-api-hono | 11 | **10** | 13.5 | **18.0726** | 31.4281 | 45.3325 |
+| graphql-engine | 47 | 47 | 51 | **61.3794** | 85.6092 | 102.7403 |
+| search-etl-minisearch | 45 | **42** | 57 | **52.1165** | 66.8144 | 94.1284 |
+| css-linter-postcss | 31 | **22** | 31 | **38.5201** | 47.2656 | 67.6802 |
+| prettier-format-js | 122 | 102 | **99** | **139.8649** | 148.0809 | 157.2098 |
+| async-sse-pipeline | 8 | **6** | 9 | **14.9676** | 28.3065 | 44.9252 |
+| protocols-msgpack-xml-csv | 54 | **40** | 57 | **64.2779** | 68.4946 | 95.2406 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.4043** | 44.17 | 67.0425 |
+| exact3-shop-page | 0.461 | **0.441** | 0.744 | **9.778** | 25.968 | 41 |
+| server-access-log | **1.053** | 1.185 | 2.036 | **18.63** | 35.139 | 59.99 |
+| server-position-feed | 1.453 | **1.008** | 1.703 | **23.074** | 33.212 | 53.652 |
