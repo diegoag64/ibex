@@ -78,6 +78,11 @@ fn ordinary_instance(a: &mut Arm64Asm<'_>, row: u8, slow: Label, done: Label) {
 fn same_module_closure(a: &mut Arm64Asm<'_>, miss: Label) {
     a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);
     a.b_cond(ArmCond::Ne, miss);
+    closure_from_object(a, miss);
+}
+
+// X5 has the object tag. The offset, cell kind and module are still unchecked.
+fn closure_from_object(a: &mut Arm64Asm<'_>, miss: Label) {
     a.cbz_w(5, miss);
     a.add_x_uxtw(X_SCR2, X_CAGE, 5);
     a.ldrb_w(X_SCR1, X_SCR2, 0);
@@ -204,7 +209,7 @@ impl Arm64Emitter<'_> {
             && std::env::var_os("IBEX_JIT_NO_RESULT_GLOBAL").is_none()
         {
             let miss = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
-            self.method(*obj, *atom, *ic, miss);
+            self.method(*obj, *atom, *ic, miss, false);
             self.guard_native(5, ibex_vm::builtin_ids::BuiltinId::MathSqrt as u32, miss);
             self.load_gp(0, *arg);
             let mut a = Arm64Asm::new(&mut self.buf);
@@ -325,7 +330,7 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         // Keep X5 (callee) and X6 (receiver) live for the compact helper.
         a.ldr_w(FID, X_SCR2, 4);
-        // @ref LLP 0032.003#2.1 — same_module_closure checked X5 and the
+        // @ref LLP 0032.003#2.1 — closure_from_object checked X5 and the
         // caller checked JIT depth. Preserve X5 and X6 for the compact helper.
         #[cfg(target_os = "macos")]
         if let Some(p) = self.lir.bit_update.filter(|p| p.pc == pc && argc == 0) {
@@ -510,7 +515,7 @@ impl Arm64Emitter<'_> {
                 post_pc,
                 deopt,
             } if args.len() <= 2 && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
-                self.method(*obj, *atom, *ic, miss);
+                self.method(*obj, *atom, *ic, miss, true);
                 #[cfg(test)]
                 METHOD_ARITIES.set(METHOD_ARITIES.get() | (1 << args.len()));
                 (Some(*obj), args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)
@@ -538,6 +543,7 @@ impl Arm64Emitter<'_> {
             && self.hir.power_calls.contains(&bc_pc);
         #[cfg(not(target_os = "macos"))]
         let power = false;
+        let method_call = matches!(inst.op, HirOp::CallProp { .. });
         if power {
             #[cfg(all(test, target_os = "macos"))]
             POWER_SITE.set(true);
@@ -546,6 +552,9 @@ impl Arm64Emitter<'_> {
             let mut a = Arm64Asm::new(&mut self.buf);
             a.ldr_w(X_SCR1, X_SCR2, crate::abi::NF_OFF_BOUND_CAP as u32);
             a.cbnz_w(X_SCR1, miss);
+        } else if method_call {
+            // @ref LLP 0032.002#2.3 — the probe left tagged X5 and receiver X6.
+            closure_from_object(&mut Arm64Asm::new(&mut self.buf), miss);
         } else {
             same_module_closure(&mut Arm64Asm::new(&mut self.buf), miss);
         }
@@ -555,7 +564,9 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Cs, miss);
         // Both entry paths load arguments before moving SP past the spills.
         if let Some(receiver) = this_val {
-            self.load_gp(6, receiver);
+            if !method_call {
+                self.load_gp(6, receiver);
+            }
             #[cfg(test)]
             CALL_ARITIES.set(CALL_ARITIES.get() | (1 << args.len()));
         }
@@ -1168,6 +1179,14 @@ fn compiled_field_calls_preserve_mutation_and_resume_boundaries() {
       var p={list:new List(rows),skip:rows[2]}, out=new List([]);
       for(var i=0;i<80;i++) copy(p,out);
       print(out.size(),out.at(0).k);
+      var saved=List.prototype.size;
+      List.prototype.size=function(){return this.items.length-1;};
+      var short=new List([]);
+      copy(p,short);
+      print(short.items.length,short.items[0].k);
+      List.prototype.size=17;
+      try{copy(p,short);}catch(e){print(e instanceof TypeError);}
+      List.prototype.size=saved;
       mode.left=0;
       copy(p,out);
       print(out.size(),out.items[out.size()-1].k);

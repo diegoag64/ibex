@@ -95,7 +95,7 @@ impl Arm64Emitter<'_> {
             if saved_method {
                 EMITTED.set(EMITTED.get() | 64);
             }
-            self.method(obj, atom, ic, miss);
+            self.method(obj, atom, ic, miss, false);
             self.store_gp(dst, 5);
             return;
         }
@@ -158,7 +158,7 @@ impl Arm64Emitter<'_> {
 
     // @ref LLP 0032.002#2.1 — only a live prototype data hit can skip the
     // helper. Both paths must check the actual closure before calling it.
-    pub(super) fn method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label) {
+    pub(super) fn method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label, for_call: bool) {
         let direct = self.method_pic(ic);
         let done = self.buf.new_label();
         if direct {
@@ -172,11 +172,19 @@ impl Arm64Emitter<'_> {
         self.probe_field(obj, atom, ic, miss);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.ldr_x(5, X_SP, 0);
+        if for_call {
+            // @ref LLP 0032.002#2.3 — match method_hit after the helper.
+            // A prototype hit already constructed an object and preserved X6.
+            a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);
+            a.b_cond(ArmCond::Ne, miss);
+            self.load_gp(6, obj);
+        }
         if direct {
+            let mut a = Arm64Asm::new(&mut self.buf);
             a.b(done);
             a.buf.set_section(Section::Hot);
         }
-        a.buf.bind(done);
+        self.buf.bind(done);
     }
 
     // @ref LLP 0032.002#2.3 — the first entry can warm after compilation.

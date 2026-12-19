@@ -252,6 +252,16 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0xEB00_001F | (rm << 16) | (rn << 5));
     }
 
+    // ANDS WZR, Wn, Wm
+    pub fn tst_w(&mut self, rn: u32, rm: u32) {
+        self.ins(0x6A00_001F | (rm << 16) | (rn << 5));
+    }
+
+    pub fn ccmp_w(&mut self, rn: u32, rm: u32, nzcv: u32, cond: ArmCond) {
+        assert!(nzcv < 16);
+        self.ins(0x7A40_0000 | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | nzcv);
+    }
+
     pub fn cmp_w(&mut self, rn: u32, rm: u32) {
         // SUBS WZR, Wn, Wm
         self.ins(0x6B00_001F | (rm << 16) | (rn << 5));

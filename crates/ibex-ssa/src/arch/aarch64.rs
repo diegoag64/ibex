@@ -221,8 +221,8 @@ impl<'a> Arm64Emitter<'a> {
         a.mov_x(X_FP, 1);
         a.mov_x(X_OUT, 2);
         a.ldr_x(X_CAGE, X_VM, VM_OFF_CAGE_BASE as u32);
-        a.ldr_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
         if nroots > 0 {
+            a.ldr_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
             let need = nroots * 8;
             a.add_x_imm(X_SCR0, X_ROOTS, need);
             a.ldr_x(X_SCR1, X_VM, VM_OFF_JIT_ROOT_END as u32);
@@ -242,7 +242,12 @@ impl<'a> Arm64Emitter<'a> {
             let mut a = Arm64Asm::new(&mut self.buf);
             a.str_x(X_SCR0, X_VM, VM_OFF_JIT_ROOT_SP as u32);
             a.mov_imm64(X_SCR1, VAL_ETAG_UNDEFINED);
-            for s in 0..nroots {
+            // @ref LLP 0029#3.1 — STP accepts pair offsets through 504 bytes.
+            let pairs = (nroots / 2).min(32);
+            for i in 0..pairs {
+                a.stp_x(X_SCR1, X_SCR1, X_ROOTS, i * 16);
+            }
+            for s in pairs * 2..nroots {
                 a.str_x(X_SCR1, X_ROOTS, s * 8);
             }
         }

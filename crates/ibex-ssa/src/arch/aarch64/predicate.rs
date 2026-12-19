@@ -1,26 +1,46 @@
 //! @ref LLP 0032.003#2.2 — keep the two global inputs while following
 //! links. Only a successful advance consumes both ticks.
 use super::*;
-use crate::arch::predicate::{Test, Uses};
+use crate::arch::predicate::{Predicate, Uses};
 
-fn compare(a: &mut Arm64Asm<'_>, t: &Test, src: u32) {
-    if t.masked {
-        a.and_w(src, 2, src);
-        a.cmp_w_imm(src, 0);
-    } else {
-        a.cmp_w(2, src);
+// @ref LLP 0032.003#2.2 — CCMP either compares the second operand or supplies
+// the flags for the result already determined by the first comparison.
+fn branch_if_false(a: &mut Arm64Asm<'_>, p: &Predicate, no: Label) {
+    fn conditions(op: CmpOp) -> (ArmCond, ArmCond) {
+        use ArmCond::*;
+        match op {
+            CmpOp::Lt => (Lt, Ge),
+            CmpOp::Le => (Le, Gt),
+            CmpOp::Gt => (Gt, Le),
+            CmpOp::Ge => (Ge, Lt),
+            CmpOp::Eq => (Eq, Ne),
+            CmpOp::Neq => (Ne, Eq),
+        }
     }
-    a.cset_w(
-        src,
-        match t.op {
-            CmpOp::Lt => ArmCond::Lt,
-            CmpOp::Le => ArmCond::Le,
-            CmpOp::Gt => ArmCond::Gt,
-            CmpOp::Ge => ArmCond::Ge,
-            CmpOp::Eq => ArmCond::Eq,
-            CmpOp::Neq => ArmCond::Ne,
-        },
-    );
+
+    let and = p.op == IntBinOp::BitAnd;
+    let (left, not_left) = conditions(p.left.op);
+    let (right, not_right) = conditions(p.right.op);
+    // For AND a skipped test must be false, for OR it must be true.
+    let flags = match if and { not_right } else { right } {
+        ArmCond::Eq | ArmCond::Le => 0b0100, // Z
+        ArmCond::Lt => 0b1000,               // N
+        ArmCond::Gt | ArmCond::Ge | ArmCond::Ne => 0,
+        _ => unreachable!(),
+    };
+    if p.left.masked {
+        a.tst_w(2, 5);
+    } else {
+        a.cmp_w(2, 5);
+    }
+    let when = if and { left } else { not_left };
+    if p.right.masked {
+        a.and_w(7, 2, 6); // preserve the first comparison's flags
+        a.ccmp_w(7, X_ZR, flags, when);
+    } else {
+        a.ccmp_w(2, 6, flags, when);
+    }
+    a.b_cond(not_right, no);
 }
 
 fn integer(a: &mut Arm64Asm<'_>, dst: u32, base: u32, off: u32, slow: Label) {
@@ -62,8 +82,8 @@ impl Arm64Emitter<'_> {
             edges: &edges,
         }
         .select(h, bi, self.lir)?;
-        let w = p.walk?;
-        let global = p.global?;
+        let w = p.walk.as_ref()?;
+        let global = p.global.as_ref()?;
         if global.exact.is_some_and(|cap| cap < u32::from(global.cap)) {
             return None;
         }
@@ -131,16 +151,7 @@ impl Arm64Emitter<'_> {
         a.subs_w_imm(4, 4, 1);
         a.b_cond(ArmCond::Ls, slow);
         a.str_w(4, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
-        a.mov_w(7, 5);
-        a.mov_w(8, 6);
-        compare(&mut a, &p.left, 7);
-        compare(&mut a, &p.right, 8);
-        if p.op == IntBinOp::BitAnd {
-            a.and_w(7, 7, 8);
-        } else {
-            a.orr_w(7, 7, 8);
-        }
-        a.cbz_w(7, no);
+        branch_if_false(&mut a, &p, no);
 
         // A miss here still owes the original read, write and backedge.
         // Preserve the published budget until the cursor write succeeds.
@@ -225,6 +236,10 @@ fn predicate_walk_replays_before_or_after_the_charge() {
         "(this.x & mask)==0 && this.x!=limit",
         "this.x < limit || this.x >= mask",
         "this.x <= limit && this.x > mask",
+        "this.x > limit || this.x < mask",
+        "this.x >= limit && this.x <= mask",
+        "this.x == limit || (this.x & mask)!=0",
+        "this.x != limit && (this.x & mask)==0",
     ] {
         for change in [
             "mask=3;limit=-1;head.next.x=0.25;",
