@@ -2,6 +2,31 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Android after Exact updated to d35921cb
+
+**Keep the interpreter on Android.** [Exact #6996](https://github.com/expo/exact/pull/6996) updated both lockfiles to [Ibex `d35921cb`](https://github.com/expo/ibex/commit/d35921cbd35b9859e72d8d1b95127e56ab347948). At [Exact `b21de897`](https://github.com/expo/exact/commit/b21de897fa4a3a6a748cbbe089b194b3d4c100f6), the locked runtime trees for both Android packages and the iOS session still include SIMD, host time zones and web APIs. They exclude JIT support, Node-API, libuv and the compiler.
+
+The shop page, native React TSX and React server rendering each compiled zero functions on both phones. Enabling the JIT increased mean peak resident memory for those three workloads by about 7% on both phones, with no clear benefit in elapsed time. Across all 13 applications the JIT saved time, driven by MiniSearch and Delaunay/RBush. Removing those two left no clear elapsed-time difference on either phone.
+
+| Experimental JIT relative to the interpreter | Pixel 5 | Pixel 10a |
+|---|---:|---:|
+| Exact shop and React, total elapsed time | +1.5% (−9.2 to +10.4) | +1.7% (−1.9 to +4.9) |
+| Exact shop and React, total CPU time | −1.5% (−11.1 to +11.0) | +2.2% (−1.7 to +5.1) |
+| Exact shop and React, mean peak resident memory | +6.7% (+6.4 to +6.8) | +6.8% (+6.6 to +7.1) |
+| Exact shop and React, in-app time | +11.8% (−3.7 to +26.8) | +3.9% (+0.2 to +5.8) |
+| MiniSearch and Delaunay/RBush, in-app time | −31.1% (−35.8 to −24.0) | −30.9% (−31.8 to −27.8) |
+| Remaining 11 applications, in-app time | +1.7% (−2.1 to +7.4) | −1.8% (−3.0 to +1.7) |
+| Remaining 11 applications, total elapsed time | +3.1% (−1.4 to +6.2) | −0.6% (−3.4 to +1.0) |
+| All 13 applications, total elapsed time | −3.0% (−8.7 to −1.4) | −7.0% (−8.7 to −4.1) |
+| All 13 applications, total CPU time | −6.6% (−8.6 to −2.5) | −5.4% (−8.4 to −3.2) |
+| All 13 applications, mean peak resident memory | +7.6% (+7.5 to +7.7) | +7.2% (+7.1 to +7.3) |
+
+The stripped interpreter runner was byte-for-byte identical to the `fc1c13a4` runner (3,773,368 bytes). The experimental JIT runner was 4,874,536 bytes, an increase of 1,101,168 bytes. These are CLI measurements with SIMD and web APIs. The runners omit the host time zone feature. They measure fresh processes, so they cannot establish APK size, frame times or performance in a long-lived session.
+
+We repeated the same groups and 13 bytecode inputs with a new seed on each device. In each two-round block we randomized engine order per application and reversed it for the second round. Both phones completed 36 paired rounds. All 1,872 timed launches matched the expected answers and fuel. Battery temperatures ranged from 24.7–25.3 °C on Pixel 5 and 40.6–40.9 °C on Pixel 10a.
+
+Entries show the median change across rounds and a central 95% interval from 4,000 bootstrap resamples. Negative time changes favor the JIT. Each in-app comparison uses the geometric mean of application time ratios within a round. Elapsed and CPU times use the ratio of sums. Memory uses the ratio of mean process peaks. See `exactPinD35921cb` in the [per-launch data](results-android-jit-trial.json).
+
 ## Android at Exact’s Ibex pin on December 19
 
 **Keep the interpreter on Android.** On [Ibex `fc1c13a4`](https://github.com/expo/ibex/commit/fc1c13a4f6123d45f9f3cdc4b120db47ce20ca67), the Exact shop page, native React TSX and React server rendering again compiled zero functions. The experimental JIT increased CPU time and peak resident memory for these three workloads on both devices. Total elapsed time for the group increased on Pixel 10a. The Pixel 5 interval includes no change. MiniSearch and Delaunay/RBush account for the overall JIT gain.
