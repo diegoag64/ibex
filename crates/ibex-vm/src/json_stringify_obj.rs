@@ -3,6 +3,22 @@
 use super::*;
 use ibex_value::{STAG_BOXED_DOUBLE, STAG_OBJECT, STAG_SMI, STAG_STRING, STAG_SYM_OR_CAP};
 
+#[derive(Clone, Copy, Default)]
+struct QuotedField {
+    position: usize,
+    first: bool,
+    string: HeapPtr32,
+    start: usize,
+    end: usize,
+}
+
+// @ref LLP 0007.011#2.1 — ancestors and cached offsets belong to one
+// traversal of one output buffer, even if a caller reuses the shape cache.
+struct PlainWalk {
+    parents: [HeapPtr32; 32],
+    quoted_fields: [QuotedField; 8],
+}
+
 // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — plain data traversal
 // The shared VM borrow excludes guest calls and collections. Track only
 // ancestors so a repeated reference in a different branch remains legal.
@@ -12,13 +28,27 @@ pub(super) fn write_plain(
     val: Value,
     out: &mut Vec<u8>,
     ctx: &mut FastStringifyCtx,
-    parents: &mut [HeapPtr32; 32],
+) -> bool {
+    let mut walk = PlainWalk {
+        parents: [HeapPtr32::NULL; 32],
+        quoted_fields: [QuotedField::default(); 8],
+    };
+    write_plain_value(vm, val, out, ctx, &mut walk, 0)
+}
+
+#[inline(always)]
+fn write_plain_value(
+    vm: &Vm,
+    val: Value,
+    out: &mut Vec<u8>,
+    ctx: &mut FastStringifyCtx,
+    walk: &mut PlainWalk,
     depth: usize,
 ) -> bool {
     if !val.is_object() {
         return write_json_primitive(vm, val, out, &mut ctx.all_ascii);
     }
-    write_plain_container(vm, val.as_ptr().unwrap(), out, ctx, parents, depth)
+    write_plain_container(vm, val.as_ptr().unwrap(), out, ctx, walk, depth)
 }
 
 fn write_plain_container(
@@ -26,11 +56,12 @@ fn write_plain_container(
     ptr: HeapPtr32,
     out: &mut Vec<u8>,
     ctx: &mut FastStringifyCtx,
-    parents: &mut [HeapPtr32; 32],
+    walk: &mut PlainWalk,
     depth: usize,
 ) -> bool {
     // @ref LLP 0007.011#2.1 — compare shallow paths without a search loop.
     // Slots after depth may still refer to siblings in the previous branch.
+    let parents = &mut walk.parents;
     if depth == parents.len() {
         return false;
     }
@@ -62,7 +93,7 @@ fn write_plain_container(
                 }
                 if v.is_undefined() || v.is_symbol() || v.is_host_cap() {
                     out.extend_from_slice(b"null");
-                } else if !write_plain(vm, v, out, ctx, parents, depth + 1) {
+                } else if !write_plain_value(vm, v, out, ctx, walk, depth + 1) {
                     return false;
                 }
             }
@@ -82,27 +113,32 @@ fn write_plain_container(
                 }
                 if sv.tag() == STAG_STRING {
                     let string = sv.as_ptr().unwrap();
+                    // @ref LLP 0007.011#2.1 — the shared walk keeps string identities
+                    // stable. An omitted earlier property can change the comma.
+                    let position = start as usize + i;
+                    let index = position % walk.quoted_fields.len();
+                    let cached = walk.quoted_fields[index];
+                    if cached.string == string && cached.position == position && cached.first == first {
+                        out.extend_from_within(cached.start..cached.end);
+                        first = false;
+                        continue;
+                    }
+                    let offset = out.len();
                     let (raw, wide, _, _) = unsafe { string_parts(&vm.heap, string) };
                     if wide || !prop.write_short_text(&ctx.key_bytes, out, first, raw) {
                         prop.write_prefix(&ctx.key_bytes, out, first);
-                        // @ref LLP 0007.011#2.1 — only the shared walk reuses quoted bytes.
-                        let index = (start as usize + i) % ctx.quoted_fields.len();
-                        let slot = &mut ctx.quoted_fields[index];
-                        if slot.string == string {
-                            out.extend_from_within(slot.start..slot.end);
-                        } else {
-                            let offset = out.len();
-                            write_string_fast(vm, string, out, &mut ctx.all_ascii);
-                            *slot = QuotedField { string, start: offset, end: out.len() };
-                        }
+                        write_string_fast(vm, string, out, &mut ctx.all_ascii);
                     }
+                    walk.quoted_fields[index] = QuotedField {
+                        string, position, first, start: offset, end: out.len(),
+                    };
                     first = false;
                     continue;
                 }
                 prop.write_prefix(&ctx.key_bytes, out, first);
                 match sv.tag() {
                     STAG_OBJECT => {
-                        if !write_plain_container(vm, sv.as_ptr().unwrap(), out, ctx, parents, depth + 1) {
+                        if !write_plain_container(vm, sv.as_ptr().unwrap(), out, ctx, walk, depth + 1) {
                             return false;
                         }
                     }

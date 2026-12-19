@@ -1406,8 +1406,8 @@ fn array_literals_and_iteration_resume_at_observable_reads() {
         var p = {x: 2, y: 1.25}, list = [p, {x: 10}, {x: 2, y: 0}];
         for (var i = 0; i < 10; ++i) if (select(list, 1) !== 1) throw 7;
         p.x = {valueOf() { ++hits; return 3; }};
-        Object.defineProperty(p, "y", {get() { ++hits; return 1.5; }});
-        if (select(list, 1) !== 1 || hits !== 7) throw 8;
+        Object.defineProperty(p, "y", {get() { return ++hits === 6 ? 1.5 : 2; }});
+        if (select(list, 1) !== 0 || hits !== 7) throw 8;
         var target = [];
         function change() { target.push = () => 99; ++hits; return p; }
         if (target.push(change()) !== 1 || target[0] !== p || target.push(1) !== 99) throw 9;

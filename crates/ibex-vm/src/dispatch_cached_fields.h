@@ -487,7 +487,10 @@ static __attribute__((noinline)) const uint8_t *next_array_object(
         uint32_t field;
         memcpy(&field, slot, 4);
         if ((field & STAG_MASK) != STAG_BOXED_DOUBLE && (field & STAG_MASK) != STAG_SMI) break;
-        regs[next[1]] = unpack_sv(cage, field);
+        uint64_t value = unpack_sv(cage, field);
+        uint8_t atom = next[3];
+repeat_numeric_read:
+        regs[next[1]] = value;
         next += OP_LEN_GET_BY_ID8;
         if (*next == OP_LOAD_CONST_F64) {
             regs[next[1]] = f64_to_u64(vm->consts[rd_u16(next + 2)]);
@@ -509,6 +512,11 @@ static __attribute__((noinline)) const uint8_t *next_array_object(
         if (a >= FIRST_TAG_BITS || b >= FIRST_TAG_BITS) break;
         if (u64_to_f64(a) < u64_to_f64(b)) return next + next[3];
         next += OP_LEN_JLESS8;
+        /* @ref LLP 0001#3.4 — no guest call or heap write intervened.
+         * Recheck the live receiver since any destination can alias it. */
+        if (*next == OP_GET_BY_ID8 && next[3] == atom && regs[next[2]] == src) {
+            goto repeat_numeric_read;
+        }
     }
     return next;
 }
