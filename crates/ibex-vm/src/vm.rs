@@ -323,7 +323,7 @@ impl Vm {
         let mut reg_stack: Box<[Value]> =
             unsafe { Box::<[Value]>::new_zeroed_slice(registers).assume_init() };
         let mut frames: Box<[CallFrame]> =
-            unsafe { Box::<[CallFrame]>::new_zeroed_slice(max_frames).assume_init() };
+            unsafe { Box::<[CallFrame]>::new_zeroed_slice(max_frames + 1).assume_init() }; // a compiled caller writes the next frame before the limit check
         let cage_base = heap.cage_base();
         let nursery_start = heap.nursery_start;
         let nursery_end = heap.nursery_end;
@@ -346,7 +346,7 @@ impl Vm {
             nursery_size: heap.old_start_for(false) - nursery_start,
             fp: frames.as_mut_ptr(),
             frames_base: frames.as_mut_ptr(),
-            frames_end: unsafe { frames.as_mut_ptr().add(frames.len()) },
+            frames_end: unsafe { frames.as_mut_ptr().add(max_frames) },
             entry_fp: frames.as_mut_ptr(),
             reg_stack_base: reg_stack.as_mut_ptr() as *mut u64,
             reg_stack_end: unsafe { (reg_stack.as_mut_ptr() as *mut u64).add(reg_stack.len()) },

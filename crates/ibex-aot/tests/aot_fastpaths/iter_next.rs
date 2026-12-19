@@ -71,7 +71,7 @@ fn aot_known_num_kills_iter_next_dst() {
     // Emitted C for fn_0 must keep the guarded Add path (not unguarded f64 addition on r2).
     let c_src = ibex_aot::emit_c_module(&ibc).unwrap();
     let fn_start = c_src
-        .find("ibex_aot_fn_0(VmState *vm, CallFrame *fp, uint64_t *out_ret) {")
+        .find("ibex_aot_fn_0_body(VmState *vm, CallFrame *fp, uint64_t *out_ret,")
         .expect("missing fn_0");
     let fn_end = c_src[fn_start..].find("\n}\n").unwrap() + fn_start + 3;
     assert!(

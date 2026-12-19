@@ -591,15 +591,6 @@ int32_t ibex_aot_call_fallback(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t
     return vm->status;
 }
 
-int32_t ibex_aot_compact_call_reg_noleaf(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
-    uint64_t a0, uint64_t a1, uint64_t site, uint64_t *out_ret) {
-    uint32_t pc = AOT_SITE_PC(site);
-    uint32_t argc = AOT_SITE_X(site);
-    if (__builtin_expect(argc > 2u, 0)) __builtin_trap();
-    return aot_compact_call_finish(vm, fp, &vm->funcs[fp->fn_id], pc, pc + AOT_SITE_LEN(site),
-        cv, tv, a0, a1, NULL, argc, AOT_SITE_DST(site), 1, 0, out_ret);
-}
-
 int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, uint64_t ov, Pic4 *pic,
     int gk, uint64_t site, uint64_t *io_cr) {
     uint32_t pc = AOT_SITE_PC(site);
@@ -607,9 +598,63 @@ int32_t ibex_aot_compact_get_id_slow(VmState *vm, CallFrame *fp, uint64_t ov, Pi
         ov, (uint16_t)AOT_SITE_X(site), pic, AOT_SITE_DST(site), gk, io_cr);
 }
 
+/* `o[k]` after `ibex_aot_compact_get_by_val` missed: call a cached own getter directly. Limited fuel
+ * takes the runtime path, which does not pause inside the getter. */
+int32_t ibex_aot_get_by_val_slow(VmState *vm, CallFrame *fp, uint64_t ov, uint64_t kv, uint64_t site, uint64_t *io_cr) {
+    uint32_t pc = AOT_SITE_PC(site);
+    FuncExecMeta *fm = &vm->funcs[fp->fn_id];
+    uint8_t *cage = vm->cage_base;
+    if ((ov & PTAG_MASK) == PTAG_OBJECT && (kv & PTAG_MASK) == PTAG_STRING) {
+        const uint8_t *o = cage + (uint32_t)ov;
+        uint64_t hdr, acc;
+        memcpy(&hdr, o, 8);
+        if ((uint8_t)hdr == CELL_OBJECT) {
+            const ByValEntry *be = inline_by_val_lookup_2way(vm, cage, vm->by_val_get, (uint32_t)(hdr >> 32), (uint32_t)kv);
+            if (be != NULL && be->slot_kind >> 24 == PIC_OWN_GETTER
+                && inline_read_own_slot(cage, o, (uint32_t)hdr >> 16, be->slot_kind & 0x00ffffffu, &acc)
+                && (acc & PTAG_MASK) == PTAG_CELL) {
+                uint32_t getter;
+                memcpy(&getter, cage + (uint32_t)acc + OFF_SVA_SLOTS, 4);
+                if (getter == SV_UNDEFINED) { *io_cr = ETAG_UNDEFINED; return DISPATCH_OK; }
+                uint64_t head;
+                uint32_t module;
+                memcpy(&head, cage + (getter & ~STAG_MASK), 8);
+                if ((getter & STAG_MASK) == STAG_OBJECT && (uint8_t)head == CELL_CLOSURE) {
+                    memcpy(&module, cage + (getter & ~STAG_MASK) + 20, 4);
+                    const FuncExecMeta *gm = module == vm->cur_module_id ? &vm->funcs[head >> 32] : NULL;
+                    if (gm != NULL && gm->code != NULL && fp + 1 < vm->frames_end && vm->aot_depth < IBEX_AOT_MAX_DEPTH
+                        && (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= gm->num_regs
+                        && vm->fuel_remaining_u64 == UINT64_MAX) {
+                        vm->fuel_budget_left++; /* a getter behind a keyed read is not charged */
+                        return ibex_jit_compact_call_noleaf(vm, fp, fm, pc, pc + AOT_SITE_LEN(site),
+                            PTAG_OBJECT | (uint64_t)getter, ov, NULL, 0u, AOT_SITE_DST(site), io_cr);
+                    }
+                }
+            }
+        }
+    }
+    vm->fp = fp;
+    vm->cur_ip = fm->code + pc;
+    *io_cr = ibex_slow_get_by_val(vm, ov, kv);
+    return vm->status;
+}
+
 int32_t ibex_aot_compact_construct(VmState *vm, CallFrame *fp, uint64_t cv,
     const uint64_t *args, uint64_t site, uint64_t *out_ret) {
     uint32_t pc = AOT_SITE_PC(site);
     return ibex_aot_compact_parent(vm, fp, &vm->funcs[fp->fn_id], pc, pc + AOT_SITE_LEN(site),
         cv, args, AOT_SITE_X(site), AOT_SITE_DST(site), out_ret, NULL);
+}
+
+/* A register-convention callee that cannot start at once (stack, depth or fuel limit). */
+AotRes ibex_aot_reg_slow(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv,
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    const CallFrame *nxt = fp + 1;
+    FuncExecMeta *fm = &vm->funcs[fp->fn_id];
+    uint32_t post_pc = (uint32_t)(nxt->saved_ip - fm->code);
+    uint64_t args[4] = { a0, a1, a2, a3 }, ret = ETAG_UNDEFINED;
+    int32_t st = aot_compact_call_finish(vm, fp, fm, post_pc - nxt->call_len, post_pc, cv, tv,
+        ETAG_UNDEFINED, ETAG_UNDEFINED, args, nxt->argc, nxt->dst_reg, 0, 0, &ret);
+    vm->aot_depth++; /* the compiled caller takes one level off after every call */
+    return (AotRes){ ret, st };
 }

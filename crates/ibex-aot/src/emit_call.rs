@@ -688,7 +688,7 @@ fn spill_call_regs(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, require
     ctx.spill_regs(out, required);
 }
 
-/// Emit a call site as one `{prefix}_compact_call[_reg]` runtime call. Only the fast paths that
+/// Emit a call that passes its arguments and result in registers. Only the fast paths that
 /// avoid work stay inline: a devirtualized leaf known at compile time, and (when registers live in
 /// C locals, so a call means spilling them) zero-safepoint native leaves.
 ///
@@ -746,32 +746,30 @@ fn emit_compact_call_site(
     } else {
         out.push_str("      ");
     }
-    out.push_str("{ ");
-    spill_call_regs(out, ctx, inst_idx, live_after);
-    let site = call_site(pc, len, dst, argc);
-    let skip_leaf_wrap = hint.is_some() && hint_leaf.is_none();
     if !ctx.compact_calls {
-        // Inline calls charge bound functions differently. Native ones can pause or read the position.
-        let _ = write!(out, " vm->fp = fp; vm->cur_ip = fm->code + {pc}u;");
+        // Code after a graph exit charges fuel like the inline calls of the ordinary copy, which treat
+        // bound functions differently. Native ones can pause or read the position.
+        out.push_str("{ ");
+        spill_call_regs(out, ctx, inst_idx, live_after);
         let args = if argc == 0 { "NULL".to_owned() } else { format!("(const uint64_t[]){{ {} }}", arg_exprs.join(", ")) };
-        let _ = write!(out, " int32_t _cst = ((_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN ? ibex_aot_call_fallback : ibex_aot_compact_call_noleaf)(vm, fp, _cv, _tv, {args}, {site}, &_cret); ");
-    } else if argc <= 2 {
-        let callee_fn = if skip_leaf_wrap {
-            "ibex_aot_compact_call_reg_noleaf".to_string()
-        } else {
-            format!("{prefix}_compact_call_reg")
-        };
-        let _ = write!(out, " int32_t _cst = {callee_fn}(vm, fp, _cv, _tv, {}, {}, {site}, &_cret); ", arg(0), arg(1));
-    } else {
-        let callee_fn = if skip_leaf_wrap {
-            "ibex_aot_compact_call_noleaf".to_string()
-        } else {
-            format!("{prefix}_compact_call")
-        };
-        let _ = write!(out, " uint64_t _ca[{argc}] = {{ {} }}; int32_t _cst = {callee_fn}(vm, fp, _cv, _tv, _ca, {site}, &_cret); ", arg_exprs.join(", "));
+        let _ = write!(out, " vm->fp = fp; vm->cur_ip = fm->code + {pc}u; int32_t _cst = ((_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN ? ibex_aot_call_fallback : ibex_aot_compact_call_noleaf)(vm, fp, _cv, _tv, {args}, {}, &_cret); ", call_site(pc, len, dst, argc));
+        ctx.check_call(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " }} r{dst} = _cret; }}");
+        return;
     }
+    // Natives, proxies, other modules and interpreted callees share one entry with the same signature.
+    let _ = write!(out, "{{ IbexAotRegFn _rf = aot_reg_entry(vm, cage, {prefix}_reg_fns, _cv); if (__builtin_expect(_rf == NULL, 0)) {{ _rf = ibex_aot_reg_slow; ");
+    // Such a call can pause and retry the instruction, which needs its last-use operands.
+    for r in ctx.fa.live_in[inst_idx].difference(live_after).iter().filter(|_| !ctx.frame_backed) {
+        let _ = write!(out, "fp->regs[{r}] = r{r}; ");
+    }
+    out.push_str("} ");
+    ctx.spill_regs(out, live_after);
+    let _ = write!(out, " CallFrame *_n = fp + 1; _n->dst_reg = {dst}u; _n->call_len = {len}u; _n->argc = {argc}u; _n->saved_ip = fm->code + {}u; _n->saved_regs = fp->regs; _n->saved_ics = fm->ics; ", pc + len);
+    let _ = write!(out, "AotRes _ar = _rf(vm, fp, _cv, _tv, {}, {}, {}, {}); ", arg(0), arg(1), arg(2), arg(3));
+    out.push_str("int32_t _cst = (int32_t)_ar.status; vm->aot_depth--; if (__builtin_expect(_cst != DISPATCH_BUDGET, 1)) vm->fp = fp; ");
     ctx.check_call(out, inst_idx, pc, live_after);
-    let _ = writeln!(out, " }} r{dst} = _cret; }}");
+    let _ = writeln!(out, " _cret = _ar.value; }} r{dst} = _cret; }}");
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -500,12 +500,12 @@ pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw
                             (crate::abi::PIC_OWN_INLINE << 24) | desc.slot,
                             0,
                         );
-                    } else if !is_dict {
+                    } else if !is_dict && desc.slot <= 0x00ff_ffff {
                         crate::pic_cache::record_by_val_get(
                             vm,
                             sh,
                             cache_k,
-                            crate::abi::PIC_OWN_GETTER << 24,
+                            (crate::abi::PIC_OWN_GETTER << 24) | desc.slot,
                             0,
                         );
                     }

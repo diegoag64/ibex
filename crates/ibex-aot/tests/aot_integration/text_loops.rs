@@ -53,7 +53,7 @@ fn ascii_prefix_preserves_code_units_stores_and_backedge_fuel() {
                     .is_some_and(|s| s.raw == name.as_bytes())
             })
             .unwrap();
-        let signature = format!("_fn_{id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{");
+        let signature = format!("_fn_{id}_body(VmState");
         let body = c
             .split_once(&signature)
             .unwrap()

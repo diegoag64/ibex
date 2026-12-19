@@ -1322,9 +1322,7 @@ console.log(
     let c_src = emit_c_module_with_options(&ibc, &emit_opts).unwrap();
 
     let extract_fn = |fid: u32| -> &str {
-        let sig = format!(
-            "IBEX_AOT_FN_LINK int32_t ibex_aot_fn_{fid}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
-        );
+        let sig = format!("int32_t ibex_aot_fn_{fid}_body(VmState");
         let start = c_src.find(&sig).unwrap_or_else(|| panic!("missing fn#{fid}"));
         let rest = &c_src[start..];
         let end = rest[sig.len()..]

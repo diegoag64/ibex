@@ -78,7 +78,7 @@ fn selective_aot_keeps_inline_pics_on_loopless_hot_fns_in_large_modules() {
 
     let extract_fn = |c: &str| -> String {
         let sig = format!(
-            "IBEX_AOT_FN_LINK int32_t ibex_aot_fn_{hot_id}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
+            "int32_t ibex_aot_fn_{hot_id}_body(VmState"
         );
         let start = c.find(&sig).expect("fn body");
         let rest = &c[start..];

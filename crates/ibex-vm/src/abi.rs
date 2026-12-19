@@ -51,6 +51,8 @@ pub struct PicEntry {
     /// Expected receiver `shape_id` (`0` = empty slot).
     pub shape_id: u32,
     /// For `PIC_ADD_INLINE`: target `shape_id`. For `PIC_PROTO_INLINE`: holder `HeapPtr32`.
+    /// For `PIC_OWN_INLINE` on an ordinary object: [`PicEntry::own_key`], so that the first 8 bytes are
+    /// the receiver's header words, swapped, and one compare checks kind, shape and inline capacity.
     pub aux_u32: u32,
     /// Slot index (inline or overflow).
     pub slot: u32,
@@ -59,6 +61,12 @@ pub struct PicEntry {
 }
 
 impl PicEntry {
+    /// Header bits 0..32, with the flag byte all ones, of an ordinary object with `inline_cap` inline slots.
+    #[inline(always)]
+    pub const fn own_key(inline_cap: u32) -> u32 {
+        (inline_cap << 16) | 0xff00 | ibex_heap::CellKind::Object as u32
+    }
+
     #[inline(always)]
     pub const fn pack_kind_epoch(kind: u32, epoch: u32) -> u32 {
         (kind & 0xff) | (epoch << 8)
@@ -284,7 +292,7 @@ pub struct JitLoop {
 }
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 9;
+pub const IBEX_AOT_ABI_VERSION: u32 = 10;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
