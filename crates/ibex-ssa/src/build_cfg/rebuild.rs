@@ -951,13 +951,25 @@ fn compact_cost_credits_only_live_direct_reads() {
 pub(super) fn initialized_result(code: &[DecodedInst]) -> bool {
     use DecodedOp::*;
     let Some(Ret(out)) = code.last().map(|d| d.op) else { return false };
-    cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
-        && code.len() <= 96
-        && code.windows(2).any(|p| matches!(
-            (p[0].op, p[1].op),
-            (Construct { dst, argc: 0, .. }, PutById { obj, .. }) if dst == out && obj == out
-        ))
-        && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none()
+    if !cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) || code.len() > 96 {
+        return false;
+    }
+    let mut after_construct = None;
+    let (mut writes, mut returns) = (0, 0);
+    for (i, d) in code.iter().enumerate() {
+        match d.op {
+            Construct { dst, argc: 0, .. } if dst == out => after_construct = Some(i + 1),
+            PutById { obj, .. } if obj == out && after_construct.is_some() => {
+                if after_construct == Some(i) {
+                    return std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none();
+                }
+                writes += 1;
+            }
+            Ret(r) if r == out && after_construct.is_some() => returns += 1,
+            _ => {}
+        }
+    }
+    writes >= 2 && returns >= 2 && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none()
 }
 
 // @ref LLP 0032.002#2.4 — check work in the entry block before the paths split.
@@ -969,8 +981,24 @@ pub(crate) fn branches_on_result(h: &HirFunction) -> bool {
         return false;
     }
     let Some(first) = h.blocks.first() else { return false };
-    let Terminator::Branch { cond, .. } = first.term else { return false };
-    if !matches!(h.inst(cond).op, HirOp::F64Cmp { .. }) { return false; }
+    let Terminator::Branch { cond, then_bb, else_bb, .. } = first.term else { return false };
+    let HirOp::F64Cmp { a, b, .. } = h.inst(cond).op else { return false };
+    // @ref LLP 0032.002#2.4 — a numeric call can skip filling the result.
+    // Compare SSA identities so reused bytecode registers don't qualify.
+    if [a, b].into_iter().any(|v| matches!(h.inst(v).op, HirOp::GuardNum { val, .. }
+        if matches!(h.inst(val).op, HirOp::Call { .. } | HirOp::CallProp { .. })))
+    {
+        for bb in [then_bb, else_bb] {
+            let Terminator::Return(out) = h.blocks[bb.0 as usize].term else { continue };
+            if matches!(&h.inst(out).op, HirOp::Construct { args, .. } if args.is_empty())
+                && h.blocks.iter().any(|b| b.id != bb && matches!(b.term, Terminator::Return(v) if v == out))
+                && h.insts.iter().filter(|i| !i.dead && matches!(i.op, HirOp::PutById { obj, .. } if obj == out))
+                    .nth(1).is_some()
+            {
+                return std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none();
+            }
+        }
+    }
     let mut math = 0;
     let mut initialized = false;
     for id in &first.insts {

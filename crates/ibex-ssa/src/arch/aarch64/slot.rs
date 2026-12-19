@@ -393,6 +393,48 @@ thread_local! {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
+fn early_return_keeps_the_constructed_result_and_writes_once() {
+    use super::packed::tests::run;
+    let src = r#"
+      var builds=0, calls=0, writes=0;
+      function Row(){ ++builds; }
+      function score(x){ ++calls; return x*2; }
+      function make(x,f) {
+        var row=new Row();
+        var n=f(x);
+        if(n<=0) return row;
+        var y=(n+1)*(x+2)-3;
+        row.key=x;
+        row.value=y;
+        return row;
+      }
+      function check(f,x){
+        try {
+          var r=make(x,f);
+          print(r instanceof Row,r.key,r.value,builds,calls,writes);
+        } catch(e){ print(e,builds,calls,writes); }
+      }
+      for(var i=0;i<60;i++) check(score,i%5);
+      check(function(x){ ++calls; throw x; },7);
+      check(function(x){ ++calls; return "0"; },8);
+      Object.defineProperty(Row.prototype,"value",{set:function(v){ ++writes; throw v; }});
+      check(score,9);
+      check(score,0);
+      Row=function(){ ++builds; return {set key(v){ ++writes; }}; };
+      check(score,10);
+      check(score,0);
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        RESULT_WRITE.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if enabled() && std::env::var_os("IBEX_JIT_NO_ARM_RESULT").is_none() {
+        assert!(RESULT_WRITE.get());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
 fn numeric_result_keeps_effects_across_a_cold_global_and_replaced_constructor() {
     use super::packed::tests::run;
     let src = r#"
