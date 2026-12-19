@@ -441,7 +441,7 @@ unsafe fn aot_main_impl(
     };
     #[cfg(not(target_os = "android"))]
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let cli = match parse_aot_cli_args(&raw_args) {
+    let mut cli = match parse_aot_cli_args(&raw_args) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ibex3-aot: {e}");
@@ -449,6 +449,8 @@ unsafe fn aot_main_impl(
         }
     };
 
+    // @ref LLP 0004#adaptive-nursery — the size runtime keeps the fixed nursery
+    cli.cfg.adaptive_nursery = include_stats;
     let mut vm = match Vm::new_with_subsystems(cli.cfg, subsystems) {
         Ok(v) => v,
         Err(e) => {

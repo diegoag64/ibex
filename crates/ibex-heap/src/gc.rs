@@ -99,6 +99,8 @@ pub struct Heap {
     pub(crate) old_reserved: u32,
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     moderate_survival: bool,
+    adaptive_nursery: bool,
+    low_survival: u8,
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     next_nursery_batch: core::cell::Cell<u32>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -235,6 +237,8 @@ impl Heap {
             old_reserved: 0,
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             moderate_survival: false,
+            adaptive_nursery: false,
+            low_survival: 0,
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             next_nursery_batch: core::cell::Cell::new(u32::MAX),
             old_limit: layout.old_a_start + layout.old_space_size,
@@ -459,7 +463,8 @@ impl Heap {
     #[inline(always)]
     pub fn is_nursery(&self, ptr: HeapPtr32) -> bool {
         let off = ptr.raw();
-        off >= self.nursery_start && off < self.nursery_end
+        // The whole reservation: a minor can shrink the nursery before stale pointers are swept.
+        off >= self.nursery_start && off < self.old_a_start
     }
 
     #[inline(always)]
@@ -780,10 +785,7 @@ impl Heap {
     /// Keep the large-cell cutoff independent of growth and collection history.
     #[inline]
     pub fn nursery_cell_limit(&self) -> usize {
-        let initial = self.nursery_end - self.nursery_start;
-        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
-        let initial = initial.min(DEFAULT_NURSERY_BYTES);
-        initial as usize / 4
+        (self.nursery_end - self.nursery_start).min(DEFAULT_NURSERY_BYTES) as usize / 4
     }
 
     /// Allocate `size` bytes with automatic minor/major GC and hard byte-cap enforcement.
@@ -1078,6 +1080,7 @@ impl Heap {
         self.minor_gcs += 1;
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         self.consider_nursery_growth(old_nursery_ptr, scan_start);
+        self.adapt_nursery(old_nursery_ptr, scan_start);
         self.minor_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();
         assert!(
@@ -1461,7 +1464,6 @@ impl Heap {
         }
 
         // Release the high-water mark using the previous full extent before shrinking.
-        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         self.reset_growth_after_compaction();
         self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();
