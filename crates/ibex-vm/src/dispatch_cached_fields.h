@@ -535,6 +535,30 @@ static __attribute__((noinline)) int select_argument(
     return 1;
 }
 
+/* @ref LLP 0007.019#2.2 — only own data fields and a live numeric limit. */
+IBEX_ALWAYS_INLINE int within_limit(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint32_t receiver, uint64_t arg
+) {
+    if (arg >= FIRST_TAG_BITS) return 0;
+    const uint8_t *slot = own_inline_slot(cage + receiver, ics);
+    if (!slot) return 0;
+    uint32_t pos, shape;
+    memcpy(&pos, slot, 4);
+    if ((pos & STAG_MASK) != STAG_SMI) return 0;
+    uint32_t owner = field_object(cage, receiver, ics + 1);
+    if (!owner) return 0;
+    uint8_t *child = cage + owner;
+    uint64_t len;
+    if (*child != CELL_OBJECT) return 0;
+    memcpy(&shape, child + 4, 4);
+    const PicEntry *e = ics[2].entries;
+    if (shape == e->shape_id && (e->kind_epoch & 0xffu) == PIC_DATAVIEW_BYTE_LEN) {
+        if (shape != vm->dataview_shape_id ||
+            ibex_try_getter_entry(vm, cage, child, e, &len) != 1) return 0;
+    } else if (!inline_pic_get_own_props(cage, owner, ics + 2, &len)) return 0;
+    return len < FIRST_TAG_BITS && u64_to_f64(len) >= (double)((int32_t)pos >> 3) + u64_to_f64(arg);
+}
+
 __attribute__((noinline)) uint32_t ibex_try_field_read(
     VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t id,
     uint64_t receiver, uint32_t argc, uint64_t arg, uint32_t budget,
@@ -543,6 +567,11 @@ __attribute__((noinline)) uint32_t ibex_try_field_read(
     if (budget <= 1u || (receiver & PTAG_MASK) != PTAG_OBJECT || argc != f->num_params ||
         f->aot_fn || !vm->jit_fns || vm->jit_depth >= IBEX_AOT_MAX_DEPTH ||
         vm->jit_fns[id] || vm->jit_hotness[id] != 0xffffu) return 0;
+    if (f->init_kind == LIMIT_GUARD) {
+        if (!within_limit(vm, cage, f->ics, (uint32_t)receiver, arg)) return 0;
+        *out = ETAG_UNDEFINED;
+        return 1;
+    }
     if (f->init_kind >= FIELD_CHOICE && f->init_kind <= FIELD_NOT) {
         return try_field_comparison(vm, cage, f, (uint32_t)receiver, out);
     }

@@ -1055,7 +1055,8 @@ L_new_closure1_body: {
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0007.019#2.2 — after the ordinary closure and stack checks. */
 #define TRY_FIELD_READ(argc_, arg_) do { \
-    if ((uint32_t)(_fm->init_kind - FIELD_ARRAY_READ) <= FIELD_PUSH - FIELD_ARRAY_READ) { \
+    if ((uint32_t)(_fm->init_kind - FIELD_ARRAY_READ) <= FIELD_PUSH - FIELD_ARRAY_READ || \
+        ((argc_) == 1 && _fm->init_kind == LIMIT_GUARD)) { \
         uint32_t ticks = ibex_try_field_read(vm, cage, _fm, _fn_id, ov, argc_, arg_, budget, \
                                          _nxt, new_regs, regs + dst); \
         if (ticks) { budget -= ticks; NEXT_AT(ret_ip); } \

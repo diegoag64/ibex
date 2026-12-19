@@ -745,15 +745,15 @@
 
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0007.019#2.2 — keep the evaluated receiver, argument and callee on a miss. */
-#define TRY_SAVED_PUSH() do { \
-    if (_fm->init_kind == FIELD_PUSH && _fm->init_data) { \
+#define TRY_SAVED_FIELD() do { \
+    if (_fm->init_kind == LIMIT_GUARD || (_fm->init_kind == FIELD_PUSH && _fm->init_data)) { \
         uint32_t ticks = ibex_try_field_read(vm, cage, _fm, _fn_id, this_v, 1, a0, budget, \
                                             _nxt, new_regs, regs + dst); \
         if (ticks) { budget -= ticks; NEXT_AT(ip + OP_LEN_CALL_THIS1); } \
     } \
 } while (0)
 #else
-#define TRY_SAVED_PUSH() ((void)0)
+#define TRY_SAVED_FIELD() ((void)0)
 #endif
     OP_LABEL(OP_CALL_THIS1, call_this1) {
         uint8_t dst = ip[1];
@@ -793,7 +793,7 @@
 #endif
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS1, dst, OP_LEN_CALL_THIS1, 1u, 1, {
             new_regs[0] = a0;
-            TRY_SAVED_PUSH();
+            TRY_SAVED_FIELD();
         });
         if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
             uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
@@ -811,7 +811,7 @@
         goto L_call_native_slow;
     }
 
-#undef TRY_SAVED_PUSH
+#undef TRY_SAVED_FIELD
 
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 #define TRY_ARG_SELECT() do { \

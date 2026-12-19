@@ -117,12 +117,20 @@ fn unary_predicate(ins: &[DecodedInst]) -> Option<u32> {
 }
 
 pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
-    if code.len() > 192 || f.flags & !ibex_bc::FUNC_FLAG_NEEDS_ARGC != 0 || f.num_ics == 0 {
+    if code.len() > 192 || f.num_ics == 0 {
         return;
     }
     let Some(op) = code.first().and_then(|b| Opcode::from_u8(*b)) else {
         return;
     };
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    if op == Opcode::LoadThis && object_method::limit_guard(f, code) {
+        f.pad0 = object_method::LIMIT_GUARD;
+        return;
+    }
+    if f.flags & !ibex_bc::FUNC_FLAG_NEEDS_ARGC != 0 {
+        return;
+    }
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     if op == Opcode::LoadThis && code.len() <= 29 && f.flags == 0 && f.num_upvalues == 0
         && f.num_params <= 1 && f.num_ics <= 2
