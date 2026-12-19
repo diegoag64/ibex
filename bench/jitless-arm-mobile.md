@@ -23,6 +23,10 @@ Each number is the median paired change over 18 rounds on one device. Parenthese
 
 We grouped the Exact shop and two React workloads after the run to assess rendering costs. Each round includes three fresh processes per engine. The Pixel 5 time interval includes a small gain. The Pixel 10a interval favors the interpreter. Both phones used less memory with the interpreter. The intervals cover each comparison separately. These measurements use the December 18 runner at `a803f777`. [Exact’s update](https://github.com/expo/exact/commit/53f45988c48c112c460933ae6d5e98d648d97032) pins the later `d07aba29` revision.
 
+Six applications compiled zero functions in the probes on both phones. They were the Exact shop, the two React workloads, Hono, SSE and the access log. Grouping those six after the experiment, the JIT build increased mean peak resident memory by **4.8%** on Pixel 5 (4.5% to 5.1%) and **4.5%** on Pixel 10a (4.3% to 4.9%). The intervals for total elapsed time included no change on both devices. These estimates use the same paired rounds and bootstrap procedure as the table. The probes ran separately from the timed processes.
+
+[Exact at `16034edd`](https://github.com/expo/exact/commit/16034eddb8b45a17245ef83e42a9e3da18efe226) pins [Ibex `d07aba29`](https://github.com/expo/ibex/commit/d07aba293d9c898803c5cb2e89c149897d5e2394). Its locked runtime dependency trees for `exact-android`, `exact-android-session` and `exact-apple-session` with `--no-default-features --features ibex-carrier` exclude JIT, Node-API, libuv and the compiler. The timings and byte sizes in this comparison describe the standalone runners built from the earlier `a803f777` revision.
+
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|
 | `async-sse-pipeline` | 0 | -3.1% (-7.3 to +2.3) | +9.2% (-2.1 to +22.3) |
