@@ -11,3 +11,11 @@ On Linux x86-64, fixed-work RegExp used 1.579% more process CPU than at `838638d
 The comparison isolates a change of binary. It does not establish that the slower workloads execute the numeric pair cache. Check the execution paths and code layout before attributing these changes to extra lookups. Preserve the position feed gains and retest the large array of 4,096 distinct pairs.
 
 Build both revisions with Rust 1.99.1 and `cargo build --locked --release -p ibex-cli --features jit --bin ibex3`. Run the same bytecode with `--jit --print-fuel`, adding `--no-lockdown --max-heap-mb 512` for fixed RegExp. Use fresh processes and equal-length executable names, warm both binaries, randomize order and reverse it every second round. Require matching output and fuel. See the [measurements](../bench/js-engines-m6.md#repeated-numeric-pairs-in-json) and `compactJsonNumericPairs.linux.rechecks` in the [data](../bench/results-js-engines-m6-jit.json).
+
+## Follow-up on December 19
+
+**RegExp remains open.** On three physical cores, the mean CPU time of two byte-identical copies of `064c69f4` exceeded `838638dd` by 1.439% over 84 rotations (+1.308% to +1.576%). The copies differed by 0.297%. Unconditional inlining of the native call handler made RegExp slower. We discarded that trial.
+
+**PostCSS is inconclusive.** Across 192 rotations the change was −0.177% (−0.354% to −0.025%). The two copies differed by +0.663% (+0.439% to +0.818%). Use the identical-copy control again when evaluating a fix.
+
+An instrumented build entered `write_pair` for the position feed and skipped it for both affected inputs. Comparing the text sections located code from `call_native` and `cached_cost` 352 bytes later in the newer release. Check how code placement affects the hot calls before changing the JSON algorithm. The position feed retained its in-app gain and the isolated 4,096-distinct-pair case improved by 8.95%. See the [controlled runs](../bench/js-engines-m6.md#separating-json-costs-from-linux-code-layout) and `nativeCallDispatch.linux.cores` in the data.
