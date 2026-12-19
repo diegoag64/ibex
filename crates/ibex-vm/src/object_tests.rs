@@ -895,6 +895,62 @@ fn script_declarations_extend_only_the_global_transition_chain() {
     vm.pop_roots(global);
 }
 
+#[test]
+fn fresh_string_arrays_preserve_registers_and_survive_collection() {
+    // @ref LLP 0001#3.4 — r0 starts as a string but a push from r0 must
+    // observe the newly allocated array. A cached load must also update r1.
+    for (load, first, second) in [(true, 1, 1), (true, 1, 2), (false, 1, 1), (false, 0, 1)] {
+        let mut m = ModuleBuilder::new();
+        let name_str = m.intern_string("main");
+        let a = m.intern_string("first") as u8;
+        let b = m.intern_string("other") as u8;
+        let mut e = Emitter::new();
+        e.emit_u8_u8(Opcode::LoadStr8, 0, a);
+        e.emit_u8_u8(Opcode::LoadStr8, 1, if load { b } else { a });
+        e.emit_u8_u8(Opcode::LoadStr8, 2, b);
+        e.emit_u8_u8(Opcode::NewArray8, 0, 3);
+        if load {
+            e.emit_u8_u8(Opcode::LoadStr8, 1, a);
+        }
+        for src in [first, second, 1] {
+            e.emit_u8_u8(Opcode::ArrayPush, 0, src);
+        }
+        e.emit_u8(Opcode::Ret, 0);
+        let id = m.add_function(FuncBuild {
+            name_str,
+            num_regs: 3,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        m.set_entry(u32::from(id));
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let array = vm.run_module(m.finish()).unwrap();
+        let root = vm.push_root(array);
+        vm.collect_minor().unwrap();
+        vm.collect_major().unwrap();
+        let ptr = vm.root_at(root).as_ptr().unwrap();
+        let values = [
+            vm.root_at(root),
+            Value::from_string(vm.roots.mod_strings[0][a as usize]),
+            Value::from_string(vm.roots.mod_strings[0][b as usize]),
+        ];
+        assert_eq!(array_len(&vm, ptr), 3);
+        for (i, src) in [first, second, 1].into_iter().enumerate() {
+            assert_eq!(array_get(&vm, ptr, i), values[src as usize]);
+        }
+        array_set_length(&mut vm, ptr, 1).unwrap();
+        let ptr = vm.root_at(root).as_ptr().unwrap();
+        array_set_length(&mut vm, ptr, 4).unwrap();
+        let ptr = vm.root_at(root).as_ptr().unwrap();
+        assert!((1..4).all(|i| !array_has(&vm, ptr, i)));
+        vm.pop_roots(root);
+    }
+}
+
 #[cfg(feature = "jit")]
 #[test]
 fn jit_preserves_first_constructor_overflow_slots() {

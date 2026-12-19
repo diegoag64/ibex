@@ -282,6 +282,45 @@ IBEX_ALWAYS_INLINE int try_cached_map_lookup(
     return ibex_try_coll_lookup_fast(vm, cage, receiver, &key, (bid << 16) | 1u, result);
 }
 
+/* @ref LLP 0001#3.4 — the first string would immediately replace a
+ * double backing. Both cells are young and the caller checked room for
+ * the larger double layout. Leave registers untouched on a miss. */
+IBEX_ALWAYS_INLINE const uint8_t *start_string_array(
+    VmState *vm, uint8_t *cage, uint64_t *regs, const uint8_t *next, uint8_t dst
+) {
+    const uint8_t *push = next;
+    uint32_t str;
+    if (*next == OP_LOAD_STR8) {
+        push += OP_LEN_LOAD_STR8;
+        if (*push != OP_ARRAY_PUSH || push[1] != dst || push[2] != next[1] || next[1] == dst)
+            return NULL;
+        str = vm->mod_strings[next[2]];
+        if (!str) return NULL;
+        regs[next[1]] = PTAG_STRING | str;
+    } else if (*next == OP_ARRAY_PUSH && next[1] == dst && next[2] != dst) {
+        uint64_t value = regs[next[2]];
+        if ((value & (PTAG_MASK | STAG_MASK)) != PTAG_STRING) return NULL;
+        str = (uint32_t)value;
+    } else return NULL;
+
+    const uint8_t *after = push + OP_LEN_ARRAY_PUSH;
+    uint32_t len = 1u, second = SV_EMPTY;
+    if (*after == OP_ARRAY_PUSH && after[1] == dst && after[2] == push[2]) {
+        ++len;
+        second = str | STAG_STRING;
+        after += OP_LEN_ARRAY_PUSH;
+    }
+    uint32_t off = vm->nursery_ptr;
+    const uint32_t cells[] = {
+        CELL_SV_ARRAY, 4, len, 0, str | STAG_STRING, second, SV_EMPTY, SV_EMPTY,
+        CELL_ARRAY | (1u << 16), len, vm->array_proto, off, 0, vm->empty_shape_id
+    };
+    memcpy(cage + off, cells, sizeof cells);
+    vm->nursery_ptr = off + sizeof cells;
+    regs[dst] = PTAG_OBJECT | (off + 32u);
+    return after;
+}
+
 /* @ref LLP 0001#3.4 — fill a fresh array from cached numeric fields.
  * No getter, allocation or collection can observe the unpublished lengths. */
 IBEX_ALWAYS_INLINE const uint8_t *push_number_fields(

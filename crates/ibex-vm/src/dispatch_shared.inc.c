@@ -894,6 +894,12 @@ L_new_array_body: {
     uint32_t da_sz = (16u + cap * 8u + 7u) & ~7u;
     uint32_t total_sz = da_sz + 24u;
     if (__builtin_expect(!vm->gc_stress && cap <= 64u && vm->nursery_ptr + total_sz <= vm->nursery_end, 1)) {
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        if (cap == 4u && (*sh_next == OP_LOAD_STR8 || *sh_next == OP_ARRAY_PUSH)) {
+            const uint8_t *after = start_string_array(vm, cage, regs, sh_next, dst);
+            if (after) NEXT_AT(after);
+        }
+#endif
         uint32_t da_off = vm->nursery_ptr;
         uint32_t arr_off = da_off + da_sz;
         vm->nursery_ptr = arr_off + 24u;

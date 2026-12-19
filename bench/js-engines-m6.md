@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, the macOS ARM64 JIT build used **1.96% less CPU for the PostCSS linter** across 1,176 pairs. Ibex beat both Bun 1.5.0 and Node 26.15.1 on 2/8 V8-v7 scores, 2/13 in-app timings and 9/13 whole-process timings on M6. [Results and controls](#starting-a-small-array-with-a-string)
+
 On December 19, 2026, the macOS ARM64 JIT used **4.44% less CPU for protocol parsing** across 906 pairs. Ibex beat both Bun 1.5.0 and Node 26.15.1 on 2/8 V8-v7 scores, 2/13 in-app timings and 9/13 whole-process timings on M6. [Results and controls](#building-a-string-from-bytes-on-macos-arm64)
 
 On December 19, 2026, the macOS ARM64 JIT used **5.83% less CPU for RayTrace** across 204 pairs. Ibex beat both Bun 1.5.0 and Node 26.15.1 on 2/8 V8-v7 scores, 3/13 in-app timings and 10/13 whole-process timings on M6. [Results](#chained-method-calls-on-macos-arm64)
@@ -8172,3 +8174,115 @@ The median one-minute system load at V8 launch was 8.3 on D, 8.9 on E and 11.4 o
 | server-position-feed | 1.491 | **0.997** | 1.691 | **23.558** | 32.845 | 54.214 |
 
 For the CPU samples, checks, input hashes and engine scores, see `arm64ByteStrings` in the [benchmark data](results-js-engines-m6-jit.json).
+
+## Starting a small array with a string
+
+The PostCSS tokenizer creates small arrays that often start with a string. Previously, a four-slot array reserved 48 bytes for doubles, then replaced that storage with a 32-byte value buffer on the first string push. The new path allocates the value buffer directly. Including the 24-byte array header, that reduces the nursery allocation from 104 to 56 bytes per hit. A second identical push can use the same initialization.
+
+The change applies to macOS ARM64 builds with JIT support. All three M6 minis produced identical release binaries with Rust 1.99.1. We compared them with [076b406b](https://github.com/expo/ibex/commit/076b406b7174343c8b69b02dac46c16e78e2d4f9) using the same bytecode and verified output and fuel for every run. Negative percentages favor the change.
+
+| Workload on M6 | Pairs | Median CPU change (95% interval) |
+|---|---:|---:|
+| PostCSS in the application suite | 96 | −1.850% (−2.229 to −1.559) |
+| PostCSS in the repeat | 180 | −1.809% (−2.191 to −1.131) |
+| PostCSS alone | 900 | −2.050% (−2.492 to −1.597) |
+| PostCSS across all three runs | 1,176 | −1.961% (−2.190 to −1.646) |
+| All 13 applications | 276 | −0.212% (−0.395 to −0.044) |
+| Exact shop page | 276 | −0.068% (−1.122 to +1.044) |
+| Eight fixed V8-v7 workloads together | 24 | +0.333% (−0.285 to +1.407) |
+
+Elapsed time for PostCSS changed by −1.853% (−2.115 to −1.573) across the 1,176 pairs. Each Mac ran 32 application rounds, 300 rounds of PostCSS alone and 60 more application rounds. We shuffled workloads, randomized process order per workload and rotated each binary through both positions. For totals we added CPU times within a round before forming ratios. We used 4,000 bootstrap resamples of the pairs with equal weight per host and round. The intervals apply separately to each row.
+
+| PostCSS | CPU vs. previous build, 392 pairs per host | Instructions retired | Peak resident MiB, one pass | Peak resident MiB, 30 passes |
+|---|---:|---:|---:|---:|
+| D | −3.225% (−4.246 to −2.191) | −1.458% | 13.91 → 13.67 | 17.72 → 18.41 |
+| E | −1.937% (−2.434 to −1.454) | −1.680% | 13.86 → 13.69 | 17.83 → 18.19 |
+| F | −1.531% (−1.790 to −1.267) | −1.376% | 13.91 → 13.67 | 17.82 → 18.06 |
+
+Instruction counts compare medians of four separate runs per binary and host. Peak resident memory uses six runs each. The single pass went from three minor collections to two. With 30 passes in a single process, minor collections went from 61 to 60 and major collections stayed at 29. Peak resident memory increased slightly on that longer workload. The first six pairs gave mixed timing results. In 144 more pairs with equal-length executable names, 30-pass CPU changed by −0.614% (−1.114 to +0.074) and peak resident memory by +1.395% (+1.158 to +1.615). The CPU interval includes zero. The median paired increase in peak memory was 256 KiB. Retired instructions increased by +0.112% (+0.106 to +0.118) on this longer run.
+
+### Checks for timing changes on other workloads
+
+The first 32 rounds per host suggested a small slowdown for the spatial benchmark. We also checked the access log, which showed a small increase in time inside the application. In 200 additional rounds per Mac we rotated the original executables and identical copies with equal-length names. The table shows CPU changes.
+
+| Workload | Main comparison, 276 pairs | Additional 600 pairs | Copies, 600 pairs |
+|---|---:|---:|---:|
+| css-linter-postcss | −1.844% (−2.146 to −1.537) | −1.618% (−1.858 to −1.362) | −1.454% (−1.769 to −1.195) |
+| spatial-delaunay-rbush | +0.137% (−0.247 to +0.440) | +0.120% (−0.035 to +0.332) | +0.317% (+0.076 to +0.523) |
+| server-access-log | +0.293% (−0.204 to +0.993) | +0.236% (−0.020 to +0.572) | +0.185% (−0.155 to +0.487) |
+
+The spatial CPU increase appeared with the copies. The other two intervals for that row include zero. In the main comparison, the access log took +0.309% (+0.020 to +0.848) longer in the application. In the additional rounds the in-app changes were +0.453% (+0.169 to +0.691) with the original filenames and +0.407% (+0.171 to +0.595) with the copies. These two additional comparisons give median paired increases of 1.51 and 1.39 microseconds per access-log iteration. On all three Macs, probes of the original build and the patch recorded the same set of compiled functions and code sizes.
+
+We tried moving the array initialization out of the dispatch loop. In 630 more rounds, the separate helper changed in-app access-log time by −0.118% (−0.248 to +0.064). PostCSS CPU changed by −0.849% (−0.983 to −0.678) with the separate helper and −1.632% (−1.730 to −1.532) with the inline version. Both increased spatial CPU time slightly, by +0.196% (+0.103 to +0.359) and +0.228% (+0.064 to +0.337) respectively.
+
+Over 72 more full application rounds, the separate helper changed CPU time by +0.265% (+0.090 to +0.416) relative to the inline version. Including these rounds, the inline version changed total application CPU time by −0.188% (−0.326 to −0.047) across 348 rounds. Access-log CPU time increased by +0.446% (+0.100 to +0.930). The spatial benchmark changed by +0.199% (−0.013 to +0.441).
+
+The 24 original fixed-work V8 rounds and nine additional rounds together showed +0.472% (+0.212 to +0.999) for the inline version. We repeated all eight workloads for 18 rounds per Mac with the equal-length names. The 54 new pairs showed −0.064% (−0.255 to +0.183), giving +0.182% (−0.069 to +0.340) across 87 pairs. The pooled interval includes zero. Richards CPU changed by −0.772% (−1.338 to −0.359) and RayTrace by +0.469% (+0.035 to +0.865). These are fixed amounts of work. The rotating V8-v7 scores below measure throughput over a time limit.
+
+We kept the inline version for its repeatable PostCSS gain and lower total application CPU time. The access-log and RayTrace costs and the higher memory peak over 30 passes remain tradeoffs. The overall V8 result is inconclusive.
+
+### Choosing the implementation
+
+On the three Macs, a version handling only cached literals changed PostCSS CPU by −1.098% (−1.310 to −0.846). Accepting strings from registers gave −1.234% (−1.403 to −1.032). Adding a second identical push gave −1.691% (−1.883 to −1.512). These 432 rounds rotated all four binaries. We excluded them and all other pilots from the main estimate. The selected pilot and tested release binary match byte for byte.
+
+The literal-only pilot on Ryzen changed CPU time by +0.943% (+0.606 to +1.262). The release guard kept the Linux binary identical to its baseline. Even with identical binaries, the Linux PostCSS comparison showed +0.305% (+0.146 to +0.482) across 332 pairs. Small effects can reflect the measurement setup.
+
+We also tried combining numeric comparisons and reversing a final property addition on deletion. The comparison results varied by implementation. The deletion versions delayed major collections, raising peak resident memory from about 19 MB to 64 MB over 30 passes on M6. Accounting for these deletions restored memory use on Ryzen but added 3.47% CPU in the single pass. We left both experiments out.
+
+The M6 passed 483 compiler and VM tests. Ryzen passed 1,145. We also ran the new regression under GC stress on both. It covers register aliases, a repeated push, a different second source, collection and resizing. A separate M6 check matched Bun and Node on 97 output lines, including mixed arrays and an observable getter. Five Ibex configurations agreed on results and fuel across 11 explicit fuel grants.
+
+### Comparison with Bun 1.5.0 and Node 26.15.1
+
+Ibex with the JIT beat both engines on 2/8 V8-v7 scores, 2/13 in-app timings and 9/13 whole-process timings on M6. On Ryzen it won 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. Higher V8-v7 scores and lower application times are better. Each engine ran the V8-v7 classic script once in each position per host. We report the median across nine runs per engine on M6 and three on Ryzen. For apps, we take the median of host medians from 48 samples per standalone workload and 36 for each of the three additional workloads. Host load varied during the rotations. We count only outright wins. The first ten apps use an integer millisecond clock. Ibex loaded precompiled bytecode. Bun and Node loaded JavaScript. The process times include startup and shutdown.
+
+The M6 PostCSS medians inside the application were 16.5 ms for Ibex, 9 ms for Bun and 10 ms for Node. Each host recompiled the ten standalone apps. All 6,531 function bodies matched the original inputs and normalizing the source paths reproduced the files byte for byte.
+
+| V8-v7 | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 7053 | **92788** | 81932 | **46101** | 44922 | 37537 |
+| DeltaBlue | 12794 | 136983 | **213488** | **97240** | 69794 | 90039 |
+| Crypto | 32449 | **121959** | 92407 | **59328** | 52295 | 47575 |
+| RayTrace | 29644 | **304209** | 211933 | 77033 | **108778** | 103302 |
+| EarleyBoyer | 26672 | **155454** | 142587 | 55568 | **73112** | 71620 |
+| RegExp | **47462** | 43545 | 24232 | 18220 | **18566** | 10414 |
+| Splay | 47770 | **58341** | 38562 | **44714** | 25903 | 17659 |
+| NavierStokes | **113526** | 66417 | 75536 | **68937** | 42888 | 48282 |
+| Score | 28453 | **106328** | 90349 | **52851** | 47627 | 42690 |
+
+#### M6 application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 7 | **4** | 9 | **8.5733** | 12.3534 | 29.3509 |
+| react-dom-ssr | 16 | **10** | 13 | **19.951** | 21.5437 | 36.9652 |
+| edge-api-hono | 3 | 3 | 3 | **5.0674** | 10.97 | 23.5101 |
+| graphql-engine | 20 | 14 | 14 | **24.9959** | 27.1663 | 39.825 |
+| search-etl-minisearch | 17 | **15** | 21 | **19.7092** | 23.3842 | 42.1251 |
+| css-linter-postcss | 16.5 | **9** | 10 | 19.7973 | **19.4731** | 35.1618 |
+| prettier-format-js | 69 | 44.5 | **41** | 79.7321 | **67.9473** | 79.0163 |
+| async-sse-pipeline | 3 | 3 | 4 | **7.4044** | 14.312 | 31.214 |
+| protocols-msgpack-xml-csv | 35.5 | **18.5** | 22 | 41.0894 | **32.3377** | 52.8277 |
+| spatial-delaunay-rbush | 19 | **11** | 13 | 21.4326 | **20.2158** | 36.4199 |
+| exact3-shop-page | **0.167** | 0.202 | 0.322 | **5.833** | 14.836 | 30.08 |
+| server-access-log | **0.351** | 0.379 | 0.703 | **7.675** | 16.444 | 32.851 |
+| server-position-feed | 0.61 | **0.482** | 0.778 | **10.301** | 18.052 | 34.695 |
+
+#### Ryzen application medians in milliseconds
+
+| Workload | Ibex in app | Bun | Node | Ibex process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 29 | **19.6986** | 35.8216 | 62.1071 |
+| react-dom-ssr | 44 | **31** | 40 | **55.3531** | 64.2984 | 82.2019 |
+| edge-api-hono | 11 | **10** | 14 | **18.4331** | 32.13 | 45.4539 |
+| graphql-engine | 47 | 47 | 50.5 | **61.5629** | 85.9155 | 101.9813 |
+| search-etl-minisearch | 44 | **42** | 57 | **51.8049** | 68.3995 | 94.7142 |
+| css-linter-postcss | 31 | **22** | 31 | **38.5598** | 46.9312 | 67.4302 |
+| prettier-format-js | 121 | 101.5 | **98** | **138.8358** | 147.539 | 157.6405 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.4674** | 28.0836 | 45.1995 |
+| protocols-msgpack-xml-csv | 54 | **40** | 58 | **63.7611** | 69.5791 | 96.8493 |
+| spatial-delaunay-rbush | 27 | **22** | 35 | **33.4085** | 44.1408 | 68.6751 |
+| exact3-shop-page | 0.453 | **0.443** | 0.747 | **9.8** | 26.064 | 41.585 |
+| server-access-log | **1.05** | 1.19 | 1.98 | **18.487** | 35.223 | 59.815 |
+| server-position-feed | 1.491 | **0.994** | 1.704 | **23.482** | 32.981 | 55.17 |
+
+For the CPU samples, checks, input hashes and engine scores, see `arm64StringArrays` in the [benchmark data](results-js-engines-m6-jit.json).
