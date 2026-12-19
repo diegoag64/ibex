@@ -833,7 +833,8 @@ static TY_COLD int32_t ty_resume(VmState *vm, CallFrame *entry, uint64_t *out_re
    a full check. An entry takes about 30 ns and 0.6 ns for each witness. The graph wins 30 ns back
    in 10 units of fuel where ordinary code is slow and in 33 in a list walk, where it is fast.
    A refill in a long run makes the next one try, which may be short, so a function may owe a few
-   entries. It may bank the work of one slice. */
+   entries. It may bank the work of one slice.
+   shortcut: witnesses are not charged, since no measured program lost by it, charge them if one does. */
 #define TY_HOLD (16u * TY_REFILL)
 #define TY_PAYS 28
 #define TY_OWE (8 * TY_PAYS)
@@ -842,6 +843,7 @@ static uint64_t ty_fuel(const VmState *vm) { return vm->fuel_spent + vm->fuel_sl
 static void ty_settle(FuncExecMeta *fm, int32_t st, uint64_t work) {
     int64_t c = ty_cur->credit + (int64_t)work - TY_PAYS - ty_owed;
     uint32_t wait = TY_HOLD + 4u * ty_owed;
+    if (wait > UINT16_MAX - 1u) wait = UINT16_MAX - 1u;
     ty_owed = 0u;
     ty_cur->credit = c < TY_BANK ? (int32_t)c : TY_BANK;
     if (st != INT32_MIN && !ty_cur->misses && c >= -TY_OWE) return;
