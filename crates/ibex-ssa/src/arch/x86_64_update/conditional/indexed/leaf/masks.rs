@@ -641,6 +641,12 @@ fn cursor_header_misses_keep_the_advance_and_completed_leaf_distinct() {
         // head.visit() returns middle. Follow multiple links before
         // another call, a getter exit or a non-integer predicate.
         "middle.x=1;middle.next=new Node(last,3);walk();print(list.last);",
+        // Preserve the tag on the equality operand. A zero mask must
+        // never match just because the two packed integers share a tag.
+        r#"mask=0;limit=3;peer.x=3;middle.x=3;middle.next=new Node(last,3);
+           last.key=71;walk();print(list.item===null,list.last);"#,
+        r#"middle.x=1;middle.next=new Node(new Node(last,5),3);
+           last.key=71;walk();print(list.item===null,list.last);"#,
         // Repeated private copies cross different slice boundaries.
         // On a miss the last copied key and current cursor remain visible.
         r#"head.key=41;middle.key=42;last.key=43;

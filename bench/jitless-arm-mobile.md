@@ -36,7 +36,9 @@ cargo tree --locked -p "$package" --target "$target" --edges normal \
 
 We repeated the dependency check after [Exact updated both lockfiles](https://github.com/expo/exact/commit/703a4369c7355a920f6c6b461d3612f3844827e9) to [Ibex `34bd14e1`](https://github.com/expo/ibex/commit/34bd14e1638f8827318c77ece9a74f1c4de1c6e3). All three mobile targets retained the same VM features and exclusions. The phone timings below still refer to the December 18 runners.
 
-On December 19, [Exact `5313cbdd`](https://github.com/expo/exact/commit/5313cbdd47b92ed82f4b20207f5c2ee734ded04c) pinned both lockfiles to [Ibex `ccef108d`](https://github.com/expo/ibex/commit/ccef108ded3efcf83ff1556ab890a6233f881e41). We repeated the locked dependency check for both Android targets and the iOS session. All three kept the interpreter, SIMD, host time zones and web APIs. None pulled in the JIT, Node-API, libuv or the compiler. We did not rerun the phone timings on this revision.
+On December 19, [Exact `1c90907f`](https://github.com/expo/exact/commit/1c90907f875edd64cd1aed2e0093962e8f5ad757) pinned both lockfiles to [Ibex `ccef108d`](https://github.com/expo/ibex/commit/ccef108ded3efcf83ff1556ab890a6233f881e41). We repeated the locked dependency check at [Exact `5313cbdd`](https://github.com/expo/exact/commit/5313cbdd47b92ed82f4b20207f5c2ee734ded04c) for both Android targets and the iOS session. All three kept the interpreter, SIMD, host time zones and web APIs. None pulled in the JIT, Node-API, libuv or the compiler.
+
+We also compared [Exact main at `cbef1990`](https://github.com/expo/exact/commit/cbef1990e239650a5d71fed9a5e94f3f3a2493b1) with [the proposed update to Ibex `fc1c13a4`](https://github.com/expo/exact/pull/6824) using the command above. All three runtime dependency trees matched line for line after replacing the Ibex revision. The phone timings still describe the December 18 runners.
 
 | Application | Compiled functions | Pixel 5 | Pixel 10a |
 |---|---:|---:|---:|
