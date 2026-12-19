@@ -47,6 +47,8 @@ pub const NUM_ALLOC_FP: u8 = NUM_ALLOC_FP_X64;
 pub struct LirFunction {
     #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
     pub(crate) instance_row: Option<u8>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) bit_update: Option<crate::arch::aarch64::fields::BitUpdate>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) direct_step: Option<Box<crate::arch::x86_64_baseline::access::pairs::direct::Plan>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -750,6 +752,8 @@ pub fn allocate_registers_for_target(
         choice: None,
         #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
         instance_row: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        bit_update: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         direct_step: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]

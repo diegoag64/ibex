@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19, 2026, inlining bitwise field updates in the macOS ARM64 JIT reduced CPU time on fixed-work Richards by **10.55%** across 72 pairs. Overall application time showed no clear change. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 2/13 in-app timings and 11/13 whole-process timings on M6 and 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#bitwise-field-updates-on-macos-arm64)
+
 On December 19, 2026, forwarding three constructor arguments in the macOS ARM64 JIT reduced CPU time on fixed-work RayTrace by **3.23%** across 60 pairs. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 2/13 in-app timings and 10/13 whole-process timings on M6 and 6/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#forwarding-three-constructor-arguments-on-macos-arm64)
 
 On December 19, 2026, we kept the existing property read after testing nine variants on M6 and three on Ryzen. The Ryzen trials reduced total application CPU time by 1.1% to 1.5% but slowed the Exact shop and RegExp. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 1/13 in-app timings and 10/13 whole-process timings on M6 and 6/8 V8-v7 scores, 2/13 in-app timings and 13/13 whole-process timings on Ryzen. [Measurements and controls](#inline-and-overflow-property-reads-on-the-same-shape)
@@ -8911,3 +8913,84 @@ Each machine ran three rotations of the classic V8-v7 script and used 48 samples
 | exact3-shop-page | 0.453 | **0.447** | 0.765 | **10.147** | 26.558 | 40.079 |
 | server-access-log | **1.063** | 1.189 | 1.995 | **18.396** | 35.578 | 59.757 |
 | server-position-feed | 1.47 | **0.992** | 1.797 | **23.329** | 32.954 | 55.576 |
+
+## Bitwise field updates on macOS ARM64
+
+Richards used **10.55% less CPU time** over 72 paired runs on three M6 Minis. Elapsed time fell by 10.72%. Each invocation ran the same work and spent 104,262,006 fuel. For all 13 applications combined, the change in CPU time was −0.209% (−0.555 to +0.192). The interval includes zero.
+
+The macOS ARM64 JIT can now execute a short prototype method such as `this.state = this.state | mask` at its call site. The method must update one writable field and return undefined. It can use AND, OR or XOR. The caller looks up the current method, validates the closure, checks space for the skipped frame and reads the mask from the global object’s overflow storage on every call. If any check fails, the ordinary call still has its original receiver, callee and fuel. See [LLP 0032.003 §2.1](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md).
+
+### Fixed work on the three Minis
+
+The baseline was [34bd14e1](https://github.com/expo/ibex/commit/34bd14e1638f8827318c77ece9a74f1c4de1c6e3). We built both versions in release mode using Rust 1.99.1 and enabled the JIT. Each Mac ran six pairs of all eight fixed workloads, 18 additional rotations of Richards, and 24 pairs of all 13 applications. We kept bytecode fixed, checked output and fuel, and rotated process order. All hosts were shared. Negative changes mean less time or work. Parentheses show the middle 95% of 4,000 bootstrap medians of paired changes.
+
+| Richards | Pairs | CPU time | Elapsed time | Instructions retired |
+|---|---:|---:|---:|---:|
+| M6 D | 24 | −11.616% (−14.847 to −10.289) | −11.708% (−13.866 to −10.268) | −6.08% |
+| M6 E | 24 | −12.519% (−15.680 to −7.220) | −13.371% (−15.580 to −5.667) | −6.07% |
+| M6 F | 24 | −9.001% (−9.985 to −7.187) | −8.724% (−11.199 to −6.825) | −6.07% |
+| All three | 72 | −10.546% (−12.418 to −8.938) | −10.723% (−13.387 to −8.821) | |
+
+The 54 additional rotations included the same executable with `IBEX_JIT_NO_ARM_BIT_UPDATE=1`. Enabling the optimization changed CPU time by −12.350% (−14.536 to −9.376) relative to that control. Each instruction count compares medians from three separate runs per binary and host.
+
+The first trial required an installed JIT entry for the method. It cut instruction counts by about 5.2%. Skipping that lookup after verifying the method and checking its stack requirements saved about 6.1%. Combining the two integer tag checks made little additional difference, so the final version keeps separate checks. Trial timings are excluded from the table.
+
+| Workload group | Pairs | CPU time | Elapsed time |
+|---|---:|---:|---:|
+| Eight fixed workloads | 18 | −2.673% (−4.870 to +1.167) | −3.659% (−5.131 to +2.274) |
+| All 13 applications | 72 | −0.209% (−0.555 to +0.192) | −0.131% (−0.657 to +0.490) |
+| Exact shop | 72 | +0.078% (−1.117 to +1.652) | −1.261% (−3.065 to +2.832) |
+
+The interpreter and JIT regression test compares outputs, total fuel and every pause at six budgets, including one tick. It covers negative operands, mask changes, coercion, frozen objects, getters, setters, replacement methods and exceptions. We verified that the JIT emitted all three operations. See `arm64BitUpdates` in the [data](results-js-engines-m6-jit.json) for the controls, hashes and per-workload results.
+
+A separate run on Mac D compared the same three scripts with Bun and Node. All three engines agreed with a strict directive. Without it, the Ibex interpreter and both JIT builds throw on the write to a frozen object. Bun and Node silently ignore that write. The [existing standalone script issue](../issues/20261218-check-frozen-property-writes-in-standalone.md) tracks this difference. All Ibex runs matched on fuel and output, including under GC stress.
+
+[PR #125](https://github.com/expo/ibex/pull/125) landed during timing. After updating the test fixture and merging the dispatch label changes, we rebuilt the release on D and E. Both executables matched the timed build byte for byte. The Linux x86-64 executable code section matched across the baseline, candidate and merged builds. The Ryzen Richards ranking still changed between runs. Ibex scored 46,231 to Bun’s 48,473 in the baseline comparison and 46,108 to Bun’s 45,949 in the candidate comparison. The new optimization runs only on macOS ARM64.
+
+### Results against Bun 1.5.0 and Node 26.15.1
+
+Each machine ran three rotations of the classic V8-v7 script and used 48 samples per bundled workload and 36 per additional application. The M6 columns use medians over nine scores per engine and three host estimates per application. Ten apps use integer millisecond timers. Small differences can change the win count on another run. On M6, Ibex led both peers on 2/8 V8-v7 scores, 2/13 in-app timings and 11/13 whole-process timings. On Ryzen it led on 5/8 V8-v7 scores, 1/13 in-app timings and 13/13 whole-process timings. Counts use strict comparisons and exclude the overall score.
+
+| V8-v7 score | M6 Ibex | Bun | Node | Ryzen Ibex | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 9351 | **76821** | 64193 | **46108** | 45949 | 38532 |
+| DeltaBlue | 10744 | 103111 | **170055** | **96744** | 68095 | 88849 |
+| Crypto | 33728 | **107071** | 73867 | **58247** | 53764 | 47911 |
+| RayTrace | 29378 | **233763** | 206013 | 76737 | **110406** | 103820 |
+| EarleyBoyer | 23102 | 126561 | **134966** | 55509 | **72606** | 70936 |
+| RegExp | **40448** | 35675 | 20254 | 17837 | **18183** | 10365 |
+| Splay | 35823 | **44828** | 33713 | **44836** | 25962 | 42693 |
+| NavierStokes | **81768** | 55502 | 64490 | **69006** | 42993 | 47986 |
+| Score | 25150 | **81731** | 80978 | **52835** | 47734 | 47613 |
+
+| M6, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 9 | **7** | 13 | **12.6306** | 16.6223 | 39.8271 |
+| react-dom-ssr | 22 | **15** | 18 | **27.9273** | 30.3704 | 49.2122 |
+| edge-api-hono | 4 | 4 | 5 | **7.4755** | 14.2063 | 31.373 |
+| graphql-engine | 29 | **23.5** | 24 | **36.1068** | 41.461 | 62.192 |
+| search-etl-minisearch | 27.5 | 27.5 | 38 | **32.4453** | 42.2411 | 74.0956 |
+| css-linter-postcss | 21 | **14** | 14.5 | **26.6182** | 30.0309 | 48.8728 |
+| prettier-format-js | 68 | **39** | 42 | 77.3338 | **59.1029** | 76.8822 |
+| async-sse-pipeline | 4 | **2.5** | 4 | **6.7612** | 12.2094 | 27.4473 |
+| protocols-msgpack-xml-csv | 32 | **16** | 19 | 36.1214 | **28.1034** | 45.7685 |
+| spatial-delaunay-rbush | 17 | **11** | 14 | **19.9765** | 21.497 | 38.7987 |
+| exact3-shop-page | **0.161** | 0.183 | 0.302 | **4.83** | 12.811 | 27.14 |
+| server-access-log | **0.337** | 0.407 | 0.716 | **7.342** | 17.972 | 32.148 |
+| server-position-feed | 0.57 | **0.494** | 0.776 | **9.272** | 17.474 | 32.586 |
+
+| Ryzen, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.7165** | 36.0611 | 62.6199 |
+| react-dom-ssr | 44 | **32** | 40 | **55.4293** | 65.2624 | 82.0494 |
+| edge-api-hono | 11 | **10** | 13.5 | **17.9752** | 31.8717 | 45.7152 |
+| graphql-engine | 47 | **46.5** | 51 | **61.7363** | 84.9126 | 102.3229 |
+| search-etl-minisearch | 44 | **42** | 57 | **51.7059** | 67.6863 | 94.7398 |
+| css-linter-postcss | 31 | **23** | 31 | **38.506** | 48.1172 | 67.8135 |
+| prettier-format-js | 121 | 103 | **99** | **138.7321** | 148.5662 | 158.2314 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.2411** | 28.4058 | 45.0952 |
+| protocols-msgpack-xml-csv | 54 | **40** | 58 | **63.8868** | 68.4317 | 96.6721 |
+| spatial-delaunay-rbush | 27 | **22** | 34.5 | **33.4988** | 44.1114 | 66.986 |
+| exact3-shop-page | 0.504 | **0.446** | 0.746 | **10.88** | 25.308 | 40.016 |
+| server-access-log | **1.09** | 1.184 | 1.972 | **19.082** | 35.282 | 59.228 |
+| server-position-feed | 1.469 | **0.997** | 1.738 | **23.528** | 33.155 | 55.033 |

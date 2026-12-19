@@ -681,3 +681,140 @@ fn recursive_pairs_keep_every_leaf_independent() {
         }
     }
 }
+
+// @ref LLP 0032.003#2.1 — one zero-argument prototype method per caller.
+// Keep only offsets and identities. The global mask can change on every call.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BitUpdate {
+    pub(super) pc: u32,
+    pub(super) regs: u16,
+    target: u32,
+    receiver: u32,
+    field: u16,
+    global: u32,
+    capacity: u32,
+    mask: u16,
+    op: IntBinOp,
+}
+
+#[cfg(target_os = "macos")]
+impl BitUpdate {
+    pub(crate) fn select(
+        vm: &ibex_vm::Vm,
+        module: u32,
+        view: &ibex_bc::format::ModuleView<'_>,
+        hir: &HirFunction,
+        snap: &crate::snapshot::FeedbackSnapshot,
+    ) -> Option<Self> {
+        use crate::snapshot::IcHint::*;
+        use ibex_bc::decode::{DecodedOp::*, decode_all, distinct_inline_caches};
+        let m = vm.modules.get(module as usize)?;
+        hir.insts.iter().filter(|i| !i.dead).find_map(|i| {
+            let HirOp::CallProp { args, ic, bc_pc, .. } = &i.op else { return None };
+            let ProtoJsMethod { recv_shape_id: receiver, fn_id: target, .. } = *snap.ic_hints.get(ic)?
+            else { return None };
+            let entry = m.funcs.get(target as usize)?;
+            if !args.is_empty() || !vm.shapes.is_valid_id(receiver) || vm.shapes.is_dict(receiver)
+                || !vm.shapes.all_own_props_writable(receiver)
+                || vm.shapes.is_immutable_proto(receiver) || vm.shapes.is_frozen(receiver)
+                || vm.shapes.is_proto(receiver) || entry.code.is_null() || entry.aot_fn.is_some()
+                || !m.jit_despec_pcs.get(target as usize)?.is_empty()
+            {
+                return None;
+            }
+            let meta = view.function_meta(target)?;
+            if meta.num_regs > 255 || meta.code_len > 32 || meta.flags != 0 || meta.exc_count != 0
+                || meta.num_params != 0 || meta.num_upvalues != 0
+            {
+                return None;
+            }
+            let bytes = view.function_code(&meta)?;
+            let ops = decode_all(bytes).ok()?;
+            let [me, read, key, change, write, end] = ops.as_slice() else { return None };
+            let LoadThis(base) = me.op else { return None };
+            let GetById { obj, dst: old, atom, ic: load } = read.op else { return None };
+            let GetGlobalById { dst: mask_reg, ic: binding, .. } = key.op else { return None };
+            let (op, dst, x, y) = match change.op {
+                BitAnd { dst, a, b } => (IntBinOp::BitAnd, dst, a, b),
+                BitOr { dst, a, b } => (IntBinOp::BitOr, dst, a, b),
+                BitXor { dst, a, b } => (IntBinOp::BitXor, dst, a, b),
+                _ => return None,
+            };
+            let PutById { obj: to, val, atom: name, ic: save } = write.op else { return None };
+            if base != obj || base != to || [old, mask_reg, dst].contains(&base)
+                || old == mask_reg || (x, y) != (old, mask_reg) || val != dst || atom != name
+                || !matches!(end.op, RetUndef) || !distinct_inline_caches(bytes, &ops)
+            {
+                return None;
+            }
+            let hint = |ic| snap.callee_ic_hints.get(&(target, ic)).copied();
+            let MonoOwnInline { shape_id, slot: field } = hint(load)? else { return None };
+            let MonoOwnOverflow { shape_id: global, ov_slot: mask } = hint(binding)? else { return None };
+            if shape_id != receiver || hint(load)? != hint(save)? || receiver == global
+                || OBJ_OFF_SLOTS / 4 + usize::from(field) >= 4096
+                || SVA_OFF_DATA / 4 + usize::from(mask) >= 4096
+            {
+                return None;
+            }
+            let caches = m.ics_storage.get(target as usize)?;
+            let capacity = caches.get(binding as usize)?.entries[0].aux_u32;
+            Some(Self {
+                pc: *bc_pc, regs: meta.num_regs, target, receiver, field, global, capacity, mask, op,
+            })
+        })
+    }
+
+    pub(super) fn emit(self, a: &mut Arm64Asm<'_>, fid: u32, fuel: u32, slow: Label) {
+        a.cmp_w_const(fid, 0, self.target);
+        a.b_cond(ArmCond::Ne, slow);
+        a.cmp_pointer_tag(6, 0, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, slow);
+        a.cbz_w(6, slow);
+        a.add_x_uxtw(0, X_CAGE, 6);
+        a.ldr_w(1, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        a.cbz_w(1, slow);
+        a.add_x_uxtw(1, X_CAGE, 1);
+        for (reg, shape) in [(0, self.receiver), (1, self.global)] {
+            a.ldrb_w(2, reg, 0);
+            a.cmp_w_imm(2, u32::from(CELL_OBJECT));
+            a.b_cond(ArmCond::Ne, slow);
+            a.ldr_w(2, reg, 4);
+            a.cmp_w_const(2, 3, shape);
+            a.b_cond(ArmCond::Ne, slow);
+        }
+        a.ldrh_w(2, 0, 2);
+        a.cmp_w_imm(2, u32::from(self.field));
+        a.b_cond(ArmCond::Ls, slow);
+        a.ldrh_w(2, 1, 2);
+        a.cmp_w_const(2, 3, self.capacity);
+        a.b_cond(ArmCond::Ne, slow);
+        a.ldr_w(1, 1, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(1, slow);
+        a.add_x_uxtw(1, X_CAGE, 1);
+        a.ldr_w(2, 1, SVA_OFF_LEN as u32);
+        a.cmp_w_imm(2, u32::from(self.mask));
+        a.b_cond(ArmCond::Ls, slow);
+        let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.field);
+        a.ldr_w(2, 0, offset);
+        a.ldr_w(3, 1, SVA_OFF_DATA as u32 + 4 * u32::from(self.mask));
+        for reg in [2, 3] {
+            a.and_w_low_three(4, reg);
+            a.cmp_w_imm(4, SV_TAG_SMI);
+            a.b_cond(ArmCond::Ne, slow);
+        }
+        // Both packed operands are signed 29-bit values. Only XOR loses the tag.
+        match self.op {
+            IntBinOp::BitAnd => a.and_w(2, 2, 3),
+            IntBinOp::BitOr => a.orr_w(2, 2, 3),
+            IntBinOp::BitXor => {
+                a.eor_w(2, 2, 3);
+                a.orr_w(2, 2, 4);
+            }
+            _ => unreachable!(),
+        }
+        a.sub_w_imm(fuel, fuel, 1);
+        a.str_w(2, 0, offset);
+        a.str_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+    }
+}

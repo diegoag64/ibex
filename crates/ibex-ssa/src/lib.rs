@@ -157,6 +157,13 @@ fn compile_with_layout(
                 .position(|e| e.rhs_props_shape != 0 && e.proto_epoch == vm.state.proto_epoch)
                 .and_then(|row| u8::try_from(row).ok());
         }
+        if let Some((vm, module)) = _live
+            && cfg.optimize && cfg.build.specialize_pic_shapes && cfg.build.despec_pcs.is_empty()
+            && !hir.has_exc_handlers && !snap.callee_ic_hints.is_empty()
+            && std::env::var_os("IBEX_JIT_NO_ARM_BIT_UPDATE").is_none()
+        {
+            lir.bit_update = arch::aarch64::fields::BitUpdate::select(vm, module, view, &hir, snap);
+        }
         lir
     };
     #[cfg(all(unix, target_arch = "x86_64"))]

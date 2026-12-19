@@ -148,6 +148,23 @@ fn fill_unused(a: &mut Arm64Asm<'_>, base: u32, count: u32, end: u32, argc: u32,
     a.buf.bind(filled);
 }
 
+// @ref LLP 0032.003#2.1 — inlining still has to observe stack exhaustion.
+// The closure has been checked and X9–X11 are now scratch.
+#[cfg(target_os = "macos")]
+fn check_child_space(a: &mut Arm64Asm<'_>, regs: u16, miss: Label) {
+    a.add_x_imm(X_SCR0, X_FP, SIZE_CALL_FRAME as u32);
+    a.ldr_x(X_SCR1, X_VM, VM_OFF_FRAMES_END as u32);
+    a.cmp_x(X_SCR0, X_SCR1);
+    a.b_cond(ArmCond::Cs, miss);
+    a.ldrh_w(X_SCR2, X_FP, FP_OFF_NUM_REGS as u32);
+    a.ldr_x(X_SCR0, X_FP, FP_OFF_REGS as u32);
+    a.add_x_lsl(X_SCR0, X_SCR0, X_SCR2, 3);
+    a.add_x_imm(X_SCR0, X_SCR0, 8 * u32::from(regs));
+    a.ldr_x(X_SCR1, X_VM, VM_OFF_REG_STACK_END as u32);
+    a.cmp_x(X_SCR0, X_SCR1);
+    a.b_cond(ArmCond::Hi, miss);
+}
+
 impl Arm64Emitter<'_> {
     pub(super) fn guard_closure(&mut self, val: ValId, id: u32, deopt: u32) {
         let miss = self.alloc_deopt_stub(deopt);
@@ -166,17 +183,7 @@ impl Arm64Emitter<'_> {
                 a.cmp_w_imm(X_SCR1, C_AOT_MAX_DEPTH);
                 a.b_cond(ArmCond::Cs, miss);
             }
-            a.add_x_imm(X_SCR0, X_FP, SIZE_CALL_FRAME as u32);
-            a.ldr_x(X_SCR1, X_VM, VM_OFF_FRAMES_END as u32);
-            a.cmp_x(X_SCR0, X_SCR1);
-            a.b_cond(ArmCond::Cs, miss);
-            a.ldrh_w(X_SCR2, X_FP, FP_OFF_NUM_REGS as u32);
-            a.ldr_x(X_SCR0, X_FP, FP_OFF_REGS as u32);
-            a.add_x_lsl(X_SCR0, X_SCR0, X_SCR2, 3);
-            a.add_x_imm(X_SCR0, X_SCR0, 8 * u32::from(regs));
-            a.ldr_x(X_SCR1, X_VM, VM_OFF_REG_STACK_END as u32);
-            a.cmp_x(X_SCR0, X_SCR1);
-            a.b_cond(ArmCond::Hi, miss);
+            check_child_space(&mut a, regs, miss);
             #[cfg(test)]
             TYPE_LEAF.set(true);
         }
@@ -297,7 +304,9 @@ impl Arm64Emitter<'_> {
     // @ref LLP 0032.002#2.2 — no safepoint between reading the live entry and
     // publishing the initialized child. X9 still holds the module, X10 the
     // checked depth and X11 the closure address.
-    fn enter_installed(&mut self, pc: u32, next: u32, dst: u8, args: &[ValId], space: u32, slow: Label) {
+    fn enter_installed(
+        &mut self, pc: u32, next: u32, dst: u8, args: &[ValId], space: u32, slow: Label,
+    ) -> Option<Label> {
         let argc = args.len() as u32;
         const FID: u32 = 3;
         const REGS: u32 = 4;
@@ -316,6 +325,25 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         // Keep X5 (callee) and X6 (receiver) live for the compact helper.
         a.ldr_w(FID, X_SCR2, 4);
+        // @ref LLP 0032.003#2.1 — same_module_closure checked X5 and the
+        // caller checked JIT depth. Preserve X5 and X6 for the compact helper.
+        #[cfg(target_os = "macos")]
+        if let Some(p) = self.lir.bit_update.filter(|p| p.pc == pc && argc == 0) {
+            let ready = a.buf.new_label();
+            a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+            a.cmp_w_imm(2, C_AOT_MAX_DEPTH);
+            a.b_cond(ArmCond::Cs, slow);
+            check_child_space(&mut a, p.regs, slow);
+            a.ldr_w(FUEL, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+            a.cmp_w_imm(FUEL, 1);
+            a.b_cond(ArmCond::Ls, slow);
+            #[cfg(test)]
+            BIT_UPDATE.set(true);
+            p.emit(&mut a, FID, FUEL, slow);
+            a.mov_imm64(X_SCR2, VAL_ETAG_UNDEFINED);
+            a.b(ready);
+            return Some(ready);
+        }
         a.ldr_w(REGS, X_VM, VM_OFF_NUM_FUNCS as u32);
         a.cmp_w(FID, REGS);
         a.b_cond(ArmCond::Cs, slow);
@@ -427,6 +455,7 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Eq, paused);
         a.str_x(X_FP, X_VM, VM_OFF_FP as u32);
         a.buf.bind(paused);
+        None
     }
 
     fn compact_call(&mut self, inst: &crate::hir::HirInst, miss: Label) -> bool {
@@ -532,11 +561,12 @@ impl Arm64Emitter<'_> {
         };
         let direct = site.is_some() && !pair && !power && std::env::var_os("IBEX_JIT_NO_ARM_ENTRY").is_none();
         let done = self.buf.new_label();
+        let mut updated = None;
         if direct {
             #[cfg(test)]
             ENTRY_ARITIES.set(ENTRY_ARITIES.get() | (1 << args.len()));
             let slow = self.buf.new_label();
-            self.enter_installed(bc_pc, post_pc, dst_bc_reg, args, space, slow);
+            updated = self.enter_installed(bc_pc, post_pc, dst_bc_reg, args, space, slow);
             self.buf.set_section(Section::Far);
             self.buf.bind(slow);
         }
@@ -621,6 +651,9 @@ impl Arm64Emitter<'_> {
         a.cbnz_w(0, failed);
         a.ldr_x(X_SCR2, X_SP, 24);
         a.add_x_imm(X_SP, X_SP, space);
+        if let Some(ready) = updated {
+            a.buf.bind(ready);
+        }
         self.store_gp(inst.val, X_SCR2);
         self.buf.set_section(Section::Far);
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -663,6 +696,8 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
+    #[cfg(target_os = "macos")]
+    static BIT_UPDATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(target_os = "macos")]
     static POWER_SITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(target_os = "macos")]
@@ -777,6 +812,62 @@ fn derived_record_keeps_saved_callees_and_resumes_after_effects() {
 
 // @ref LLP 0007.019#2.2 — keep both entry charges and recheck the
 // forwarded method, its apply lookup and all three field transitions.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn bit_updates_recheck_operands_methods_and_fuel() {
+    use super::packed::tests::run;
+    let src = r#"
+      var mask=1, conversions=0;
+      function Flags(n){ this.bits=n; }
+      Flags.prototype.change=function(){ this.bits=this.bits OP mask; };
+      function Owner(x){ this.current=x; }
+      Owner.prototype.update=function(){ this.current.change(); return this.current; };
+      var x=new Flags(-7), o=new Owner(x), sum=0;
+      for(var i=0;i<80;i++){
+        mask=i-40;
+        sum+=o.update().bits;
+      }
+      print(sum,x.bits);
+      x.bits=-268435456; mask=268435455;
+      print(o.update().bits);
+      mask={valueOf:function(){ ++conversions; return 13; }};
+      print(o.update().bits,conversions);
+      mask=5;
+      x.bits={valueOf:function(){ ++conversions; throw 27; }};
+      try{ o.update(); }catch(e){ print("caught",e,conversions); }
+      x.bits=8;
+      Object.freeze(x);
+      try{ o.update(); }catch(e){ print(e.name); }
+      print(x.bits);
+      o.current=new Flags(11);
+      Object.defineProperty(o.current,"bits",{
+        get:function(){ ++conversions; return 19; },
+        set:function(v){ print("set",v,conversions); }
+      });
+      o.update();
+      Flags.prototype.change=function(){ print("replaced",this.bits); };
+      o.update();
+      Object.defineProperty(Flags.prototype,"change",{get:function(){ throw "getter"; }});
+      try{ o.update(); }catch(e){ print(e,conversions); }
+    "#;
+    // The compiler sorts global declarations by name. Fill inline slots before mask.
+    let prefix: String = (0..70).map(|i| format!("var a{i}={i};")).collect();
+    for op in ["&", "|", "^"] {
+        let src = format!("{prefix}{}", src.replace("OP", op));
+        BIT_UPDATE.set(false);
+        for step in [1, 7, 17, 19, 53, u64::MAX] {
+            let expected = run(&src, step, false);
+            assert!(expected.0.contains("getter"));
+            assert_eq!(run(&src, step, true), expected, "{op} step {step}");
+        }
+        if ["IBEX_JIT_NO_ARM_BIT_UPDATE", "IBEX_JIT_NO_ARM_ENTRY", "IBEX_JIT_NO_ARM_CALL"]
+            .iter().all(|name| std::env::var_os(name).is_none())
+        {
+            assert!(BIT_UPDATE.get(), "missing inline {op}");
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn forwarded_triples_preserve_defaults_hooks_and_pauses() {
