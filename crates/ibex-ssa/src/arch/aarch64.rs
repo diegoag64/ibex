@@ -301,8 +301,7 @@ impl<'a> Arm64Emitter<'a> {
             a.cbz_w(X_SCR0, miss);
             a.add_x(X_SCR0, X_CAGE, X_SCR0);
             a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
-            a.mov_imm64(X_SCR2, u64::from(slot));
-            a.cmp_w(X_SCR1, X_SCR2);
+            a.cmp_w_const(X_SCR1, X_SCR2, u32::from(slot));
             a.b_cond(ArmCond::Ls, miss);
             (X_SCR0, SVA_OFF_DATA)
         } else {
@@ -730,8 +729,7 @@ impl<'a> Arm64Emitter<'a> {
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
                     a.ldr_w(X_SCR0, X_VM, VM_OFF_GLOBAL_OBJ as u32);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.orr_x(X_SCR0, X_SCR0, X_SCR1);
+                    a.movk_x(X_SCR0, (VAL_PTAG_OBJECT >> 48) as u16, 48);
                 }
                 self.store_gp(dst, X_SCR0);
             }
@@ -886,7 +884,8 @@ impl<'a> Arm64Emitter<'a> {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_gp(X_SCR0, *val);
                 let exact = self.hir.overflow_caps.get(shape_id).copied();
-                Arm64Asm::new(&mut self.buf).guard_shape(*shape_id, *min_inline_cap, exact, dlbl);
+                let global = matches!(self.hir.inst(*val).op, HirOp::LoadGlobal);
+                Arm64Asm::new(&mut self.buf).guard_shape(*shape_id, *min_inline_cap, exact, global, dlbl);
                 // Keep the tagged value in X_SCR0 and the checked address in X_SCR2.
                 self.store_gp(dst, X_SCR0);
             }

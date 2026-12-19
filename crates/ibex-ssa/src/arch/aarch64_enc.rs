@@ -318,10 +318,20 @@ impl<'a> Arm64Asm<'a> {
     }
 
     // @ref LLP 0032.001#2.3 — a successful check leaves the address in X_SCR2.
-    pub(super) fn guard_shape(&mut self, shape: u32, min: u16, exact: Option<u32>, miss: Label) {
+    pub(super) fn guard_shape(
+        &mut self,
+        shape: u32,
+        min: u16,
+        exact: Option<u32>,
+        global: bool,
+        miss: Label,
+    ) {
         use crate::abi::{CELL_OBJECT, VAL_PTAG_OBJECT};
-        self.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
-        self.b_cond(ArmCond::Ne, miss);
+        // LoadGlobal supplies the tag. The live cell and its layout still need checking.
+        if !global {
+            self.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
+            self.b_cond(ArmCond::Ne, miss);
+        }
         self.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
         self.ldrb_w(X_SCR1, X_SCR2, 0);
         self.cmp_w_imm(X_SCR1, u32::from(CELL_OBJECT));
@@ -611,6 +621,19 @@ impl<'a> Arm64Asm<'a> {
     pub fn fcvtzs_x_d(&mut self, xd: u32, dn: u32) {
         self.ins(0x9E78_0000 | (dn << 5) | xd);
     }
+}
+
+#[test]
+fn global_shape_guard_omits_only_the_tag_check() {
+    let emit = |global| {
+        let mut buf = CodeBuf::new();
+        let miss = buf.new_label();
+        Arm64Asm::new(&mut buf).guard_shape(0x1_0001, 2, Some(64), global, miss);
+        buf.bind(miss);
+        buf.hot
+    };
+    // ASR, CMN and the conditional branch.
+    assert_eq!(&emit(false)[3 * 4..], emit(true));
 }
 
 #[test]
