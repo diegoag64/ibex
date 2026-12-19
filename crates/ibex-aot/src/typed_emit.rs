@@ -1332,7 +1332,7 @@ pub(crate) fn helpers(
         .copied()
         .filter(|&id| {
             let fa = all[id as usize].as_ref().unwrap();
-            // An indirect call that can only reach the function itself would leave almost every time.
+            // Nothing else brings the targets of its indirect calls into the graph, so it would leave there.
             fa.has_loops && fa.counted_loops.is_empty() && !(bodies[&id].has_dyn && bodies[&id].callees.is_empty())
         })
         .collect();

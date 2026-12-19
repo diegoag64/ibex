@@ -773,10 +773,10 @@ fn method_graph_waits_for_long_loops() {
     let paid = "for (var i = 0; i < 30000; i++) s += new C(0).run(40);";
     // Fill the nursery, so that a minor collection moves the global object out of it.
     let promote = "for (var i = 0; i < 400000; i++) new C(i);";
-    // A root that compares 78 witnesses, most of them for calls it never makes.
+    // A function that calls itself, with about a hundred witnesses for calls it never makes.
     let classes: String = (0..12).map(|c| format!("function K{c}() {{ this.k{c} = 1; }} K{c}.prototype.m{c} = function() {{ return 1; }};\n")).collect();
-    let calls: String = (0..12).map(|c| format!("new K{c}().m{c}();")).collect();
-    let wide = format!("{classes} function g(o, n) {{ while (n > 0) {{ n = n - 1; o.inc(); if (o.v < 0) {{ {calls} }} }} return o.v; }} {}", unused());
+    let rare: String = (0..12).map(|c| format!("new K{c}().m{c}();")).collect();
+    let wide = format!("{classes} function g(o, n) {{ while (n > 0) {{ if (n > 100) return g(o, n - 100); n = n - 1; o.inc(); if (o.v < 0) {{ {rare} }} }} return o.v; }} {}", unused());
     // The graph cannot hold 0.5, so it leaves at the first store.
     let misses = "for (var i = 0; i < 200; i++) s += new C(0.5).run(2000);";
     for (name, calls, entered) in [
@@ -785,7 +785,6 @@ fn method_graph_waits_for_long_loops() {
         ("graph_misses", misses.to_owned(), 1..12),
         // Short runs that pay for themselves, and ones that long runs pay for.
         ("graph_short_paid", format!("{promote}{paid}"), 15000..30000),
-        ("graph_short_wide", format!("{wide}{promote} for (var i = 0; i < 30000; i++) s += g(new C(0), 20);"), 1..100),
         ("graph_short_later", format!("{long}{short}"), 300..2000),
         // While a witness lives in the nursery, and when two VMs take turns, each entry checks everything again.
         ("graph_short_nursery", paid.replace("40", "20"), 1..100),
@@ -793,13 +792,15 @@ fn method_graph_waits_for_long_loops() {
         // A function that calls itself samples its calls, which can be much shorter than a slice.
         ("graph_short_calls", "function f(o, n) { while (n > 0) { if (n > 100) return f(o, n - 100); n = n - 1; o.inc(); } return o.v; }
             var c = new C(0); for (var i = 0; i < 60000; i++) s += f(c, 1);".to_owned(), 1..800),
+        // Each of its tries checks all witnesses again, as long as the global object is in the nursery.
+        ("graph_short_calls_wide", format!("{wide} var c = new C(0); for (var i = 0; i < 60000; i++) s += g(c, 1);"), 1..45),
         ("graph_mixed", "for (var i = 0; i < 200; i++) s += new C(0).run(2000) + new C(0).run(1) + new C(0).run(1);".to_owned(), 450..600),
-        ("graph_long_later", format!("{short}{misses}{long}{long}{long}"), 60..600),
+        ("graph_long_later", format!("{short}{misses}{long}{long}{long}"), 400..650),
     ] {
         let ibc = compile_script(&source(&calls));
         let c = ibex_aot::emit_c_module(&ibc).unwrap();
         let call = "    TyRet t=ty_";
-        assert_eq!(c.matches(call).count(), if name == "graph_short_wide" { 2 } else { 1 }, "{name}");
+        assert_eq!(c.matches(call).count(), if name == "graph_short_calls_wide" { 2 } else { 1 }, "{name}");
         let c = format!("#include <stdio.h>\n{}", c.replace(call, &format!("    fputs(\"try\\n\", stderr);\n{call}")));
         let allowed = "uint32_t serial = ibex_aot_ty_allowed(vm, TY_ARGS);";
         assert_eq!(c.matches(allowed).count(), 1);

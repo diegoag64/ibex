@@ -590,7 +590,6 @@ IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, 
         if (!ty_enter(vm)) return 0;
         fresh = 1;
     }
-    ty_owed += n / 2u;
     for (unsigned i = 0; i < n; i++) {
         uint32_t a = ty_wa[dep[i]];
         /* What was missing at the last full check may exist by now. */
@@ -602,7 +601,6 @@ IBEX_ALWAYS_INLINE int ty_fast(VmState *vm, CallFrame *fp, const uint16_t *dep, 
     }
 #ifdef TY_HAS_DYN
     if (need_dyn) {
-        ty_owed += ty_ndyn_dep / 2u;
         for (unsigned i = 0; i < ty_ndyn_dep; i++) {
             uint32_t w = ty_active_dyn_deps[i], a = ty_wa[w];
             if (__builtin_expect(!a || rd_u32(cage + a) != ty_wv[w], 0)) {
@@ -831,10 +829,11 @@ static TY_COLD int32_t ty_resume(VmState *vm, CallFrame *entry, uint64_t *out_re
     return st;
 }
 /* An entry that left on a wrong guess, or entries that on average do too little work to pay for
-   themselves, make the function wait for 16 refills at its loops or 1024 calls. An entry takes about
-   30 ns, and 0.6 ns more for each witness. The graph wins 30 ns back in 10 units of fuel where
-   ordinary code is slow and in 33 in a list walk, where it is fast. A function may owe a few
-   entries, and may bank the work of one slice. */
+   themselves, make the function wait for 16 refills at its loops or 1024 calls, and longer after
+   a full check. An entry takes about 30 ns and 0.6 ns for each witness. The graph wins 30 ns back
+   in 10 units of fuel where ordinary code is slow and in 33 in a list walk, where it is fast.
+   A refill in a long run makes the next one try, which may be short, so a function may owe a few
+   entries. It may bank the work of one slice. */
 #define TY_HOLD (16u * TY_REFILL)
 #define TY_PAYS 28
 #define TY_OWE (8 * TY_PAYS)
@@ -842,9 +841,10 @@ static TY_COLD int32_t ty_resume(VmState *vm, CallFrame *entry, uint64_t *out_re
 static uint64_t ty_fuel(const VmState *vm) { return vm->fuel_spent + vm->fuel_slice_granted - vm->fuel_budget_left; }
 static void ty_settle(FuncExecMeta *fm, int32_t st, uint64_t work) {
     int64_t c = ty_cur->credit + (int64_t)work - TY_PAYS - ty_owed;
+    uint32_t wait = TY_HOLD + 4u * ty_owed;
     ty_owed = 0u;
     ty_cur->credit = c < TY_BANK ? (int32_t)c : TY_BANK;
     if (st != INT32_MIN && !ty_cur->misses && c >= -TY_OWE) return;
     ty_cur->credit = 0;
-    if (!fm->init_kind) fm->init_data = TY_HOLD + 1u;
+    if (!fm->init_kind) fm->init_data = wait + 1u;
 }
