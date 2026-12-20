@@ -19,3 +19,7 @@ On the M6, check the EarleyBoyer cost after batching captured string writes. Com
 ## Global bindings in ARM64 readers on December 20
 
 On D and F, rerun the [macOS ARM64 JIT comparison](../bench/js-engines-m6.md#global-bindings-in-compiled-arm64-readers) with the overflow flag on and off. Against the parent, process CPU rose 0.19% for EarleyBoyer (+0.01% to +0.26%), 0.24% for RayTrace (+0.06% to +0.36%) and 0.35% for React DOM (+0.26% to +0.52%). RayTrace and EarleyBoyer remain substantially faster than at `4e00e064`. Against that fixed baseline React DOM was +0.15% (+0.01% to +0.28%) and NavierStokes was +0.16% (+0.05% to +0.22%). Repeat with duplicate binaries to distinguish placement and machine drift from reader selection.
+
+## Linux x86-64 Crypto on December 20
+
+On 450b the [December 20 comparison](../bench/js-engines-m6.md#twelve-hours-of-ibex-performance-work-on-december-20-2026) measured +0.88% CPU (+0.43% to +1.75%) on fixed Crypto for `b82ecbb8` against `4e00e064` in 16 pairs. Repeat with duplicate builds and inspect shared dispatch changes alongside the 3.55% improvement in RegExp. The raw inputs and rotations are in `twelveHourReview.x86FixedWork` in the [data](../bench/results-js-engines-20261220.json).
