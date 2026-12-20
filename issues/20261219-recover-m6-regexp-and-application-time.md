@@ -189,3 +189,7 @@ In the [JIT trials](../bench/js-engines-m6.md#short-list-appends-on-macos-arm64)
 ## Conditional updates on December 20
 
 In the [conditional update comparison](../bench/js-engines-m6.md#conditional-updates-on-macos-arm64), process CPU increased from `1570d4c7` by 0.40% for RegExp (95% interval +0.26 to +0.58%), 0.31% for GraphQL (+0.12 to +0.36%) and 0.33% for React TSX (+0.15 to +0.51%). Against fixed `4e00e064`, React TSX was +0.66% (+0.45 to +0.80%) and React server rendering +0.15% (+0.04 to +0.27%). Repeat with the same executable and the path disabled before attributing these changes to nested calls.
+
+## Interpreter decimal inputs on December 20
+
+In the [no-JIT decimal trial](../bench/js-engines-m6.md#reusing-decimal-inputs-in-the-arm64-interpreter), process CPU rose 0.30% for Spatial (+0.11 to +0.96%), 1.08% for Richards (+0.66 to +1.22%) and 0.79% for DeltaBlue (+0.27 to +1.40%) relative to `25fdd721`. The two V8 workloads were level or faster against the fixed baseline. Repeat during quiet hours to distinguish layout effects from load on the hosts.

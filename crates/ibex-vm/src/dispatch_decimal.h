@@ -3,7 +3,7 @@
 
 /* @ref LLP 0007.018#2.3 — the live Number function can read a short
  * unsigned decimal from an inline Latin-1 string without coercion. */
-IBEX_ALWAYS_INLINE int try_short_decimal(const VmState *vm, uint64_t arg, uint64_t *result) {
+IBEX_ALWAYS_INLINE int try_short_decimal(VmState *vm, uint64_t arg, uint64_t *result) {
     if ((arg & PTAG_MASK) != PTAG_STRING || vm->cage_size < 16u) return 0;
     uint32_t off = (uint32_t)arg;
     if (off > vm->cage_size - 16u) return 0;
@@ -25,6 +25,16 @@ IBEX_ALWAYS_INLINE int try_short_decimal(const VmState *vm, uint64_t arg, uint64
     }
     /* Every integer through 99,999,999 is exactly representable. */
     *result = f64_to_u64((double)(whole * 100u + high * 10u + low) / 100.0);
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+    /* @ref LLP 0007.019#2.5 — no leading zeroes except the single zero in 0.xx.
+     * Each accepted number rounds back to its original hundredths. */
+    if ((len == 4u || s[0] != '0') && !vm->gc_stress) {
+        vm->decimals.numbers[1] = vm->decimals.numbers[0];
+        vm->decimals.strings[1] = vm->decimals.strings[0];
+        vm->decimals.numbers[0] = *result;
+        vm->decimals.strings[0] = off;
+    }
+#endif
     return 1;
 }
 

@@ -2967,3 +2967,7 @@ In a separate ARM64 macOS diagnostic, a checked read from the existing own-data 
 The correctness fixture uncovered a shared VM bug in which `null.length` and `undefined.length` could skip the required TypeError. Commit `31ff3c67` fixes the property-read slow path. The scanner fixture matches Node in ordinary, forced-typed and normal execution with four fuel settings, both with and without GC stress. The phones completed 84 additional checks in total on the corrected runtime, covering outputs, fuel and suspension counts. The timing screens and original study comparisons used runtime source at `2043541a`.
 
 Across both phones, native M6 and iOS Simulator, 8/13 workloads reach 1.67× the original JIT-less Ibex by point estimate, 7/13 clear that threshold at all four lower bounds, and 5/13 also have prior independent confirmation. The study recorded 940 timed launches. [Rebuild instructions, input checks and paired samples](timings-jitless-android-optional-closure.tar.gz)
+
+## Exact shop and decimal formatting on December 20
+
+On two ARM64 Macs running the interpreter, reusing canonical decimal strings reduced execution time on the [extended Exact shop workload](js-engines-m6.md#reusing-decimal-inputs-in-the-arm64-interpreter) by 2.84% relative to the preceding interpreter and 6.82% relative to `4e00e064`. Both release VM builds for iOS and Android completed with the Exact feature set. These are macOS timing results. The earlier phone measurements cover different commits.

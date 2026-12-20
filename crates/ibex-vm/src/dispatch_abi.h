@@ -270,6 +270,9 @@ struct VmState {
 #endif
     uint64_t concat_keys[2];
     uint32_t concat_results[2];
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+    struct { uint64_t numbers[2]; uint32_t strings[2]; } decimals;
+#endif
 #ifdef IBEX_JIT
     ForwardCache forward_cache;
     uint32_t method_hints[4][4];

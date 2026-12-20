@@ -1269,6 +1269,18 @@ L_call_prop1_body: {
                     NEXT_AT(ret_ip);
                 }
             } else if (nbid == BID_NUMBER_TO_FIXED) {
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+                /* @ref LLP 0007.019#2.5 — exact bits, the native method and numeric
+                 * precision. Preserve fallback if the ordinary allocation could collect. */
+                if (a0 == f64_to_u64(2.0) && !vm->gc_stress &&
+                    (ov == vm->decimals.numbers[0] || ov == vm->decimals.numbers[1])) {
+                    uint32_t off = vm->decimals.strings[ov != vm->decimals.numbers[0]];
+                    if (off && (uint64_t)vm->nursery_ptr + 32u <= vm->nursery_end) {
+                        regs[dst] = PTAG_STRING | off;
+                        NEXT_AT(ret_ip);
+                    }
+                }
+#endif
                 uint64_t result;
                 /* @ref LLP 0007.019#2.5 — reuse the guarded numeric formatter. */
 #ifdef IBEX_DIRECT_METHOD_CALLS

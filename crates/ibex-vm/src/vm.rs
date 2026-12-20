@@ -442,10 +442,8 @@ impl Vm {
             match_props_shape: 0,
             obj_hash_epoch: 1,
             regexp_split_valid_epoch: 0,
-            record_box_floor: 0,
-            record_box_end: 0,
-            jit_root_sp: core::ptr::null_mut(),
-            jit_root_end: core::ptr::null_mut(),
+            record_box_floor: 0, record_box_end: 0,
+            jit_root_sp: core::ptr::null_mut(), jit_root_end: core::ptr::null_mut(),
             jit_helpers: crate::jit_rt::initial_helper_table(),
             jit_stubs: core::ptr::null(),
             #[cfg(feature = "jit")]
@@ -459,6 +457,8 @@ impl Vm {
             #[cfg(feature = "jit")]
             jit_loops: core::ptr::null_mut(),
             concat_keys: [0; 2], concat_results: [0; 2],
+            #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+            decimals: Default::default(),
             #[cfg(feature = "jit")]
             forward_cache: crate::abi::ForwardCache::new(),
             #[cfg(feature = "jit")]

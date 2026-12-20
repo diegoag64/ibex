@@ -14258,3 +14258,17 @@ The [saved method optimization](../llp/0032.003-method-getter-inlining-loop-prec
 We rotated the three executables for 72 application rounds per Mac and 12 and 9 fixed-work rounds. All answers and fuel totals matched. Entries are median ratios of paired CPU times, summing workloads within each round for totals. Intervals use 4,000 bootstrap samples of complete rotations within each host. These are fixed-work measurements. In the separate timed V8-v7 suite, Richards still scored 18,113 versus Bun 1.5.0 at 103,735 and Node 26.15.1 at 89,840 on the second mini (three rotations).
 
 The x86-64 check on 450b measured −0.44% (−0.69 to −0.14%) for the fixed suite and +0.30% (−0.02 to +0.50%) across applications against the parent. See `armConditionalUpdate` in the [raw results](results-js-engines-m6-jit-followup.json) and the [regression log](../issues/20261219-recover-m6-regexp-and-application-time.md).
+
+## Reusing decimal inputs in the ARM64 interpreter
+
+The shop workload parses prices and later formats them with two decimal places. The interpreter retains two weak references to canonical strings. After checking the native method, precision and exact numeric bits, it can return a string without converting the digits again. On the regular shop input, median retired instructions fell from about 65.3 to 63.6 million on both Macs.
+
+| No-JIT measurements on two M6 minis | vs. `25fdd721` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| Exact shop execution, 128 timed iterations | −2.84% (−3.21 to −2.41%) | −6.82% (−7.11 to −6.20%) |
+| Exact shop process CPU, standard input | −1.26% (−2.06 to −0.60%) | −5.10% (−5.64 to −4.07%) |
+| All 13 applications, process CPU | −0.14% (−0.28 to −0.03%) | −7.43% (−7.66 to −7.32%) |
+
+Each mini rotated all three builds through 81 regular and 162 extended rounds. The extended execution change against the parent was −2.70% on one mini and −2.88% on the other. The interpreter binary was unchanged from `0bddc8c4` through the parent. Percentages use median paired ratios, with times summed within each round for totals. Intervals use 4,000 bootstrap samples of complete rotations within each host and experiment. Every answer and fuel total matched.
+
+Across the complete fixed V8 suite on the first mini, the total change relative to the parent was +0.06% (−1.65 to +0.71%). Repeats included five workloads on the second mini and two more sets of Richards and DeltaBlue on the first. Background load rose during the last repeat. Pooling 54 rounds, Richards and DeltaBlue cost 1.08% and 0.79% more than the parent, respectively. Relative to the fixed baseline they changed by +0.003% and −2.80%. See `interpreterDecimalInputs` in the [raw results](results-js-engines-m6-jit-followup.json) and the [regression log](../issues/20261219-recover-m6-regexp-and-application-time.md).

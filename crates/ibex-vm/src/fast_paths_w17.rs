@@ -114,6 +114,34 @@ mod wave17_tests {
     }
 
     #[test]
+    fn decimal_inputs_survive_interleaved_conversions_and_heap_sync() {
+        let src = r#"
+            function show(n, digits) { return n.toFixed(digits); }
+            let ok = true;
+            for (let i = 0; i < 80; ++i) {
+                const s = i + ".09", first = Number(s), second = Number("999999.99");
+                ok = ok && show(first, 2) === s && show(second, 2) === "999999.99";
+            }
+            const n = Number("00.03");
+            ok = ok && show(n, 2) === "0.03" && show(n, 3) === "0.030";
+            const x = Number("0.00");
+            ok = ok && show(x, 2) === "0.00" && show(-0.001, 2) === "-0.00";
+            const y = Number("11.21");
+            let calls = 0;
+            const digits = { valueOf(){ calls++; return 2; } };
+            ok = ok && show(y, digits) === "11.21" && calls === 1;
+            const saved = Number.prototype.toFixed;
+            Number.prototype.toFixed = function(d){ calls++; return d; };
+            ok = ok && show(Number("12.34"), 2) === 2 && calls === 2;
+            Number.prototype.toFixed = saved;
+            globalThis.__out = ok && show(y, 2) === "11.21" ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            assert_eq!(run_vm(src, stress).as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
     fn two_decimal_places_preserve_width_rounding_and_dispatch() {
         let src = r#"
             function format(x, digits) { return x.toFixed(digits); }

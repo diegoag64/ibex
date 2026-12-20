@@ -829,6 +829,15 @@ impl LiteralCache {
     }
 }
 
+/// @ref LLP 0007.019#2.5 — two recent canonical decimal inputs, weak until heap sync.
+#[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+#[derive(Default)]
+#[repr(C)]
+pub(crate) struct DecimalInputs {
+    numbers: [u64; 2],
+    strings: [u32; 2],
+}
+
 #[repr(C)]
 pub struct VmState {
     /// Opaque pointer back to Rust `Vm`.
@@ -1056,6 +1065,8 @@ pub struct VmState {
     /// @ref LLP 0024.002#2.1 — weak inline concatenations valid until the next heap sync.
     pub concat_keys: [u64; 2],
     pub concat_results: [u32; 2],
+    #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+    pub(crate) decimals: DecimalInputs,
     #[cfg(feature = "jit")]
     pub forward_cache: ForwardCache,
     /// @ref LLP 0032.002#2.2 — weak predictions for prototype overflow reads.
@@ -1158,6 +1169,10 @@ impl VmState {
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         self.invalidate_forward_proofs();
         self.concat_keys = [0; 2];
+        #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+        {
+            self.decimals.strings = [0; 2];
+        }
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         {
             self.literals.backing = 0;
