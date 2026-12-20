@@ -716,3 +716,318 @@ fn short_appends_handle_aliases_cold_targets_and_fuel_pauses() {
         assert!(APPEND_EMITTED.get());
     }
 }
+
+// @ref LLP 0032.003#2.1 — keep the two writes pending until both
+// receivers and the child method have passed their last guard.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Selection {
+    pub(super) pc: u32,
+    pub(super) input: u8,
+    pub(super) peer: u8,
+    pub(super) regs: u16,
+    module: u32,
+    wrapper: u32,
+    shape: u32,
+    test: u16,
+    store: u16,
+    left: u16,
+    peer_shape: u32,
+    right: u16,
+    choose_this: ArmCond,
+    epoch: u32,
+    holder_slot: u16,
+    holder_is_overflow: bool,
+    update: fields::BitUpdate,
+}
+impl Selection {
+    pub(crate) fn select(
+        vm: &ibex_vm::Vm,
+        module: u32,
+        hir: &HirFunction,
+        snap: &crate::snapshot::FeedbackSnapshot,
+    ) -> Option<Self> {
+        use crate::snapshot::IcHint;
+        hir.insts.iter().filter(|i| !i.dead).find_map(|i| {
+            let HirOp::Call {
+                callee,
+                args,
+                bc_pc,
+                ..
+            } = &i.op
+            else {
+                return None;
+            };
+            if args.len() != 2 {
+                return None;
+            }
+            let HirOp::GetById { ic, .. } = hir.inst(*callee).op else {
+                return None;
+            };
+            let IcHint::ProtoJsMethod {
+                recv_shape_id: shape,
+                fn_id,
+                ..
+            } = *snap.ic_hints.get(&ic)?
+            else {
+                return None;
+            };
+            Self::prove(vm, module, fn_id, shape, *bc_pc)
+        })
+    }
+    fn prove(vm: &ibex_vm::Vm, module: u32, wrapper: u32, shape: u32, pc: u32) -> Option<Self> {
+        use crate::arch::forward::{Conditional, conditional};
+        use crate::snapshot::FeedbackSnapshot;
+        let m = vm.modules.get(module as usize)?;
+        let v = m.view();
+        let entry = m.funcs.get(wrapper as usize)?;
+        if entry.code.is_null()
+            || entry.aot_fn.is_some()
+            || !vm.shapes.is_valid_id(shape)
+            || vm.shapes.is_dict(shape)
+        {
+            return None;
+        }
+        let Conditional {
+            input,
+            peer,
+            test,
+            store,
+            left,
+            peer_shape,
+            right,
+            choose_this,
+            epoch,
+            fn_id,
+            holder_slot,
+            holder_is_overflow,
+            regs,
+        } = conditional(vm, module, wrapper, shape)?;
+        if !vm.shapes.is_valid_id(peer_shape)
+            || vm.shapes.is_dict(peer_shape)
+            || [left, right, test, store, holder_slot]
+                .into_iter()
+                .any(|s| s >= INLINE_SLOTS)
+            || input == peer
+            || regs > 255
+        {
+            return None;
+        }
+        let inner = FeedbackSnapshot::capture_live(vm, module, wrapper);
+        let update = fields::BitUpdate::prove(vm, module, &v, &inner, pc, fn_id, shape)?;
+        // The bit update reads and writes a single slot. The stores commute
+        // and cannot change either comparison input even when peer is this.
+        if store == update.field
+            || [store, update.field].contains(&left)
+            || peer_shape == shape && [store, update.field].contains(&right)
+        {
+            return None;
+        }
+        let regs = regs.checked_add(update.regs)?;
+        let choose_this = match choose_this {
+            CmpOp::Lt => ArmCond::Lt,
+            CmpOp::Le => ArmCond::Le,
+            CmpOp::Gt => ArmCond::Gt,
+            CmpOp::Ge => ArmCond::Ge,
+            _ => return None,
+        };
+        Some(Self {
+            pc,
+            input,
+            peer,
+            regs,
+            module,
+            wrapper,
+            shape,
+            test,
+            store,
+            left,
+            peer_shape,
+            right,
+            choose_this,
+            epoch,
+            holder_slot,
+            holder_is_overflow,
+            update,
+        })
+    }
+    pub(super) fn emit(self, a: &mut Arm64Asm<'_>, fid: u32, fuel: u32, miss: Label) {
+        use ibex_value::SmallValue;
+        #[cfg(test)]
+        SELECTION_EMITTED.set(true);
+        let offset = |n: u16| OBJ_OFF_SLOTS as u32 + 4 * u32::from(n);
+        a.cmp_w_const(fid, 0, self.wrapper);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+        a.cmp_w_const(0, 1, self.module);
+        a.b_cond(ArmCond::Ne, miss);
+        a.mov_x(X_SCR0, 6);
+        a.cbz_w(X_SCR0, miss);
+        a.guard_shape(
+            self.shape,
+            self.test.max(self.store).max(self.left) + 1,
+            None,
+            false,
+            miss,
+        );
+        a.tst_write_flags(X_SCR1);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(0, X_SCR2, offset(self.test));
+        let empty = a.buf.new_label();
+        a.cmp_w_imm(0, SmallValue::NULL.0);
+        a.b_cond(ArmCond::Eq, empty);
+        a.cmp_w_imm(0, SV_UNDEFINED_BITS);
+        a.b_cond(ArmCond::Ne, miss);
+        a.buf.bind(empty);
+        a.ldr_w(0, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        a.cmp_w(0, 6);
+        a.b_cond(ArmCond::Eq, miss);
+        a.ldr_w(0, X_VM, VM_OFF_PROTO_MUTATION_EPOCH as u32);
+        a.cmp_w_const(0, 1, self.epoch);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        a.cmp_w_imm(fuel, 2);
+        a.b_cond(ArmCond::Ls, miss);
+        a.cmp_pointer_tag(7, 0, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, miss);
+        a.cbz_w(7, miss);
+        a.and_w_low_three(0, 7);
+        a.cbnz_w(0, miss);
+        a.ldr_w(0, X_VM, VM_OFF_NURSERY_START as u32);
+        a.ldr_w(1, X_VM, VM_OFF_NURSERY_SIZE as u32);
+        a.sub_w(2, 6, 0);
+        a.sub_w(3, 7, 0);
+        a.cmp_w(2, 1);
+        a.ccmp_w(3, 1, 2, ArmCond::Cs);
+        a.b_cond(ArmCond::Cc, miss);
+        // Reload the direct holder's method before committing the receiver write.
+        a.ldr_w(0, X_SCR2, OBJ_OFF_PROTO as u32);
+        a.cbz_w(0, miss);
+        a.add_x(0, X_CAGE, 0);
+        a.ldrb_w(1, 0, 0);
+        a.cmp_w_imm(1, CELL_OBJECT as u32);
+        a.b_cond(ArmCond::Ne, miss);
+        let base = if self.holder_is_overflow {
+            a.ldr_w(0, 0, OBJ_OFF_OVERFLOW as u32);
+            a.cbz_w(0, miss);
+            a.add_x(0, X_CAGE, 0);
+            a.ldr_w(1, 0, SVA_OFF_LEN as u32);
+            SVA_OFF_DATA
+        } else {
+            a.ldrh_w(1, 0, 2);
+            OBJ_OFF_SLOTS
+        };
+        a.cmp_w_imm(1, self.holder_slot as u32);
+        a.b_cond(ArmCond::Ls, miss);
+        a.ldr_w(0, 0, base as u32 + 4 * self.holder_slot as u32);
+        a.cbz_w(0, miss);
+        a.and_w_low_three(1, 0);
+        a.cbnz_w(1, miss);
+        a.add_x(0, X_CAGE, 0);
+        a.ldrb_w(1, 0, 0);
+        a.cmp_w_imm(1, CELL_CLOSURE as u32);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(1, 0, CL_OFF_MOD_ID as u32);
+        a.cmp_w_const(1, 2, self.module);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(3, 0, 4);
+        a.ldr_w(1, X_SCR2, offset(self.left));
+        a.mov_x(X_SCR0, 8);
+        a.cbz_w(8, miss);
+        a.guard_shape(self.peer_shape, self.right + 1, None, false, miss);
+        a.ldr_w(2, X_SCR2, offset(self.right));
+        for r in [1, 2] {
+            a.and_w_low_three(0, r);
+            a.cmp_w_imm(0, SV_TAG_SMI);
+            a.b_cond(ArmCond::Ne, miss);
+        }
+        let yes = a.buf.new_label();
+        a.cmp_w(1, 2);
+        a.b_cond(self.choose_this, yes);
+        let chosen = a.buf.new_label();
+        a.b(chosen);
+        a.buf.bind(yes);
+        a.mov_x(8, 6);
+        a.buf.bind(chosen);
+        // Spend the wrapper tick locally. The child publishes both ticks
+        // only after its own target and operand guards succeed.
+        a.sub_w_imm(fuel, fuel, 1);
+        self.update.emit(a, 3, fuel, miss);
+        a.str_w(7, 0, offset(self.store));
+        a.mov_x(X_SCR2, 8);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SELECTION_EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn conditional_updates_preserve_saved_methods_and_fuel() {
+    use super::packed::tests::run;
+    // The global declarations sort by name. Put mask in overflow storage.
+    let mut src: String = (0..70).map(|n| format!("var a{n}={n};")).collect();
+    src.push_str(r#"
+var mask=4;
+function Node(rank){this.rank=rank;this.flags=0;this.next=null;}
+Node.prototype.toggle=function(){this.flags=this.flags^mask;};
+Node.prototype.insert=function(other,item){
+    if(this.next==null){
+        this.next=item;
+        this.toggle();
+        if(this.rank>other.rank)return this;
+    }else{
+        this.next=item;
+    }
+    return other;
+};
+function Group(node,other){this.nodes=[node];this.count=0;this.last=null;this.other=other;}
+Group.prototype.send=function(item){
+    var node=this.nodes[item.index];
+    if(node==null)return node;
+    this.count++;
+    item.prev=null;
+    item.owner=this.last;
+    return node.insert(this.other,item);
+};
+var node=new Node(3),other=new Node(1),item={index:0,prev:null,owner:null},bag=new Group(node,other);
+for(var i=0;i<80;i++){
+    node.next=null;
+    if(bag.send(item)!==node || node.next!==item || node.flags!==((i%2===0)?4:0))throw 1;
+    if(bag.send(item)!==other || node.next!==item)throw 2;
+}
+node.next=undefined;
+bag.other=node;
+print(bag.send(item)===node,node.next===item,node.flags);
+node.next=null;
+bag.other=other;
+var calls=0;
+Node.prototype.toggle=function(){calls++;print(this.next===item);};
+print(bag.send(item)===node,calls);
+node.next=null;
+Object.defineProperty(bag,'other',{get(){
+    calls++; Node.prototype.insert=function(){return null;};return other;
+}});
+print(bag.send(item)===node,calls,node.next===item,node.flags);
+print(bag.send(item)===null,calls,node.flags);
+"#);
+    SELECTION_EMITTED.set(false);
+    for step in [1, 2, 3, 7, 19, 23, 53, u64::MAX] {
+        assert_eq!(run(&src, step, false), run(&src, step, true), "step {step}");
+    }
+    if super::fields::enabled()
+        && [
+            "IBEX_JIT_NO_CONDITIONAL_UPDATE",
+            "IBEX_JIT_NO_FORWARD_CALL",
+            "IBEX_JIT_NO_ARM_CALL",
+            "IBEX_JIT_NO_ARM_ENTRY",
+            "IBEX_JIT_NO_ARM_COLD",
+            "IBEX_JIT_NO_STATE_METHODS",
+            "IBEX_GC_STRESS",
+        ]
+        .iter()
+        .all(|k| std::env::var_os(k).is_none())
+    {
+        assert!(SELECTION_EMITTED.get());
+    }
+}

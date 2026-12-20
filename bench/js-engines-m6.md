@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [inlining a conditional update and its nested call](#conditional-updates-on-macos-arm64) brought Richards CPU time down 10.40% from the fixed baseline. The application suite was flat against the preceding commit.
+
 On December 20, 2026, [scanning Map keys in the ARM64 interpreter](#scanning-map-keys-in-the-arm64-interpreter) reduced MiniSearch CPU by another 7.40%. Together with [byte-backed edit distance](#byte-backed-edit-distance-in-the-interpreter) and the earlier interpreter changes, MiniSearch used 34.04% less CPU than at `4e00e064`.
 
 On December 20, 2026, [reusing completed bytecode checks](#reusing-completed-bytecode-checks-in-the-interpreter) reduced total application CPU time without a JIT by 1.63% on two M6s and 0.73% on Linux x86-64. The cumulative decrease on the M6s was 2.22% against `4e00e064`.
@@ -14242,3 +14244,17 @@ D and F each ran nine rounds of all eight fixed V8 workloads. They also ran 54 a
 On F, 24 additional parent comparisons put Richards at −4.69% (−5.00 to −4.17%). Another 96 application pairs put the total at +0.14% (−0.38 to +0.32%). The [M6 regression issue](../issues/20261219-recover-m6-regexp-and-application-time.md) tracks Prettier and async SSE. On 450b the x86-64 JIT build changed after moving the shared proof. The total across all eight workloads moved +0.19% in ten pairs (−0.58 to +0.44%) and all 13 applications moved −0.08% in 48 pairs (−0.30 to +0.29%). The [Linux issue](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md) tracks EarleyBoyer.
 
 D and F each passed 240 SSA tests and 297 VM tests. Tests covered aliasing, a longer list, a getter, replacement of the saved method, frozen objects and seven fuel budgets. The append test also passed with collection stress. On 450b, 887 SSA and 291 VM tests passed. All three hosts passed the three allocation and fuel tests.
+
+## Conditional updates on macOS ARM64
+
+The [saved method optimization](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md) handles a conditional store, a nested bit update and a comparison without entering two additional frames. On one M6, 48 balanced rounds with the same executable and the change switched on and off measured 2.83% less CPU for Richards (95% interval 2.70–3.14%). Six counter samples per setting put the median instruction count at 15.78 billion, down from 16.24 billion.
+
+| Process CPU on two M6 minis | vs. `1570d4c7` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| Richards | −2.88% (−2.97 to −2.49%) | −10.40% (−11.23 to −10.28%) |
+| All eight fixed V8 workloads | −0.54% (−1.61 to −0.32%) | −1.76% (−2.15 to −1.63%) |
+| All 13 applications | +0.01% (−0.02 to +0.06%) | −0.48% (−0.52 to −0.43%) |
+
+We rotated the three executables for 72 application rounds per Mac and 12 and 9 fixed-work rounds. All answers and fuel totals matched. Entries are median ratios of paired CPU times, summing workloads within each round for totals. Intervals use 4,000 bootstrap samples of complete rotations within each host. These are fixed-work measurements. In the separate timed V8-v7 suite, Richards still scored 18,113 versus Bun 1.5.0 at 103,735 and Node 26.15.1 at 89,840 on the second mini (three rotations).
+
+The x86-64 check on 450b measured −0.44% (−0.69 to −0.14%) for the fixed suite and +0.30% (−0.02 to +0.50%) across applications against the parent. See `armConditionalUpdate` in the [raw results](results-js-engines-m6-jit-followup.json) and the [regression log](../issues/20261219-recover-m6-regexp-and-application-time.md).

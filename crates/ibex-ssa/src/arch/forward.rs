@@ -400,3 +400,203 @@ pub(super) fn walk(body: &[DecodedInst], feedback: &crate::snapshot::FeedbackSna
     }
     None
 }
+
+// @ref LLP 0032.003#2.1 — the reached arm writes one field, calls a
+// nullary method, compares two fields and returns an original receiver.
+#[derive(Clone, Copy)]
+pub(super) struct Conditional {
+    pub input: u8,
+    pub peer: u8,
+    pub test: u16,
+    pub store: u16,
+    pub left: u16,
+    pub peer_shape: u32,
+    pub right: u16,
+    pub choose_this: crate::hir::CmpOp,
+    pub epoch: u32,
+    pub fn_id: u32,
+    pub holder_slot: u16,
+    pub holder_is_overflow: bool,
+    pub regs: u16,
+}
+
+pub(super) fn returns(code: &[DecodedInst], mut pc: usize) -> Option<u8> {
+    loop {
+        match code.iter().find(|i| i.pc == pc)?.op {
+            Op::Ret(r) => return Some(r),
+            Op::Jmp { target } if target > pc => pc = target,
+            _ => return None,
+        }
+    }
+}
+
+pub(super) fn conditional(
+    vm: &ibex_vm::Vm,
+    module: u32,
+    wrapper: u32,
+    shape: u32,
+) -> Option<Conditional> {
+    use crate::hir::CmpOp;
+    use crate::snapshot::classify_live_pic;
+    use ibex_bc::decode::{decode_all, distinct_inline_caches};
+    let m = vm.modules.get(module as usize)?;
+    let v = m.view();
+    let meta = v.function_meta(wrapper)?;
+    if meta.num_params != 2
+        || meta.exc_count != 0
+        || meta.flags != 0
+        || meta.num_upvalues != 0
+        || meta.code_len > 128
+        || !m.jit_despec_pcs.get(wrapper as usize)?.is_empty()
+    {
+        return None;
+    }
+    let bytes = v.function_code(&meta)?;
+    let code = decode_all(bytes).ok()?;
+    let [start, read, branch, rest @ ..] = code.as_slice() else {
+        return None;
+    };
+    let Op::LoadThis(this) = start.op else {
+        return None;
+    };
+    let Op::GetById { obj, dst, ic, .. } = read.op else {
+        return None;
+    };
+    let arm = match branch.op {
+        Op::JNotNullish { cond, .. } if cond == dst => rest,
+        Op::JNullish { cond, target } if cond == dst => {
+            &rest[rest.iter().position(|i| i.pc == target)?..]
+        }
+        _ => return None,
+    };
+    let [write, invoke, x, y, cmp, choose, fall, ..] = arm else {
+        return None;
+    };
+    let Op::PutById {
+        obj: target,
+        ic: put,
+        val: input,
+        ..
+    } = write.op
+    else {
+        return None;
+    };
+    let Op::CallProp0 {
+        obj: receiver,
+        ic: call,
+        dst: result,
+        ..
+    } = invoke.op
+    else {
+        return None;
+    };
+    let Op::GetById {
+        obj: lhs,
+        dst: a,
+        ic: l,
+        ..
+    } = x.op
+    else {
+        return None;
+    };
+    let Op::GetById {
+        obj: peer,
+        dst: b,
+        ic: r,
+        ..
+    } = y.op
+    else {
+        return None;
+    };
+    // Each register is still the original argument or the live receiver.
+    if [obj, target, receiver, lhs] != [this; 4]
+        || this < 2
+        || input >= 2
+        || peer >= 2
+        || [this, dst].contains(&input)
+        || [this, dst, result, a, b].contains(&peer)
+        || [dst, result, a, b].contains(&this)
+        || a == b
+        || !distinct_inline_caches(bytes, &code)
+    {
+        return None;
+    }
+    let (a1, b1, tested, yes, no) = match cmp.op {
+        Op::Gt { a, b, dst } => (a, b, dst, CmpOp::Gt, CmpOp::Le),
+        Op::Ge { a, b, dst } => (a, b, dst, CmpOp::Ge, CmpOp::Lt),
+        Op::Lt { a, b, dst } => (a, b, dst, CmpOp::Lt, CmpOp::Ge),
+        Op::Le { a, b, dst } => (a, b, dst, CmpOp::Le, CmpOp::Gt),
+        _ => return None,
+    };
+    if (a, b) != (a1, b1) || [this, peer].contains(&tested) {
+        return None;
+    }
+    let (t, f) = match choose.op {
+        Op::JFalse { cond, target } if cond == tested && target > choose.pc => (fall.pc, target),
+        Op::JTrue { cond, target } if cond == tested && target > choose.pc => (target, fall.pc),
+        _ => return None,
+    };
+    let choose_this = match (returns(&code, t)?, returns(&code, f)?) {
+        (x, y) if (x, y) == (this, peer) => yes,
+        (x, y) if (x, y) == (peer, this) => no,
+        _ => return None,
+    };
+    let pics = m.ics_storage.get(wrapper as usize)?;
+    let lookup = |ic: u8| {
+        classify_live_pic(
+            vm,
+            pics.get(ic as usize)?,
+            vm.shapes.proto_epoch & 0x00ff_ffff,
+            vm.shapes.proto_mutation_epoch,
+        )
+    };
+    let own = |ic| match lookup(ic)? {
+        IcHint::MonoOwnInline { shape_id, slot } if shape_id == shape && slot < u16::MAX => {
+            Some(slot)
+        }
+        _ => None,
+    };
+    let test = own(ic)?;
+    let store = own(put)?;
+    let left = own(l)?;
+    let IcHint::MonoOwnInline {
+        shape_id: peer_shape,
+        slot: right,
+    } = lookup(r)?
+    else {
+        return None;
+    };
+    let IcHint::ProtoJsMethod {
+        recv_shape_id,
+        fn_id,
+        proto_mutation_epoch: epoch,
+        proto_hops: 1,
+        holder_slot,
+        holder_is_overflow,
+    } = lookup(call)?
+    else {
+        return None;
+    };
+    if recv_shape_id != shape
+        || right == u16::MAX
+        || m.funcs.get(fn_id as usize)?.code.is_null()
+        || !m.jit_despec_pcs.get(fn_id as usize)?.is_empty()
+    {
+        return None;
+    }
+    Some(Conditional {
+        input,
+        peer,
+        test,
+        store,
+        left,
+        peer_shape,
+        right,
+        choose_this,
+        epoch,
+        fn_id,
+        holder_slot,
+        holder_is_overflow,
+        regs: meta.num_regs,
+    })
+}

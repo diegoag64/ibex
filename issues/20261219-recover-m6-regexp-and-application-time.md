@@ -185,3 +185,7 @@ Against `50fc2076`, the [Map change](../bench/js-engines-m6.md#scanning-map-keys
 ## Short appends on December 20
 
 In the [JIT trials](../bench/js-engines-m6.md#short-list-appends-on-macos-arm64), Prettier used 0.57% more process CPU against `0bddc8c4` across 102 rounds. A 96-round repeat was inconclusive on its own. Pooling both experiments gave +0.25% (+0.05 to +0.69%). Async SSE used 1.37% more CPU than the fixed baseline `4e00e064` (+0.27 to +2.83%), with no clear change against the parent. Check both again on subsequent JIT builds.
+
+## Conditional updates on December 20
+
+In the [conditional update comparison](../bench/js-engines-m6.md#conditional-updates-on-macos-arm64), process CPU increased from `1570d4c7` by 0.40% for RegExp (95% interval +0.26 to +0.58%), 0.31% for GraphQL (+0.12 to +0.36%) and 0.33% for React TSX (+0.15 to +0.51%). Against fixed `4e00e064`, React TSX was +0.66% (+0.45 to +0.80%) and React server rendering +0.15% (+0.04 to +0.27%). Repeat with the same executable and the path disabled before attributing these changes to nested calls.

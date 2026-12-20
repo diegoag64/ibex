@@ -362,6 +362,45 @@ impl Arm64Emitter<'_> {
             a.b(ready);
             return Some(ready);
         }
+        // The guard miss can still use the installed entry. Restore the
+        // four volatile inputs it expects, preserving the saved X5 and X6.
+        #[cfg(not(target_os = "macos"))]
+        let selected = None;
+        #[cfg(target_os = "macos")]
+        let mut selected = None;
+        #[cfg(target_os = "macos")]
+        if let Some(p) = self
+            .lir
+            .selection
+            .as_deref()
+            .filter(|p| p.pc == pc && argc == 2)
+            .copied()
+        {
+            let ready = a.buf.new_label();
+            let basic = a.buf.new_label();
+            a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+            a.cmp_w_imm(2, C_AOT_MAX_DEPTH - 1);
+            a.b_cond(ArmCond::Cs, slow);
+            a.cmp_w_imm(X_SCR1, C_AOT_MAX_DEPTH - 1);
+            a.b_cond(ArmCond::Cs, slow);
+            a.add_x_imm(0, X_FP, 2 * SIZE_CALL_FRAME as u32);
+            a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+            a.cmp_x(0, 1);
+            a.b_cond(ArmCond::Cs, slow);
+            check_child_space(&mut a, p.regs, slow);
+            self.load_gp(7, args[p.input as usize]);
+            self.load_gp(8, args[p.peer as usize]);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            p.emit(&mut a, FID, FUEL, basic);
+            a.b(ready);
+            a.buf.bind(basic);
+            a.ldr_w(X_SCR0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+            a.ldr_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+            a.add_x_uxtw(X_SCR2, X_CAGE, 5);
+            a.ldr_w(FID, X_SCR2, 4);
+            selected = Some(ready);
+        }
+        let mut a = Arm64Asm::new(&mut self.buf);
         a.ldr_w(REGS, X_VM, VM_OFF_NUM_FUNCS as u32);
         a.cmp_w(FID, REGS);
         a.b_cond(ArmCond::Cs, slow);
@@ -480,7 +519,7 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Eq, paused);
         a.str_x(X_FP, X_VM, VM_OFF_FP as u32);
         a.buf.bind(paused);
-        None
+        selected
     }
 
     fn compact_call(&mut self, inst: &crate::hir::HirInst, miss: Label) -> bool {

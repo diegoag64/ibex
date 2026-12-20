@@ -743,7 +743,7 @@ pub(crate) struct BitUpdate {
     pub(super) regs: u16,
     target: u32,
     receiver: u32,
-    field: u16,
+    pub(super) field: u16,
     global: u32,
     capacity: u32,
     mask: u16,
@@ -760,60 +760,149 @@ impl BitUpdate {
         snap: &crate::snapshot::FeedbackSnapshot,
     ) -> Option<Self> {
         use crate::snapshot::IcHint::*;
+
+        hir.insts.iter().filter(|i| !i.dead).find_map(|i| {
+            let HirOp::CallProp {
+                args, ic, bc_pc, ..
+            } = &i.op
+            else {
+                return None;
+            };
+            let ProtoJsMethod {
+                recv_shape_id: receiver,
+                fn_id: target,
+                ..
+            } = *snap.ic_hints.get(ic)?
+            else {
+                return None;
+            };
+            if !args.is_empty() {
+                return None;
+            }
+            Self::prove(vm, module, view, snap, *bc_pc, target, receiver)
+        })
+    }
+
+    pub(super) fn prove(
+        vm: &ibex_vm::Vm,
+        module: u32,
+        view: &ibex_bc::format::ModuleView<'_>,
+        snap: &crate::snapshot::FeedbackSnapshot,
+        pc: u32,
+        target: u32,
+        receiver: u32,
+    ) -> Option<Self> {
+        use crate::snapshot::IcHint::*;
         use ibex_bc::decode::{DecodedOp::*, decode_all, distinct_inline_caches};
         let m = vm.modules.get(module as usize)?;
-        hir.insts.iter().filter(|i| !i.dead).find_map(|i| {
-            let HirOp::CallProp { args, ic, bc_pc, .. } = &i.op else { return None };
-            let ProtoJsMethod { recv_shape_id: receiver, fn_id: target, .. } = *snap.ic_hints.get(ic)?
-            else { return None };
-            let entry = m.funcs.get(target as usize)?;
-            if !args.is_empty() || !vm.shapes.is_valid_id(receiver) || vm.shapes.is_dict(receiver)
-                || !vm.shapes.all_own_props_writable(receiver)
-                || vm.shapes.is_immutable_proto(receiver) || vm.shapes.is_frozen(receiver)
-                || vm.shapes.is_proto(receiver) || entry.code.is_null() || entry.aot_fn.is_some()
-                || !m.jit_despec_pcs.get(target as usize)?.is_empty()
-            {
-                return None;
-            }
-            let meta = view.function_meta(target)?;
-            if meta.num_regs > 255 || meta.code_len > 32 || meta.flags != 0 || meta.exc_count != 0
-                || meta.num_params != 0 || meta.num_upvalues != 0
-            {
-                return None;
-            }
-            let bytes = view.function_code(&meta)?;
-            let ops = decode_all(bytes).ok()?;
-            let [me, read, key, change, write, end] = ops.as_slice() else { return None };
-            let LoadThis(base) = me.op else { return None };
-            let GetById { obj, dst: old, atom, ic: load } = read.op else { return None };
-            let GetGlobalById { dst: mask_reg, ic: binding, .. } = key.op else { return None };
-            let (op, dst, x, y) = match change.op {
-                BitAnd { dst, a, b } => (IntBinOp::BitAnd, dst, a, b),
-                BitOr { dst, a, b } => (IntBinOp::BitOr, dst, a, b),
-                BitXor { dst, a, b } => (IntBinOp::BitXor, dst, a, b),
-                _ => return None,
-            };
-            let PutById { obj: to, val, atom: name, ic: save } = write.op else { return None };
-            if base != obj || base != to || [old, mask_reg, dst].contains(&base)
-                || old == mask_reg || (x, y) != (old, mask_reg) || val != dst || atom != name
-                || !matches!(end.op, RetUndef) || !distinct_inline_caches(bytes, &ops)
-            {
-                return None;
-            }
-            let hint = |ic| snap.callee_ic_hints.get(&(target, ic)).copied();
-            let MonoOwnInline { shape_id, slot: field } = hint(load)? else { return None };
-            let MonoOwnOverflow { shape_id: global, ov_slot: mask } = hint(binding)? else { return None };
-            if shape_id != receiver || hint(load)? != hint(save)? || receiver == global
-                || OBJ_OFF_SLOTS / 4 + usize::from(field) >= 4096
-                || SVA_OFF_DATA / 4 + usize::from(mask) >= 4096
-            {
-                return None;
-            }
-            let caches = m.ics_storage.get(target as usize)?;
-            let capacity = caches.get(binding as usize)?.entries[0].aux_u32;
-            Some(Self {
-                pc: *bc_pc, regs: meta.num_regs, target, receiver, field, global, capacity, mask, op,
-            })
+        let entry = m.funcs.get(target as usize)?;
+        if !vm.shapes.is_valid_id(receiver)
+            || vm.shapes.is_dict(receiver)
+            || !vm.shapes.all_own_props_writable(receiver)
+            || vm.shapes.is_immutable_proto(receiver)
+            || vm.shapes.is_frozen(receiver)
+            || vm.shapes.is_proto(receiver)
+            || entry.code.is_null()
+            || entry.aot_fn.is_some()
+            || !m.jit_despec_pcs.get(target as usize)?.is_empty()
+        {
+            return None;
+        }
+        let meta = view.function_meta(target)?;
+        if meta.num_regs > 255
+            || meta.code_len > 32
+            || meta.flags != 0
+            || meta.exc_count != 0
+            || meta.num_params != 0
+            || meta.num_upvalues != 0
+        {
+            return None;
+        }
+        let bytes = view.function_code(&meta)?;
+        let ops = decode_all(bytes).ok()?;
+        let [me, read, key, change, write, end] = ops.as_slice() else {
+            return None;
+        };
+        let LoadThis(base) = me.op else { return None };
+        let GetById {
+            obj,
+            dst: old,
+            atom,
+            ic: load,
+        } = read.op
+        else {
+            return None;
+        };
+        let GetGlobalById {
+            dst: mask_reg,
+            ic: binding,
+            ..
+        } = key.op
+        else {
+            return None;
+        };
+        let (op, dst, x, y) = match change.op {
+            BitAnd { dst, a, b } => (IntBinOp::BitAnd, dst, a, b),
+            BitOr { dst, a, b } => (IntBinOp::BitOr, dst, a, b),
+            BitXor { dst, a, b } => (IntBinOp::BitXor, dst, a, b),
+            _ => return None,
+        };
+        let PutById {
+            obj: to,
+            val,
+            atom: name,
+            ic: save,
+        } = write.op
+        else {
+            return None;
+        };
+        if base != obj
+            || base != to
+            || [old, mask_reg, dst].contains(&base)
+            || old == mask_reg
+            || (x, y) != (old, mask_reg)
+            || val != dst
+            || atom != name
+            || !matches!(end.op, RetUndef)
+            || !distinct_inline_caches(bytes, &ops)
+        {
+            return None;
+        }
+        let hint = |ic| snap.callee_ic_hints.get(&(target, ic)).copied();
+        let MonoOwnInline {
+            shape_id,
+            slot: field,
+        } = hint(load)?
+        else {
+            return None;
+        };
+        let MonoOwnOverflow {
+            shape_id: global,
+            ov_slot: mask,
+        } = hint(binding)?
+        else {
+            return None;
+        };
+        if shape_id != receiver
+            || hint(load)? != hint(save)?
+            || receiver == global
+            || OBJ_OFF_SLOTS / 4 + usize::from(field) >= 4096
+            || SVA_OFF_DATA / 4 + usize::from(mask) >= 4096
+        {
+            return None;
+        }
+        let caches = m.ics_storage.get(target as usize)?;
+        let capacity = caches.get(binding as usize)?.entries[0].aux_u32;
+        Some(Self {
+            pc,
+            regs: meta.num_regs,
+            target,
+            receiver,
+            field,
+            global,
+            capacity,
+            mask,
+            op,
         })
     }
 

@@ -61,3 +61,7 @@ Recheck [PostCSS and MiniSearch on 450b](../bench/js-engines-m6.md#arm64-object-
 ## Shared list walk on December 20
 
 On 450b the [shared compiler proof](../bench/js-engines-m6.md#short-list-appends-on-macos-arm64) changed the x86-64 JIT binary. In ten balanced pairs against `0bddc8c4`, EarleyBoyer used 0.25% more CPU (+0.06 to +0.46%). Richards used 0.65% less and the suite total was inconclusive. Repeat after the next shared compiler change.
+
+## Conditional updates on December 20
+
+On 450b, React TSX used 1.39% more CPU (+0.15 to +2.15%) than fixed `4e00e064` in the [conditional update comparison](../bench/js-engines-m6.md#conditional-updates-on-macos-arm64). No individual application had a clear increase against `1570d4c7` in the same 54 rounds. Retain the fixed comparison on the next change to the shared method decoder.

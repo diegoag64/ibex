@@ -52,15 +52,7 @@ pub(super) fn packed_bits(a: &mut X64Asm<'_>, op: IntBinOp) {
     }
 }
 
-fn returns(code: &[DecodedInst], mut pc: usize) -> Option<u8> {
-    loop {
-        match code.iter().find(|i| i.pc == pc)?.op {
-            Op::Ret(r) => return Some(r),
-            Op::Jmp { target } if target > pc => pc = target,
-            _ => return None,
-        }
-    }
-}
+use crate::arch::forward::returns;
 
 pub(crate) fn select(
     vm: &Vm,
@@ -74,151 +66,31 @@ pub(crate) fn select(
     if std::env::var_os("IBEX_JIT_NO_CONDITIONAL_UPDATE").is_some() || !can_write(vm, shape) {
         return None;
     }
-    let m = vm.modules.get(module as usize)?;
-    let v = m.view();
-    let meta = v.function_meta(wrapper)?;
-    if meta.num_params != 2
-        || meta.exc_count != 0
-        || meta.flags != 0
-        || meta.num_upvalues != 0
-        || meta.code_len > 128
-        || !m.jit_despec_pcs[wrapper as usize].is_empty()
-    {
-        return None;
-    }
-    let bytes = v.function_code(&meta)?;
-    let code = decode_all(bytes).ok()?;
-    let [start, read, branch, rest @ ..] = code.as_slice() else {
-        return None;
-    };
-    let Op::LoadThis(this) = start.op else {
-        return None;
-    };
-    let Op::GetById { obj, dst, ic, .. } = read.op else {
-        return None;
-    };
-    let arm = match branch.op {
-        Op::JNotNullish { cond, .. } if cond == dst => rest,
-        Op::JNullish { cond, target } if cond == dst => {
-            &rest[rest.iter().position(|i| i.pc == target)?..]
-        }
-        _ => return None,
-    };
-    let [write, invoke, x, y, cmp, choose, fall, ..] = arm else {
-        return None;
-    };
-    let Op::PutById {
-        obj: target,
-        ic: put,
-        val: input,
-        ..
-    } = write.op
-    else {
-        return None;
-    };
-    let Op::CallProp0 {
-        obj: receiver,
-        ic: call,
-        dst: result,
-        ..
-    } = invoke.op
-    else {
-        return None;
-    };
-    let Op::GetById {
-        obj: lhs,
-        dst: a,
-        ic: l,
-        ..
-    } = x.op
-    else {
-        return None;
-    };
-    let Op::GetById {
-        obj: peer,
-        dst: b,
-        ic: r,
-        ..
-    } = y.op
-    else {
-        return None;
-    };
-    // Each register is still the original argument or the live receiver.
-    if [obj, target, receiver, lhs] != [this; 4]
-        || this < 2
-        || input >= 2
-        || peer >= 2
-        || [this, dst].contains(&input)
-        || [this, dst, result, a, b].contains(&peer)
-        || [dst, result, a, b].contains(&this)
-        || a == b
-        || !distinct_inline_caches(bytes, &code)
-    {
-        return None;
-    }
-    let (a1, b1, tested, yes, no) = match cmp.op {
-        Op::Gt { a, b, dst } => (a, b, dst, Cc::G, Cc::Le),
-        Op::Ge { a, b, dst } => (a, b, dst, Cc::Ge, Cc::L),
-        Op::Lt { a, b, dst } => (a, b, dst, Cc::L, Cc::Ge),
-        Op::Le { a, b, dst } => (a, b, dst, Cc::Le, Cc::G),
-        _ => return None,
-    };
-    if (a, b) != (a1, b1) || [this, peer].contains(&tested) {
-        return None;
-    }
-    let (t, f) = match choose.op {
-        Op::JFalse { cond, target } if cond == tested && target > choose.pc => (fall.pc, target),
-        Op::JTrue { cond, target } if cond == tested && target > choose.pc => (target, fall.pc),
-        _ => return None,
-    };
-    let choose_this = match (returns(&code, t)?, returns(&code, f)?) {
-        (x, y) if (x, y) == (this, peer) => yes,
-        (x, y) if (x, y) == (peer, this) => no,
-        _ => return None,
-    };
-    let pics = m.ics_storage.get(wrapper as usize)?;
-    let lookup = |ic: u8| {
-        classify_live_pic(
-            vm,
-            pics.get(ic as usize)?,
-            vm.shapes.proto_epoch & 0x00ff_ffff,
-            vm.shapes.proto_mutation_epoch,
-        )
-    };
-    let own = |ic| match lookup(ic)? {
-        IcHint::MonoOwnInline { shape_id, slot } if shape_id == shape && slot < u16::MAX => {
-            Some(slot)
-        }
-        _ => None,
-    };
-    let test = own(ic)?;
-    let store = own(put)?;
-    let left = own(l)?;
-    let IcHint::MonoOwnInline {
-        shape_id: peer_shape,
-        slot: right,
-    } = lookup(r)?
-    else {
-        return None;
-    };
-    let IcHint::ProtoJsMethod {
-        recv_shape_id,
+    use crate::arch::forward::{Conditional, conditional};
+    use crate::hir::CmpOp;
+    let Conditional {
+        test,
+        store,
+        input,
+        left,
+        peer,
+        right,
+        peer_shape,
+        choose_this,
+        epoch,
         fn_id,
-        proto_mutation_epoch: epoch,
-        proto_hops: 1,
         holder_slot,
         holder_is_overflow,
-    } = lookup(call)?
-    else {
-        return None;
+        regs,
+    } = conditional(vm, module, wrapper, shape)?;
+    let choose_this = match choose_this {
+        CmpOp::Lt => Cc::L,
+        CmpOp::Le => Cc::Le,
+        CmpOp::Gt => Cc::G,
+        CmpOp::Ge => Cc::Ge,
+        _ => return None,
     };
-    if recv_shape_id != shape
-        || right == u16::MAX
-        || m.funcs.get(fn_id as usize)?.code.is_null()
-        || !m.jit_despec_pcs[fn_id as usize].is_empty()
-    {
-        return None;
-    }
+    let v = vm.modules.get(module as usize)?.view();
     let inner = v.function_meta(fn_id)?;
     if !small_method(&inner) {
         return None;
@@ -246,7 +118,7 @@ pub(crate) fn select(
         &hir,
         (None, shape),
         epoch,
-        meta.num_regs.checked_add(inner.num_regs)?,
+        regs.checked_add(inner.num_regs)?,
         (site, None),
     )?;
     if update.ticks != 1 {
