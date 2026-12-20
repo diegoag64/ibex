@@ -366004,5 +366004,2013 @@
         "jit": 273
       }
     }
+  },
+  "branchAndRecordTrials": {
+    "parent": "18e29b09641f15fba7ecb786f510690c7477c32e",
+    "date": "2026-12-20",
+    "hostKey": {
+      "D": "M6",
+      "E": "M6",
+      "F": "M6",
+      "R": "Ryzen 5 3600"
+    },
+    "method": "Median paired change in process CPU time, in percent. Each triple gives the estimate and central 95% interval from 4000 bootstrap samples of complete rounds with seed 6062. Sum times within each round for total. The ten exclude the three additional applications. A negative change favors the trial. Input hashes and fuel refer to the normal run unless overridden.",
+    "timedLaunches": 27050,
+    "binaries": {
+      "m6-base": {
+        "sha256": "fab7a26eb42c0928dba4ff9e8a5276239d0283f6558c4a2f6ad67e6f71f9808c",
+        "flags": ["--jit"],
+        "env": {}
+      },
+      "m6-float": {
+        "sha256": "2cb79e2972193f6087e1c9e9d1bdfd6f72ffd579759c104650caf379d7a4df71",
+        "flags": ["--jit"],
+        "env": {}
+      },
+      "m6-regs": {
+        "sha256": "89a912791edac1ae139ab12a9c8193a4b471681a26fa9785e5773332cf2c2d7d",
+        "flags": ["--jit"],
+        "env": {}
+      },
+      "m6-simple": {
+        "sha256": "76ac70c501b733d1091f7fb6473b5434cbba7920fcd293f685319fe81c974557",
+        "flags": ["--jit"],
+        "env": {}
+      },
+      "m6-live": {
+        "sha256": "bb5e02417117a83d41a7e9f467216f9633f49578b42e78b929b91b9a08b924c8",
+        "flags": ["--jit"],
+        "env": {}
+      },
+      "m6-flags": {
+        "sha256": "657e432b4adcdc30803a6c5560360bc29636ca8ca7a53defd73c7aed75deb565",
+        "flags": ["--jit"],
+        "env": {}
+      },
+      "m6-paired0": {
+        "sha256": "a97aee4ed015d6462172e79ea4bf028bebf283361c514e98fce9465ad7935efa",
+        "flags": ["--jit"],
+        "env": {
+          "DIRECT": "0"
+        }
+      },
+      "m6-paired1": {
+        "sha256": "a97aee4ed015d6462172e79ea4bf028bebf283361c514e98fce9465ad7935efa",
+        "flags": ["--jit"],
+        "env": {
+          "DIRECT": "1"
+        }
+      },
+      "ryzen-base": {
+        "sha256": "0ac2e2fd1a914c15b4b1d6fda6c9c7d4dba8f2c1f06361263474761ab6014ce9",
+        "flags": ["--jit"],
+        "env": {}
+      },
+      "ryzen-twice": {
+        "sha256": "1df9af065d6dad78111c38bec5436bd648bf57e0c74aa09f3e0f1aa93e1980f3",
+        "flags": ["--jit"],
+        "env": {}
+      },
+      "ryzen-half": {
+        "sha256": "1df9af065d6dad78111c38bec5436bd648bf57e0c74aa09f3e0f1aa93e1980f3",
+        "flags": ["--jit"],
+        "env": {
+          "IBEX_JIT_NO_WALK_AVX2": "1"
+        }
+      },
+      "ryzen-tandem": {
+        "sha256": "82424aafdf2f2a34b546eb4e87277cf347455ca3dd011c9c1103a0e1728a7a0e",
+        "flags": ["--jit"],
+        "env": {}
+      },
+      "ryzen-isolated": {
+        "sha256": "89cc7a99f152b17c181946b2060807e340e57cd717fee46272c3b06cb87cac12",
+        "flags": ["--jit"],
+        "env": {}
+      }
+    },
+    "inputs": {
+      "react-tsx-native": {
+        "sha256": "57aafce01a45f017e0ade8b558b073cafc3cdae5614020d99401655df533dc57",
+        "fuel": 221192
+      },
+      "react-dom-ssr": {
+        "sha256": "3f76b72d9b6b6f4aad39d13280c5969430ad9d3d36600a002928ee169f482418",
+        "fuel": 595201
+      },
+      "edge-api-hono": {
+        "sha256": "6574741c89085ab00346058868e2b4a488b29fa2a9af139ffed9ef54225d7081",
+        "fuel": 70046
+      },
+      "graphql-engine": {
+        "sha256": "aef52d5a8bd89cfb1c3bdd32cbd5012ad106b2a6dd7a4982b998dd99814bee5c",
+        "fuel": 1009940
+      },
+      "search-etl-minisearch": {
+        "sha256": "121fc026be10e27595f00db5b8ee5569ca4394f8120ab440f02b72dc46aa1a48",
+        "fuel": 1358037
+      },
+      "css-linter-postcss": {
+        "sha256": "dc2f244e39ac811635389d6cb7846b85dc89f3e5cf8cd1a9642655fbe0160f87",
+        "fuel": 467729
+      },
+      "prettier-format-js": {
+        "sha256": "af2f6627361c69aada8198e74fd11a625c7b1be1b71988a9967df55f501a3165",
+        "fuel": 2430343
+      },
+      "async-sse-pipeline": {
+        "sha256": "06d0e6b29df6445d5510e5de8825f474b0c0491d32c219d27913dd5e8c12bc98",
+        "fuel": 89819
+      },
+      "protocols-msgpack-xml-csv": {
+        "sha256": "7e71fbd40178401b19a96eb57a5a3d3ce524ad9b620c38779bef199c2bd54041",
+        "fuel": 2064669
+      },
+      "spatial-delaunay-rbush": {
+        "sha256": "b9be02ac9298896159d3069bc9cad7d0c2a205e34bb68187d21bdefc74f66662",
+        "fuel": 888601
+      },
+      "fixed-crypto": {
+        "sha256": "20efa960a1b0136091b0a6a37a0ec0f93eab51dcf79ca33b47af1a886e4860ad",
+        "fuel": 190155209
+      },
+      "fixed-deltablue": {
+        "sha256": "cc315417af8aac0a8386c9b20957733f1752490d94211348555be5cbef80e602",
+        "fuel": 312885625
+      },
+      "fixed-eb": {
+        "sha256": "4f35a8c2e7b71ec021643dce07650a6964a680779790221adaa1503c4df00a28",
+        "fuel": 126839197
+      },
+      "fixed-navier-stokes": {
+        "sha256": "45608fe75522cd809dbe962981b4020f2223e9fc8c32d049d12533487250493b",
+        "fuel": 64130259
+      },
+      "fixed-ray": {
+        "sha256": "9be11420294298c90c85e5f24428701943e3fc11539606bf67ae610f4c54cdd5",
+        "fuel": 113424041
+      },
+      "fixed-regexp": {
+        "sha256": "2bcbc1fea8ff835a99432fa19675d649babafd8399dc715fcc21622564f5dc61",
+        "fuel": 356668085
+      },
+      "fixed-richards": {
+        "sha256": "adb5b647c3b2f33539bc831a48a9856f4198c8c5022e46c11094960a748d4076",
+        "fuel": 104262006
+      },
+      "fixed-splay": {
+        "sha256": "732654eb966b5c10df3bb786b19403c262315b55c1ad0eab282e7d00a7d5e2a5",
+        "fuel": 8197471
+      },
+      "exact3-shop-page": {
+        "sha256": "8fd80653e080c8c2576a28c86613fcb3179545bb67004aa4aae5dccc69d4eb7c",
+        "fuel": 17558
+      },
+      "server-access-log": {
+        "sha256": "163c5675edbb7a49b8b02c5e2a1458784d432a834ce8179a8ace674722c7d55f",
+        "fuel": 701656
+      },
+      "server-position-feed": {
+        "sha256": "e5b1ada4939944531ba5e0a8b62149b84ef3247ddc138dda95734f0640fc03f5",
+        "fuel": 175790
+      }
+    },
+    "dispatches": {
+      "D": {
+        "fixed-deltablue": 212348561,
+        "fixed-eb": 61756629,
+        "fixed-ray": 25510902
+      },
+      "R": {
+        "fixed-deltablue": 3125255,
+        "fixed-eb": 4799843,
+        "fixed-ray": 1050153
+      }
+    },
+    "sampledPCs": {
+      "F": {
+        "fixed-deltablue": {
+          "samples": 26172,
+          "hottest": {
+            "ibex_dispatch_enter": 9864,
+            "fn92": 4646,
+            "ibex_try_field_read": 3408,
+            "fn75": 3220,
+            "fn72": 855
+          }
+        },
+        "fixed-ray": {
+          "samples": 21917,
+          "hottest": {
+            "fn82": 2272,
+            "ibex_init_factory": 2160,
+            "ibex_init_triple": 2025,
+            "fn65": 1478,
+            "ibex_dispatch_enter": 1431
+          }
+        },
+        "fixed-eb": {
+          "samples": 23842,
+          "hottest": {
+            "fn387": 7252,
+            "fn385": 5672,
+            "ibex_jit_pair_site": 3104,
+            "ibex_dispatch_enter": 2067,
+            "fn386": 1452
+          }
+        }
+      },
+      "R": {
+        "fixed-deltablue": {
+          "samples": 8982,
+          "hottest": {
+            "fn94": 1860,
+            "?": 1158,
+            "fn39": 948,
+            "ibex_dispatch_enter": 886,
+            "fn83": 643
+          }
+        },
+        "fixed-ray": {
+          "samples": 24244,
+          "hottest": {
+            "fn82": 9025,
+            "fn80": 5688,
+            "fn68": 1681,
+            "fn65": 1200,
+            "fn81": 1140
+          }
+        },
+        "fixed-eb": {
+          "samples": 19551,
+          "hottest": {
+            "fn385": 11165,
+            "fn413": 2046,
+            "fn416": 1305,
+            "ibex_dispatch_enter": 1150,
+            "fn134": 581
+          }
+        }
+      }
+    },
+    "medianInstructions": {
+      "retired": {
+        "react-tsx-native": {
+          "base": 198336452,
+          "float": 198468870,
+          "regs": 198644664
+        },
+        "react-dom-ssr": {
+          "base": 438839066,
+          "float": 438947084,
+          "regs": 438696073
+        },
+        "edge-api-hono": {
+          "base": 91511588,
+          "float": 91433200,
+          "regs": 91401731
+        },
+        "graphql-engine": {
+          "base": 592003748,
+          "float": 591928566,
+          "regs": 592184376
+        },
+        "search-etl-minisearch": {
+          "base": 567842135,
+          "float": 568006318,
+          "regs": 567379565
+        },
+        "css-linter-postcss": {
+          "base": 390570184,
+          "float": 389792822,
+          "regs": 389168454
+        },
+        "prettier-format-js": {
+          "base": 1393266249,
+          "float": 1392915301,
+          "regs": 1392701300
+        },
+        "async-sse-pipeline": {
+          "base": 113776732,
+          "float": 113720129,
+          "regs": 113693862
+        },
+        "protocols-msgpack-xml-csv": {
+          "base": 752993097,
+          "float": 752535169,
+          "regs": 752280916
+        },
+        "spatial-delaunay-rbush": {
+          "base": 399142334,
+          "float": 397459997,
+          "regs": 396425877
+        },
+        "fixed-crypto": {
+          "base": 17763636458.0,
+          "float": 17695165833.5,
+          "regs": 17649357645.5
+        },
+        "fixed-deltablue": {
+          "base": 35373136854.0,
+          "float": 35204368769.0,
+          "regs": 35025186697.5
+        },
+        "fixed-eb": {
+          "base": 35683455727.0,
+          "float": 35683539683.5,
+          "regs": 35682093812.5
+        },
+        "fixed-navier-stokes": {
+          "base": 2836898789.5,
+          "float": 2809065343.5,
+          "regs": 2788017942.5
+        },
+        "fixed-ray": {
+          "base": 31048292636.5,
+          "float": 31030503825.5,
+          "regs": 30978841104.0
+        },
+        "fixed-regexp": {
+          "base": 2756934424.0,
+          "float": 2757470997.5,
+          "regs": 2757379178.5
+        },
+        "fixed-richards": {
+          "base": 18604197322.5,
+          "float": 18564471664.5,
+          "regs": 18480300267.0
+        },
+        "fixed-splay": {
+          "base": 1849811083.5,
+          "float": 1840620271.0,
+          "regs": 1831181585.0
+        },
+        "exact3-shop-page": {
+          "base": 71126506,
+          "float": 71310363,
+          "regs": 71038898
+        },
+        "server-access-log": {
+          "base": 137837263,
+          "float": 137864503,
+          "regs": 137995342
+        },
+        "server-position-feed": {
+          "base": 196835235,
+          "float": 196862616,
+          "regs": 196840372
+        }
+      },
+      "totals": {
+        "react-tsx-native": {
+          "base": 198504491.5,
+          "live": 198349582.0,
+          "simple": 198225494.5
+        },
+        "react-dom-ssr": {
+          "base": 438774373.5,
+          "live": 438862443.5,
+          "simple": 438705866.5
+        },
+        "edge-api-hono": {
+          "base": 91417052.5,
+          "live": 91361235.0,
+          "simple": 91453388.0
+        },
+        "graphql-engine": {
+          "base": 592052999.0,
+          "live": 591941187.0,
+          "simple": 591970151.0
+        },
+        "search-etl-minisearch": {
+          "base": 567993869.0,
+          "live": 567674769.5,
+          "simple": 567879573.5
+        },
+        "css-linter-postcss": {
+          "base": 390557046.5,
+          "live": 389155218.0,
+          "simple": 389785043.5
+        },
+        "prettier-format-js": {
+          "base": 1393478501.5,
+          "live": 1392786162.5,
+          "simple": 1393092822.5
+        },
+        "async-sse-pipeline": {
+          "base": 113956261.5,
+          "live": 113877380.5,
+          "simple": 113963823.5
+        },
+        "protocols-msgpack-xml-csv": {
+          "base": 753289560.0,
+          "live": 752239877.0,
+          "simple": 752604168.5
+        },
+        "spatial-delaunay-rbush": {
+          "base": 399187518.5,
+          "live": 396498769.0,
+          "simple": 398049514.0
+        },
+        "fixed-crypto": {
+          "base": 17763787954.0,
+          "live": 17649120247.5,
+          "simple": 17718003246.0
+        },
+        "fixed-deltablue": {
+          "base": 35373457619.0,
+          "live": 35025080246.5,
+          "simple": 35214380624.0
+        },
+        "fixed-eb": {
+          "base": 35683032031.0,
+          "live": 35683091568.5,
+          "simple": 35682763894.5
+        },
+        "fixed-navier-stokes": {
+          "base": 2836976162.5,
+          "live": 2787775633.0,
+          "simple": 2815973212.5
+        },
+        "fixed-ray": {
+          "base": 31048415869.0,
+          "live": 30978955537.5,
+          "simple": 31012067016.0
+        },
+        "fixed-regexp": {
+          "base": 2756895892.5,
+          "live": 2757015737.0,
+          "simple": 2757093529.5
+        },
+        "fixed-richards": {
+          "base": 18604729491.0,
+          "live": 18480664238.0,
+          "simple": 18546997608.0
+        },
+        "fixed-splay": {
+          "base": 1849935597.0,
+          "live": 1830934647.5,
+          "simple": 1840828752.5
+        },
+        "exact3-shop-page": {
+          "base": 71119469.5,
+          "live": 71140012.5,
+          "simple": 71143759.5
+        },
+        "server-access-log": {
+          "base": 137907271.0,
+          "live": 138037095.0,
+          "simple": 138005466.5
+        },
+        "server-position-feed": {
+          "base": 196838618.0,
+          "live": 196859588.5,
+          "simple": 196895285.0
+        }
+      },
+      "fstats": {
+        "react-tsx-native": {
+          "base": 198472721,
+          "flags": 198439146
+        },
+        "react-dom-ssr": {
+          "base": 438725099,
+          "flags": 438964878
+        },
+        "edge-api-hono": {
+          "base": 91474732,
+          "flags": 91496690
+        },
+        "graphql-engine": {
+          "base": 592216155,
+          "flags": 591998861
+        },
+        "search-etl-minisearch": {
+          "base": 567964830,
+          "flags": 567546468
+        },
+        "css-linter-postcss": {
+          "base": 390708472,
+          "flags": 389250549
+        },
+        "prettier-format-js": {
+          "base": 1393596187,
+          "flags": 1392648312
+        },
+        "async-sse-pipeline": {
+          "base": 113964544,
+          "flags": 114026081
+        },
+        "protocols-msgpack-xml-csv": {
+          "base": 753197003,
+          "flags": 752123108
+        },
+        "spatial-delaunay-rbush": {
+          "base": 399282435,
+          "flags": 396967131
+        },
+        "fixed-crypto": {
+          "base": 17764097241.5,
+          "flags": 17657166625.5
+        },
+        "fixed-deltablue": {
+          "base": 35373192631.0,
+          "flags": 35025152800.5
+        },
+        "fixed-eb": {
+          "base": 35683549436.5,
+          "flags": 35682898787.5
+        },
+        "fixed-navier-stokes": {
+          "base": 2836975580.0,
+          "flags": 2794465974.0
+        },
+        "fixed-ray": {
+          "base": 31048280233.0,
+          "flags": 30979234571.0
+        },
+        "fixed-regexp": {
+          "base": 2756878764.0,
+          "flags": 2757781434.0
+        },
+        "fixed-richards": {
+          "base": 18604451418.0,
+          "flags": 18480519646.5
+        },
+        "fixed-splay": {
+          "base": 1849960875.5,
+          "flags": 1831291938.0
+        },
+        "exact3-shop-page": {
+          "base": 71053961,
+          "flags": 71139680
+        },
+        "server-access-log": {
+          "base": 138028367,
+          "flags": 138151786
+        },
+        "server-position-feed": {
+          "base": 196756181,
+          "flags": 196824110
+        }
+      }
+    },
+    "experiments": {
+      "floattry": {
+        "apps": {
+          "hosts": {
+            "D": {
+              "seed": 179286,
+              "rounds": 34
+            }
+          },
+          "order": ["base", "float"],
+          "processCpuChange": {
+            "float": {
+              "total": [-0.058, -0.928, 1.35],
+              "ten": [-0.735, -1.03, 1.254],
+              "async-sse-pipeline": [0.299, -2.61, 1.266],
+              "css-linter-postcss": [2.921, -0.056, 8.691],
+              "edge-api-hono": [-0.385, -3.195, 3.353],
+              "exact3-shop-page": [4.493, -0.333, 6.719],
+              "graphql-engine": [0.409, -1.337, 7.579],
+              "prettier-format-js": [-1.727, -3.385, 0.493],
+              "protocols-msgpack-xml-csv": [0.005, -1.001, 1.24],
+              "react-dom-ssr": [-0.487, -5.114, 2.406],
+              "react-tsx-native": [-2.948, -7.168, -0.664],
+              "search-etl-minisearch": [2.982, 0.111, 8.564],
+              "server-access-log": [-0.176, -2.794, 2.029],
+              "server-position-feed": [0.758, -1.984, 3.116],
+              "spatial-delaunay-rbush": [-0.553, -8.094, 0.897]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "D": {
+              "seed": 179286,
+              "rounds": 10
+            }
+          },
+          "order": ["base", "float"],
+          "processCpuChange": {
+            "float": {
+              "total": [0.82, -3.66, 1.981],
+              "fixed-deltablue": [1.062, -4.509, 4.669],
+              "fixed-ray": [-2.049, -5.994, 1.06],
+              "fixed-richards": [1.689, -5.518, 4.363],
+              "fixed-splay": [2.029, -0.287, 9.406]
+            }
+          }
+        }
+      },
+      "regstry": {
+        "apps": {
+          "hosts": {
+            "F": {
+              "seed": 179288,
+              "rounds": 34
+            }
+          },
+          "order": ["base", "regs"],
+          "processCpuChange": {
+            "regs": {
+              "total": [0.135, -0.19, 0.318],
+              "ten": [0.146, -0.207, 0.275],
+              "async-sse-pipeline": [0.328, -0.619, 1.773],
+              "css-linter-postcss": [0.383, -0.247, 0.703],
+              "edge-api-hono": [0.792, -0.217, 1.699],
+              "exact3-shop-page": [0.563, -1.43, 3.368],
+              "graphql-engine": [0.035, -0.481, 0.631],
+              "prettier-format-js": [-0.062, -0.863, 0.471],
+              "protocols-msgpack-xml-csv": [0.393, -0.399, 1.07],
+              "react-dom-ssr": [-0.335, -1.111, 0.547],
+              "react-tsx-native": [0.102, -1.14, 1.129],
+              "search-etl-minisearch": [0.759, -0.717, 1.098],
+              "server-access-log": [0.01, -2.264, 0.538],
+              "server-position-feed": [0.111, -0.318, 1.421],
+              "spatial-delaunay-rbush": [0.047, -0.415, 0.367]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "F": {
+              "seed": 179288,
+              "rounds": 10
+            }
+          },
+          "order": ["base", "regs"],
+          "processCpuChange": {
+            "regs": {
+              "total": [-0.508, -1.196, 3.062],
+              "fixed-deltablue": [-1.667, -3.961, -1.133],
+              "fixed-ray": [0.793, -0.379, 2.405],
+              "fixed-richards": [-2.005, -5.08, 0.405],
+              "fixed-splay": [-0.264, -0.866, 3.57]
+            }
+          }
+        }
+      },
+      "rotate": {
+        "apps": {
+          "hosts": {
+            "E": {
+              "seed": 729724,
+              "rounds": 48
+            }
+          },
+          "order": ["base", "float", "regs"],
+          "processCpuChange": {
+            "regs": {
+              "total": [0.098, 0.022, 0.205],
+              "ten": [0.073, -0.014, 0.147],
+              "async-sse-pipeline": [-0.056, -0.355, 0.428],
+              "css-linter-postcss": [-0.096, -0.34, 0.271],
+              "edge-api-hono": [-0.206, -0.501, 0.088],
+              "exact3-shop-page": [0.598, -0.275, 1.42],
+              "graphql-engine": [0.07, -0.075, 0.329],
+              "prettier-format-js": [0.183, 0.002, 0.283],
+              "protocols-msgpack-xml-csv": [0.353, 0.179, 0.63],
+              "react-dom-ssr": [-0.069, -0.327, 0.033],
+              "react-tsx-native": [-0.132, -0.508, 0.318],
+              "search-etl-minisearch": [0.24, 0.014, 0.324],
+              "server-access-log": [0.616, 0.26, 0.838],
+              "server-position-feed": [0.826, 0.466, 1.014],
+              "spatial-delaunay-rbush": [-0.197, -0.379, 0.006]
+            },
+            "float": {
+              "total": [0.274, 0.165, 0.305],
+              "ten": [0.279, 0.136, 0.35],
+              "async-sse-pipeline": [0.146, -0.38, 0.398],
+              "css-linter-postcss": [0.176, -0.014, 0.362],
+              "edge-api-hono": [-0.329, -0.732, 0.13],
+              "exact3-shop-page": [0.018, -0.528, 0.479],
+              "graphql-engine": [0.123, -0.077, 0.272],
+              "prettier-format-js": [0.476, 0.325, 0.525],
+              "protocols-msgpack-xml-csv": [0.223, 0.09, 0.699],
+              "react-dom-ssr": [0.205, -0.038, 0.41],
+              "react-tsx-native": [0.216, -0.149, 0.702],
+              "search-etl-minisearch": [0.119, -0.321, 0.379],
+              "server-access-log": [-0.148, -0.429, 0.179],
+              "server-position-feed": [0.325, 0.016, 0.651],
+              "spatial-delaunay-rbush": [0.101, -0.209, 0.212]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "E": {
+              "seed": 729724,
+              "rounds": 9
+            }
+          },
+          "order": ["base", "float", "regs"],
+          "processCpuChange": {
+            "float": {
+              "total": [0.02, -0.589, 0.178],
+              "fixed-crypto": [-0.086, -0.201, -0.015],
+              "fixed-deltablue": [-0.324, -0.592, 0.97],
+              "fixed-eb": [0.221, -0.199, 0.425],
+              "fixed-navier-stokes": [1.141, 0.481, 1.795],
+              "fixed-ray": [0.279, -1.368, 0.642],
+              "fixed-regexp": [-0.001, -0.27, 0.253],
+              "fixed-richards": [-0.194, -0.733, 0.209],
+              "fixed-splay": [0.069, -0.412, 0.293]
+            },
+            "regs": {
+              "total": [-0.268, -0.908, 0.172],
+              "fixed-crypto": [-0.08, -0.419, 0.442],
+              "fixed-deltablue": [-0.867, -1.026, -0.281],
+              "fixed-eb": [-0.066, -0.292, -0.026],
+              "fixed-navier-stokes": [0.387, -0.159, 0.65],
+              "fixed-ray": [0.001, -1.111, 1.064],
+              "fixed-regexp": [-0.335, -0.752, 0.026],
+              "fixed-richards": [-0.361, -0.948, 0.021],
+              "fixed-splay": [-0.266, -0.818, 0.577]
+            }
+          }
+        }
+      },
+      "simpletry": {
+        "apps": {
+          "hosts": {
+            "F": {
+              "seed": 179288,
+              "rounds": 34
+            }
+          },
+          "order": ["base", "simple"],
+          "processCpuChange": {
+            "simple": {
+              "total": [-0.545, -1.023, 0.743],
+              "ten": [-0.652, -1.213, 0.645],
+              "async-sse-pipeline": [-0.776, -4.903, 2.146],
+              "css-linter-postcss": [-0.59, -1.833, 4.96],
+              "edge-api-hono": [-0.496, -2.406, 3.78],
+              "exact3-shop-page": [0.922, -2.506, 3.289],
+              "graphql-engine": [-0.01, -1.197, 1.723],
+              "prettier-format-js": [-0.198, -2.334, 1.268],
+              "protocols-msgpack-xml-csv": [-0.16, -1.975, 3.56],
+              "react-dom-ssr": [0.016, -1.43, 0.499],
+              "react-tsx-native": [-0.605, -3.708, 1.161],
+              "search-etl-minisearch": [-0.514, -2.017, 1.066],
+              "server-access-log": [2.553, -1.407, 6.549],
+              "server-position-feed": [-1.486, -4.489, 1.108],
+              "spatial-delaunay-rbush": [-0.532, -2.723, 2.55]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "F": {
+              "seed": 179288,
+              "rounds": 10
+            }
+          },
+          "order": ["base", "simple"],
+          "processCpuChange": {
+            "simple": {
+              "total": [-1.589, -3.701, 1.883],
+              "fixed-deltablue": [-0.661, -8.1, 0.778],
+              "fixed-ray": [0.811, -5.141, 8.063],
+              "fixed-richards": [-4.996, -8.121, 0.686],
+              "fixed-splay": [2.886, -0.31, 9.223]
+            }
+          }
+        }
+      },
+      "livetry": {
+        "apps": {
+          "hosts": {
+            "D": {
+              "seed": 179286,
+              "rounds": 34
+            }
+          },
+          "order": ["base", "live"],
+          "processCpuChange": {
+            "live": {
+              "total": [0.593, -1.092, 2.13],
+              "ten": [0.415, -1.072, 1.773],
+              "async-sse-pipeline": [2.824, -5.364, 4.436],
+              "css-linter-postcss": [0.806, -3.489, 4.965],
+              "edge-api-hono": [0.089, -2.885, 11.972],
+              "exact3-shop-page": [2.599, -3.86, 11.542],
+              "graphql-engine": [0.394, -1.44, 2.915],
+              "prettier-format-js": [-1.277, -2.544, 0.772],
+              "protocols-msgpack-xml-csv": [-1.197, -5.837, 1.319],
+              "react-dom-ssr": [0.44, -2.895, 3.064],
+              "react-tsx-native": [2.552, -1.095, 10.819],
+              "search-etl-minisearch": [-0.824, -4.494, 2.622],
+              "server-access-log": [-1.002, -3.318, 2.934],
+              "server-position-feed": [-1.394, -8.654, 3.811],
+              "spatial-delaunay-rbush": [0.084, -1.144, 6.025]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "D": {
+              "seed": 179286,
+              "rounds": 10
+            }
+          },
+          "order": ["base", "live"],
+          "processCpuChange": {
+            "live": {
+              "total": [0.642, -3.401, 4.288],
+              "fixed-deltablue": [-0.014, -6.954, 4.519],
+              "fixed-ray": [4.556, -3.23, 19.599],
+              "fixed-richards": [-0.519, -8.673, 14.663],
+              "fixed-splay": [-8.296, -18.031, -0.358]
+            }
+          }
+        }
+      },
+      "joint": {
+        "apps": {
+          "hosts": {
+            "E": {
+              "seed": 173330,
+              "rounds": 60
+            },
+            "F": {
+              "seed": 173331,
+              "rounds": 60
+            }
+          },
+          "order": ["base", "live", "simple"],
+          "processCpuChange": {
+            "simple": {
+              "total": [-0.063, -0.098, 0.022],
+              "ten": [-0.075, -0.129, -0.034],
+              "async-sse-pipeline": [-0.165, -0.527, 0.225],
+              "css-linter-postcss": [-0.069, -0.24, 0.083],
+              "edge-api-hono": [-0.043, -0.317, 0.305],
+              "exact3-shop-page": [0.541, -0.33, 0.887],
+              "graphql-engine": [-0.159, -0.264, -0.006],
+              "prettier-format-js": [0.06, -0.058, 0.134],
+              "protocols-msgpack-xml-csv": [0.043, -0.138, 0.252],
+              "react-dom-ssr": [-0.275, -0.474, -0.098],
+              "react-tsx-native": [0.069, -0.3, 0.262],
+              "search-etl-minisearch": [-0.193, -0.368, 0.027],
+              "server-access-log": [0.127, -0.237, 0.489],
+              "server-position-feed": [0.345, 0.162, 0.737],
+              "spatial-delaunay-rbush": [-0.072, -0.23, 0.031]
+            },
+            "live": {
+              "total": [0.23, 0.162, 0.279],
+              "ten": [0.209, 0.155, 0.253],
+              "async-sse-pipeline": [-0.243, -0.613, 0.352],
+              "css-linter-postcss": [0.144, -0.055, 0.316],
+              "edge-api-hono": [-0.265, -0.616, 0.108],
+              "exact3-shop-page": [0.573, -0.018, 1.156],
+              "graphql-engine": [0.432, 0.289, 0.568],
+              "prettier-format-js": [0.307, 0.183, 0.449],
+              "protocols-msgpack-xml-csv": [0.339, 0.111, 0.531],
+              "react-dom-ssr": [0.016, -0.043, 0.247],
+              "react-tsx-native": [0.038, -0.268, 0.217],
+              "search-etl-minisearch": [0.043, -0.064, 0.216],
+              "server-access-log": [0.592, 0.279, 1.101],
+              "server-position-feed": [0.27, 0.008, 0.533],
+              "spatial-delaunay-rbush": [-0.177, -0.289, -0.038]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "E": {
+              "seed": 173330,
+              "rounds": 12
+            },
+            "F": {
+              "seed": 173331,
+              "rounds": 6
+            }
+          },
+          "order": ["base", "live", "simple"],
+          "processCpuChange": {
+            "simple": {
+              "total": [0.261, 0.04, 0.625],
+              "fixed-crypto": [0.054, -0.172, 0.319],
+              "fixed-deltablue": [0.32, 0.192, 1.119],
+              "fixed-eb": [-0.114, -0.689, 0.184],
+              "fixed-navier-stokes": [0.77, 0.103, 1.11],
+              "fixed-ray": [0.294, 0.111, 0.559],
+              "fixed-regexp": [-0.248, -0.808, -0.109],
+              "fixed-richards": [0.23, -0.208, 1.016],
+              "fixed-splay": [0.129, -0.769, 0.802]
+            },
+            "live": {
+              "total": [-0.17, -0.318, -0.039],
+              "fixed-crypto": [-0.194, -0.378, -0.067],
+              "fixed-deltablue": [-0.775, -1.143, -0.438],
+              "fixed-eb": [0.157, -0.148, 0.32],
+              "fixed-navier-stokes": [0.005, -0.434, 0.347],
+              "fixed-ray": [0.374, -0.117, 0.523],
+              "fixed-regexp": [-0.119, -1.415, 0.155],
+              "fixed-richards": [-0.274, -0.911, -0.048],
+              "fixed-splay": [-0.869, -1.423, -0.219]
+            }
+          }
+        }
+      },
+      "finalcheck": {
+        "apps": {
+          "hosts": {
+            "D": {
+              "seed": 716173,
+              "rounds": 64
+            }
+          },
+          "order": ["base", "simple"],
+          "processCpuChange": {
+            "simple": {
+              "total": [-0.194, -1.265, 1.184],
+              "ten": [-0.027, -1.669, 1.018],
+              "async-sse-pipeline": [-3.663, -8.657, 1.605],
+              "css-linter-postcss": [-2.054, -5.444, 0.24],
+              "edge-api-hono": [0.172, -7.89, 4.319],
+              "exact3-shop-page": [1.95, -4.104, 4.023],
+              "graphql-engine": [1.02, -2.263, 5.484],
+              "prettier-format-js": [0.116, -2.719, 2.249],
+              "protocols-msgpack-xml-csv": [0.171, -3.203, 1.657],
+              "react-dom-ssr": [0.308, -3.865, 2.618],
+              "react-tsx-native": [-1.029, -2.094, 1.658],
+              "search-etl-minisearch": [0.298, -1.399, 4.362],
+              "server-access-log": [-1.386, -5.137, 5.241],
+              "server-position-feed": [-0.224, -4.189, 3.97],
+              "spatial-delaunay-rbush": [0.796, -2.715, 6.569]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "D": {
+              "seed": 716173,
+              "rounds": 6
+            }
+          },
+          "order": ["base", "simple"],
+          "processCpuChange": {
+            "simple": {
+              "total": [-0.404, -3.018, 3.861],
+              "fixed-crypto": [4.347, 0.195, 13.749],
+              "fixed-deltablue": [-1.35, -5.106, 7.253],
+              "fixed-eb": [-2.431, -8.076, 4.527],
+              "fixed-navier-stokes": [3.052, -4.256, 11.585],
+              "fixed-ray": [-1.127, -12.581, 8.865],
+              "fixed-regexp": [-1.976, -4.32, 9.071],
+              "fixed-richards": [3.652, 0.562, 6.228],
+              "fixed-splay": [-7.243, -18.421, 3.388]
+            }
+          }
+        }
+      },
+      "flagstry": {
+        "apps": {
+          "hosts": {
+            "F": {
+              "seed": 179288,
+              "rounds": 34
+            }
+          },
+          "order": ["base", "flags"],
+          "processCpuChange": {
+            "flags": {
+              "total": [0.61, -0.709, 1.872],
+              "ten": [0.337, -0.337, 2.132],
+              "async-sse-pipeline": [0.864, -2.041, 6.52],
+              "css-linter-postcss": [1.788, -1.031, 3.237],
+              "edge-api-hono": [-2.653, -12.808, 1.077],
+              "exact3-shop-page": [-2.509, -8.755, 4.247],
+              "graphql-engine": [-0.903, -3.43, 1.828],
+              "prettier-format-js": [0.727, -0.55, 2.583],
+              "protocols-msgpack-xml-csv": [1.854, -2.041, 6.303],
+              "react-dom-ssr": [0.993, -4.534, 4.868],
+              "react-tsx-native": [-0.782, -2.934, 2.27],
+              "search-etl-minisearch": [-0.404, -3.642, 1.957],
+              "server-access-log": [-1.85, -7.953, 4.236],
+              "server-position-feed": [2.672, -0.621, 5.09],
+              "spatial-delaunay-rbush": [-0.237, -2.9, 5.232]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "F": {
+              "seed": 179288,
+              "rounds": 10
+            }
+          },
+          "order": ["base", "flags"],
+          "processCpuChange": {
+            "flags": {
+              "total": [-2.019, -4.579, 4.505],
+              "fixed-deltablue": [-0.637, -8.748, 4.891],
+              "fixed-ray": [-1.094, -6.601, 7.229],
+              "fixed-richards": [-2.426, -10.836, 9.581],
+              "fixed-splay": [-1.814, -4.328, 11.356]
+            }
+          }
+        }
+      },
+      "flagcheck": {
+        "apps": {
+          "hosts": {
+            "E": {
+              "seed": 682923,
+              "rounds": 96
+            }
+          },
+          "order": ["base", "flags"],
+          "processCpuChange": {
+            "flags": {
+              "total": [0.216, 0.169, 0.274],
+              "ten": [0.218, 0.173, 0.259],
+              "async-sse-pipeline": [0.178, -0.088, 0.424],
+              "css-linter-postcss": [0.049, -0.194, 0.195],
+              "edge-api-hono": [-0.217, -0.642, 0.109],
+              "exact3-shop-page": [0.327, -0.173, 0.825],
+              "graphql-engine": [0.36, 0.303, 0.473],
+              "prettier-format-js": [0.387, 0.336, 0.487],
+              "protocols-msgpack-xml-csv": [0.41, 0.265, 0.645],
+              "react-dom-ssr": [-0.148, -0.319, -0.005],
+              "react-tsx-native": [0.224, 0.051, 0.366],
+              "search-etl-minisearch": [0.008, -0.212, 0.102],
+              "server-access-log": [0.58, 0.499, 0.945],
+              "server-position-feed": [0.248, 0.107, 0.405],
+              "spatial-delaunay-rbush": [-0.26, -0.385, -0.095]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "E": {
+              "seed": 682923,
+              "rounds": 10
+            }
+          },
+          "order": ["base", "flags"],
+          "processCpuChange": {
+            "flags": {
+              "total": [-0.107, -0.32, 0.167],
+              "fixed-crypto": [-0.094, -0.208, 0.091],
+              "fixed-deltablue": [-0.313, -0.785, 0.758],
+              "fixed-eb": [-0.082, -0.269, 0.274],
+              "fixed-navier-stokes": [-0.217, -0.258, 0.242],
+              "fixed-ray": [0.084, -0.19, 0.61],
+              "fixed-regexp": [0.149, -0.32, 0.451],
+              "fixed-richards": [-0.556, -0.752, -0.251],
+              "fixed-splay": [-0.091, -0.623, 0.635]
+            }
+          }
+        }
+      },
+      "checkfeed": {
+        "apps": {
+          "hosts": {
+            "E": {
+              "seed": 682746,
+              "rounds": 96
+            },
+            "F": {
+              "seed": 682747,
+              "rounds": 96
+            }
+          },
+          "order": ["base", "simple"],
+          "processCpuChange": {
+            "simple": {
+              "total": [0.395, 0.274, 0.704],
+              "server-position-feed": [0.395, 0.274, 0.704]
+            }
+          }
+        }
+      },
+      "longer": {
+        "apps": {
+          "hosts": {
+            "E": {
+              "seed": 842965,
+              "rounds": 24
+            },
+            "F": {
+              "seed": 842966,
+              "rounds": 24
+            }
+          },
+          "order": ["base", "simple"],
+          "processCpuChange": {
+            "simple": {
+              "total": [0.384, 0.0, 0.895],
+              "server-position-feed": [0.384, 0.0, 0.895]
+            }
+          },
+          "fuel": 1713766,
+          "sha256": "bfce8fbfa8614bc8dc60b66263f2296d4e2d650ed0727ae089aff0eeec1ea8ae"
+        }
+      },
+      "same": {
+        "apps": {
+          "hosts": {
+            "D": {
+              "seed": 297623,
+              "rounds": 64
+            },
+            "E": {
+              "seed": 297624,
+              "rounds": 72
+            },
+            "F": {
+              "seed": 297625,
+              "rounds": 72
+            }
+          },
+          "order": ["base", "on"],
+          "processCpuChange": {
+            "on": {
+              "total": [0.035, -0.077, 0.106],
+              "ten": [0.067, -0.046, 0.175],
+              "async-sse-pipeline": [0.332, 0.066, 1.027],
+              "css-linter-postcss": [-0.128, -0.338, 0.235],
+              "edge-api-hono": [-0.043, -0.555, 0.479],
+              "exact3-shop-page": [0.068, -0.931, 1.166],
+              "graphql-engine": [-0.137, -0.399, 0.12],
+              "prettier-format-js": [0.0, -0.117, 0.179],
+              "protocols-msgpack-xml-csv": [-0.15, -0.562, 0.183],
+              "react-dom-ssr": [-0.219, -0.502, 0.209],
+              "react-tsx-native": [0.12, -0.145, 0.575],
+              "search-etl-minisearch": [0.232, -0.203, 0.596],
+              "server-access-log": [0.274, -0.258, 0.963],
+              "server-position-feed": [0.161, -0.176, 0.53],
+              "spatial-delaunay-rbush": [-0.03, -0.36, 0.243]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "D": {
+              "seed": 297623,
+              "rounds": 10
+            },
+            "E": {
+              "seed": 297624,
+              "rounds": 12
+            },
+            "F": {
+              "seed": 297625,
+              "rounds": 12
+            }
+          },
+          "order": ["base", "on"],
+          "processCpuChange": {
+            "on": {
+              "total": [-0.165, -0.701, 0.853],
+              "fixed-deltablue": [-0.631, -1.324, 0.226],
+              "fixed-navier-stokes": [-0.441, -0.896, 0.002],
+              "fixed-ray": [0.1, -0.224, 0.478],
+              "fixed-splay": [-0.197, -0.871, 0.671]
+            }
+          },
+          "pairedProcessCpuMs": {
+            "D": {
+              "fixed-splay": [
+                [130.492, 134.387],
+                [119.282, 126.115],
+                [154.407, 146.751],
+                [170.093, 188.346],
+                [156.426, 155.879],
+                [152.369, 161.74],
+                [143.671, 145.388],
+                [141.806, 129.309],
+                [165.57, 161.417],
+                [127.452, 127.867]
+              ],
+              "fixed-deltablue": [
+                [1450.627, 1792.787],
+                [1377.059, 1312.944],
+                [1513.969, 1459.028],
+                [1616.803, 1603.987],
+                [1536.107, 1367.778],
+                [1433.552, 1408.529],
+                [1560.668, 1468.054],
+                [1382.124, 1403.541],
+                [1445.01, 1598.072],
+                [1184.344, 1249.313]
+              ],
+              "fixed-navier-stokes": [
+                [140.105, 139.083],
+                [137.382, 138.268],
+                [147.599, 186.082],
+                [143.163, 139.301],
+                [150.767, 150.027],
+                [122.769, 131.691],
+                [141.535, 139.428],
+                [172.071, 171.016],
+                [157.597, 138.005],
+                [127.908, 117.792]
+              ],
+              "fixed-ray": [
+                [1429.136, 1349.113],
+                [1154.923, 1250.83],
+                [1439.294, 1513.731],
+                [1432.678, 1411.683],
+                [1275.759, 1342.206],
+                [1274.765, 1556.327],
+                [1296.156, 1309.694],
+                [1212.838, 1427.428],
+                [1103.863, 1202.337],
+                [1231.122, 1202.568]
+              ]
+            },
+            "E": {
+              "fixed-splay": [
+                [94.704, 95.365],
+                [95.446, 93.971],
+                [95.028, 94.856],
+                [94.785, 95.533],
+                [95.325, 94.495],
+                [95.003, 95.34],
+                [95.373, 94.815],
+                [94.702, 94.5],
+                [94.566, 94.894],
+                [95.209, 94.359],
+                [94.566, 95.073],
+                [95.402, 94.79]
+              ],
+              "fixed-deltablue": [
+                [943.624, 941.687],
+                [947.728, 940.542],
+                [961.637, 939.2],
+                [944.385, 944.133],
+                [944.996, 935.259],
+                [954.72, 936.02],
+                [949.497, 938.568],
+                [952.782, 948.391],
+                [952.019, 945.272],
+                [943.463, 950.136],
+                [951.238, 935.004],
+                [944.44, 946.571]
+              ],
+              "fixed-navier-stokes": [
+                [95.019, 94.782],
+                [94.567, 95.004],
+                [94.599, 94.779],
+                [95.021, 94.332],
+                [95.41, 94.27],
+                [95.728, 95.746],
+                [95.136, 94.388],
+                [94.36, 94.768],
+                [94.593, 94.862],
+                [94.934, 94.109],
+                [94.676, 94.528],
+                [95.144, 94.772]
+              ],
+              "fixed-ray": [
+                [828.31, 825.94],
+                [824.987, 824.833],
+                [827.789, 831.748],
+                [825.048, 824.51],
+                [824.788, 824.855],
+                [821.911, 825.678],
+                [823.568, 822.031],
+                [821.765, 823.34],
+                [825.156, 824.456],
+                [828.197, 826.338],
+                [831.234, 824.235],
+                [823.782, 825.783]
+              ]
+            },
+            "F": {
+              "fixed-splay": [
+                [144.804, 153.103],
+                [128.239, 127.65],
+                [102.162, 101.04],
+                [100.594, 104.928],
+                [125.735, 129.241],
+                [107.966, 99.047],
+                [129.723, 121.121],
+                [136.209, 137.307],
+                [99.706, 98.336],
+                [99.252, 97.265],
+                [101.998, 100.13],
+                [96.558, 98.0]
+              ],
+              "fixed-deltablue": [
+                [1434.831, 1435.14],
+                [1322.234, 1314.914],
+                [1192.034, 1280.239],
+                [1132.385, 1164.222],
+                [1169.962, 1138.426],
+                [1185.46, 1205.976],
+                [1226.902, 1408.958],
+                [1318.002, 1088.941],
+                [1154.891, 1215.489],
+                [1004.882, 991.575],
+                [1178.659, 1159.68],
+                [988.922, 992.703]
+              ],
+              "fixed-navier-stokes": [
+                [144.06, 136.369],
+                [120.455, 122.152],
+                [120.428, 143.26],
+                [105.77, 108.894],
+                [121.334, 112.867],
+                [105.38, 102.748],
+                [113.478, 113.48],
+                [96.142, 95.823],
+                [112.683, 106.209],
+                [97.052, 96.076],
+                [136.339, 98.421],
+                [97.398, 97.18]
+              ],
+              "fixed-ray": [
+                [1215.145, 1315.525],
+                [1155.421, 1160.149],
+                [1057.047, 1067.378],
+                [1010.114, 1031.467],
+                [1239.326, 1091.25],
+                [1129.796, 1248.719],
+                [1379.253, 1117.181],
+                [1244.688, 1127.548],
+                [965.742, 938.795],
+                [885.754, 867.425],
+                [887.94, 890.213],
+                [965.815, 884.825]
+              ]
+            }
+          }
+        }
+      },
+      "twicetry": {
+        "fixed": {
+          "hosts": {
+            "R": {
+              "seed": 23082,
+              "rounds": 42
+            }
+          },
+          "order": ["base", "twice", "half"],
+          "processCpuChange": {
+            "half": {
+              "total": [0.55, 0.397, 1.009],
+              "fixed-eb": [0.55, 0.397, 1.009]
+            },
+            "twice": {
+              "total": [-0.151, -0.299, -0.003],
+              "fixed-eb": [-0.151, -0.299, -0.003]
+            }
+          },
+          "pairedProcessCpuMs": {
+            "R": {
+              "fixed-eb": [
+                [364.071, 381.488, 368.246],
+                [366.422, 364.166, 367.415],
+                [364.355, 365.681, 367.185],
+                [364.004, 364.455, 365.448],
+                [365.139, 364.938, 366.67],
+                [364.274, 364.787, 366.156],
+                [364.825, 363.706, 368.682],
+                [364.344, 366.963, 366.289],
+                [364.869, 364.385, 365.015],
+                [364.501, 363.118, 368.456],
+                [368.858, 364.066, 366.873],
+                [364.414, 363.262, 368.462],
+                [364.594, 379.928, 366.89],
+                [365.16, 364.805, 365.616],
+                [365.305, 364.019, 375.25],
+                [368.744, 363.006, 386.891],
+                [363.953, 363.079, 368.045],
+                [368.933, 363.233, 366.066],
+                [364.718, 363.658, 366.783],
+                [362.813, 363.188, 368.107],
+                [365.051, 365.638, 368.556],
+                [363.849, 367.199, 366.861],
+                [365.484, 364.463, 366.485],
+                [364.781, 364.651, 366.399],
+                [366.823, 363.639, 367.577],
+                [367.607, 370.331, 369.028],
+                [364.381, 364.099, 368.318],
+                [362.548, 363.723, 367.091],
+                [366.186, 365.53, 367.643],
+                [363.004, 363.716, 367.048],
+                [366.203, 378.549, 378.429],
+                [366.207, 364.368, 367.451],
+                [369.987, 364.187, 367.188],
+                [364.995, 365.026, 370.252],
+                [364.948, 367.025, 367.386],
+                [365.577, 364.961, 374.452],
+                [372.89, 364.832, 366.71],
+                [369.845, 363.322, 369.212],
+                [370.538, 363.578, 366.812],
+                [365.687, 365.039, 364.49],
+                [365.336, 365.281, 375.758],
+                [365.603, 363.901, 367.486]
+              ]
+            }
+          }
+        }
+      },
+      "twicerep": {
+        "apps": {
+          "hosts": {
+            "R": {
+              "seed": 681517,
+              "rounds": 42
+            }
+          },
+          "order": ["base", "twice"],
+          "processCpuChange": {
+            "twice": {
+              "total": [-0.259, -0.593, 0.082],
+              "ten": [-0.158, -0.254, 0.161],
+              "async-sse-pipeline": [-0.741, -3.833, 1.418],
+              "css-linter-postcss": [-0.478, -1.244, 0.349],
+              "edge-api-hono": [1.166, -0.009, 2.299],
+              "exact3-shop-page": [-3.408, -8.343, -0.313],
+              "graphql-engine": [0.059, -0.607, 0.682],
+              "prettier-format-js": [-0.023, -0.288, 0.33],
+              "protocols-msgpack-xml-csv": [-0.478, -1.299, 0.563],
+              "react-dom-ssr": [-0.148, -0.493, 0.218],
+              "react-tsx-native": [-1.568, -3.031, 0.764],
+              "search-etl-minisearch": [-0.58, -1.55, 0.101],
+              "server-access-log": [-0.692, -2.555, 1.607],
+              "server-position-feed": [-2.633, -4.153, -0.527],
+              "spatial-delaunay-rbush": [0.072, -1.031, 0.826]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "R": {
+              "seed": 681517,
+              "rounds": 60
+            }
+          },
+          "order": ["base", "twice"],
+          "processCpuChange": {
+            "twice": {
+              "total": [-0.217, -0.34, -0.1],
+              "fixed-eb": [-0.217, -0.34, -0.1]
+            }
+          },
+          "pairedProcessCpuMs": {
+            "R": {
+              "fixed-eb": [
+                [364.164, 385.59],
+                [365.536, 363.538],
+                [362.514, 364.624],
+                [373.156, 386.203],
+                [371.297, 364.53],
+                [365.064, 367.186],
+                [368.7, 371.796],
+                [365.718, 361.978],
+                [365.544, 363.624],
+                [365.582, 365.215],
+                [364.925, 363.851],
+                [364.475, 365.732],
+                [383.83, 363.706],
+                [378.167, 363.939],
+                [366.301, 364.147],
+                [365.259, 364.735],
+                [364.346, 364.672],
+                [366.373, 363.865],
+                [364.858, 364.668],
+                [365.613, 368.578],
+                [364.892, 365.222],
+                [370.646, 364.829],
+                [364.98, 370.591],
+                [365.948, 364.797],
+                [364.794, 364.344],
+                [365.293, 364.832],
+                [363.079, 364.567],
+                [365.217, 364.266],
+                [373.947, 381.283],
+                [365.064, 364.309],
+                [364.782, 367.655],
+                [381.304, 364.323],
+                [364.339, 363.508],
+                [365.142, 364.061],
+                [362.889, 365.569],
+                [363.511, 374.436],
+                [365.522, 364.219],
+                [367.71, 364.494],
+                [364.281, 395.796],
+                [365.105, 364.007],
+                [364.818, 363.254],
+                [370.103, 363.678],
+                [364.118, 365.672],
+                [364.183, 363.644],
+                [365.493, 364.252],
+                [365.478, 363.982],
+                [367.264, 362.642],
+                [370.61, 365.403],
+                [364.802, 365.322],
+                [365.646, 363.656],
+                [364.94, 383.862],
+                [365.331, 364.737],
+                [365.417, 363.915],
+                [381.9, 364.01],
+                [364.872, 366.3],
+                [364.405, 363.84],
+                [365.129, 367.997],
+                [365.804, 363.873],
+                [368.085, 364.469],
+                [365.5, 364.288]
+              ]
+            }
+          }
+        }
+      },
+      "trialall": {
+        "apps": {
+          "hosts": {
+            "R": {
+              "seed": 492474,
+              "rounds": 38
+            }
+          },
+          "order": ["base", "twice"],
+          "processCpuChange": {
+            "twice": {
+              "total": [-0.292, -0.464, 0.158],
+              "ten": [-0.153, -0.484, 0.05],
+              "async-sse-pipeline": [1.229, -1.046, 3.217],
+              "css-linter-postcss": [-0.329, -0.842, 0.311],
+              "edge-api-hono": [2.288, -0.606, 4.332],
+              "exact3-shop-page": [-0.48, -16.353, 4.258],
+              "graphql-engine": [-0.669, -1.278, -0.202],
+              "prettier-format-js": [0.02, -0.155, 0.448],
+              "protocols-msgpack-xml-csv": [-0.459, -1.243, -0.009],
+              "react-dom-ssr": [-1.187, -2.035, -0.461],
+              "react-tsx-native": [-0.288, -1.524, 2.213],
+              "search-etl-minisearch": [-0.773, -1.286, -0.109],
+              "server-access-log": [-0.312, -1.601, 4.119],
+              "server-position-feed": [-1.311, -2.38, 0.005],
+              "spatial-delaunay-rbush": [0.322, -0.688, 1.298]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "R": {
+              "seed": 492474,
+              "rounds": 18
+            }
+          },
+          "order": ["base", "twice"],
+          "processCpuChange": {
+            "twice": {
+              "total": [1.045, 0.181, 1.367],
+              "fixed-crypto": [0.462, -0.057, 0.954],
+              "fixed-deltablue": [0.185, -0.19, 1.743],
+              "fixed-eb": [-0.039, -0.502, 0.301],
+              "fixed-navier-stokes": [0.023, -0.552, 0.467],
+              "fixed-ray": [0.471, -0.546, 2.856],
+              "fixed-regexp": [5.661, 5.094, 6.044],
+              "fixed-richards": [-0.031, -1.215, 0.771],
+              "fixed-splay": [0.279, -0.857, 1.022]
+            }
+          },
+          "pairedProcessCpuMs": {
+            "R": {
+              "fixed-eb": [
+                [364.631, 364.143],
+                [363.295, 363.641],
+                [363.393, 364.697],
+                [365.815, 364.006],
+                [368.784, 371.155],
+                [365.375, 367.258],
+                [364.956, 363.496],
+                [365.327, 363.205],
+                [365.104, 363.83],
+                [364.58, 364.785],
+                [365.787, 363.783],
+                [364.541, 366.193],
+                [374.945, 363.613],
+                [364.682, 365.572],
+                [367.322, 363.04],
+                [367.474, 365.604],
+                [365.085, 367.021],
+                [365.114, 365.512]
+              ],
+              "fixed-deltablue": [
+                [172.996, 173.474],
+                [172.253, 171.925],
+                [172.74, 172.211],
+                [172.645, 174.79],
+                [176.055, 175.599],
+                [174.455, 173.868],
+                [172.963, 172.987],
+                [175.624, 171.895],
+                [170.702, 173.354],
+                [172.888, 176.889],
+                [174.566, 171.924],
+                [171.324, 175.168],
+                [172.687, 180.607],
+                [173.062, 172.94],
+                [173.408, 173.787],
+                [173.513, 173.776],
+                [174.164, 180.734],
+                [173.171, 177.196]
+              ],
+              "fixed-regexp": [
+                [239.112, 253.713],
+                [239.578, 251.193],
+                [239.312, 252.932],
+                [238.98, 251.385],
+                [241.804, 253.792],
+                [240.338, 252.942],
+                [239.617, 254.312],
+                [239.096, 252.42],
+                [236.539, 253.274],
+                [238.8, 252.248],
+                [240.369, 252.382],
+                [238.462, 252.725],
+                [237.698, 255.865],
+                [240.573, 252.095],
+                [239.37, 253.318],
+                [239.637, 251.445],
+                [237.792, 253.992],
+                [238.568, 252.792]
+              ],
+              "fixed-navier-stokes": [
+                [174.795, 173.237],
+                [176.49, 175.736],
+                [174.104, 171.51],
+                [172.59, 173.636],
+                [175.588, 177.33],
+                [173.814, 174.049],
+                [174.072, 174.918],
+                [173.202, 174.011],
+                [175.598, 173.834],
+                [173.285, 173.678],
+                [174.948, 173.632],
+                [175.575, 174.618],
+                [174.318, 173.344],
+                [173.877, 173.711],
+                [172.005, 173.61],
+                [173.681, 173.526],
+                [173.431, 173.829],
+                [174.349, 176.562]
+              ],
+              "fixed-richards": [
+                [143.762, 143.805],
+                [144.085, 142.138],
+                [142.175, 143.203],
+                [143.721, 143.588],
+                [144.015, 147.036],
+                [144.154, 145.265],
+                [144.171, 143.774],
+                [166.175, 143.309],
+                [152.448, 143.941],
+                [150.11, 144.776],
+                [146.251, 143.735],
+                [142.562, 143.675],
+                [141.214, 143.331],
+                [142.791, 144.263],
+                [145.479, 143.911],
+                [142.843, 144.954],
+                [142.87, 143.223],
+                [143.848, 143.7]
+              ],
+              "fixed-crypto": [
+                [352.955, 346.108],
+                [341.64, 351.055],
+                [382.148, 350.268],
+                [347.773, 343.98],
+                [351.504, 350.682],
+                [342.532, 359.311],
+                [344.391, 345.728],
+                [343.144, 358.95],
+                [344.226, 344.641],
+                [343.193, 346.467],
+                [343.761, 346.467],
+                [343.536, 344.314],
+                [345.364, 346.133],
+                [345.681, 343.091],
+                [343.524, 345.362],
+                [342.996, 346.596],
+                [344.907, 347.814],
+                [343.734, 347.632]
+              ],
+              "fixed-ray": [
+                [467.085, 502.341],
+                [473.066, 469.344],
+                [468.307, 475.531],
+                [474.909, 465.802],
+                [496.616, 476.409],
+                [467.192, 469.745],
+                [480.353, 497.711],
+                [469.661, 468.228],
+                [482.992, 554.33],
+                [536.673, 467.764],
+                [472.214, 488.138],
+                [468.032, 569.058],
+                [471.612, 475.317],
+                [466.475, 467.573],
+                [468.17, 479.126],
+                [584.27, 470.302],
+                [470.722, 468.687],
+                [469.386, 471.242]
+              ],
+              "fixed-splay": [
+                [146.482, 159.386],
+                [144.007, 144.949],
+                [143.724, 145.057],
+                [146.003, 144.142],
+                [144.412, 146.934],
+                [147.557, 144.727],
+                [144.096, 144.132],
+                [143.89, 147.855],
+                [142.615, 144.207],
+                [145.677, 141.922],
+                [144.64, 144.268],
+                [145.383, 146.158],
+                [145.067, 146.028],
+                [144.201, 143.834],
+                [145.231, 144.594],
+                [141.757, 151.947],
+                [147.519, 144.057],
+                [145.621, 143.6]
+              ]
+            }
+          }
+        }
+      },
+      "rxrep": {
+        "fixed": {
+          "hosts": {
+            "R": {
+              "seed": 492474,
+              "rounds": 36
+            }
+          },
+          "order": ["base", "twice"],
+          "processCpuChange": {
+            "twice": {
+              "total": [5.7, 5.493, 6.104],
+              "fixed-regexp": [5.7, 5.493, 6.104]
+            }
+          },
+          "pairedProcessCpuMs": {
+            "R": {
+              "fixed-regexp": [
+                [240.184, 252.689],
+                [240.046, 252.844],
+                [239.545, 253.199],
+                [239.452, 252.821],
+                [241.026, 252.492],
+                [238.929, 257.088],
+                [238.244, 256.382],
+                [238.491, 253.415],
+                [238.993, 252.075],
+                [239.536, 252.404],
+                [238.898, 252.121],
+                [235.791, 250.876],
+                [242.219, 251.218],
+                [237.907, 253.426],
+                [239.576, 256.039],
+                [238.439, 252.993],
+                [238.381, 251.207],
+                [242.324, 256.747],
+                [240.656, 251.607],
+                [242.042, 252.942],
+                [238.569, 252.183],
+                [239.573, 255.011],
+                [238.7, 252.308],
+                [239.092, 252.269],
+                [239.129, 254.425],
+                [240.101, 253.559],
+                [236.607, 255.333],
+                [240.097, 255.366],
+                [241.968, 252.569],
+                [242.9, 255.122],
+                [239.22, 254.127],
+                [237.275, 254.105],
+                [239.535, 252.765],
+                [240.765, 251.585],
+                [237.946, 251.742],
+                [238.117, 251.999]
+              ]
+            }
+          }
+        }
+      },
+      "tandemtry": {
+        "apps": {
+          "hosts": {
+            "R": {
+              "seed": 251352,
+              "rounds": 30
+            }
+          },
+          "order": ["base", "tandem"],
+          "processCpuChange": {
+            "tandem": {
+              "total": [0.361, -0.193, 0.483],
+              "ten": [0.288, -0.186, 0.622],
+              "async-sse-pipeline": [2.548, -0.403, 7.206],
+              "css-linter-postcss": [-0.336, -1.226, 0.503],
+              "edge-api-hono": [1.103, -0.457, 5.424],
+              "exact3-shop-page": [0.347, -1.874, 5.942],
+              "graphql-engine": [0.653, 0.162, 1.41],
+              "prettier-format-js": [0.455, 0.096, 0.945],
+              "protocols-msgpack-xml-csv": [-0.573, -1.018, 0.301],
+              "react-dom-ssr": [-0.756, -1.578, 0.002],
+              "react-tsx-native": [-0.258, -1.862, 1.388],
+              "search-etl-minisearch": [-0.48, -1.526, 0.02],
+              "server-access-log": [-0.299, -2.275, 1.892],
+              "server-position-feed": [-0.718, -3.277, 0.858],
+              "spatial-delaunay-rbush": [-0.124, -2.485, 0.283]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "R": {
+              "seed": 251352,
+              "rounds": 26
+            }
+          },
+          "order": ["base", "tandem"],
+          "processCpuChange": {
+            "tandem": {
+              "total": [2.075, 1.607, 2.439],
+              "fixed-eb": [0.471, -0.073, 0.703],
+              "fixed-regexp": [4.652, 4.425, 5.21]
+            }
+          },
+          "pairedProcessCpuMs": {
+            "R": {
+              "fixed-regexp": [
+                [239.883, 252.871],
+                [239.541, 252.761],
+                [241.629, 248.553],
+                [239.97, 250.669],
+                [239.495, 252.313],
+                [241.637, 252.989],
+                [238.768, 251.122],
+                [241.41, 252.673],
+                [240.129, 249.851],
+                [239.054, 250.144],
+                [238.761, 251.201],
+                [240.451, 251.232],
+                [239.751, 249.704],
+                [238.79, 250.285],
+                [240.978, 250.924],
+                [239.848, 250.745],
+                [240.375, 250.208],
+                [238.931, 251.392],
+                [240.41, 250.425],
+                [240.029, 250.097],
+                [237.895, 251.738],
+                [238.032, 254.007],
+                [239.772, 250.382],
+                [237.795, 250.835],
+                [238.61, 251.665],
+                [239.556, 250.086]
+              ],
+              "fixed-eb": [
+                [365.343, 368.017],
+                [364.363, 364.363],
+                [371.378, 372.162],
+                [367.263, 363.304],
+                [364.392, 366.832],
+                [364.694, 364.073],
+                [364.739, 371.04],
+                [364.505, 364.59],
+                [365.146, 368.007],
+                [369.647, 364.074],
+                [365.743, 367.832],
+                [368.683, 387.133],
+                [365.094, 367.482],
+                [376.367, 363.418],
+                [363.346, 364.693],
+                [366.488, 363.747],
+                [369.141, 367.571],
+                [363.191, 368.207],
+                [381.005, 363.68],
+                [364.603, 367.06],
+                [363.902, 368.819],
+                [365.943, 385.406],
+                [365.148, 367.563],
+                [364.274, 379.839],
+                [365.474, 366.621],
+                [369.114, 363.842]
+              ]
+            }
+          }
+        }
+      },
+      "isolatedtry": {
+        "apps": {
+          "hosts": {
+            "R": {
+              "seed": 251352,
+              "rounds": 30
+            }
+          },
+          "order": ["base", "isolated"],
+          "processCpuChange": {
+            "isolated": {
+              "total": [-0.573, -0.814, 0.036],
+              "ten": [-0.321, -0.903, -0.036],
+              "async-sse-pipeline": [0.242, -3.033, 2.494],
+              "css-linter-postcss": [-0.575, -0.839, 0.135],
+              "edge-api-hono": [-0.214, -2.401, 1.169],
+              "exact3-shop-page": [-0.456, -3.675, 5.239],
+              "graphql-engine": [-0.839, -1.749, -0.04],
+              "prettier-format-js": [-0.258, -0.475, 0.364],
+              "protocols-msgpack-xml-csv": [-0.942, -1.49, 0.127],
+              "react-dom-ssr": [-0.315, -1.133, 0.574],
+              "react-tsx-native": [-1.253, -3.344, 2.57],
+              "search-etl-minisearch": [-1.18, -2.099, -0.675],
+              "server-access-log": [1.121, -3.46, 2.56],
+              "server-position-feed": [-1.678, -3.663, -0.709],
+              "spatial-delaunay-rbush": [-0.391, -2.028, 0.04]
+            }
+          }
+        },
+        "fixed": {
+          "hosts": {
+            "R": {
+              "seed": 251352,
+              "rounds": 26
+            }
+          },
+          "order": ["base", "isolated"],
+          "processCpuChange": {
+            "isolated": {
+              "total": [0.913, 0.52, 1.155],
+              "fixed-eb": [0.193, -0.284, 0.566],
+              "fixed-regexp": [1.839, 1.397, 2.116]
+            }
+          },
+          "pairedProcessCpuMs": {
+            "R": {
+              "fixed-regexp": [
+                [235.974, 245.235],
+                [240.272, 242.273],
+                [238.116, 246.535],
+                [239.125, 244.186],
+                [238.924, 244.274],
+                [238.669, 242.906],
+                [240.719, 244.083],
+                [242.657, 247.493],
+                [238.8, 243.608],
+                [239.973, 241.826],
+                [238.956, 244.102],
+                [237.813, 243.429],
+                [240.972, 243.409],
+                [238.454, 243.391],
+                [239.933, 243.029],
+                [237.922, 244.649],
+                [240.004, 244.569],
+                [239.448, 242.495],
+                [238.262, 243.761],
+                [239.687, 242.573],
+                [240.43, 244.042],
+                [238.654, 242.349],
+                [238.905, 242.183],
+                [238.893, 242.716],
+                [240.457, 242.784],
+                [237.868, 243.257]
+              ],
+              "fixed-eb": [
+                [365.455, 362.622],
+                [364.304, 363.863],
+                [364.749, 363.546],
+                [363.632, 364.786],
+                [363.958, 366.254],
+                [363.651, 364.783],
+                [365.267, 364.229],
+                [364.273, 370.053],
+                [369.581, 363.746],
+                [366.756, 368.045],
+                [364.753, 366.578],
+                [366.824, 363.429],
+                [362.483, 365.682],
+                [363.505, 365.534],
+                [365.626, 387.492],
+                [364.997, 363.42],
+                [369.812, 381.019],
+                [363.822, 364.018],
+                [365.877, 369.614],
+                [364.359, 364.631],
+                [365.315, 362.772],
+                [364.511, 363.385],
+                [364.494, 364.383],
+                [363.312, 376.369],
+                [365.645, 370.082],
+                [379.331, 372.102]
+              ]
+            }
+          }
+        }
+      }
+    }
   }
 }

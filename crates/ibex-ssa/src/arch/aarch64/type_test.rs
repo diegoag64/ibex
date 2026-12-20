@@ -290,3 +290,37 @@ fn branch_tags_distinguish_objects_callables_and_immediates() {
         }
     }
 }
+
+#[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn ordered_and_unordered_branches_preserve_fuel() {
+    use super::packed::tests::{run, run_checked};
+    let src = r#"
+        function mask(a, b) {
+            var n = 0;
+            if (a <  b) n += 1;
+            if (a <= b) n += 2;
+            if (a >  b) n += 4;
+            if (a >= b) n += 8;
+            if (a == b) n += 16;
+            if (a != b) n += 32;
+            return n;
+        }
+        var values = [-Infinity, -0, 0, 0.125, Infinity, NaN];
+        var result = "";
+        for (var k = 0; k < 48; k++) result += mask(values[k % 6], 0);
+        print(result);
+    "#;
+    // Two digits per result. NaN makes only the != bit true.
+    let masks = ["35", "26", "26", "44", "44", "32"].concat().repeat(8);
+    for step in [u64::MAX, 1, 7, 19] {
+        let expected = run(src, step, false);
+        assert_eq!(expected.0.trim(), masks);
+        let compiled = run_checked(src, step, true, |vm| {
+            if step == u64::MAX {
+                assert!(vm.modules[0].jit_fns[1].is_some(), "mask did not compile");
+            }
+        });
+        assert_eq!(compiled, expected, "step {step}");
+    }
+}

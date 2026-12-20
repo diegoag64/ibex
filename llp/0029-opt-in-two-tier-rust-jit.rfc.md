@@ -210,6 +210,8 @@ crates/ibex-ssa/src/
 
 ## 5. Verification Along the Way (Honest TCB + Continuous Formal/Symbolic Checks)
 
+On macOS ARM64, [the comparison test](../crates/ibex-ssa/src/arch/aarch64/type_test.rs) checks all six numeric relations against zero. Both signed zeros compare equal. Only inequality holds for NaN. The JIT and interpreter must agree on every result, fuel pause and final charge. The unbounded run also checks that the function compiled. See [the December 20 trials](../bench/js-engines-m6.md#numeric-branches-and-avx2-record-copies).
+
 - **Honest `TCB.md` boundary:** Emitted native code (both Arm A `.o` and Arm B `--features jit`) is explicitly **OUTSIDE** `TCB.md`'s formally verified `T1b`/`T3` boundary (matching `ibex-aot` at `TCB.md:16`). Default verified & `ibex-agent` hardened profiles compile with `--features jit` off (`0 B` linked).
 - **Zero 6th blocking check:** `rules/RULES.md`'s 5 blocking checks (`build`, `test`, `lint`, `caps`, `ref-check`) remain untouched; formal proofs run asynchronously via `./scripts/verify-proofs.sh`.
 - **Built-in at every stage:**

@@ -1,5 +1,8 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, we kept the existing runtime and added [ARM64 comparison tests](#numeric-branches-and-avx2-record-copies). Branching directly saved 0.78% CPU on DeltaBlue but cost 0.23% across 13 apps. All three Ryzen record copy trials slowed RegExp.
+
+
 On December 20, 2026, we added tests for changes to a function’s methods and for values inside JSON arrays. [The runtime experiments](#function-methods-and-json-array-writes) sped up individual cases but slowed other applications. We kept the existing runtime.
 
 
@@ -12640,3 +12643,37 @@ Fixed-work RegExp on 450b also cost 8.95% more CPU across 14 rounds. These compa
 We used Rust 1.99.1, the release CLI with `--jit`, identical bytecode within comparisons, randomized rotation of engine order, answer checks and exact fuel checks. In-app repeats used high-resolution clocks for the ten standalone apps and 48 timed iterations per launch for the other three. The shared writer ran 54 rounds apiece on Minis E and F, then 104 on F for five apps, and 40 then 50 rounds on 450b. The nested-array test serialized 512 records 160 times per sample, with 48 rotations per Mini and 44 on 450b. Mini F also checked output against Bun 1.5.0 and Node 26.15.1. The function experiment on F led both peers on 2 of 8 V8-v7 scores, 1 of 13 standard in-app times and 9 of 13 process times.
 
 The `functionMethodsAndJsonArrays` entry in [the results](results-js-engines-m6-jit-followup.json) includes binary and input hashes, seeds, timings and test counts. Each percentage is a median of within-round ratios. We resampled rounds 4,000 times for the 95% intervals. Negative changes indicate less time.
+
+## Numeric branches and AVX2 record copies
+
+**Keep the runtime at [18e29b09](https://github.com/expo/ibex/commit/18e29b09641f15fba7ecb786f510690c7477c32e).** On December 20, 2026 we tested two changes on the workloads where Ibex trails Bun or Node. We kept [a regression test for the six numeric comparisons](../crates/ibex-ssa/src/arch/aarch64/type_test.rs). It checks signed zeros, infinities, a fraction and NaN against known answers. The JIT and interpreter must agree at each fuel pause.
+
+### Numeric comparisons on M6
+
+DeltaBlue dispatched 212,348,561 interpreter instructions on Mini D and 3,125,255 on 450b. On Mini F, the interpreter accounted for 9,864 of 26,172 sampled program counters. Allowing extra functions to compile with saved method calls still led to repeated exits at property reads.
+
+We also tried using allocated registers directly and branching on the flags from a final comparison. The branch required both outgoing argument lists and the set of values live in successor blocks to exclude the Boolean result. The following CPU changes compare separate release builds with the parent. Negative values favor the trial.
+
+| M6 variant | DeltaBlue | Splay | Eight fixed workloads | 13 applications |
+|---|---:|---:|---:|---:|
+| Read operands from registers (`simple`) | +0.32% | +0.13% | +0.26% | −0.06% |
+| Also branch on flags (`live`) | −0.78% | −0.87% | −0.17% | +0.23% |
+| Use registers only when both inputs are available and branch on flags (`flags`) | −0.31% | −0.09% | −0.11% | +0.22% |
+
+The first two rows share 18 fixed and 120 application rounds on E and F. The third uses 10 fixed and 96 application rounds on E. The position feed took 0.40% longer with the first variant in 192 further pairs. At 96 inner iterations, the change was +0.38% (0.00 to +0.90).
+
+We switched the third variant on and off in one executable across D, E and F. Across 208 paired rounds the change for the apps was +0.04% (−0.08 to +0.11). Across 34 paired rounds of DeltaBlue, NavierStokes, RayTrace and Splay the change was −0.17% (−0.70 to +0.85). The release comparisons include effects from the layout of other code.
+
+### Copying two records per loop on 450b
+
+We tried copying two 32-byte records before comparing the source address with the end of the span. For an odd number of records, the first iteration copied just one. Each record retained the AVX2 checks on the two fields that can hold references.
+
+EarleyBoyer used 0.15% less CPU in the first 42 rounds and 0.22% less in 60 additional pairs. The eight-workload run showed a RegExp regression that repeated at +5.70% (+5.49 to +6.10) over 36 more pairs. Two other ways of emitting the same loop also slowed RegExp. These measurements do not establish that RegExp executed the changed loop.
+
+| Ryzen variant | Rounds | EarleyBoyer | RegExp |
+|---|---:|---:|---:|
+| Emit each instruction (`twice`) | 18 | −0.04% | +5.66% |
+| Emit a constant byte sequence (`tandem`) | 26 | +0.47% | +4.65% |
+| Keep that emitter out of the caller (`isolated`) | 26 | +0.19% | +1.84% |
+
+All 27,050 timed launches matched their control answers and fuel totals. We rotated execution order within each workload. Totals sum process CPU times within a round before computing the ratio. Intervals use the central 95% of 4,000 bootstrap medians of paired rounds. The [branchAndRecordTrials data](results-js-engines-m6-jit-followup.json) include build and input hashes, per-workload estimates, instruction counts and selected raw pairs. All 228 SSA library tests passed on M6 both normally and under GC stress. The first Ryzen variant passed all 885 SSA tests in both configurations, including the AVX2 span and tag checks.
