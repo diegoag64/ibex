@@ -1148,7 +1148,13 @@ L_call_prop0_body: {
         uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
         if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_ARRAY_POP, 0)) {
             if (pop_array_element(cage, (uint32_t)ov, regs + dst)) NEXT_AT(ret_ip);
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+        } else if ((uint8_t)nch == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_MAP_KEYS &&
+                   !rd_u32(cage + (uint32_t)callee_v + OFF_NF_BOUND_CAP)) {
+            /* @ref LLP 0032.004#2.2 — enter only after resolving keys on this receiver. */
+            const uint8_t *next = ibex_open_map_keys(vm, cage, ics, regs, ip, ov);
+            if (next) NEXT_AT(next);
+#elif defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
         } else if ((uint8_t)nch == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_MAP_KEYS) {
             /* @ref LLP 0032.004#2.2 — keep the concrete native iterator. */
             if (ibex_try_coll_iter_create_fast(vm, cage, BID_MAP_KEYS, ov, regs + dst)) NEXT_AT(ret_ip);
@@ -1196,6 +1202,12 @@ L_call_prop1_body: {
         uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
         if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN, 1)) {
             uint32_t nbid = (uint32_t)(nch >> 32);
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+            /* @ref LLP 0032.004#2.2 — use the live native and the original argument. */
+            if ((nbid == BID_MAP_GET || nbid == BID_MAP_HAS || nbid == BID_SET_HAS) &&
+                !rd_u32(cage + (uint32_t)callee_v + OFF_NF_BOUND_CAP) &&
+                ibex_try_coll_lookup_fast(vm, cage, ov, &a0, (nbid << 16) | 1u, regs + dst)) NEXT_AT(ret_ip);
+#endif
             if (nbid == BID_STRING_CHAR_CODE_AT && (ov & PTAG_MASK) == PTAG_STRING && a0 < FIRST_TAG_BITS) {
                 const uint8_t *sc = cage + (uint32_t)ov;
                 uint64_t shdr; memcpy(&shdr, sc, 8);

@@ -224,3 +224,81 @@ fn edit_distance_keeps_wrapping_aliases_and_fuel_pauses() {
         }
     }
 }
+
+// @ref LLP 0032.003#2.3 — the first unhandled key still owns its effects and fuel.
+#[test]
+fn map_key_scan_preserves_iterators_getters_and_fuel_pauses() {
+    let source = r#"
+    function probe(map, text, ignore) {
+        for (let i=0; i<text.length; i++) {
+            for (const key of map.keys()) {
+                if (key !== ignore && text[i] === key[0]) {
+                    return map.get(key);
+                }
+            }
+        }
+        return -1;
+    }
+    let m = new Map([['aa',0],['bb',1],['cc',2],['dd',3],['ee',4],['ff',5]]);
+    for (let i=0; i<3; i++) print(probe(m,'f',''));
+    m.delete('cc');
+    print(probe(m,'f',''), probe(m,'d','dd'),probe(m,'x',''));
+    let reads = 0;
+    const key = { get 0() { ++reads; return 'g'; } };
+    m.set(key, 6);
+    print(probe(m,'g',''), reads);
+    print(probe(m,'x',''), reads);
+    m.delete(key);
+    const cleared = new Map([['aa',3], ['bb',4], ['cc',5]]);
+    cleared.set({get 0() { cleared.clear(); cleared.set('zz', 27); return 'k'; }}, 10);
+    print('changed', probe(cleared,'z',''));
+    m.set('',17);
+    m.set(1,18);
+    m.set('é',7);
+    m.set('丼',8);
+    print(probe(m,'é',''), probe(m,'丼',''),probe(m,'b',''));
+    let n = new Map([['aa',11],['bb',12],['zz',19]]);
+    m.get = n.get.bind(n);
+    print(probe(m,'b',''));
+    m.keys = n.keys.bind(n);
+    print(probe(m,'z',''));
+    m.has = () => 'shadow';
+    print(m.has('aa'), n.has('aa'), new Set(['aa']).has('bb'));
+    const p = Object.getPrototypeOf(n.keys());
+    const next = p.next;
+    let steps = 0;
+    p.next = function() { ++steps; return next.call(this); };
+    print(probe(n,'z',''),steps);
+    p.next = next;
+    Object.defineProperty(n, 'keys', {get() { print('get keys'); return Map.prototype.keys; }});
+    print(probe(n,'x',''));
+"#;
+    let long = source.replace(
+        "return map.get(key);",
+        &format!(
+            "{}return map.get(key);",
+            "if (key === ignore) return 17;".repeat(20)
+        ),
+    );
+    // The indexed read always produces a string here. Concatenation
+    // keeps the reference loop on ordinary dispatch with identical fuel.
+    let scalar = source.replace("text[i] ===", r#"(text[i] + "") ==="#);
+    let expected = run(&scalar, u64::MAX).0;
+    for marker in [
+        "5 -1 -1",
+        "6 1",
+        "-1 2",
+        "changed 27",
+        "7 8 1",
+        "shadow true false",
+        "19 3",
+    ] {
+        assert!(expected.contains(marker), "{marker}: {expected}");
+    }
+    assert_eq!(expected.matches("get keys").count(), 1);
+    for step in [1, 2, 3, 7, 17, u64::MAX] {
+        let reference = run(&scalar, step);
+        assert_eq!(run(source, step), reference, "short jumps, step {step}");
+        assert_eq!(run(&long, step), reference, "long jumps, step {step}");
+    }
+}

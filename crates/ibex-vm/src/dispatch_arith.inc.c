@@ -38,6 +38,14 @@
 L_load_true_plain:
 #endif
         regs[ip[1]] = ETAG_TRUE;
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+        if (ip[OP_LEN_LOAD_TRUE] == OP_ITER_NEXT || ip[OP_LEN_LOAD_TRUE] == OP_ITER_NEXT8) {
+            vm->fuel_budget_left = budget;
+            const uint8_t *next = ibex_filter_keys_interp(vm, regs, ip);
+            budget = vm->fuel_budget_left;
+            NEXT_AT(next);
+        }
+#endif
         NEXT_AT(ip + OP_LEN_LOAD_TRUE);
     }
     OP_LABEL(OP_LOAD_FALSE, load_false) { regs[ip[1]] = ETAG_FALSE; NEXT_AT(ip + OP_LEN_LOAD_FALSE); }

@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [scanning Map keys in the ARM64 interpreter](#scanning-map-keys-in-the-arm64-interpreter) reduced MiniSearch CPU by another 7.40%. Together with [byte-backed edit distance](#byte-backed-edit-distance-in-the-interpreter) and the earlier interpreter changes, MiniSearch used 34.04% less CPU than at `4e00e064`.
+
 On December 20, 2026, [reusing completed bytecode checks](#reusing-completed-bytecode-checks-in-the-interpreter) reduced total application CPU time without a JIT by 1.63% on two M6s and 0.73% on Linux x86-64. The cumulative decrease on the M6s was 2.22% against `4e00e064`.
 
 On December 20, 2026, [shorter native calls and literal concatenation](#native-calls-and-literal-suffixes-without-a-jit) cut Exact shop execution time by 5.00% on M6 Macs with JIT support compiled out. Across all 13 applications the interpreter used 0.95% less CPU than the fixed baseline, including the interval search below.
@@ -14204,3 +14206,23 @@ The eight fixed V8 workloads together used 1.32% less CPU on E versus the parent
 Both platforms passed 236 VM tests without JIT support, 25 bytecode tests and three fuel and allocation stress tests. The new test compares both assignment orders against ordinary dispatch, including fuel pauses, aliased rows, byte wraparound, accessors and replaced methods. E also passed 83 conformance tests with and without GC stress, five real libraries and 107 core Test262 cases. The [mobile builds](jitless-arm-mobile.md#interpreter-builds-on-december-20-2026) passed. There are no new device measurements.
 
 See `interpreterDistanceRows` in the [raw measurements](results-js-engines-m6-jit-followup.json) for the clocks, intervals, hashes, instruction counts and rejected experiments.
+
+## Scanning Map keys in the ARM64 interpreter
+
+The interpreter can now scan consecutive string keys that fail an indexed character comparison. It keeps the actual iterator and resumes at the first unhandled key. A getter, custom iterator method or change to the map can still run through ordinary dispatch. The same change shortens direct calls to the native collection methods.
+
+On December 20, 2026, E and F each ran 81 rounds of 13 applications with Rust 1.99.1 release builds without a JIT. Each group of three rounds balanced all three binaries across launch positions. The table shows median paired changes in process CPU. The 95% intervals resample complete groups within each host 4,000 times.
+
+| Workload | Fixed baseline `4e00e064` | Parent `50fc2076` |
+|---|---:|---:|
+| All 13, summed within each round | −7.31% (−7.43 to −7.23%) | −0.83% (−1.00 to −0.67%) |
+| MiniSearch | −34.04% (−34.26 to −33.82%) | −7.40% (−7.65 to −7.04%) |
+| Exact shop | −3.55% | 0.00% (−0.83 to +1.01%) |
+| PostCSS | −11.43% | +0.39% (−0.09 to +0.72%) |
+| GraphQL | −2.85% | +0.38% |
+| React server rendering | −1.36% | +0.42% |
+| Prettier | −2.50% | +0.21% |
+
+MiniSearch retired about 788 million instructions on each Mac, down from 851–852 million. In 60 more rounds on F with a high-resolution application clock, execution fell 7.62% against the parent (7.10 to 8.66%). The [regression issue](../issues/20261219-recover-m6-regexp-and-application-time.md) tracks the smaller increases. Twelve additional rounds on E covered fixed DeltaBlue, RayTrace and Richards. No individual difference was conclusive. All measured executions checked the result and fuel.
+
+E passed 237 VM tests, 25 bytecode tests, three allocation and fuel tests, 83 conformance tests both normally and with GC stress, five real libraries and 107 core Test262 cases. The new test compares short and long branches with ordinary dispatch at six fuel budgets. F passed 297 JIT-enabled VM tests and its release JIT binary matched the parent byte for byte. The [mobile builds](jitless-arm-mobile.md#interpreter-builds-on-december-20-2026) passed. See `interpreterMapKeys` in the [raw measurements](results-js-engines-m6-jit-followup.json).

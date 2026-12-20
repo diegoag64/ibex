@@ -177,3 +177,7 @@ Six interpreter rounds on F suggested CPU increases against the fixed baseline o
 ## Interpreter edit distance on December 20
 
 Against `bd6b66ba`, the [row change](../bench/js-engines-m6.md#byte-backed-edit-distance-in-the-interpreter) raised process CPU by 0.50% for protocols (+0.39 to +0.79%) and 0.49% for Delaunay and RBush (+0.24 to +0.98%) in 162 rounds on E and F. Both comparisons against `4e00e064` include zero. In 60 rounds using application clocks on E, protocols took 0.61% longer (+0.29 to +0.89%), Delaunay and RBush 0.62% longer (+0.43 to +0.80%) and React TSX 0.26% longer (+0.05 to +0.49%) than the parent. React TSX process CPU was unchanged. Check the cost of the new forward branch probe and the layout of dispatch before drawing a conclusion about the cause. Preserve both the MiniSearch gain and exact pause behavior. See `interpreterDistanceRows` in the [measurements](../bench/results-js-engines-m6-jit-followup.json).
+
+## Interpreter collection calls on December 20
+
+Against `50fc2076`, the [Map change](../bench/js-engines-m6.md#scanning-map-keys-in-the-arm64-interpreter) raised process CPU in 162 paired rounds for GraphQL (+0.38%, +0.20 to +0.54%), Prettier (+0.21%, +0.03 to +0.41%) and React server rendering (+0.42%, +0.22 to +0.71%). In 60 high-resolution execution rounds on F, React server rendering rose 0.58% (+0.27 to +0.99%), PostCSS 0.76% (+0.46 to +1.13%) and async SSE 0.42% (+0.08 to +0.93%). Each CPU result remains below the fixed baseline `4e00e064`. Keep the MiniSearch reduction while recovering these increases.

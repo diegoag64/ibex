@@ -324,6 +324,15 @@ IBEX_ALWAYS_INLINE const uint8_t *after_load_str8(const uint8_t *load) {
 }
 #endif
 
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+const uint8_t *ibex_open_map_keys(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint64_t map
+);
+#ifndef IBEX_JIT
+const uint8_t *ibex_filter_keys_interp(VmState *, uint64_t *, const uint8_t *);
+#endif
+#endif
+
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 #include "dispatch_map_lookup.h"
 
@@ -347,10 +356,6 @@ IBEX_ALWAYS_INLINE uint32_t cached_map_method(
     memcpy(&header, cage + slot, 8);
     return (uint8_t)header == CELL_NATIVE_FN ? (uint32_t)(header >> 32) : 0;
 }
-
-const uint8_t *ibex_open_map_keys(
-    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint64_t map
-);
 
 IBEX_ALWAYS_INLINE int try_cached_map_lookup(
     VmState *vm, uint8_t *cage, const PicEntry *first, uint64_t receiver,

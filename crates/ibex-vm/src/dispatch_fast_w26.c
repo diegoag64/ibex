@@ -16,7 +16,7 @@
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 #include <string.h>
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
 #include "ibex_isa_gen.h"
 #endif
 
@@ -83,7 +83,7 @@ int ibex_try_coll_iter_create_fast(
     return 1;
 }
 
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
 /* @ref LLP 0032.004#2.2 — NULL retries the call. After allocation,
  * resume at the first unhandled instruction so keys() runs only once.
  * The fresh object fails IsFastArray. A clean epoch proves that opening
@@ -708,13 +708,13 @@ int ibex_try_str_starts_ends_with_fast(
     return 1;
 }
 
-#ifdef IBEX_JIT
+#if defined(IBEX_JIT) || defined(__aarch64__)
 /* @ref LLP 0032.003#2.3 — batch the string rejects of a Map.keys() filter.
  * Entry and fallback are at IterNext with the done flag set. A hit advances
  * to the matching arm, all other exits stop before advancing the next key.
  * Cached characters are all strings. Compare their cage offsets during the
  * scan and add the common tag only when publishing the final registers. */
-IBEX_ALWAYS_INLINE int jit_cached_offset(const VmState *vm, const uint8_t *cage,
+IBEX_ALWAYS_INLINE int cached_ascii_offset(const VmState *vm, const uint8_t *cage,
                                          uint32_t off, uint32_t index, uint32_t *out) {
     const uint8_t *s = cage + off;
     uint64_t header;
@@ -726,7 +726,11 @@ IBEX_ALWAYS_INLINE int jit_cached_offset(const VmState *vm, const uint8_t *cage,
     return 1;
 }
 
+#ifdef IBEX_JIT
 int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outputs) {
+#else
+static int filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outputs) {
+#endif
     /* Each byte identifies a verified register. The top two input bytes
      * encode the fixed index, output byte five enables the empty-key test. */
     const uint8_t ri = inputs, rn = inputs >> 8, rs = inputs >> 16, rx = inputs >> 24;
@@ -750,13 +754,17 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
     double d = u64_to_f64(key);
     uint32_t wanted;
     if (!(d >= 0.0 && d <= 2147483647.0) || (double)(uint32_t)d != d ||
-        !jit_cached_offset(vm, cage, (uint32_t)str, (uint32_t)d, &wanted)) return 0;
+        !cached_ascii_offset(vm, cage, (uint32_t)str, (uint32_t)d, &wanted)) return 0;
     uint64_t nhdr, ihdr;
     uint8_t *it = cage + (uint32_t)iv;
     memcpy(&nhdr, cage + (uint32_t)nv, 8);
     memcpy(&ihdr, it, 8);
     if ((uint8_t)nhdr != CELL_NATIVE_FN || (nhdr >> 32) != BID_ITERATOR_NEXT ||
         (uint8_t)ihdr != CELL_OBJECT || (ihdr >> 32) != vm->iter_obj_shape) return 0;
+#ifndef IBEX_JIT
+    if (rd_u32(cage + (uint32_t)nv + OFF_NF_BOUND_CAP) ||
+        (uint16_t)(ihdr >> 16) < 4u || rd_u32(it + 12) != vm->iter_protos[1]) return 0;
+#endif
     /* @ref LLP 0032.004#2.2 — hand clear, exhaustion and long tombstone
      * runs to ibex_try_iter_next_raw with the original cursor intact. */
     uint32_t *sl = (uint32_t *)(it + OFF_OBJ_SLOTS);
@@ -789,7 +797,7 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
             continue;
         }
         uint32_t candidate;
-        if (!jit_cached_offset(vm, cage, sv & ~STAG_MASK, inputs >> 48, &candidate)) break;
+        if (!cached_ascii_offset(vm, cage, sv & ~STAG_MASK, inputs >> 48, &candidate)) break;
         cursor = p + 2;
         value = candidate;
         if (candidate == wanted) break;
@@ -807,10 +815,65 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
     regs[right] = PTAG_STRING | value;
     if (value != wanted) return 0;
     regs[done] = ETAG_FALSE;
+#ifdef IBEX_JIT
     vm->map_key_slot = slot;
+#endif
     return 1;
 }
 
+#ifndef IBEX_JIT
+/* @ref LLP 0032.003#2.3 — LoadTrue has committed. Verify the whole
+ * rejection path before passing its register layout to the shared scan.
+ * A partial scan leaves the done flag set for the next IterNext. */
+const uint8_t *ibex_filter_keys_interp(VmState *vm, uint64_t *regs, const uint8_t *ip) {
+    const uint8_t *step = ip + OP_LEN_LOAD_TRUE;
+    const uint8_t *clear = step + OP_LENGTHS[*step];
+    if (*clear != OP_LOAD_FALSE || clear[1] != ip[1]) return step;
+    const uint8_t *mov = clear + OP_LEN_LOAD_FALSE;
+    if (*mov == OP_JMP8 && (int8_t)mov[1] > 0) mov += mov[1];
+    if (*mov != OP_MOV || mov[2] != step[1]) return step;
+
+    const uint8_t *skip = mov + OP_LEN_MOV;
+    int exclude = (*skip == OP_JSTRICT_EQ || *skip == OP_JSTRICT_EQ8) && skip[1] == mov[1];
+    const uint8_t *read = exclude ? skip + OP_LENGTHS[*skip] : skip;
+    if (*read != OP_GET_BY_VAL) return step;
+    const uint8_t *key = read + OP_LEN_GET_BY_VAL;
+    if (*key != OP_GET_BY_IDX || key[2] != mov[1]) return step;
+    const uint8_t *ne = key + OP_LEN_GET_BY_IDX;
+    if ((*ne != OP_JSTRICT_NEQ && *ne != OP_JSTRICT_NEQ8) ||
+        ne[1] != read[1] || ne[2] != key[1] || read[1] == key[1] || read[1] == mov[1]) return step;
+    int32_t offset = *ne == OP_JSTRICT_NEQ ? rd_i16(ne + 3) : (int8_t)ne[3];
+    if (offset <= 0) return step;
+    const uint8_t *reject = ne + offset;
+    if (exclude) {
+        int32_t empty = *skip == OP_JSTRICT_EQ ? rd_i16(skip + 3) : (int8_t)skip[3];
+        if (skip + empty != reject) return step;
+    }
+    if (*reject != OP_JTRUE && *reject != OP_JTRUE8) return step;
+    const uint8_t *back = reject + OP_LENGTHS[*reject];
+    if (*back != OP_JMP && *back != OP_JMP8) return step;
+    int32_t edge = *back == OP_JMP ? rd_i16(back + 1) : (int8_t)back[1];
+    if (back + edge != ip) return step;
+
+    /* Only the first six inputs and the first five outputs are register
+     * numbers. The remaining bytes encode the index and optional test. */
+    uint8_t inputs[8] = {step[2], step[3], read[2], read[3], exclude ? skip[2] : step[2], reject[1], key[3], 0};
+    uint8_t outputs[8] = {ip[1], step[1], mov[1], read[1], key[1], exclude, 0, 0};
+    for (unsigned j = 0; j < 5; j++) {
+        if (j && outputs[j] == outputs[0]) return step;
+        for (unsigned k = 0; k < 6; k++) if (outputs[j] == inputs[k]) return step;
+    }
+    uint64_t in = 0, out = 0;
+    for (unsigned j = 0; j < 8; j++) {
+        in |= (uint64_t)inputs[j] << (8 * j);
+        out |= (uint64_t)outputs[j] << (8 * j);
+    }
+    return filter_keys(vm, regs, in, out) ? ne + OP_LENGTHS[*ne] : step;
+}
+#endif
+#endif
+
+#ifdef IBEX_JIT
 /* @ref LLP 0032.003#2.3 — compare contiguous indexed characters until
  * mismatch or exhaustion. Defer the whole loop on fuel or guard failure. */
 int ibex_jit_compare_prefix(VmState *vm, uint64_t *regs, uint64_t args) {
