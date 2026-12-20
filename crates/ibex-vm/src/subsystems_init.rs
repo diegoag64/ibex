@@ -20,6 +20,23 @@ use ibex_value::{HeapPtr32, Value};
 // 1. JSON subsystem
 // ---------------------------------------------------------------------------
 
+fn parse_two_byte_json(vm: &mut Vm, ptr: HeapPtr32) -> Result<Value, Value> {
+    // Finish reading the cell before the parser can allocate and move it.
+    let (raw, _, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
+    let units = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c));
+    let mut text = String::with_capacity(raw.len());
+    for ch in char::decode_utf16(units) {
+        let Ok(ch) = ch else {
+            // JSON strings may contain lone surrogates. Preserve them via WTF-8.
+            drop(text);
+            let units = unsafe { crate::string::heap_string_to_utf16_units(&vm.heap, ptr) };
+            return crate::json::json_parse_utf16(vm, &units);
+        };
+        text.push(ch);
+    }
+    crate::json::json_parse(vm, &text)
+}
+
 #[inline(never)]
 fn parse_inline_ascii_json(vm: &mut Vm, ptr: HeapPtr32) -> Result<Value, Value> {
     let (raw_ptr, byte_len) = unsafe {
@@ -128,13 +145,7 @@ fn call_json_subsys(vm: &mut Vm, id: BuiltinId, args: &[Value]) -> Result<Value,
                 {
                     parse_inline_ascii_json(vm, ptr)
                 } else if (hdr.flags() & ibex_heap::FLAG_TWO_BYTE) != 0 {
-                    let units = unsafe { crate::string::heap_string_to_utf16_units(&vm.heap, ptr) };
-                    if crate::string::has_unpaired_surrogate(&units) {
-                        crate::json::json_parse_utf16(vm, &units)
-                    } else {
-                        let s = unsafe { heap_string_to_rust(&vm.heap, ptr) };
-                        crate::json::json_parse(vm, &s)
-                    }
+                    parse_two_byte_json(vm, ptr)
                 } else {
                     let s = unsafe { heap_string_to_rust(&vm.heap, ptr) };
                     crate::json::json_parse(vm, &s)
