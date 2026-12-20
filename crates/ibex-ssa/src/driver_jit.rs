@@ -441,7 +441,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             if !try_ssa && meta.exc_count == 0 && m.jit_despec_pcs.get(fn_id as usize)?.is_empty()
                 && let Some(hints) = crate::snapshot::static_leaves(vm, mod_id, &insts)
             {
-                #[cfg(all(unix, target_arch = "x86_64"))]
+                #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
                 if threshold.is_none() && env_max_fn.is_none()
                     && vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?.defer_once((mod_id, fn_id))
                 {

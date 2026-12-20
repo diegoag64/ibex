@@ -1035,8 +1035,7 @@ impl<'a> Arm64Emitter<'a> {
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::PutById { obj, atom, ic, val, deopt }
-                if self.direct_stores || (self.result_branch || self.cold_calls && self.hir.factory_loop)
-                    && self.can_store_field(*deopt) => {
+                if self.can_cache_store(*deopt) => {
                 self.cached_store(*obj, *atom, *ic, *val, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]

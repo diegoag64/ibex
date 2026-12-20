@@ -7,6 +7,18 @@ pub(super) fn enabled() -> bool {
 }
 
 impl Arm64Emitter<'_> {
+    // @ref LLP 0032.001#2.3 — a cached store after an inlined predicate
+    // can miss only at the caller's own write, after the charge.
+    pub(super) fn can_cache_store(&self, deopt: u32) -> bool {
+        #[cfg(target_os = "macos")]
+        let predicate = !self.hir.type_frames.is_empty();
+        #[cfg(not(target_os = "macos"))]
+        let predicate = false;
+        self.direct_stores
+            || (predicate || self.result_branch || self.cold_calls && self.hir.factory_loop)
+                && self.can_store_field(deopt)
+    }
+
     // @ref LLP 0032.001#2.3 — a miss must never replay a charged inline body.
     pub(super) fn can_store_field(&self, deopt: u32) -> bool {
         self.direct_stores

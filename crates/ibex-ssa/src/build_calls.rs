@@ -4,6 +4,20 @@ use crate::hir::{BlockId, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, ValId, V
 use crate::snapshot::{FeedbackSnapshot, IcHint};
 use ibex_bc::format::ModuleView;
 
+// @ref LLP 0032.003#2.1 — the predicted method can live on a function's
+// property object. Keep the original read, which checks both layouts.
+pub(crate) fn saved_predicate(snap: &FeedbackSnapshot, tail: &[ibex_bc::decode::DecodedInst]) -> bool {
+    use ibex_bc::decode::DecodedOp::{CallThis2, GetById};
+    if snap.mono_callees.is_empty() {
+        return false;
+    }
+    let GetById { dst, obj, .. } = tail[0].op else { return false };
+    tail[1..].iter().take(8).any(|d| {
+        matches!(d.op, CallThis2 { callee, this_r, .. } if callee == dst && this_r == obj)
+            && snap.mono_callees.contains_key(&((d.pc + d.len) as u32))
+    })
+}
+
 // @ref LLP 0032.002#2.4 — a branchy method can repeatedly read and update its own fields.
 pub(crate) fn field_branches(code: &[ibex_bc::decode::DecodedInst]) -> bool {
     use ibex_bc::decode::DecodedOp::*;

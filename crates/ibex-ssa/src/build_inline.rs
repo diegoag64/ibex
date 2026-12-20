@@ -101,6 +101,12 @@ pub(crate) fn run_post_ssa_leaf_inlining(
                 {
                     let saved_len = hir.blocks[bi].insts.len();
                     if needs_guard {
+                        // @ref LLP 0032.003#2.1 — reserve room for the omitted
+                        // predicate frame before any of its work is charged.
+                        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                        if args.len() == 2 && snap.mono_callees.get(&post_pc) == Some(&cfid) {
+                            hir.type_frames.push((cfid, meta.num_regs));
+                        }
                         hir.emit(
                             bb,
                             bc_pc,

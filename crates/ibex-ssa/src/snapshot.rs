@@ -1281,7 +1281,7 @@ pub(crate) fn static_leaves(
     {
         return Some(hints);
     }
-    if !cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+    if !cfg!(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))
         || !(18..=128).contains(&body.len())
         || body
             .iter()

@@ -10,6 +10,8 @@ On the shop page alone, enabling the JIT increased in-app time by 8.7% (+2.1 to 
 
 [Exact #7223](https://github.com/expo/exact/pull/7223) moved both the workspace and Test262 lockfiles to [Ibex `eb230598`](https://github.com/expo/ibex/commit/eb230598adfbd4f3bef810cd5325392e8a751203). We checked the normal dependencies at the [merged revision](https://github.com/expo/exact/commit/117ec954ad7cee6b7cf87c5dc0d1e24906790c74) with `cargo tree --locked --no-default-features --features ibex-carrier -e normal -f "{p} [{f}]"`. We selected `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios`. Each includes the interpreter with SIMD, host time zones and web APIs. All three exclude the JIT, Node-API, libuv and the compiler.
 
+A repeat at [Exact `570d1c4a`](https://github.com/expo/exact/commit/570d1c4a16c5d69a9ba41a264ec96912e099d8be) found the same pin in both lockfiles. The three targets still use only `ibex-bc`, `ibex-heap`, `ibex-seam`, `ibex-value` and `ibex-vm` from Ibex, with the same features. The Pixel timings below are from the original measurement at `eb230598`.
+
 | Experimental JIT versus interpreter | Pixel 5, Android 14 | Pixel 10a, Android 16 |
 |---|---:|---:|
 | Shop and React, elapsed | +3.3% (+0.2 to +10.1) | +3.1% (−0.9 to +5.0) |

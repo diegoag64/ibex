@@ -773,8 +773,9 @@ pub fn build_hir(
                             && ((di_idx > 0 && failed_peer(&bb_insts[bi][di_idx - 1]))
                                 || bb_insts[bi].get(di_idx + 1).is_some_and(failed_peer))
                             && std::env::var_os("IBEX_JIT_NO_PAIR_FIELDS").is_none());
-                    if cfg.specialize_pic_shapes
-                        && !despec
+                    if cfg.specialize_pic_shapes && !despec
+                        && !(cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+                            && crate::build_calls::saved_predicate(snap, &bb_insts[bi][di_idx..]))
                         && let Some(&hint) = snap.ic_hints.get(&ic)
                         && !failed_reads.contains(&(atom, hint))
                     {
@@ -1493,7 +1494,6 @@ pub fn build_hir(
 
     // Store per-block parameter bytecode register mapping so backedge fuel pauses spill to exact `fp->regs[r]`.
     hir.block_param_bc_regs = bb_param_regs;
-
     hir.recompute_preds();
     Ok(hir)
 }

@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [inlining saved comparison methods on macOS ARM64](#saved-comparisons-on-macos-arm64) cut fixed DeltaBlue CPU time by 2.54% in 54 confirmation rounds across three M6 minis. Short Exact shop execution took 1.13% longer. The Linux x86-64 build retained the parent’s machine code.
+
 On December 20, 2026, [checking short JSON records as they are read](#checking-short-json-records-as-they-are-read) cut access-log execution time by 4.97% in longer M6 runs with JIT support, 3.49% on M6 without it and 5.73% on Ryzen 450b. Ibex finished ahead of both Bun and Node on the access log and the Exact shop page on all three comparison hosts.
 
 On December 20, 2026, [parsing repeated nested JSON records](#parsing-repeated-nested-json-records) cut Exact shop execution time by 5.41% in longer interpreter-only M6 runs. Ibex finished ahead of Bun and Node on that page on both M6 minis in the engine comparison and on 450b. Fixed Splay used 0.41% more CPU on M6.
@@ -13301,3 +13303,89 @@ The standard harness also ran the first ten applications 48 times per engine. Wh
 | M6 E | 3/8 | 2/13 | 3/13 | 9/13 |
 | M6 F | 3/8 | 3/13 | 3/13 | 9/13 |
 | Ryzen 450b | 6/8 | 3/13 | 4/13 | 13/13 |
+
+## Saved comparisons on macOS ARM64
+
+The M6 release JIT used **2.54% less CPU for fixed DeltaBlue** (95% interval 2.21 to 2.95% less) than `df84f720`. Elapsed time fell 2.64% (2.26 to 3.07% less). Each of the three minis ran 18 confirmation rounds. The short Exact shop workload took 1.13% longer inside the application. This change only affects the JIT. [Exact’s Android and iOS builds](jitless-arm-mobile.md#android-at-exacts-eb230598-pin) exclude it.
+
+### Why these calls
+
+On mini F, sampling fixed DeltaBlue found 37.5% of observations in interpreter dispatch and 13.1% in field reads. On 450b dispatch accounted for 10.3%. Forcing compilation of functions with no exception handlers increased fixed DeltaBlue CPU by 9.3% on D and roughly doubled RayTrace CPU on E in four exploratory rotations each.
+
+The narrower change admits a branchy caller that compares fields through multiple two-argument methods and writes the result. It waits another 512 calls by default. A method can live on a function’s separate property object, so checking the function against that object’s shape can send execution back to the interpreter. Keep the original lookup, evaluate the arguments in order and check the saved callee. Verify space for the omitted frame, finish the guarded comparison and charge its call once. A later store can resume at the write with the result intact. See [LLP 0032.003 §2.1](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md).
+
+Admitting the caller alone produced nine exits from function 58 on each of D and E. Keeping the original read moved those exits to the store at bytecode offset 185. Using the live store cache removed them. The updated JIT compiled 11 functions instead of 10 and reserved 256 KiB of code space instead of 192 KiB. The added function used 7,136 hot bytes and 13,092 cold bytes. Five pairs of counter readings on each of E and F showed 1.35% and 1.33% fewer instructions respectively.
+
+### DeltaBlue comparisons
+
+Use Rust 1.99.1 and `cargo build --locked --release -p ibex-cli --features jit --bin ibex3`. Run fresh processes with `--jit --print-fuel`, adding `--no-lockdown --max-heap-mb 512` for the fixed suite. Require matching answers and fuel, including 312,885,625 fuel for fixed DeltaBlue. The [data file](results-js-engines-m6-jit-followup.json) stores the inputs, builds and launch order under `savedComparisons`. Each block randomized the first order and rotated all positions. The percentages below use median paired changes and central 95% intervals from 4,000 bootstrap resamples of host and round pairs.
+
+| Comparison | Paired rounds | Change | 95% interval |
+|---|---:|---:|---:|
+| Initial fixed suite, DeltaBlue CPU | 18 | +1.65% | −2.01 to +4.51% |
+| Focused fixed work, CPU against parent | 72 | −3.31% | −4.33 to −2.60% |
+| Same executable, CPU against disabled path | 72 | −2.83% | −4.73 to −2.50% |
+| DeltaBlue alone, timed score against parent | 36 | +2.59% | +2.08 to +2.99% |
+| DeltaBlue alone, timed score against disabled path | 36 | +2.38% | +1.96 to +2.70% |
+| Shipping source, fixed CPU against parent | 54 | −2.54% | −2.95 to −2.21% |
+
+Setting `IBEX_JIT_NO_STATIC_LEAF=1` disabled admission in the same executable. For the isolated timed score, the only script change was to set `BenchmarkSuite.suites = [DeltaBlue]` before the runner. Higher scores are better. Results varied under shared load. Only F had a positive timed interval on its own. The full V8-v7 comparison below uses the unmodified suite. The confirmation build checks the target before slicing instructions. All three minis produced identical executable text to the focused build, including the same section size and offset.
+
+For correctness, 48 variants exercised mutable methods on functions and objects, getters, setters, deletion, coercion and exceptions. All 384 post-warmup calls produced the same aggregate result as Bun and Node. Ibex consumed 18,906 fuel in the interpreter, at the default JIT settings, at thresholds 4 and 37 and at threshold 4 with GC stress enabled. At the two explicit thresholds the Mac JIT compiled 50 functions, up from two. The regression test also checks the sequence of fuel pauses during method replacement and a throwing getter.
+
+### Application costs
+
+Across the first 180 M6 pairs total CPU for 13 applications moved −0.08% (−0.20 to +0.07%). The short shop page showed a repeatable cost. In 480 more rotations averaging two launches of each executable, in-app time rose 1.03% (+0.75 to +1.30%) and process CPU rose 0.67% (+0.44 to +0.95%). In 360 confirmation rounds the shipping build took 1.13% longer in the application (+0.80 to +1.52%) with no measurable change in process CPU (0.00%, −0.22 to +0.27%). Neither build compiled any functions on this page. Disabling the new path in the same executable changed in-app time by −0.26% (−0.95 to +0.31%).
+
+With 128 timed calls per process, the first 126 rotations showed +0.58% in-app time (−0.33 to +2.11%). Another 312 rotations compared each build with and without `--jit`. In-app time rose 0.89% (+0.66 to +1.04%) with the flag and 0.61% (+0.41 to +0.91%) without it. These two modes use the same JIT-capable build. A separate `--no-default-features` CLI build on D excluded the SSA crate and reproduced the shop answer and 17,558 fuel. See the [open application cost](../issues/20261219-recover-m6-regexp-and-application-time.md#shop-execution-after-df84f720).
+
+### Linux control
+
+The first cut checked the platform inside the helper. Forming a slice at the call site changed Linux code generation. In that build, Prettier used 1.51% more CPU in 60 pairs. The shipping build checks the target before taking the slice. Its Linux x86-64 `.text` matches the parent byte for byte. Of 258 differing bytes in the file, 20 are the build ID. The rest encode 235 source line numbers. Matching ELF relocations to source file names identified 157 in `build.rs`, 68 in `build_inline.rs` and 10 in `build_calls.rs`.
+
+In a follow-up with unequal executable name lengths, access-log in-app time rose 10.49% (+10.31 to +10.83%) even with identical machine code. Prettier used 0.66% more CPU and MiniSearch used 1.41% less.
+
+Repeating with two copies of each build and equal-length names gave −0.11% CPU on Richards in 24 rounds and +0.02% on GraphQL and +0.13% on Prettier in 68 rounds. All three intervals included zero. Access-log execution moved −3.49%, but the two copies of the parent differed by 6.54%. MiniSearch used 0.83% less CPU, a smaller difference than between identical copies of either build.
+
+To separate the file name from the file itself, give each of two identical files a short and a long name using hard links. In 112 rotations, access-log execution differed by 0.02% and 0.09% between names for the same file. At matching name lengths, it differed by 10.58% and 10.29% between the two files. The cost followed the particular file on this host. The cause remains unknown. These results do not support attributing a Linux speed change to this patch.
+
+### Per-workload comparison with Bun 1.5.0 and Node 26.15.1
+
+Each cell lists Ibex with the JIT, Bun and Node, in that order. Bold indicates that Ibex strictly beat both. The V8-v7 scores use three rotations per engine with higher scores better. Application execution times use milliseconds with lower times better. The first ten use 32 rounds with high-resolution clocks. The three smaller applications use the standard harness with 36 samples, two warm-ups and eight inner runs.
+
+| V8-v7 | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| Richards | 13531 / 90574 / 88601 | 14806 / 104494 / 89685 | 46450 / 47474 / 38871 |
+| DeltaBlue | 15829 / 164528 / 169546 | 17508 / 172145 / 221780 | **98522 / 65444 / 89431** |
+| Crypto | 43945 / 132355 / 89549 | 48178 / 168427 / 120892 | **57164 / 53784 / 48171** |
+| RayTrace | 35815 / 256258 / 242494 | 43690 / 346981 / 242568 | 76885 / 109000 / 104338 |
+| EarleyBoyer | 28902 / 149043 / 203116 | 33523 / 181404 / 213218 | 56351 / 72167 / 73503 |
+| RegExp | **56937 / 38314 / 28696** | **61218 / 49831 / 28696** | 17711 / 17928 / 10435 |
+| Splay | **74923 / 56783 / 48870** | **79657 / 74258 / 48838** | **44893 / 25887 / 44445** |
+| NavierStokes | **114747 / 71161 / 84355** | **121985 / 76426 / 87172** | **69154 / 42950 / 48282** |
+
+| Application | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| react-tsx-native | 6.921 / 5.881 / 11.707 | 6.284 / 4.351 / 8.812 | **12.813 / 13.031 / 29.578** |
+| react-dom-ssr | 18.393 / 12.066 / 15.766 | 14.719 / 8.878 / 12.194 | 42.855 / 30.272 / 38.535 |
+| edge-api-hono | **3.077 / 3.790 / 4.255** | **2.739 / 2.887 / 3.168** | 11.156 / 9.447 / 13.619 |
+| graphql-engine | 24.900 / 18.383 / 20.388 | 20.073 / 13.485 / 14.380 | **46.101 / 46.507 / 49.941** |
+| search-etl-minisearch | 20.650 / 20.078 / 27.088 | 16.820 / 14.015 / 18.883 | 44.154 / 41.883 / 56.846 |
+| css-linter-postcss | 15.465 / 8.472 / 9.560 | 12.505 / 6.561 / 7.044 | 30.533 / 21.901 / 30.561 |
+| prettier-format-js | 60.359 / 38.796 / 38.710 | 47.112 / 27.693 / 28.114 | 120.186 / 101.818 / 99.331 |
+| async-sse-pipeline | 2.725 / 2.261 / 3.403 | 2.503 / 1.786 / 2.519 | 7.944 / 5.885 / 9.130 |
+| protocols-msgpack-xml-csv | 29.226 / 16.503 / 19.035 | 23.956 / 12.021 / 14.396 | 54.163 / 40.334 / 52.690 |
+| spatial-delaunay-rbush | 17.878 / 11.190 / 13.504 | 14.328 / 8.631 / 10.462 | 26.922 / 21.621 / 33.790 |
+| exact3-shop-page | **0.184 / 0.203 / 0.316** | **0.145 / 0.151 / 0.231** | **0.439 / 0.442 / 0.742** |
+| server-access-log | **0.370 / 0.455 / 0.755** | **0.309 / 0.326 / 0.541** | **1.065 / 1.197 / 1.971** |
+| server-position-feed | **0.521 / 0.615 / 1.075** | 0.429 / 0.364 / 0.601 | 1.246 / 0.993 / 1.697 |
+
+The standard harness also ran the first ten applications 48 times per engine. Whole-process time includes startup. The counts exclude the V8-v7 composite. The two high-resolution comparisons use identical timed sources, expected answers and fuel. Their bytecode contains different input directory names. The binary and input hashes for both runs are in the data file.
+
+| Host | V8-v7 | Standard execution | Higher-resolution execution | Whole process |
+|---|---:|---:|---:|---:|
+| M6 E | 3/8 | 3/13 | 4/13 | 11/13 |
+| M6 F | 3/8 | 2/13 | 3/13 | 9/13 |
+| Ryzen 450b | 4/8 | 3/13 | 4/13 | 13/13 |
+
+RegExp, Splay and NavierStokes beat both peers on each M6. DeltaBlue still trails on those two hosts. It won on 450b, where the parent already has this optimization. The shop and access log beat both peers on all three hosts, though the shop margin over Bun on 450b was only 0.003 ms. Smaller margins and varying load make individual wins sensitive to the run. The two M6 hosts had one-minute load averages of 4.6 to 7.5 on E and 1.3 to 2.0 on F at the starts of the timed V8-v7 processes.

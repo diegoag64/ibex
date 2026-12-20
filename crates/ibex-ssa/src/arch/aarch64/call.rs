@@ -747,6 +747,51 @@ pub(super) fn assert_call_arity(argc: u32) {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
+fn saved_comparisons_keep_lookup_order_and_charge_once_before_stores() {
+    use super::packed::tests::run;
+    let src = r#"
+        function Order() {}
+        Order.less = function(a,b) { return a.key < b.key; };
+        Order.more = function(a,b) { return a.key > b.key; };
+        function update(out, a, b) {
+            if (Order.less(a.left, b.right)) out.rank = 1;
+            else out.rank = 2;
+            if (Order.more(a.left, b.right)) out.rank = 3;
+            else out.rank = 4;
+            return out.rank;
+        }
+        var a = {left:{key:1}}, b = {right:{key:2}}, x = {rank:0}, y = {pad:0, rank:0};
+        for (let i=0; i<36; i++) {
+            b.right.key = i & 1 ? 2 : 0;
+            print(update(i & 2 ? x : y, a, b));
+        }
+        var seen = 0;
+        Object.defineProperty(x, "rank", {
+            set(v) { seen++; print(v); }, get() { return seen; }
+        });
+        print(update(x,a,b));
+        Object.defineProperty(a,"left",{get() {
+            Order.less = function() { print("changed"); return false; };
+            print("arg");
+            return {key:1};
+        }});
+        print(update(x,a,b),update(x,a,b));
+        Object.defineProperty(Order,"more",{get() { print("get"); throw 42; }});
+        try { update(x,a,b); } catch (e) { print(e,seen); }
+    "#;
+    for step in [1, 7, 19, 53, u64::MAX] {
+        TYPE_LEAF.set(false);
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if std::env::var_os("IBEX_JIT_NO_STATIC_LEAF").is_none()
+        && std::env::var_os("IBEX_JIT_NO_ARM_CLOSURE").is_none()
+    {
+        assert!(TYPE_LEAF.get());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
 fn odd_argument_tail_survives_refills_and_callee_replacement() {
     use super::packed::tests::run;
     let src = r#"
