@@ -1,5 +1,8 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [checking two RegExp prefix bytes on ARM64](#checking-two-regexp-prefix-bytes-on-arm64) cut fixed RegExp CPU time by 7.92% on three M6 minis with the JIT and by 1.96% in a separate interpreter build. The x86-64 executable stayed byte-for-byte identical.
+
+
 On December 20, 2026, [writing similar JSON records together](#writing-arrays-of-similar-records) cut position-feed execution time by 13.01% on the M6 minis and 12.82% on Ryzen 450b. On M6 builds without the JIT the gain was 11.46%. The feed still trails Bun on both architectures.
 
 
@@ -13036,3 +13039,75 @@ The standard harness also ran the first ten applications 48 times per engine. Wh
 |---|---:|---:|---:|---:|
 | M6 E | 3/8 | 2/13 | 3/13 | 9/13 |
 | Ryzen 450b | 5/8 | 1/13 | 3/13 | 13/13 |
+
+## Checking two RegExp prefix bytes on ARM64
+
+The M6 builds spent 7.92% less CPU time on fixed RegExp with the JIT and 1.96% less in a separate interpreter build. Across all 13 applications the intervals for total CPU and execution time included zero.
+
+We compared [d40c24c1](https://github.com/expo/ibex/commit/d40c24c1427b0eb0a5622653fbecacb6a5e8891f) and the [ARM64 prefix filter](../llp/0003-es2024-runtime-regexp-and-snapshots.rfc.md) with Rust 1.99.1 in release mode. The table shows median paired changes in process CPU time, with central 95% intervals from 4,000 bootstrap resamples of the rounds. Each round ran both binaries on every selected workload. We randomized the order and reversed it in the next round.
+
+| Workload | Machine and build | Pairs | CPU change |
+|---|---|---:|---:|
+| RegExp | D, E and F with JIT | 30 | −7.92% (−9.37 to −7.03) |
+| RegExp | D built without JIT | 42 | −1.96% (−2.42 to −1.36) |
+| RegExp | F with JIT compiled in and switched off | 18 | −1.97% (−3.05 to −0.91) |
+| All eight fixed workloads | D, E and F with JIT | 30 | −0.60% (−1.05 to +1.49) |
+| All 13 applications | D, E and F with JIT | 348 | +0.06% (−0.10 to +0.40) |
+| All 13 applications | D built without JIT | 46 | −0.37% (−1.30 to +0.39) |
+
+On D, E and F the individual RegExp medians fell by 9.76%, 8.03% and 7.48%. Elapsed time across those 30 pairs fell by 7.84% (6.66 to 8.64%). In 12 separate pairs on F the median instruction count fell by 8.68%. On D, both interpreter executables occupied 3,351,360 bytes. The [Android comparison](jitless-arm-mobile.md#android-at-37fe55ef) uses fresh processes on two Pixels.
+
+### How the filter works
+
+In a sampled build of the parent, the C helper for RegExp kinds 12 through 15 accounted for 732 of 8,642 samples on D and 186 of 18,914 on 450b. For case-insensitive, unanchored literal prefixes the ARM64 interpreter used to examine one start at a time. It now compares the first two bytes at 16 possible starts using NEON. Setting bit 5 folds ASCII case but can make punctuation compare equal. The ordinary comparison verifies the entire prefix at every candidate. A full prefix still goes to the matcher. The tail has fewer than 16 complete starts and uses the original scalar loop.
+
+An initial one-byte NEON filter saved 7.23% on D. An early two-byte implementation saved 8.96% on F but its x86-64 counterpart cost 1.63% on 450b. Those figures use 36 pairs each. We retained the original SSE2 path. The Linux release hash matched the parent. We also dropped a cache for repeated batches of discarded replacements and an attempt to inline the lookup of previous matcher costs. Neither showed a consistent gain across machines.
+
+A separate test varied prefix lengths, punctuation, Latin-1 text, capitalization and the number of characters before a possible match. Across 62,400 calls to test, exec, match and replace, Bun, Node and all four Ibex configurations returned the same checksum. Ibex charged 2,932,534 units of fuel in each configuration. The [measurements under `armRegexpPrefix`](results-js-engines-m6-jit-followup.json) include this input, hashes, profiles, instruction counts and 15,388 timed launches in the screening and paired comparisons. The additional four-way check below used 3,456 launches. We checked answers and fuel on every timing run between Ibex builds.
+
+### Checks on application time and Richards
+
+Across 348 application pairs, React server rendering took 0.25% more CPU (+0.01 to +0.65%) and protocol parsing took 0.48% more (+0.07 to +1.01%). Neither increase repeated when each machine ran two identical copies of each build. We rotated the four executables through every position in each group of four rounds. Comparing the mean of each build’s two CPU times within each of 432 rounds gave −0.43% (−1.35 to +0.73%) for React and −0.75% (−1.38 to +0.44%) for protocols.
+
+On 450b Ibex led Bun on Richards in the full suite. In 12 extra rounds running Richards alone, we rotated all three engines through each position. The median scores were 46,291.5 for Ibex, 46,469.5 for Bun and 37,646 for Node. Ibex beat Bun in six rounds and Node in all twelve. The median paired difference against Bun was −0.30% (−3.46 to +2.08%). The full-suite lead on Richards remains uncertain.
+
+M6 E had substantial concurrent load. Its one-minute load average fell from 19.8 to 6.2 between the first and last V8-v7 launches. F ranged from 1.9 to 4.8. Use F for the quieter comparison. Only Hono and access-log execution beat both peers on both Macs in the higher-resolution results.
+
+### Per-workload comparison with Bun 1.5.0 and Node 26.15.1
+
+Each cell lists Ibex with the JIT, Bun and Node, in that order. Bold indicates that Ibex strictly beat both. The V8-v7 scores use three rotations per engine with higher scores better. Application execution times use milliseconds with lower times better. The first ten use 32 rounds with high-resolution clocks. The three smaller applications use the standard harness with 36 samples, two warm-ups and eight inner runs.
+
+| V8-v7 | M6 F | M6 E | Ryzen 450b |
+|---|---:|---:|---:|
+| Richards | 14717 / 102425 / 82815 | 11812 / 89745 / 71797 | **46440 / 45776 / 37530** |
+| DeltaBlue | 16926 / 167834 / 205396 | 12205 / 143053 / 173361 | **97484 / 66680 / 87818** |
+| Crypto | 48088 / 149941 / 100438 | 37888 / 107980 / 69437 | **58207 / 52460 / 47947** |
+| RayTrace | 43659 / 342393 / 238498 | 31344 / 258774 / 182555 | 76071 / 109962 / 104560 |
+| EarleyBoyer | 33217 / 175153 / 209930 | 28061 / 148603 / 122944 | 56428 / 72232 / 72683 |
+| RegExp | **62311 / 43320 / 27275** | **51055 / 35094 / 23686** | **18710 / 17855 / 10557** |
+| Splay | **76862 / 72690 / 46920** | **57924 / 47957 / 35212** | **47517 / 25409 / 43793** |
+| NavierStokes | **121094 / 74794 / 84736** | **102396 / 62859 / 75387** | **69234 / 42950 / 48230** |
+
+| Application | M6 F | M6 E | Ryzen 450b |
+|---|---:|---:|---:|
+| react-tsx-native | 6.229 / 4.361 / 8.818 | 12.196 / 11.168 / 21.373 | 13.099 / 12.962 / 29.897 |
+| react-dom-ssr | 14.765 / 8.935 / 12.274 | 27.225 / 23.520 / 30.637 | 42.941 / 31.181 / 38.115 |
+| edge-api-hono | **2.750 / 2.821 / 3.164** | **6.273 / 6.784 / 7.500** | 11.147 / 9.423 / 13.565 |
+| graphql-engine | 20.068 / 13.676 / 14.357 | 40.829 / 40.560 / 42.343 | **46.172 / 47.010 / 50.806** |
+| search-etl-minisearch | 16.801 / 14.007 / 18.903 | **36.093 / 37.523 / 50.768** | 44.809 / 42.058 / 56.900 |
+| css-linter-postcss | 12.458 / 6.627 / 7.064 | 25.299 / 19.886 / 25.224 | 30.475 / 22.321 / 31.164 |
+| prettier-format-js | 47.214 / 27.796 / 28.188 | 88.156 / 80.697 / 73.874 | 119.319 / 104.778 / 99.025 |
+| async-sse-pipeline | 2.520 / 1.790 / 2.522 | **4.221 / 4.638 / 7.090** | 8.105 / 5.970 / 9.144 |
+| protocols-msgpack-xml-csv | 24.057 / 12.095 / 14.380 | 48.039 / 34.022 / 41.634 | 53.482 / 39.258 / 52.940 |
+| spatial-delaunay-rbush | 14.412 / 8.666 / 10.509 | 27.804 / 19.966 / 32.199 | 26.897 / 21.772 / 32.850 |
+| exact3-shop-page | **0.147 / 0.151 / 0.233** | 0.286 / 0.241 / 0.581 | 0.470 / 0.447 / 0.743 |
+| server-access-log | **0.323 / 0.326 / 0.535** | **0.583 / 0.708 / 1.250** | **1.047 / 1.188 / 1.975** |
+| server-position-feed | 0.433 / 0.369 / 0.671 | **0.762 / 0.806 / 1.429** | 1.242 / 0.987 / 1.781 |
+
+The standard harness also ran the first ten applications 48 times per engine. Whole-process time includes startup. The counts exclude the V8-v7 composite.
+
+| Host | V8-v7 | Standard execution | Higher-resolution execution | Whole process |
+|---|---:|---:|---:|---:|
+| M6 F | 3/8 | 2/13 | 3/13 | 10/13 |
+| M6 E | 3/8 | 4/13 | 5/13 | 12/13 |
+| Ryzen 450b | 6/8 | 2/13 | 2/13 | 13/13 |

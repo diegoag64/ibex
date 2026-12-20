@@ -398,6 +398,13 @@ mod tests {
                 if (r.test(miss) || miss.match(r) || miss.replace(r,"!") !== miss) throw 1;
                 if (!r.test(s) || s.match(r)[0] !== "AbcZ" || s.replace(r,"!") !== lead + "!") throw 2;
                 if (!p.test(lead + "#q7") || p.test(lead + "#x7")) throw 3;
+                // Exercise each lane with trailing input, including a full
+                // group of false candidates before the last matching lane.
+                const tail = "a".repeat(17);
+                if (r.exec(s + tail).index !== i || r.test(miss + tail)) throw 4;
+                const pairs = "aB".repeat(i), tag = /@a[0-9]/i;
+                if (r.exec(pairs + "AbcZ" + tail).index !== 2 * i) throw 5;
+                if (tag.test("`A7".repeat(i + 8)) || !tag.test(lead + "@A7" + tail)) throw 6;
                 sum += r.exec(s).index;
             }
             globalThis.result = sum;

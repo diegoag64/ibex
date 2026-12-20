@@ -101,3 +101,9 @@ The [recompiled guard follow-up](../bench/js-engines-m6.md#recompiled-functions-
 Recover interpreter-only Prettier, shop and access-log execution costs while preserving the [position-feed improvement](../bench/js-engines-m6.md#writing-arrays-of-similar-records). Build the parent `121e7c51` and the change with Rust 1.99.1 and `cargo build --offline --locked --release -p ibex-cli --bin ibex3 --no-default-features`. Check the answers and fuel for the same bytecode. Use two copies of each build and rotate all four positions within each four-round block.
 
 Across 432 M6 rotations the new build took 0.166% more process CPU on Prettier (+0.111 to +0.205) and 0.282% more on the shop page (+0.073 to +0.487). In-app shop time rose 0.535% (+0.324 to +0.775). The earlier 384 rotations measured +0.148% CPU on Prettier (+0.087 to +0.200) and +0.364% in-app time on the access log (+0.178 to +0.451). The position feed used 9.16% less CPU in the second comparison. These comparisons cover the complete executables. The locked Android and iOS dependency checks concern a different build and an earlier revision.
+
+## ARM64 RegExp after d40c24c1
+
+The [NEON prefix filter](../bench/js-engines-m6.md#checking-two-regexp-prefix-bytes-on-arm64) reduced fixed RegExp CPU time by 7.92% (7.03 to 9.37%) across 30 paired rounds on D, E and F. The comparison used `d40c24c1` as its baseline. It leaves the earlier application costs open.
+
+Across 348 application pairs the new build took 0.25% more CPU on React server rendering (+0.01 to +0.65%) and 0.48% more on protocols (+0.07 to +1.01%). In 432 additional rounds we rotated two copies of each build. Both intervals crossed zero. Recheck these two applications with both orderings when changing the interpreter layout.

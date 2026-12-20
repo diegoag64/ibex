@@ -10,6 +10,8 @@
 #include <string.h>
 #if defined(IBEX_JIT) && defined(__SSE2__)
 #include <emmintrin.h>
+#elif defined(IBEX_ARM64_INTERP_FAST_PATHS)
+#include <arm_neon.h>
 #endif
 
 extern int32_t ibex_dispatch_enter(
@@ -548,6 +550,27 @@ int ibex_try_regexp_w22_fast(
                     unsigned j = (unsigned)__builtin_ctz(mask);
                     if (w22_ascii_eq(sdata + i + j + 1u, lp + 1u, llen - 1u, 1u)) return 0;
                     mask &= mask - 1;
+                }
+            }
+#elif defined(IBEX_ARM64_INTERP_FAST_PATHS)
+            /* @ref LLP 0003#2 — kind 14 has at least two literal bytes.
+             * Folding bit 5 can alias punctuation, so check the full prefix
+             * at each candidate. Both loads end within the subject. */
+            const uint8x16_t bit = vdupq_n_u8(0x20);
+            const uint8x16_t first = vdupq_n_u8(c0 | 0x20);
+            const uint8x16_t second = vdupq_n_u8(lp[1] | 0x20);
+            for (; limit - i >= 16u; i += 16) {
+                uint8x16_t a = vorrq_u8(vld1q_u8(sdata + i), bit);
+                uint8x16_t b = vorrq_u8(vld1q_u8(sdata + i + 1u), bit);
+                uint8x16_t hits = vandq_u8(vceqq_u8(a, first), vceqq_u8(b, second));
+                /* On little-endian ARM each candidate occupies four bits,
+                 * starting with the low nibble for the first byte. */
+                uint8x8_t packed = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
+                uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(packed), 0);
+                while (mask) {
+                    unsigned shift = (unsigned)__builtin_ctzll(mask);
+                    if (w22_ascii_eq(sdata + i + shift / 4u, lp, llen, 1u)) return 0;
+                    mask &= ~(15ull << shift);
                 }
             }
 #endif
