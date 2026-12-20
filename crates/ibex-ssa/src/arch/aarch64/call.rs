@@ -362,6 +362,30 @@ impl Arm64Emitter<'_> {
             a.b(ready);
             return Some(ready);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(p) = self
+            .lir
+            .relay
+            .as_deref()
+            .filter(|p| p.pc == pc && argc == 0)
+            .copied()
+        {
+            let ready = a.buf.new_label();
+
+            a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+            a.cmp_w_imm(2, C_AOT_MAX_DEPTH - 1);
+            a.b_cond(ArmCond::Cs, slow);
+            a.cmp_w_imm(X_SCR1, C_AOT_MAX_DEPTH - 1);
+            a.b_cond(ArmCond::Cs, slow);
+            a.add_x_imm(0, X_FP, 2 * SIZE_CALL_FRAME as u32);
+            a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+            a.cmp_x(0, 1);
+            a.b_cond(ArmCond::Cs, slow);
+            check_child_space(&mut a, p.regs, slow);
+            p.emit(&mut a, slow, 0);
+            a.b(ready);
+            return Some(ready);
+        }
         // The guard miss can still use the installed entry. Restore the
         // four volatile inputs it expects, preserving the saved X5 and X6.
         #[cfg(not(target_os = "macos"))]
@@ -502,13 +526,17 @@ impl Arm64Emitter<'_> {
         a.add_x_imm(X_SCR1, X_SCR1, 1);
         a.str_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
         #[cfg(target_os = "macos")]
+        let returned = a.buf.new_label();
+        #[cfg(target_os = "macos")]
         if let Some(p) = self.lir.delegate.as_ref().filter(|p| p.pc == pc && argc == 0) {
-            p.emit(&mut a, paired);
+            p.emit(&mut a, paired, returned);
         }
         a.mov_x(0, X_VM);
         a.mov_x(1, CHILD);
         a.add_x_imm(2, X_SP, 24);
         a.blr(ENTRY);
+        #[cfg(target_os = "macos")]
+        a.buf.bind(returned);
         a.ldr_x(X_CAGE, X_VM, VM_OFF_CAGE_BASE as u32);
         a.ldr_w(1, X_VM, VM_OFF_JIT_DEPTH as u32);
         a.sub_w_imm(1, 1, 1);

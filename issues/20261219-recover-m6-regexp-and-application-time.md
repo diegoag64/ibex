@@ -201,3 +201,7 @@ In the [field copy comparison](../bench/js-engines-m6.md#copying-fields-in-a-pac
 ## Short product loops on December 20
 
 In the [ARM64 comparison](../bench/js-engines-m6.md#short-product-loops-on-macos-arm64), Prettier measured +0.81% process CPU (+0.009 to +3.22%) against `04e81dac`, and the SSE pipeline measured +1.28% (+0.11 to +6.13%) against fixed `4e00e064`. Both minis had concurrent build activity. Neither increase appeared against both references, and the total over all 13 applications had intervals spanning zero. Recheck these two under quieter conditions.
+
+## Returning an updated field on December 20
+
+In the [two-mini comparison](../bench/js-engines-m6.md#returning-an-updated-field-on-macos-arm64) RayTrace took 0.56% more CPU than on `f634cf44` (+0.12 to +0.94%). GraphQL, protocol parsing and React DOM SSR increased by 0.19%, 0.30% and 0.28%. Against the fixed baseline Exact shop, React TSX and the access log were up 0.53%, 0.25% and 0.32%. Continue tracking these workloads alongside the 8.63% cumulative reduction on fixed V8 work.

@@ -1,7 +1,10 @@
 //! @ref LLP 0032.002#2.2 — keep both frames but enter the child directly.
 use super::*;
 pub(crate) mod transfer;
+mod returned;
 use crate::arch::forward::{Branch, Fields, Source};
+use returned::Leaf;
+pub(crate) use returned::Relay;
 
 // Single-instruction word loads and stores have a 12-bit scaled offset.
 const INLINE_SLOTS: u16 = (4096 - OBJ_OFF_SLOTS / 4) as u16;
@@ -25,6 +28,7 @@ pub(crate) struct Forward {
     post: u32,
     out: u8,
     fields: Option<Fields>,
+    leaves: Vec<Leaf>,
 }
 
 impl Forward {
@@ -139,6 +143,36 @@ impl Forward {
                 post,
                 out,
                 fields: None,
+                // Isolate each possible prototype method for selection.
+                // Emission rechecks the actual target and receiver layout.
+                leaves: if std::env::var_os("IBEX_JIT_NO_ARM_RETURN").is_some()
+                    || std::env::var_os("IBEX_JIT_NO_ARM_BIT_UPDATE").is_some()
+                {
+                    vec![]
+                } else {
+                    pics.get(site as usize)?
+                        .entries
+                        .iter()
+                        .filter_map(|&e| {
+                            let mut p = ibex_vm::abi::Pic4::default();
+                            p.entries[0] = e;
+                            let ProtoJsMethod {
+                                recv_shape_id,
+                                fn_id,
+                                ..
+                            } = classify_live_pic(
+                                vm,
+                                &p,
+                                vm.shapes.proto_epoch & 0x00ff_ffff,
+                                vm.state.proto_epoch,
+                            )?
+                            else {
+                                return None;
+                            };
+                            Leaf::select(vm, module, fn_id, recv_shape_id)
+                        })
+                        .collect()
+                },
             };
             if vm.shapes.all_own_props_writable(shape)
                 && !vm.shapes.is_immutable_proto(shape)
@@ -172,7 +206,7 @@ impl Forward {
         })
     }
 
-    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, paired: bool) {
+    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, paired: bool, returned: Label) {
         // enter_installed has published the wrapper. W3 holds its id, X6
         // its receiver, W9 the module, W10 the depth and W15 the fuel.
         // Preserve X11 and X14 up to the last guard. A miss enters the wrapper.
@@ -264,6 +298,41 @@ impl Forward {
         a.ldr_w(2, X_VM, VM_OFF_NUM_FUNCS as u32);
         a.cmp_w(3, 2);
         a.b_cond(ArmCond::Cs, miss);
+        // The alternate arm stages an object and its pending stores.
+        // Leave those to the normal path. Only the literal arm can finish
+        // inside the published wrapper with no further calls.
+        if !self.leaves.is_empty() {
+            let skip = a.buf.new_label();
+            if self.fields.is_some() {
+                a.ldr_x(1, X_SP, 0);
+                a.mov_imm64(2, self.arg);
+                a.cmp_x(1, 2);
+                a.b_cond(ArmCond::Ne, skip);
+            }
+            for leaf in &self.leaves {
+                let next = a.buf.new_label();
+                a.cmp_w_const(3, 0, leaf.id);
+                a.b_cond(ArmCond::Ne, next);
+                // method_hit has checked the object kind. Probe the
+                // capacity first and still guard the exact layout in emit.
+                if let Some(slot) = leaf.test {
+                    a.add_x_uxtw(1, X_CAGE, 6);
+                    a.ldrh_w(0, 1, 2);
+                    a.cmp_w_const(0, 2, u32::from(slot));
+                    a.b_cond(ArmCond::Ls, skip);
+                    a.ldr_w(0, 1, OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot));
+                    let ok = a.buf.new_label();
+                    a.cmp_w_const(0, 1, SV_UNDEFINED_BITS);
+                    a.b_cond(ArmCond::Eq, ok);
+                    a.cmp_w_const(0, 1, ibex_value::SmallValue::NULL.0);
+                    a.b_cond(ArmCond::Ne, skip);
+                    a.buf.bind(ok);
+                }
+                leaf.emit(a, miss, returned);
+                a.buf.bind(next);
+            }
+            a.buf.bind(skip);
+        }
         // The wrapper just checked this table and no call intervened.
         a.ldr_x(1, X_VM, VM_OFF_JIT_FNS as u32);
         a.ldr_x_scaled(10, 1, 3);

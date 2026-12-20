@@ -14300,3 +14300,17 @@ The ARM64 JIT now recognizes the same bounded product loops as the x86-64 JIT at
 Both machines had other build traffic. Separate 39-round comparisons on each machine isolated the entry path using `IBEX_JIT_NO_PRODUCT_ENTRY=1` on the same binary. Enabling it took **10.03% less CPU** on Crypto (−12.07 to −6.43%), with individual medians of −10.25% and −9.54%. Retired instructions fell from 17.70 billion to 16.02 billion on both machines. The suite comparisons used 15 and 12 fixed-work rounds and 54 and 48 application rounds respectively. All answers and fuel totals matched. Entries are median paired ratios, summing workloads per round for totals. Intervals use 4,000 bootstrap samples of complete rotations within each host and experiment.
 
 On 450b, repeat comparisons against the parent with two copies of each binary measured −0.08% (−0.27 to +0.05%) across all applications. Splay remained slower by 0.69% (+0.52 to +1.18%). See `armProductEntry` in the [raw results](results-js-engines-m6-jit-followup.json) and the [Linux](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md) and [ARM64](../issues/20261219-recover-m6-regexp-and-application-time.md) regression logs.
+
+## Returning an updated field on macOS ARM64
+
+The JIT can now return an own field after a verified method updates the object in that field. Both direct callers and callers inside a wrapper can avoid setting up the nested frames. Method lookup, shapes, slot bounds, fuel and stack space are checked before the write. [LLP 0032.002 §2.2](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md) describes the fallback.
+
+| Process CPU on two M6 minis | vs. parent `f634cf44` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| Richards | −5.21% (−5.39 to −4.99%) | −15.59% (−15.93 to −15.23%) |
+| All eight fixed V8 workloads | −0.44% (−0.67 to −0.25%) | −8.63% (−8.73 to −8.59%) |
+| All 13 applications | −0.02% (−0.04 to +0.05%) | −0.42% (−0.45 to −0.38%) |
+
+Each mini ran 15 balanced three-build rounds of fixed work and 60 of applications. In a separate 36 rounds per mini, enabling both paths on the same binary cut Richards CPU by **5.14%** (−5.39 to −4.96%). Enabling the wrapper path on top of the direct path saved 1.92% (−2.06 to −1.71%). Retired instructions fell from 15.79 to 15.05 billion. All answers and fuel totals matched. Entries are median paired ratios, summing workloads per round for totals. The 95% intervals resample complete rotations within each host 4,000 times.
+
+RayTrace took 0.56% more CPU than on the parent. On 450b the application total was +0.03% (−0.12 to +0.38%). In 160 additional rounds with two copies of each build, none of the three applications rechecked showed a clear increase. See `armReturnedField` in the [raw results](results-js-engines-m6-jit-followup.json) and the [ARM64](../issues/20261219-recover-m6-regexp-and-application-time.md) and [Linux](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md) regression logs.
