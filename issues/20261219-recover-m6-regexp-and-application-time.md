@@ -211,3 +211,11 @@ In the [two-mini comparison](../bench/js-engines-m6.md#returning-an-updated-fiel
 The [M6 comparison](../bench/js-engines-m6.md#comparing-enumerable-fields-on-macos-arm64) flagged NavierStokes at +0.62% (+0.31 to +1.28%) versus `c6ee1eda` and −0.05% (−0.35 to +0.37%) versus `4e00e064`. Async SSE measured +0.44% (−0.65 to +1.16%) versus the parent and +0.93% (+0.40 to +1.46%) versus the fixed baseline.
 
 With two copies of each build on D, 36 rounds of NavierStokes gave +0.94% (−0.91 to +3.99%) and 56 of Async SSE gave +0.47% (−2.23 to +2.12%) against the parent. Both point estimates are still positive. The repeats leave the size of any regression uncertain.
+
+## Interpreter array scans on December 20
+
+In the [ARM64 interpreter comparison](../bench/js-engines-m6.md#batching-interpreter-array-and-character-scans-on-arm64), 18 V8 triples flagged NavierStokes at +1.15% (+0.08 to +1.67%) versus the parent. Against the fixed baseline, Richards was +1.91% (+0.12 to +2.25%) and RegExp +0.64% (+0.12 to +1.26%). The 27-round follow-up on E ran during a load spike above 770. NavierStokes and Richards no longer excluded zero against the parent. RegExp measured +7.11% (+1.31 to +10.59%). Treat this run as evidence under contention.
+
+The 111 short application repeats gave +0.37% (−0.19 to +0.89%) on Exact shop, −0.52% (−0.68 to −0.07%) on Hono and −0.28% (−0.74 to +0.25%) on access logs against the parent. The [extended Exact measurement](../bench/jitless-arm-mobile.md#arm64-interpreter-array-and-character-scans-on-december-20) also showed little incremental change.
+
+A separate 56-round RegExp run on E started at a one-minute load average of 11.83 and ended at 18.89. Each round averaged two copies of each build. CPU changed by −0.56% (−2.01 to +2.68%) against the parent. The large slowdown did not repeat, though this interval still allows a smaller regression.

@@ -14326,3 +14326,18 @@ The JIT can use the existing AOT check to compare fields on two records without 
 | All eight fixed V8 workloads | −0.52% (−0.94 to −0.15%) | −9.13% (−9.45 to −8.78%) |
 
 Each mini ran 48 balanced application rounds and 12 fixed-work rounds with identical answers and fuel. NavierStokes used 0.62% more CPU than on the parent. Async SSE used 0.93% more than on the fixed baseline. The Linux x86-64 build on 450b passed 63 application rounds and 15 fixed rounds. No individual CPU increase over the parent excluded zero there. This path is disabled on x86-64, so small shifts there may reflect build layout. The [raw data](results-js-engines-m6-jit-followup.json) are under `armRecordComparison`.
+
+## Batching interpreter array and character scans on ARM64
+
+The interpreter can skip runs of nullish array entries and count or copy consecutive ASCII characters. Each row below measures process CPU with the JIT compiled out. Across 210 balanced three-build rounds, all 13 applications took **10.02% less CPU** than at the fixed baseline. The incremental improvement was 2.18%.
+
+| Workload | vs. parent `1c6e0565` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| GraphQL | −3.66% (−4.97 to −1.96%) | −7.86% (−9.85 to −6.51%) |
+| MessagePack, XML and CSV | −9.86% (−11.22 to −7.50%) | −9.57% (−11.21 to −8.43%) |
+| All 13 applications | −2.18% (−2.76 to −1.30%) | −10.02% (−10.57 to −8.88%) |
+| All eight fixed V8 workloads | −1.51% (−6.61 to +2.30%) | −0.32% (−2.96 to +0.78%) |
+
+The initial comparison ran 69 application rounds and six fixed V8 rounds on each of E and F. E repeated 72 and six. CPU reductions across the three application runs were 2.31%, 2.26% and 2.02%. The intervals use complete rotations within each run. Shared builds made the V8 results especially variable.
+
+In 52 separate four-way rounds on F the array scan alone reduced GraphQL CPU by 5.02%. The ASCII path alone reduced protocol CPU by 8.10%. With both enabled the median instruction counts fell from 587 to 561 million and from 906 to 812 million, respectively. All answers and fuel totals matched. JIT builds on the Mac and on Linux x86-64 remained byte-identical to their parent. See `interpreterArrayScans` in the [raw data](results-js-engines-m6-jit-followup.json).

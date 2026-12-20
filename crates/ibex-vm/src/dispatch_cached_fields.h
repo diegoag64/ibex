@@ -329,6 +329,7 @@ const uint8_t *ibex_open_map_keys(
     VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint64_t map
 );
 #ifndef IBEX_JIT
+uint32_t ibex_skip_nullish_rows(const uint8_t *, uint64_t *, const uint8_t *, uint32_t);
 const uint8_t *ibex_filter_keys_interp(VmState *, uint64_t *, const uint8_t *);
 #endif
 #endif
@@ -943,7 +944,7 @@ static __attribute__((noinline)) const uint8_t *search_interval(
 #endif
 
 #if defined(__aarch64__) && !defined(IBEX_JIT)
-static const uint8_t *distance_text(const VmState *vm, const uint8_t *cage, uint64_t value,
+static const uint8_t *one_byte_text(const VmState *vm, const uint8_t *cage, uint64_t value,
                                     uint32_t min, uint32_t max) {
     if ((value & PTAG_MASK) != PTAG_STRING) return NULL;
     const uint8_t *cell = cage + (uint32_t)value, *data;
@@ -954,7 +955,7 @@ static const uint8_t *distance_text(const VmState *vm, const uint8_t *cage, uint
     return data;
 }
 
-static uint8_t *distance_buffer(const VmState *vm, const uint8_t *cage, uint64_t value,
+static uint8_t *writable_bytes(const VmState *vm, const uint8_t *cage, uint64_t value,
                                 uint32_t last) {
     if ((value & PTAG_MASK) != PTAG_OBJECT) return NULL;
     const uint8_t *ta = cage + (uint32_t)value;
@@ -1105,9 +1106,9 @@ static __attribute__((noinline)) const uint8_t *distance_row(
     uint32_t bound;
     memcpy(&bound, cage + (uint32_t)callee + OFF_NF_BOUND_CAP, 4);
     if (bound) return body;
-    const uint8_t *s = distance_text(vm, cage, regs[text], limit, 0x7fffffffu);
-    const uint8_t *k = distance_text(vm, cage, regs[key], 1, 1);
-    uint8_t *bytes = distance_buffer(vm, cage, regs[view], last);
+    const uint8_t *s = one_byte_text(vm, cage, regs[text], limit, 0x7fffffffu);
+    const uint8_t *k = one_byte_text(vm, cage, regs[key], 1, 1);
+    uint8_t *bytes = writable_bytes(vm, cage, regs[view], last);
     if (!s || !k || !bytes) return body;
 
     /* Read both upper cells before storing, including overlapping rows.
@@ -1144,5 +1145,87 @@ static __attribute__((noinline)) const uint8_t *distance_row(
     regs[best_reg] = f64_to_u64((double)best);
     regs[index] = f64_to_u64((double)i);
     return i == limit ? back + OP_LEN_JMP8 : body;
+}
+
+/* @ref LLP 0001#3.4 — a taken negative JLess bounds all reads in the
+ * longer copy arm. Its first tick is already paid. */
+enum {
+    ASCII_PATH = OP_LEN_GET_BY_ID8 + OP_LEN_MOV + OP_LEN_ADD_I8_N + OP_LEN_CALL_THIS1 +
+        OP_LEN_LOAD_CONST_F64 + OP_LEN_BIT_AND + OP_LEN_JSTRICT_NEQ_I8_8 +
+        2 * OP_LEN_INC_DEC + OP_LEN_PUT_BY_VAL + OP_LEN_JMP
+};
+
+static __attribute__((noinline)) const uint8_t *ascii_rows(
+    const VmState *vm, const uint8_t *cage, const Pic4 *ics, uint64_t *regs,
+    const uint8_t *test, const uint8_t *body, uint32_t *budget
+) {
+    const uint8_t *get = body;
+    const uint8_t *save = get + OP_LEN_GET_BY_ID8;
+    const uint8_t *step = save + OP_LEN_MOV;
+    const uint8_t *call = step + OP_LEN_ADD_I8_N;
+    const uint8_t *mask = call + OP_LEN_CALL_THIS1;
+    const uint8_t *bit = mask + OP_LEN_LOAD_CONST_F64;
+    const uint8_t *branch = bit + OP_LEN_BIT_AND;
+    const uint8_t *update = branch + OP_LEN_JSTRICT_NEQ_I8_8;
+    uint8_t index = test[1], end = test[2], method = get[1], text = get[2], old = save[1];
+    if (*save != OP_MOV || save[2] != index || *step != OP_ADD_I8_N || step[1] != index ||
+        step[2] != old || step[3] != 1 || *call != OP_CALL_THIS1 || call[2] != method ||
+        call[3] != text || call[4] != old || *mask != OP_LOAD_CONST_F64 || mask[1] != method ||
+        vm->consts[rd_u16(mask + 2)] != 4294967168.0 || *bit != OP_BIT_AND ||
+        bit[2] != call[1] || bit[3] != method || *branch != OP_JSTRICT_NEQ_I8_8 ||
+        branch[1] != bit[1] || branch[2] != 0) return body;
+    int copy = *update == OP_INC_DEC;
+    uint8_t total = update[2], array = 0;
+    const uint8_t *jump;
+    if (copy) {
+        const uint8_t *inc = update + OP_LEN_INC_DEC;
+        const uint8_t *store = inc + OP_LEN_INC_DEC;
+        if (update[1] != old || update[3] || *inc != OP_INC_DEC ||
+            inc[1] != total || inc[2] != old || inc[3] != 1 || *store != OP_PUT_BY_VAL ||
+            store[2] != old || store[3] != call[1]) return body;
+        array = store[1];
+        jump = store + OP_LEN_PUT_BY_VAL;
+    } else {
+        if (*update != OP_ADD_I8_N || update[1] != total || update[3] != 1) return body;
+        jump = update + OP_LEN_ADD_I8_N;
+    }
+    if (*jump != OP_JMP || rd_i16(jump + 1) != test - jump) return body;
+    uint8_t outputs[] = { method, old, index, call[1], bit[1], total };
+    for (unsigned j = 0; j < sizeof(outputs); ++j) {
+        uint8_t r = outputs[j];
+        if (r == end || r == text || (copy && r == array)) return body;
+        for (unsigned i = 0; i < j; ++i) if (r == outputs[i]) return body;
+    }
+    uint64_t native;
+    if (!inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, ics + get[4], &native) ||
+        (native & PTAG_MASK) != PTAG_OBJECT) return body;
+    const uint8_t *fn = cage + (uint32_t)native;
+    if (*fn != CELL_NATIVE_FN || rd_u32(fn + OFF_HDR_EXTRA) != BID_STRING_CHAR_CODE_AT ||
+        rd_u32(fn + OFF_NF_BOUND_CAP)) return body;
+    uint32_t start, limit, offset;
+    if (regs[index] >= UINT64_C(0x41e0000000000000) || regs[end] >= UINT64_C(0x41e0000000000000) ||
+        regs[total] >= UINT64_C(0x41e0000000000000) ||
+        !decode_nonnegative_index(u64_to_f64(regs[index]), &start) ||
+        !decode_nonnegative_index(u64_to_f64(regs[end]), &limit) ||
+        !decode_nonnegative_index(u64_to_f64(regs[total]), &offset) || start >= limit) return body;
+    const uint8_t *src = one_byte_text(vm, cage, regs[text], limit, UINT32_MAX);
+    if (!src) return body;
+    uint32_t n = 0, remain = limit - start;
+    if (remain > *budget) remain = *budget;
+    while (n < remain && src[start + n] < 128u) ++n;
+    if (!n) return body;
+    if (copy) {
+        uint8_t *dst = writable_bytes(vm, cage, regs[array], offset + n - 1u);
+        if (!dst) return body;
+        memcpy(dst + offset, src + start, n);
+    }
+    regs[method] = f64_to_u64(4294967168.0);
+    regs[index] = f64_to_u64((double)(start + n));
+    regs[old] = f64_to_u64((double)((copy ? offset : start) + n - 1u));
+    regs[call[1]] = f64_to_u64((double)src[start + n - 1u]);
+    regs[bit[1]] = 0;
+    regs[total] = f64_to_u64((double)(offset + n));
+    *budget -= n - 1u;
+    return test;
 }
 #endif

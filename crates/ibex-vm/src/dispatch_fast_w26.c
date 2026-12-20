@@ -983,7 +983,7 @@ scalar:
 }
 #endif
 
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
 /* @ref LLP 0032.003#2.3 — check both lengths before borrowing a
  * packed or holey value array. Each scan still checks individual tags. */
 static const uint32_t *scan_value_slots(const uint8_t *cage, uint64_t value, uint32_t limit) {
@@ -997,6 +997,73 @@ static const uint32_t *scan_value_slots(const uint8_t *cage, uint64_t value, uin
     return (const uint32_t *)(cage + storage + OFF_SVA_SLOTS);
 }
 
+#ifndef IBEX_JIT
+/* @ref LLP 0001#3.4 — entering a taken forward JLess8, skip the read-only path
+ * through a null flag and a nullish optional call. The skipped call could have
+ * arbitrary effects, so stop before either read of the first mismatching row. */
+uint32_t ibex_skip_nullish_rows(
+    const uint8_t *cage, uint64_t *regs, const uint8_t *test, uint32_t budget
+) {
+    if (budget <= 1u) return budget;
+    uint8_t index = test[1];
+    /* The caller checked the forward target, GetByVal and LoadNull. */
+    const uint8_t *first = test + test[3];
+    const uint8_t *null = first + OP_LEN_GET_BY_VAL;
+    const uint8_t *check = null + OP_LEN_LOAD_NULL;
+    if (first[3] != index || first[1] == null[1] || *check != OP_JSTRICT_NEQ8 ||
+        check[1] != first[1] || check[2] != null[1]) return budget;
+    const uint8_t *second = check + OP_LEN_JSTRICT_NEQ8;
+    if (*second != OP_GET_BY_VAL || second[3] != index) return budget;
+    const uint8_t *skip = second + OP_LEN_GET_BY_VAL;
+    if (*skip != OP_JNULLISH8 || skip[1] != second[1] || (int8_t)skip[2] <= 0) return budget;
+    const uint8_t *result = skip + skip[2];
+    if (*result != OP_LOAD_UNDEF) return budget;
+    const uint8_t *compare = result + OP_LEN_LOAD_UNDEF;
+    if (*compare != OP_JSTRICT_NEQ8 || compare[1] != result[1] ||
+        (int8_t)compare[3] <= 0 || regs[compare[2]] == ETAG_UNDEFINED) return budget;
+    const uint8_t *step = compare + compare[3];
+    if (*step != OP_ADD_I8_N || step[1] != index || step[2] != index || step[3] != 1) return budget;
+    const uint8_t *jump = step + OP_LEN_ADD_I8_N;
+    if (*jump != OP_JMP8 || (int8_t)jump[1] >= 0) return budget;
+    const uint8_t *length = jump + (int8_t)jump[1];
+    if (*length != OP_GET_LENGTH || length + OP_LEN_GET_LENGTH != test ||
+        length[1] != test[2]) return budget;
+
+    /* Only temporaries may overlap. The counter, bases and sentinel stay live. */
+    uint8_t writes[] = { index, length[1], first[1], null[1], second[1], result[1] };
+    for (unsigned j = 0; j < sizeof(writes); ++j) {
+        uint8_t r = writes[j];
+        if ((j && r == index) || r == first[2] || r == second[2] ||
+            r == length[2] || r == compare[2]) return budget;
+    }
+    uint64_t base = regs[length[2]];
+    if ((base & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)base] != CELL_ARRAY) return budget;
+    uint32_t limit = rd_u32(cage + (uint32_t)base + OFF_HDR_EXTRA);
+    uint32_t i;
+    if (limit > INT32_MAX || regs[length[1]] != f64_to_u64((double)limit) ||
+        regs[index] >= UINT64_C(0x41e0000000000000) ||
+        !decode_nonnegative_index(u64_to_f64(regs[index]), &i) || i >= limit) return budget;
+    const uint32_t *flags = scan_value_slots(cage, regs[first[2]], limit);
+    const uint32_t *items = scan_value_slots(cage, regs[second[2]], limit);
+    if (!flags || !items) return budget;
+
+    /* Leave the last paid backedge to dispatch, which can suspend there. */
+    uint32_t start = i, stop = limit - i >= budget ? i + budget - 1u : limit;
+    while (i < stop && flags[i] == SV_NULL &&
+           (items[i] == SV_NULL || items[i] == SV_UNDEFINED)) ++i;
+    if (i == start) return budget;
+    regs[first[1]] = ETAG_NULL;
+    regs[null[1]] = ETAG_NULL;
+    regs[second[1]] = items[i - 1u] == SV_NULL ? ETAG_NULL : ETAG_UNDEFINED;
+    regs[result[1]] = ETAG_UNDEFINED;
+    regs[index] = f64_to_u64((double)i);
+    regs[length[1]] = f64_to_u64((double)limit);
+    return budget - (i - start);
+}
+#endif
+#endif
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0032.003#2.3 — the region resumes at the final unpaid backedge.
  * Before appending anything, prove that all skipped reads are data reads
  * and that the ordinary method call would have enough stack and fuel. */

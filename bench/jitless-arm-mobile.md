@@ -2971,3 +2971,9 @@ Across both phones, native M6 and iOS Simulator, 8/13 workloads reach 1.67× the
 ## Exact shop and decimal formatting on December 20
 
 On two ARM64 Macs running the interpreter, reusing canonical decimal strings reduced execution time on the [extended Exact shop workload](js-engines-m6.md#reusing-decimal-inputs-in-the-arm64-interpreter) by 2.84% relative to the preceding interpreter and 6.82% relative to `4e00e064`. Both release VM builds for iOS and Android completed with the Exact feature set. These are macOS timing results. The earlier phone measurements cover different commits.
+
+## ARM64 interpreter array and character scans on December 20
+
+The [application comparison](js-engines-m6.md#batching-interpreter-array-and-character-scans-on-arm64) used ARM64 macOS. In 93 more balanced rounds with 128 timed iterations per launch on E, Exact shop execution took 7.58% less time than on `4e00e064` (95% interval −8.18 to −7.00%). Against the parent `1c6e0565`, the difference was −0.15% (−0.60 to +0.12%). The cumulative gain comes mostly from earlier changes. The standard short launch measured +2.23% process CPU versus the parent (−0.09 to +4.50%).
+
+Release VM libraries cross-built for arm64 iOS and Android with the same normal dependencies as the previous mobile check. Neither included the JIT, Node-API, libuv or the compiler. These are build checks. Device timings above still describe their original revisions.

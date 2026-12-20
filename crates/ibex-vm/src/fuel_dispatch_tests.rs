@@ -302,3 +302,99 @@ fn map_key_scan_preserves_iterators_getters_and_fuel_pauses() {
         assert_eq!(run(&long, step), reference, "long jumps, step {step}");
     }
 }
+
+#[test]
+fn nullish_rows_preserve_calls_length_changes_and_fuel_pauses() {
+    let source = r#"
+    function visit(limit, paused, handlers, stop) {
+        for (let i = 0; i < limit.length; i++) {
+            if (paused[i] === null) {
+                const result = handlers[i]?.call(limit[i], i);
+                if (result === stop) return i;
+            }
+        }
+        return -1;
+    }
+    const range = [0,1,2,3,4,5,6,7];
+    const flags = [null,null,null,null,null,null,null,null];
+    const list = [null,undefined,undefined,null,null,null,undefined,null];
+    print(visit(range, flags, list, undefined), '|');
+    let count = 0;
+    list[3] = i => { ++count; list[6] = x => x; return 7; };
+    print(visit(range, flags, list, 6), count, '|');
+    flags[3] = 1;
+    flags[6] = 1;
+    print(visit(range, flags, list, 6), count, '|');
+    delete list[1];
+    const parent = Object.create(Array.prototype);
+    Object.defineProperty(parent, '1', {get() { ++count; return n => n; }});
+    Object.setPrototypeOf(list, parent);
+    print(visit(range, flags, list, 1), count, '|');
+    Object.defineProperty(flags, '0', {get() { ++count; range.length = 3; return null; }});
+    print(visit(range, flags, list, 6), count);
+    "#;
+    let scalar = source.replace("paused[i]", "paused[i|0]");
+    let output = run(&scalar, u64::MAX).0;
+    assert_eq!(output.trim(), "0 |6 1 |-1 1 |1 2 |-1 4");
+    for step in [1, 2, 3, 7, 17, u64::MAX] {
+        assert_eq!(run(source, step), run(&scalar, step), "step {step}");
+    }
+}
+
+#[test]
+fn ascii_rows_preserve_partial_copies_method_changes_and_fuel_pauses() {
+    let source = r#"
+    function width(s) {
+        const n = s.length;
+        let size = 0, i = 0;
+        while (i < n) {
+            const c = s.charCodeAt(i++);
+            if ((c & 0xffffff80) === 0) ++size;
+            else if (c < 256) size += 2;
+            else if (c < 512) size += 3;
+            else if (c < 1024) size += 4;
+            else if (c < 2048) size += 5;
+            else if (c < 4096) size += 6;
+            else if (c < 8192) size += 7;
+            else if (c < 16384) size += 8;
+            else if (c < 32768) size += 9;
+            else size += 10;
+        }
+        return size;
+    }
+    function encode(s, bytes, start) {
+        const n = s.length;
+        let out = start, i = 0;
+        while (i < n) {
+            const c = s.charCodeAt(i++);
+            if ((c & 0xffffff80) === 0) bytes[out++] = c;
+            else if (c < 256) { bytes[out++] = 1; bytes[out++] = c; }
+            else if (c < 2048) { bytes[out++] = 2; bytes[out++] = c >> 8; bytes[out++] = c; }
+            else { bytes[out++] = 3; bytes[out++] = c >> 8; bytes[out++] = c; }
+        }
+        return out;
+    }
+    let dst = new Uint8Array(16);
+    let view = new Uint8Array(dst.buffer, 2, 12);
+    print(width('alpha'), encode('bravo', view, 1));
+    print(width('abéfg'), encode('abéfg', view, 0), dst.join(','));
+    print(width('a✓'), encode('a✓', view, 10), dst.join(','));
+    print(encode('short', view, 10), dst.join(','));
+    let reads = 0;
+    Object.defineProperty(String.prototype, 'charCodeAt', {get() {
+        ++reads;
+        return function(i){ if (i===3) throw 11; return 65; };
+    }});
+    print(width('abc'), reads);
+    try { encode('abcde', view, 0); } catch (x) { print(x, reads, dst.join(',')); }
+    "#;
+    // The test only returns code units, even after method replacement.
+    // Use a relational guard to force dispatch through the same branches.
+    let scalar = source.replace("(c & 0xffffff80) === 0", "c < 128");
+    let output = run(&scalar, u64::MAX).0;
+    assert!(output.contains("0,0,97,98,1,233,102,103"));
+    assert!(output.contains("11 7 0,0,65,65,65,233"));
+    for step in [1, 2, 3, 7, 17, u64::MAX] {
+        assert_eq!(run(source, step), run(&scalar, step), "step {step}");
+    }
+}
