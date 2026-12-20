@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, the [macOS ARM64 JIT update for relative array reads](#forwarding-a-relative-array-index-on-macos-arm64) saved 3.98 ms per Prettier launch and reduced elapsed time across 13 applications by 1.67%. GraphQL, protocol parsing, RayTrace and NavierStokes still have [small regressions to recover](../issues/20261219-recover-m6-regexp-and-application-time.md#relative-index-forwarding-after-37fe55ef).
+
 On December 20, 2026, we kept the existing runtime and added [ARM64 comparison tests](#numeric-branches-and-avx2-record-copies). Branching directly saved 0.78% CPU on DeltaBlue but cost 0.23% across 13 apps. All three Ryzen record copy trials slowed RegExp.
 
 
@@ -12677,3 +12679,81 @@ EarleyBoyer used 0.15% less CPU in the first 42 rounds and 0.22% less in 60 addi
 | Keep that emitter out of the caller (`isolated`) | 26 | +0.19% | +1.84% |
 
 All 27,050 timed launches matched their control answers and fuel totals. We rotated execution order within each workload. Totals sum process CPU times within a round before computing the ratio. Intervals use the central 95% of 4,000 bootstrap medians of paired rounds. The [branchAndRecordTrials data](results-js-engines-m6-jit-followup.json) include build and input hashes, per-workload estimates, instruction counts and selected raw pairs. All 228 SSA library tests passed on M6 both normally and under GC stress. The first Ryzen variant passed all 885 SSA tests in both configurations, including the AVX2 span and tag checks.
+
+## Forwarding a relative array index on macOS ARM64
+
+The opt-in JIT now recognizes a rest-argument wrapper that selects a method and applies it to an array. A common use reads the last element. Prettier entered one such wrapper 144,691 times per process. The [entry](../crates/ibex-ssa/src/arch/rest.rs) checks the live functions and methods and reads a present array slot. It makes the usual rest allocation and charges both calls. A miss runs the original code from the start. See [LLP 0032.002 §2.4](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md#24-simplify-profitability-gates-build_cfgrs).
+
+We compared six versions with [37fe55ef](https://github.com/expo/ibex/commit/37fe55ef9223bd7ad395bdeebd6e2ccb8c1ae133). The first two added work to interpreter dispatch. The final version compiles only after sampling both callees and uses the ordinary function prototype caches to check the native methods.
+
+| Version | Mac minis | Rounds | Prettier CPU | 13 apps CPU |
+|---|---|---:|---:|---:|
+| Interpreter entry | F, E | 112 | −4.50% | −0.97% |
+| Shared rest handler | E | 55 | −4.18% | −0.88% |
+| Prebuilt entry | E | 55 | −4.69% | −1.08% |
+| JIT with general cache lookups | F, E | 128 | −5.68% | −1.47% |
+| Shared native check | D, E | 104 | −5.22% | −1.30% |
+| Direct prototype checks | D, E, F | 180 | −6.78% | −1.77% |
+| Direct checks rebuilt with negative tests | D, E | 124 | −6.84% | −1.74% |
+
+The direct checks reduced Prettier’s retired instructions by 7.57% on both E and F. The rebuilt binary saved a median 3.98 ms per launch. Across all 13 apps, the paired change in total elapsed time was −1.67% (95% interval −1.79 to −1.55). The interval for total CPU was −1.81 to −1.68%. PostCSS used 0.15% more CPU and React TSX used 0.29% more in the repeat.
+
+### Isolating the new entry
+
+Minis D and E each ran 132 rounds with the high-resolution timer, rotating the parent and the final binary with and without `IBEX_JIT_NO_REST_INDEX=1`. The table shows median changes in application time. A negative change means faster execution.
+
+| Application | Enabled vs. parent | Disabled vs. parent | Enabled vs. disabled |
+|---|---:|---:|---:|
+| Prettier | −7.62% | +0.18% | −7.84% (−7.95 to −7.70) |
+| GraphQL | +0.43% | +0.55% | −0.13% (−0.34 to +0.03) |
+| Protocol parsing | +0.30% | +0.45% | −0.13% (−0.25 to +0.08) |
+| Hono | −0.01% | −0.02% | −0.27% (−0.55 to +0.09) |
+
+Across 20 paired rounds on E and F, CPU for all eight fixed inputs changed by +0.13% (−1.17 to +0.30). E repeated four of those inputs for 42 more pairs. RayTrace used 0.72% more CPU, NavierStokes used 0.47% more, RegExp used 0.44% less and the Splay interval included zero. The [open performance issue](../issues/20261219-recover-m6-regexp-and-application-time.md#relative-index-forwarding-after-37fe55ef) tracks the costs that remain.
+
+All 25,553 timed processes in the interleaved comparisons matched the expected answers and fuel for their inputs. Each round shuffled workloads and rotated the order of the executables in blocks. We summed times within each round before computing total changes and used 4,000 bootstrap resamples of the paired ratios for 95% intervals. The [data](results-js-engines-m6-jit-followup.json) under `armForwardedIndex` include hashes, seeds, trial results and individual measurements for the repeats.
+
+The execution test compares the result and every suspension with the interpreter for fuel budgets of 1, 2, 3, 7, 19 and unlimited. It covers replacement functions, coercion, inherited getters on holes, variable argument counts and exceptions. A separate test corrupts decoded operands and branches to check that the compiler rejects those paths.
+
+The JIT compiler tests passed in ordinary and GC-stress runs on both architectures (230 on ARM64 and 885 on x86-64). The VM passed 278 tests on the Mac and 273 on Linux with JIT support, and 221 on each without it. Both hosts passed the three ABI checks in each configuration, the 27 fuel tests under GC stress and Clippy with warnings denied.
+
+[Exact at bb1f3347](https://github.com/expo/exact/commit/bb1f3347369a551314b1585c379a3bed7a305748) pins Ibex `d35921cb` in both lockfiles. The [locked dependency check](jitless-arm-mobile.md#android-interpreter-and-experimental-jit-on-december-18) again found no JIT, compiler, Node API or libuv on either Android target or the iOS session.
+
+### Per-workload comparison with Bun 1.5.0 and Node 26.15.1
+
+Each cell lists Ibex with the JIT, Bun and Node, in that order. Bold indicates that Ibex strictly beat both. The V8-v7 scores use three rotations per engine with higher scores better. Application execution times use milliseconds with lower times better. The first ten use 32 rounds with high-resolution clocks. The three smaller applications use the standard harness with 36 samples, two warm-ups and eight inner runs.
+
+| V8-v7 | M6 E | Ryzen 450b |
+|---|---:|---:|
+| Richards | 14675 / 103710 / 89921 | **45991 / 45702 / 35775** |
+| DeltaBlue | 16926 / 171067 / 223876 | **97147 / 65946 / 87838** |
+| Crypto | 48078 / 168060 / 120641 | **57902 / 53629 / 48180** |
+| RayTrace | 43215 / 346685 / 244788 | 76737 / 108408 / 104708 |
+| EarleyBoyer | 33338 / 181359 / 213374 | 56024 / 71937 / 71389 |
+| RegExp | **54568 / 49466 / 28548** | **19768 / 18074 / 10404** |
+| Splay | 50484 / 73038 / 48740 | **45464 / 25743 / 17651** |
+| NavierStokes | **121688 / 74645 / 85775** | **69085 / 42993 / 48230** |
+
+| Application | M6 E | Ryzen 450b |
+|---|---:|---:|
+| react-tsx-native | 6.200 / 4.344 / 8.817 | 12.907 / 12.893 / 29.674 |
+| react-dom-ssr | 14.618 / 8.865 / 12.278 | 42.737 / 31.364 / 37.902 |
+| edge-api-hono | **2.721 / 2.839 / 3.164** | 11.115 / 9.474 / 13.659 |
+| graphql-engine | 20.167 / 13.500 / 14.317 | **45.980 / 46.295 / 50.633** |
+| search-etl-minisearch | 16.742 / 14.032 / 18.902 | 44.089 / 41.875 / 57.702 |
+| css-linter-postcss | 12.396 / 6.563 / 7.061 | 30.375 / 21.727 / 31.938 |
+| prettier-format-js | 47.109 / 27.680 / 28.078 | 119.106 / 102.295 / 99.813 |
+| async-sse-pipeline | 2.510 / 1.778 / 2.517 | 7.967 / 5.899 / 9.209 |
+| protocols-msgpack-xml-csv | 24.088 / 12.002 / 14.363 | 53.339 / 40.981 / 52.954 |
+| spatial-delaunay-rbush | 14.316 / 8.675 / 10.468 | 26.795 / 21.838 / 33.485 |
+| exact3-shop-page | 0.152 / 0.149 / 0.233 | 0.453 / 0.444 / 0.743 |
+| server-access-log | **0.323 / 0.325 / 0.540** | **1.050 / 1.188 / 1.976** |
+| server-position-feed | 0.487 / 0.365 / 0.599 | 1.410 / 0.999 / 1.710 |
+
+We also ran the standard application harness with 48 samples per engine on the first ten applications. The table counts strict wins and excludes the V8-v7 composite. Mini F’s one-minute load average ranged from 8.5 to 11.7 at the start of the V8-v7 runs. We repeated the full comparison on the quieter mini E. The Ryzen comparison used the parent executable. The rebuilt Linux binary had identical machine code in its `.text` section.
+
+| Host | V8-v7 | Standard execution | Higher-resolution execution | Whole process |
+|---|---:|---:|---:|---:|
+| M6 E | 2/8 | 1/13 | 2/13 | 9/13 |
+| M6 F | 2/8 | 2/13 | 5/13 | 9/13 |
+| Ryzen 450b | 6/8 | 2/13 | 2/13 | 13/13 |

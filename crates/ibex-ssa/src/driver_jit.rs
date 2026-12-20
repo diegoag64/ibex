@@ -352,13 +352,16 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             let recompiling = !failed.is_empty();
             // @ref LLP 0032.003#2.3 — check complete entry paths before building SSA.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if !recompiling && (matches!(insts.first()?.op, ibex_bc::decode::DecodedOp::LoadZero(_))
+            if !recompiling && (matches!(insts.first()?.op, ibex_bc::decode::DecodedOp::LoadZero(_)
+                | ibex_bc::decode::DecodedOp::NewRestArray { start: 2, .. })
                 || crate::arch::ascii::candidate(&insts) || crate::arch::code_units::candidate(&insts)
                 || crate::arch::byte_reader::candidate(&insts))
             {
                 let started = env_stats.then(std::time::Instant::now);
                 let (kind, entry) = if matches!(insts[0].op, ibex_bc::decode::DecodedOp::LoadZero(_)) {
                     ("record tree", crate::arch::record::arm::emit(vm, mod_id, fn_id, &insts))
+                } else if matches!(insts[0].op, ibex_bc::decode::DecodedOp::NewRestArray { .. }) {
+                    ("rest index", crate::arch::rest::emit(vm, mod_id, fn_id, &insts))
                 } else if crate::arch::byte_reader::candidate(&insts) {
                     ("byte reader", crate::arch::byte_reader::emit(vm, mod_id, fn_id, &insts))
                 } else if crate::arch::code_units::candidate(&insts) {

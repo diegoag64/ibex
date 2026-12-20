@@ -89,7 +89,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + 8 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+    + 9 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -251,6 +251,8 @@ pub enum JitHelperId {
     ByteString,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     ByteReader,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    RestIndex,
 }
 
 #[cfg(feature = "jit")]
@@ -604,18 +606,14 @@ pub unsafe extern "C" fn ibex_jit_throw_to_interp(
     status
 }
 
-/// Cold runtime JIT hotness trigger called from `dispatch.c` when a function's `u16` hotness
-/// counter reaches zero (`#ifdef IBEX_JIT` only).
+/// Dispatch calls this hook when a function’s JIT hotness counter reaches zero.
 ///
 /// Never throws or mutates `fp->regs`; returns the newly compiled `IbexAotFn` or `NULL` (in which
 /// case `dispatch.c` continues interpreting and retires the probe unless the hook rearmed it).
 #[cfg(feature = "jit")]
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_slow_jit_compile(
-    state: *mut VmState,
-    fn_id: u32,
-) -> Option<IbexAotFn> {
+pub unsafe extern "C" fn ibex_slow_jit_compile(state: *mut VmState, fn_id: u32) -> Option<IbexAotFn> {
     let mut vm_guard = unsafe { crate::slow::vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     let mod_id = vm.active_module;
@@ -1104,6 +1102,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(string_fold::byte_string as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(byte_reader::read as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_rest_index as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }

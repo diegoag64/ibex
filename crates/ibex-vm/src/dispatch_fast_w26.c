@@ -1038,4 +1038,74 @@ uint32_t ibex_jit_nullish_scan(VmState *vm, uint64_t *regs, uint64_t layout,
     regs[index] = f64_to_u64((double)i);
     return 1;
 }
+
+/* @ref LLP 0032.002#2.4 — a cache hit must still name the original
+ * intrinsic. A changed binding or an accessor takes ordinary dispatch. */
+IBEX_ALWAYS_INLINE int index_native(const uint8_t *cage, uint64_t value, uint32_t bid) {
+    if ((value & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *native = cage + (uint32_t)value;
+    return *native == CELL_NATIVE_FN && rd_u32(native + OFF_HDR_EXTRA) == bid &&
+        !rd_u32(native + OFF_NF_BOUND_CAP);
+}
+
+IBEX_ALWAYS_INLINE uint32_t index_capture(
+    VmState *vm, uint8_t *cage, uint32_t parent, uint8_t slot, uint32_t id,
+    const Pic4 *ic, uint32_t bid, size_t space
+) {
+    const uint8_t *cl = cage + parent;
+    if (slot >= (rd_u32(cl) >> 16) || id >= vm->num_funcs) return 0;
+    uint32_t sv = rd_u32(cl + OFF_CL_UPVALS + slot * 4u);
+    if ((sv & STAG_MASK) != STAG_OBJECT || !sv) return 0;
+    const uint8_t *target = cage + sv;
+    const FuncExecMeta *child = vm->funcs + id;
+    uint64_t method;
+    if (*target != CELL_CLOSURE || rd_u32(target + OFF_CL_MOD_ID) != vm->cur_module_id ||
+        rd_u32(target + OFF_HDR_EXTRA) != id || !child->code || child->aot_fn || child->num_regs > space ||
+        rd_u32(target + OFF_CL_PROTO) != vm->function_proto || rd_u32(target + OFF_CL_PROPS) ||
+        !inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_FUNCTION, ic, &method) ||
+        !index_native(cage, method, bid)) return 0;
+    return sv;
+}
+
+/* The calls are sequential and share a single spare frame. No guest
+ * effects or stack writes until every guard and the rest allocation pass. */
+int32_t ibex_jit_rest_index(VmState *vm, CallFrame *fp, uint64_t *out, uint64_t ids, uint32_t slots) {
+    uint8_t *cage = vm->cage_base;
+    if (fp->argc != 3 || vm->fuel_budget_left <= 2u || vm->gc_stress ||
+        fp->mod_id != vm->cur_module_id || fp + 1 >= vm->frames_end ||
+        vm->jit_depth >= IBEX_AOT_MAX_DEPTH || vm->aot_depth >= IBEX_AOT_MAX_DEPTH ||
+        (fp->closure & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)fp->closure] != CELL_CLOSURE) goto miss;
+    const uint8_t *wrapper = cage + (uint32_t)fp->closure;
+    if (rd_u32(wrapper + OFF_CL_MOD_ID) != vm->cur_module_id ||
+        rd_u32(wrapper + OFF_HDR_EXTRA) != fp->fn_id) goto miss;
+    uint64_t array = fp->regs[1], arg = fp->regs[2];
+    uint32_t packed;
+    if (fp->regs[0] >= FIRST_TAG_BITS || arg >= FIRST_TAG_BITS || !pack_sv_noalloc(arg, &packed) ||
+        (array & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)array] != CELL_ARRAY) goto miss;
+    uint32_t len = rd_u32(cage + (uint32_t)array + OFF_HDR_EXTRA);
+    double index = u64_to_f64(arg);
+    if (index < 0) index += (double)len;
+    if (!(index >= 0 && index < (double)len) || index != (double)(uint32_t)index) goto miss;
+    uint32_t i = (uint32_t)index;
+    const uint32_t *values = scan_value_slots(cage, array, i + 1u);
+    if (!values || values[i] == SV_EMPTY) goto miss;
+
+    size_t space = vm->reg_stack_end - (fp->regs + fp->num_regs);
+    const Pic4 *calls = vm->funcs[fp->fn_id].ics;
+    uint32_t selector = index_capture(vm, cage, (uint32_t)fp->closure, slots, ids,
+        calls, BID_FUNCTION_CALL, space);
+    if (!selector) goto miss;
+    const Pic4 *test = vm->funcs[(uint32_t)ids].ics;
+    uint64_t owner, check, rest;
+    if (!inline_pic_get_own_props(cage, vm->global_obj, test, &owner) ||
+        (owner & PTAG_MASK) != PTAG_OBJECT || !inline_pic_get_obj(vm, cage, owner, test + 1, &check) ||
+        !index_native(cage, check, BID_ARRAY_IS_ARRAY) ||
+        !index_capture(vm, cage, selector, slots >> 8, ids >> 32, calls + 1, BID_FUNCTION_APPLY, space) ||
+        !ibex_try_new_rest_array_fast(vm, cage, fp, 2, &rest)) goto miss;
+    vm->fuel_budget_left -= 2u;
+    *out = unpack_sv(cage, values[i]);
+    return DISPATCH_OK;
+miss:
+    return ibex_aot_dispatch_interpreted(vm, fp, fp->fn_id, out);
+}
 #endif

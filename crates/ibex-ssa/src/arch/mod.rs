@@ -21,6 +21,8 @@ pub(crate) mod array_scan;
 pub(crate) mod ascii;
 #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) mod byte_reader;
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) mod rest;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) mod code_units;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]

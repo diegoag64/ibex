@@ -49,4 +49,12 @@ unsafe extern "C" {
         guards: u64,
         writes: u64,
     ) -> u32;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn ibex_jit_rest_index(
+        vm: *mut VmState,
+        fp: *mut crate::abi::CallFrame,
+        out: *mut u64,
+        ids: u64,
+        slots: u32,
+    ) -> i32;
 }

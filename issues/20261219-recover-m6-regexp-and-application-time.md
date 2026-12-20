@@ -75,3 +75,9 @@ The initial GraphQL and access-log process CPU increases were inconclusive over 
 Recover Hono execution time while retaining the [RayTrace improvement](../bench/js-engines-m6.md#packing-three-numbers-in-forwarded-constructors-on-macos-arm64). With `--jit`, Hono took 0.466% longer (+0.005 to +0.725) in 96 high-resolution pairs and 0.234% longer (+0.084 to +0.364) in 480 more. The repeat estimates on D, E and F were +0.238%, +0.324% and +0.209%. The interval on E included zero.
 
 Neither executable compiled a function on the timed Hono input. The changed constructor entry requires a compiled caller. Another 480 pairs with JIT disabled gave +0.053% (−0.029 to +0.187). Compare the layout and instruction counts of interpreter dispatch and JIT hotness checks across both binaries. See `armForwardedNumericTriples.repeatPrecision` and `honoInterpreter` in the [M6 measurements](../bench/results-js-engines-m6-jit-followup.json).
+
+## Relative index forwarding after 37fe55ef
+
+Recover GraphQL and protocol parsing time while retaining the [Prettier improvement](../bench/js-engines-m6.md#forwarding-a-relative-array-index-on-macos-arm64). Across 264 interleaved high-resolution rounds, execution time rose 0.430% (+0.312 to +0.511) and 0.300% (+0.137 to +0.461) respectively. Turning off forwarding in the same binary left both increases in place. Check code layout and startup costs independently of the emitted entry.
+
+On mini E, 42 additional pairs using the fixed inputs measured +0.718% (+0.609 to +0.868) for RayTrace and +0.467% (+0.283 to +0.585) for NavierStokes. Retest both alongside RegExp, which improved by 0.436%. Check the smaller PostCSS and React TSX increases in the application repeat as well. See `armForwardedIndex` in the [measurement record](../bench/results-js-engines-m6-jit-followup.json).

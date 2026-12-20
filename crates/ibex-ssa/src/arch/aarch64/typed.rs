@@ -231,3 +231,21 @@ fn byte_reader_rechecks_captures_methods_storage_and_fuel() {
         }
     }
 }
+
+#[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn rest_index_rechecks_captures_conversions_lookups_and_fuel() {
+    use super::packed::tests::run;
+    use crate::arch::rest::EMITTED;
+
+    let src = crate::arch::rest::EXAMPLE;
+    for step in [1, 2, 3, 7, 19, u64::MAX] {
+        let expected = run(src, step, false);
+        assert_eq!(expected.0.trim(), "8");
+        EMITTED.set(false);
+        assert_eq!(run(src, step, true), expected, "step {step}");
+        if step == u64::MAX && std::env::var_os("IBEX_JIT_NO_REST_INDEX").is_none() {
+            assert!(EMITTED.get());
+        }
+    }
+}
