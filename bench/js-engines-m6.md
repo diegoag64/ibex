@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [shorter native calls and literal concatenation](#native-calls-and-literal-suffixes-without-a-jit) cut Exact shop execution time by 5.00% on M6 Macs with JIT support compiled out. Across all 13 applications the interpreter used 0.95% less CPU than the fixed baseline, including the interval search below.
+
 On December 20, 2026, [running numeric interval searches in the ARM64 interpreter](#numeric-interval-search-in-the-arm64-interpreter) reduced PostCSS CPU time by 10.91% and total CPU across 13 applications by 0.80%. Exact shop showed no clear change. These measurements used M6 Macs with JIT support compiled out.
 
 On December 20, 2026, [compiling numeric filters over arrays of records](#native-array-filters-on-macos-arm64) cut position-feed execution time by 21.71% against the fixed baseline. Ibex beat both Bun and Node on that application on two M6 Macs. The full run on mini F recorded 3 of 13 application wins and 2 of 8 V8-v7 wins under heavy load.
@@ -14126,3 +14128,27 @@ Across 48 four-engine rotations each on E and F, PostCSS execution time fell 11.
 Protocol processing and position feed used more CPU. React TSX took 1.85% longer in the first high-resolution comparison. A 96-round repeat on each host gave −0.47% on E and −0.62% on F, both intervals spanning zero. See the [open regression investigation](../issues/20261219-recover-m6-regexp-and-application-time.md). Eight rotations on D gave −0.78% (−5.27 to +1.17%) in total CPU across the fixed V8 workloads. No change to a JIT score follows from these trials.
 
 The macOS ARM64 and Linux x86-64 JIT binaries matched the parent. Tests compared the loop with scalar dispatch at fuel budgets of 1, 2, 3, 7 and unlimited, including inherited getters, exceptions, coercions, duplicate values, holes and GC stress. All 232 interpreter VM tests on D and 286 JIT VM tests on 450b passed. Both configurations passed the OOM, conformance, GC stress, real-library and core Test262 suites. [Raw results](results-js-engines-m6-jit-followup.json) are under `armInterpreterInterval`.
+
+## Native calls and literal suffixes without a JIT
+
+On December 20, 2026, we compared three interpreter-only builds on minis E and F. The fixed baseline was `4e00e064`. Parent `0cefcbdb` included the numeric interval search. The new build also used direct calls to the existing guarded helpers for saved `Object.keys` and `push`, two-argument `slice` and numeric `toFixed`. When two additions end in a literal, the interpreter can now allocate only the final string under [the existing guards](../llp/0024.002-inline-short-latin1-concat-and-fresh-literal-init.rfc.md). Each build produced the same executable on both Macs.
+
+| Metric | Rounds | Change from fixed baseline | Change from parent |
+|---|---:|---:|---:|
+| Exact shop execution, 128 timed runs per process | 216 | −5.0% (−5.28 to −4.73%) | −4.59% (−4.84 to −4.36%) |
+| Exact shop process CPU, standard workload | 150 | −3.14% (−4.18 to −1.70%) | −1.17% (−2.25 to −0.66%) |
+| PostCSS process CPU | 150 | −11.15% (−11.50 to −11.03%) | −0.11% (−0.60 to +0.07%) |
+| Sum of all 13 process CPU times | 150 | −0.95% (−1.23 to −0.71%) | −0.15% (−0.33 to −0.01%) |
+| Fixed Splay process CPU, separate repeat | 72 | −3.07% (−3.54 to −2.77%) | −2.61% (−3.38 to −2.41%) |
+
+Each round ran all three executables with matching answers and fuel. Launch positions rotated in blocks of three. Estimates are medians of within-round ratios with 95% intervals from 4,000 bootstrap samples of complete blocks within each run. Each mini ran 75 standard rounds, 108 extended shop rounds and 36 additional Splay rounds. The extended execution estimate against the baseline was −4.05% on E and −5.24% on F. Separate process counters showed 3.41% fewer instructions for the standard shop workload on E and 3.43% fewer on F.
+
+**Repeated string joins.** The first version bypassed the ordinary two-entry cache for adjacent concatenations. In 42 rounds on E that increased fixed Splay CPU by 11.92% and peak memory from 435 to 607 MB. Separate builds traced the extra instructions and allocation to the string path. The interpreter now uses the two entries together to remember the three input strings and one final string. That restored the 435 MB footprint and reduced retired instructions by 3.99% on both Macs against the fixed baseline. The rejected measurements are separate from the table.
+
+A four-engine comparison used 48 rounds on each Mac with high-resolution clocks, the fixed and new interpreters, Bun 1.5.0 and Node 26.15.1. Execution time against the fixed interpreter fell 11.88% for PostCSS. React TSX fell 0.48% and async SSE rose 1.70%. The standard React server rendering workload used 0.69% more CPU. See the [open regression investigation](../issues/20261219-recover-m6-regexp-and-application-time.md) for repeats and the comparison against the immediate parent.
+
+The eight fixed workloads together used 0.49% less CPU on F in six rounds against the fixed baseline. The interval ranged from 1.62% less to 6.41% more, so the aggregate result is inconclusive. The [regression investigation](../issues/20261219-recover-m6-regexp-and-application-time.md) records the four repeats on E and 144 further application rounds on each Mac.
+
+The interpreter passed 234 VM tests on both Macs, all 83 conformance tests with and without GC stress, five real libraries and 107 core Test262 cases. The new tests exercise method replacement during argument evaluation, failed writes, accessors, coercion, rounding, cache eviction and non-ASCII concatenation with GC stress and small fuel budgets. The macOS ARM64 and Linux x86-64 JIT executables matched the parent byte for byte. Both [mobile library builds](jitless-arm-mobile.md#interpreter-builds-on-december-20-2026) passed. There are no new device timings in this comparison.
+
+See `armInterpreterBuiltins` in the [raw measurements](results-js-engines-m6-jit-followup.json) for the comparisons, clocks, instruction counts and the initial trial that isolated the calls from the string change.

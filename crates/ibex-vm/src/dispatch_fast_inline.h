@@ -487,14 +487,17 @@ IBEX_ALWAYS_INLINE int ibex_try_call_dataview_fast(
     return 0;
 }
 
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
 #define IBEX_DIRECT_METHOD_CALLS 1
+#ifndef IBEX_JIT
+extern int ibex_try_array_push_fast(VmState *, uint8_t *, uint64_t, const uint64_t *, uint32_t, uint64_t *);
+#endif
 extern int ibex_try_number_to_fixed_fast(
     VmState *vm, uint8_t *cage, uint64_t this_val, const uint64_t *args, uint32_t argc, uint64_t *out_res);
 #endif
 extern int ibex_try_array_slice_fast(
     VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#ifdef IBEX_DIRECT_METHOD_CALLS
 extern int ibex_add_literal_tail(VmState *, uint8_t *, uint64_t, uint64_t, uint32_t, uint64_t *);
 #endif
 extern int ibex_try_add_str_fast(

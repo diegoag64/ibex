@@ -416,7 +416,7 @@ IBEX_ALWAYS_INLINE void copy_short_le64(uint8_t *d, const uint8_t *s, uint32_t n
     }
 }
 
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#ifdef IBEX_DIRECT_METHOD_CALLS
 /* @ref LLP 0024.002#2.1 — two additions with a dead intermediate. */
 int ibex_add_literal_tail(VmState *vm, uint8_t *cage, uint64_t a, uint64_t b, uint32_t tail,
                           uint64_t *result) {
@@ -440,6 +440,20 @@ int ibex_add_literal_tail(VmState *vm, uint8_t *cage, uint64_t a, uint64_t b, ui
     /* Preserve the ordinary fallback if either allocation might collect. */
     uint32_t first = (16u + sizes[0] + sizes[1] + 7u) & ~7u;
     if (offset > vm->nursery_end || size + first > vm->nursery_end - offset) return 0;
+#ifndef IBEX_JIT
+    /* @ref LLP 0024.002#2.1 — the two keys describe one triple.
+     * Ordinary pairs contain only aligned string offsets. */
+    if (offsets[1] & 1u) return 0;
+    uint64_t pair = ((uint64_t)offsets[0] << 32) | offsets[1] | 1u;
+    uint64_t suffix = ((uint64_t)tail << 32) | 1u;
+    if (vm->concat_keys[0] == pair && vm->concat_keys[1] == suffix) {
+        uint32_t hit = vm->concat_results[0];
+        if (hit >= vm->nursery_start && (uint64_t)hit + size <= offset) {
+            *result = PTAG_STRING | hit;
+            return 1;
+        }
+    }
+#endif
     vm->nursery_ptr += size;
     uint8_t *dst = cage + offset;
     uint64_t high = (uint64_t)total << 32, header = high | CELL_STRING_INLINE;
@@ -448,6 +462,11 @@ int ibex_add_literal_tail(VmState *vm, uint8_t *cage, uint64_t a, uint64_t b, ui
     copy_short_le64(dst + 16, cage + offsets[0] + 16, sizes[0]);
     copy_short_le64(dst + 16 + sizes[0], cage + offsets[1] + 16, sizes[1]);
     copy_short_le64(dst + 16 + sizes[0] + sizes[1], cage + tail + 16, sizes[2]);
+#ifndef IBEX_JIT
+    vm->concat_keys[0] = pair;
+    vm->concat_keys[1] = suffix;
+    vm->concat_results[0] = offset;
+#endif
     *result = PTAG_STRING | offset;
     return 1;
 }

@@ -807,6 +807,28 @@
                 goto L_dispatch_native_miss;
             }
         }
+#elif defined(IBEX_DIRECT_METHOD_CALLS)
+        /* @ref LLP 0007.019#2.5 — check the saved function after argument
+         * evaluation. A declined push may have reserved a number box. */
+        if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {
+            uint64_t header;
+            memcpy(&header, cage + (uint32_t)callee_v, 8);
+            uint32_t bid = (uint32_t)(header >> 32);
+            if ((uint8_t)header == CELL_NATIVE_FN && (bid == BID_OBJECT_KEYS || bid == BID_ARRAY_PUSH)) {
+                uint64_t result;
+                int hit = bid == BID_OBJECT_KEYS ?
+                    ibex_try_call_builtin_extra(vm, cage, bid, &a0, 1, &result) :
+                    ibex_try_array_push_fast(vm, cage, this_v, &a0, 1, &result);
+                if (hit) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+                slow_callee = callee_v; slow_this = this_v;
+                slow_abuf[0] = a0; slow_args = slow_abuf; slow_argc = 1u;
+                slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS1;
+                goto L_dispatch_native_miss;
+            }
+        }
 #endif
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS1, dst, OP_LEN_CALL_THIS1, 1u, 1, {
             new_regs[0] = a0;

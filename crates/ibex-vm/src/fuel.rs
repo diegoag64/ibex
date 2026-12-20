@@ -1159,5 +1159,5 @@ impl Vm {
 mod tests;
 
 #[cfg(test)]
-#[path = "fuel_interval_tests.rs"]
-mod interval_tests;
+#[path = "fuel_dispatch_tests.rs"]
+mod dispatch_tests;

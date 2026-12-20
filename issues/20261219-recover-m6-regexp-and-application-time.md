@@ -163,3 +163,13 @@ In the [macOS filter comparison](../bench/js-engines-m6.md#native-array-filters-
 Across [194 pairs on three Macs](../bench/js-engines-m6.md#numeric-interval-search-in-the-arm64-interpreter), protocols used 1.19% more CPU (+0.70 to +1.61%) and position feed 0.86% more (+0.29 to +1.39%) than `4e00e064`. PostCSS used 10.91% less CPU. The 13-application total fell 0.80%. The parent `15e979c7` produced an identical baseline without JIT support. Investigate these two increases while preserving the PostCSS reduction.
 
 React TSX execution rose 1.85% (+0.03 to +6.04%) in the 96 original high-resolution pairs. In a separate 96-round comparison on each Mac, React TSX changed by −0.47% on E and −0.62% on F, both intervals spanning zero. Keep React workloads in the follow-up as the hosts were under varying build loads.
+
+## Native calls and literal suffixes without JIT, December 20
+
+The [new interpreter](../bench/js-engines-m6.md#native-calls-and-literal-suffixes-without-a-jit) used 0.37% more CPU for protocols (−0.26 to +0.71%) and 0.83% less for position feed (−1.28 to −0.38%) across 150 rounds against `4e00e064`. Neither earlier increase reproduced clearly. The JIT builds were unchanged.
+
+React server rendering used 0.69% more CPU (+0.18 to +0.91%) than the fixed baseline. Against parent `0cefcbdb`, React server rendering used 0.54% more CPU (+0.33 to +0.80%), Hono 0.65% more (+0.08 to +1.12%) and GraphQL 0.29% more (+0.02 to +0.59%). Against the fixed baseline, async SSE execution rose 1.70% (+0.24 to +2.32%) in 96 high-resolution rounds. Preserve the Exact and Splay gains when investigating these costs.
+
+In 144 additional rounds on F, React server rendering used 0.93% more CPU (+0.81 to +1.07%) and took 0.74% longer in the app (+0.52 to +0.96%) against the fixed baseline. Async SSE used 0.48% more CPU (+0.24 to +0.74%) and took 0.64% longer (+0.39 to +0.93%). Hono execution rose 0.57% (+0.04 to +0.83%). On E all the repeated execution intervals spanned zero. Hono used 4.50% more CPU (+1.59 to +9.70%) against the fixed baseline on that machine, with an inconclusive change from the parent.
+
+Six interpreter rounds on F suggested CPU increases against the fixed baseline on EarleyBoyer (+10.43%), Crypto (+7.21%) and RayTrace (+1.72%). Richards used 1.93% more CPU than the parent. In six repeats on E, the respective changes were +1.50%, −6.61%, −5.32% and +0.59%, all with intervals spanning zero. Separate counters on F showed changes in retired instructions of −0.78%, +0.70%, −0.78% and −0.05% respectively against the fixed baseline. Keep these workloads in future runs with steadier machine load. See `armInterpreterBuiltins` in the [raw results](../bench/results-js-engines-m6-jit-followup.json).

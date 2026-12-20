@@ -127,7 +127,7 @@ L_load_true_plain:
             NEXT_AT(ip + OP_LEN_ADD);
         }
         uint64_t cat;
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#ifdef IBEX_DIRECT_METHOD_CALLS
         const uint8_t *load = ip + OP_LEN_ADD;
         const uint8_t *sum = after_load_str8(load);
         /* @ref LLP 0024.002#2.1 — the literal must survive, and the second

@@ -1438,7 +1438,7 @@ L_call_native_slow: {
             NEXT_AT(pcode);
         }
     }
-#ifdef IBEX_JIT
+#if defined(IBEX_JIT) || defined(IBEX_DIRECT_METHOD_CALLS)
 /* @ref LLP 0003#2 — the fixed-arity helper already declined this
  * native call. Publish the call site and enter Rust exactly once. */
 L_dispatch_native_miss:

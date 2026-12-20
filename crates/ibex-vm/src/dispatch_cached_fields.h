@@ -317,13 +317,15 @@ IBEX_ALWAYS_INLINE const uint8_t *after_string_literal(
 }
 #endif
 
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
-#include "dispatch_map_lookup.h"
-
+#ifdef IBEX_DIRECT_METHOD_CALLS
 /* @ref LLP 0024.002#2.1 — only advance past a verified literal load. */
 IBEX_ALWAYS_INLINE const uint8_t *after_load_str8(const uint8_t *load) {
     return *load == OP_LOAD_STR8 ? load + OP_LEN_LOAD_STR8 : NULL;
 }
+#endif
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#include "dispatch_map_lookup.h"
 
 /* @ref LLP 0032.003#2.3 — the cache identifies a slot. Reload its current
  * function before bypassing the ordinary property call. */
