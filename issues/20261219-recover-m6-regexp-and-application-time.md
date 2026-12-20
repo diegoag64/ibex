@@ -157,3 +157,9 @@ Repeat against the fixed parent with fresh copies. Compare the separate header a
 ## Numeric filter follow-up after 86c64546
 
 In the [macOS filter comparison](../bench/js-engines-m6.md#native-array-filters-on-macos-arm64), 45 rotations on E against the parent showed +1.19% GraphQL process CPU, +2.95% MiniSearch and +1.29% spatial. The ten large applications together rose 0.62% (+0.26 to +2.04%). On D, 54 targeted rotations gave +0.54%, −2.96% and −2.27% respectively, all intervals crossing zero. E and F together measured +0.24% GraphQL (−0.96 to +1.59%) in 102 pairs. Keep all three on the next quieter repeat. Compare with the same executable with the array filter disabled to separate code placement from execution of the new region.
+
+## Interpreter-only ARM64 interval search, December 20
+
+Across [194 pairs on three Macs](../bench/js-engines-m6.md#numeric-interval-search-in-the-arm64-interpreter), protocols used 1.19% more CPU (+0.70 to +1.61%) and position feed 0.86% more (+0.29 to +1.39%) than `4e00e064`. PostCSS used 10.91% less CPU. The 13-application total fell 0.80%. The parent `15e979c7` produced an identical baseline without JIT support. Investigate these two increases while preserving the PostCSS reduction.
+
+React TSX execution rose 1.85% (+0.03 to +6.04%) in the 96 original high-resolution pairs. In a separate 96-round comparison on each Mac, React TSX changed by −0.47% on E and −0.62% on F, both intervals spanning zero. Keep React workloads in the follow-up as the hosts were under varying build loads.

@@ -800,3 +800,137 @@ __attribute__((noinline)) uint32_t ibex_try_field_read(
     return ticks;
 }
 #endif
+
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+/* @ref LLP 0032.003#2.2 — no assumptions about sortedness or the
+ * relationship between adjacent values. A hole must take the JS path. */
+IBEX_ALWAYS_INLINE int interval_value(const uint8_t *base, uint32_t kind, uint32_t i, double *out) {
+    if (!kind) {
+        memcpy(out, base + (size_t)i * 8, 8);
+        return 1;
+    }
+    uint32_t sv;
+    memcpy(&sv, base + (size_t)i * 4, 4);
+    if ((sv & STAG_MASK) != STAG_SMI) return 0;
+    *out = (double)((int32_t)sv >> 3);
+    return 1;
+}
+
+enum {
+    INTERVAL_SHIFT = OP_LEN_SUB,
+    INTERVAL_MID = INTERVAL_SHIFT + OP_LEN_SHR_I8,
+    INTERVAL_FIRST = INTERVAL_MID + OP_LEN_ADD,
+    INTERVAL_LESS = INTERVAL_FIRST + OP_LEN_GET_BY_VAL,
+    INTERVAL_ELSE = INTERVAL_LESS + OP_LEN_JLESS8,
+    INTERVAL_LOWER = INTERVAL_ELSE + OP_LEN_JMP8,
+    INTERVAL_RETEST = INTERVAL_LOWER + OP_LEN_ADD_I8_N,
+    INTERVAL_ONE = INTERVAL_RETEST + OP_LEN_JMP8,
+    INTERVAL_NEXT = INTERVAL_ONE + OP_LEN_LOAD_ONE,
+    INTERVAL_SECOND = INTERVAL_NEXT + OP_LEN_ADD,
+    INTERVAL_GE = INTERVAL_SECOND + OP_LEN_GET_BY_VAL,
+    INTERVAL_BRANCH = INTERVAL_GE + OP_LEN_GE,
+    INTERVAL_STEP = INTERVAL_BRANCH + OP_LEN_JFALSE8,
+    INTERVAL_HIGHER = INTERVAL_STEP + OP_LEN_LOAD_ONE,
+    INTERVAL_AGAIN = INTERVAL_HIGHER + OP_LEN_ADD,
+    INTERVAL_FOUND = INTERVAL_AGAIN + OP_LEN_JMP8,
+    INTERVAL_BREAK = INTERVAL_FOUND + OP_LEN_MOV,
+    INTERVAL_LEN = INTERVAL_BREAK + OP_LEN_JMP8,
+    INTERVAL_EXIT = INTERVAL_LEN + OP_LEN_JLESS8,
+};
+
+/* @ref LLP 0001#3.4 — a verified backward JLess8 has already charged
+ * its first taken edge. Keep its scalar fallthrough and all live registers,
+ * including temporaries, for a later guard failure or a budget refill. */
+static __attribute__((noinline)) const uint8_t *search_interval(
+    const uint8_t *cage, uint64_t *regs, const uint8_t *body, const uint8_t *test, uint32_t *budget
+) {
+    /* Match low + ((high - low) >> 1), then compare a key against
+     * table[mid] and, only on the second arm, table[mid + 1]. */
+    if (test - body != INTERVAL_LEN || *test != OP_JLESS8) return body;
+    uint8_t lo = test[1], hi = test[2], val = body[1], mid = body[INTERVAL_MID + 1];
+    uint8_t array = body[INTERVAL_FIRST + 2], key = body[INTERVAL_LESS + 1], one = body[INTERVAL_ONE + 1];
+    uint8_t upper = body[INTERVAL_NEXT + 1], check = body[INTERVAL_GE + 1];
+    if (body[0] != OP_SUB || body[2] != hi || body[3] != lo ||
+        body[INTERVAL_SHIFT] != OP_SHR_I8 || body[INTERVAL_SHIFT + 1] != val ||
+        body[INTERVAL_SHIFT + 2] != val || body[INTERVAL_SHIFT + 3] != 1 ||
+        body[INTERVAL_MID] != OP_ADD || body[INTERVAL_MID + 2] != lo || body[INTERVAL_MID + 3] != val ||
+        body[INTERVAL_FIRST] != OP_GET_BY_VAL || body[INTERVAL_FIRST + 1] != val || body[INTERVAL_FIRST + 3] != mid ||
+        body[INTERVAL_LESS] != OP_JLESS8 || body[INTERVAL_LESS + 2] != val || body[INTERVAL_LESS + 3] != INTERVAL_LOWER - INTERVAL_LESS ||
+        body[INTERVAL_ELSE] != OP_JMP8 || body[INTERVAL_ELSE + 1] != INTERVAL_ONE - INTERVAL_ELSE ||
+        body[INTERVAL_LOWER] != OP_ADD_I8_N || body[INTERVAL_LOWER + 1] != hi ||
+        body[INTERVAL_LOWER + 2] != mid || (int8_t)body[INTERVAL_LOWER + 3] != -1 ||
+        body[INTERVAL_RETEST] != OP_JMP8 || body[INTERVAL_RETEST + 1] != INTERVAL_LEN - INTERVAL_RETEST ||
+        body[INTERVAL_ONE] != OP_LOAD_ONE || body[INTERVAL_NEXT] != OP_ADD ||
+        body[INTERVAL_NEXT + 2] != mid || body[INTERVAL_NEXT + 3] != one ||
+        body[INTERVAL_SECOND] != OP_GET_BY_VAL || body[INTERVAL_SECOND + 1] != val ||
+        body[INTERVAL_SECOND + 2] != array || body[INTERVAL_SECOND + 3] != upper ||
+        body[INTERVAL_GE] != OP_GE || body[INTERVAL_GE + 2] != key || body[INTERVAL_GE + 3] != val ||
+        body[INTERVAL_BRANCH] != OP_JFALSE8 || body[INTERVAL_BRANCH + 1] != check ||
+        body[INTERVAL_BRANCH + 2] != INTERVAL_FOUND - INTERVAL_BRANCH ||
+        body[INTERVAL_STEP] != OP_LOAD_ONE || body[INTERVAL_STEP + 1] != val ||
+        body[INTERVAL_HIGHER] != OP_ADD || body[INTERVAL_HIGHER + 1] != lo ||
+        body[INTERVAL_HIGHER + 2] != mid || body[INTERVAL_HIGHER + 3] != val ||
+        body[INTERVAL_AGAIN] != OP_JMP8 || body[INTERVAL_AGAIN + 1] != INTERVAL_LEN - INTERVAL_AGAIN ||
+        body[INTERVAL_FOUND] != OP_MOV || body[INTERVAL_FOUND + 1] != lo || body[INTERVAL_FOUND + 2] != mid ||
+        body[INTERVAL_BREAK] != OP_JMP8 || body[INTERVAL_BREAK + 1] != INTERVAL_EXIT - INTERVAL_BREAK) return body;
+
+    /* Only the aliases matched above are valid. A small mask keeps the
+     * check bounded, with higher register numbers taking normal dispatch. */
+    uint64_t seen = 0;
+    const uint8_t used[] = {lo, hi, val, mid, array, key, one, upper, check};
+    for (size_t i = 0; i < sizeof used; ++i) {
+        if (used[i] >= 64 || (seen & (UINT64_C(1) << used[i]))) return body;
+        seen |= UINT64_C(1) << used[i];
+    }
+    uint64_t a = regs[array];
+    if ((a & PTAG_MASK) != PTAG_OBJECT || regs[key] >= FIRST_TAG_BITS ||
+        regs[lo] >= UINT64_C(0x41e0000000000000) || regs[hi] >= UINT64_C(0x41e0000000000000)) return body;
+    uint32_t l, h;
+    if (!decode_nonnegative_index(u64_to_f64(regs[lo]), &l) ||
+        !decode_nonnegative_index(u64_to_f64(regs[hi]), &h) || l >= h) return body;
+    const uint8_t *arr = cage + (uint32_t)a;
+    uint64_t hdr;
+    memcpy(&hdr, arr, 8);
+    uint32_t kind = (uint32_t)hdr >> 16, off, count;
+    if (((uint32_t)hdr & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
+        kind > 2 || h >= (hdr >> 32)) return body;
+    memcpy(&off, arr + OFF_ARR_STORAGE, 4);
+    if (!off) return body;
+    memcpy(&count, cage + off + OFF_SVA_LEN, 4);
+    if (h >= count) return body;
+    const uint8_t *base = cage + off + OFF_SVA_SLOTS;
+    double target = u64_to_f64(regs[key]);
+    for (;;) {
+        /* l <= m < h < 2^31. The signed shift and both additions are exact.
+         * No register writes until every read on this path succeeds. */
+        uint32_t m = l + ((h - l) >> 1);
+        double value;
+        if (!interval_value(base, kind, m, &value)) return body;
+        if (target < value) {
+            regs[mid] = f64_to_u64((double)m);
+            regs[val] = f64_to_u64(value);
+            regs[hi] = f64_to_u64((double)m - 1.0);
+            if (m <= l + 1u) return test + OP_LEN_JLESS8;
+            h = m - 1;
+        } else {
+            if (!interval_value(base, kind, m + 1, &value)) return body;
+            regs[mid] = f64_to_u64((double)m);
+            regs[one] = f64_to_u64(1.0);
+            regs[upper] = f64_to_u64((double)(m + 1));
+            if (!(target >= value)) {
+                regs[val] = f64_to_u64(value);
+                regs[check] = ETAG_FALSE;
+                regs[lo] = regs[mid];
+                return test + OP_LEN_JLESS8;
+            }
+            regs[check] = ETAG_TRUE;
+            regs[val] = f64_to_u64(1.0);
+            l = m + 1;
+            regs[lo] = regs[upper];
+            if (l >= h) return test + OP_LEN_JLESS8;
+        }
+        if (*budget <= 1u) return test;
+        --*budget;
+    }
+}
+#endif

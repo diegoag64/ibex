@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [running numeric interval searches in the ARM64 interpreter](#numeric-interval-search-in-the-arm64-interpreter) reduced PostCSS CPU time by 10.91% and total CPU across 13 applications by 0.80%. Exact shop showed no clear change. These measurements used M6 Macs with JIT support compiled out.
+
 On December 20, 2026, [compiling numeric filters over arrays of records](#native-array-filters-on-macos-arm64) cut position-feed execution time by 21.71% against the fixed baseline. Ibex beat both Bun and Node on that application on two M6 Macs. The full run on mini F recorded 3 of 13 application wins and 2 of 8 V8-v7 wins under heavy load.
 
 On December 20, 2026, [checking ARM64 objects after method calls](#arm64-object-checks-after-method-calls) cut fixed Richards CPU by 3.89% across three M6 Macs. The isolated Richards score rose 4.28%. Ibex still trailed Bun and Node on that workload. Total M6 CPU fell 0.78% across the eight fixed workloads and 0.17% across 13 applications. Small increases remained on RegExp and the access log.
@@ -14103,3 +14105,24 @@ On E, 45 rotations of 13 applications took 0.73% less total process CPU than the
 The Linux x86-64 executable on 450b matched the parent byte for byte. This change only affects the macOS ARM64 JIT. It leaves the interpreter-only mobile configuration unchanged. Both targets passed SSA and VM tests, OOM checks, conformance with and without GC stress, and real-library checks. The ARM64 differential test checks branch, fuel and register state with getters, holes, coercion and exceptions.
 
 The [measurements](results-js-engines-m6-jit-followup.json) under `armDenseFilter` include input, source and binary hashes, paired samples, instruction counts and the full engine tables. The separate `trial` object records the earlier build before moving selection into the ARM64 module. Those runs are excluded from the shipping estimates.
+
+## Numeric interval search in the ARM64 interpreter
+
+On December 20, 2026, we compared ARM64 release builds without default features or JIT support against the fixed baseline `4e00e064`. Rebuilding the parent `15e979c7` on D produced the same executable as that baseline. The candidate matched byte for byte across the three Macs. See [LLP 0001 §3.4](../llp/0001-ibex3-vm-architecture.rfc.md) for the bytecode and fuel rules.
+
+PostCSS uses a binary search to locate the line containing a source offset. The interpreter now checks an entire adjacent-endpoint loop once, then runs the numeric probes without dispatching each bytecode. It follows the original comparison order even with unsorted numbers or NaN. On a hole or nonnumeric value it leaves the current probe to normal JavaScript. No code generation or new bytecode is involved.
+
+| Mini | Paired rounds | PostCSS CPU | Sum of all 13 application CPU times |
+|---|---:|---:|---:|
+| D | 50 | −10.72% | −1.06% |
+| E | 72 | −11.08% | −0.70% |
+| F | 72 | −8.49% | −2.52% |
+| Combined | 194 | −10.91% (−11.31 to −10.51%) | −0.80% (−1.23 to −0.65%) |
+
+Each pair ran identical bytecode in fresh processes, with the starting order reversed in the next round. The combined estimates are medians of paired ratios. The 95% intervals resample complete rotations within each host 4,000 times. All answers and fuel totals matched. PostCSS spent 467,729 ticks throughout. Separate process counters showed 5.75% fewer instructions on E and 5.48% fewer on F. Shared build traffic made F particularly noisy.
+
+Across 48 four-engine rotations each on E and F, PostCSS execution time fell 11.36% (−13.14 to −9.92%) against the same interpreter baseline. Only the two clock reads changed. Bun 1.5.0 and Node 26.15.1 both remained faster. The separate 128-iteration Exact shop test changed by −0.17% (−1.35 to +0.66%) in 160 pairs. These are macOS results. We did not measure iOS or Android in this comparison.
+
+Protocol processing and position feed used more CPU. React TSX took 1.85% longer in the first high-resolution comparison. A 96-round repeat on each host gave −0.47% on E and −0.62% on F, both intervals spanning zero. See the [open regression investigation](../issues/20261219-recover-m6-regexp-and-application-time.md). Eight rotations on D gave −0.78% (−5.27 to +1.17%) in total CPU across the fixed V8 workloads. No change to a JIT score follows from these trials.
+
+The macOS ARM64 and Linux x86-64 JIT binaries matched the parent. Tests compared the loop with scalar dispatch at fuel budgets of 1, 2, 3, 7 and unlimited, including inherited getters, exceptions, coercions, duplicate values, holes and GC stress. All 232 interpreter VM tests on D and 286 JIT VM tests on 450b passed. Both configurations passed the OOM, conformance, GC stress, real-library and core Test262 suites. [Raw results](results-js-engines-m6-jit-followup.json) are under `armInterpreterInterval`.

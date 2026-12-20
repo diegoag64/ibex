@@ -511,6 +511,12 @@ L_add_after_one:
             if (u64_to_f64(a) < u64_to_f64(b)) {
                 int32_t rel = (int8_t)ip[3];
                 if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+                if (__builtin_expect(rel == -INTERVAL_LEN, 0)) {
+                    const uint8_t *next = search_interval(cage, regs, ip + rel, ip, &budget);
+                    NEXT_AT(next);
+                }
+#endif
                 NEXT_AT(ip + rel);
             }
             NEXT_AT(ip + OP_LEN_JLESS8);
