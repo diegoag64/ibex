@@ -33,8 +33,8 @@ pub(super) fn try_loop_region(
             return None;
         }
         #[cfg(target_os = "macos")]
-        if let Some(scan) = sampled_pc
-            .and_then(|pc| crate::arch::aarch64::regexp::key_filter(id, code, pc))
+        if let Some(scan) =
+            sampled_pc.and_then(|pc| crate::arch::aarch64::regexp::key_filter(id, code, pc))
         {
             let prefix = crate::arch::aarch64::regexp::prefix(id, code);
             return publish_regions(vm, module, id, vec![prefix, Some(scan)], started);
@@ -46,12 +46,12 @@ pub(super) fn try_loop_region(
         {
             return publish_regions(vm, module, id, vec![None, Some(scan)], started);
         }
+        // @ref LLP 0032.003#2.3 — nullish scans and numeric record filters.
         #[cfg(target_os = "macos")]
-        if meta.exc_count == 0
-            && let Some(scan) =
-                crate::arch::aarch64::regexp::nullish(id, code, sampled_pc, meta.num_regs)
+        if let Some(regions) =
+            crate::arch::aarch64::filter::array_regions(vm, module, id, code, sampled_pc)
         {
-            return publish_regions(vm, module, id, vec![None, Some(scan)], started);
+            return publish_regions(vm, module, id, regions, started);
         }
         let regions = crate::arch::regexp_scan::select(
             code,

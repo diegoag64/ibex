@@ -14,7 +14,6 @@
 //! - `d8..=d13` = `ALLOC_FP[0..6]` (ALL 6 allocatable FP registers are CALLEE-SAVED on ARM64!)
 //! - `x9..=x15` = scratch GP registers (`SCR0=x9, SCR1=x10, SCR2=x11, SCR3=x12`)
 //! - `d0, d1` = scratch FP registers (`F_SCR0=d0, F_SCR1=d1`)
-
 use super::aarch64_enc::{
     ALLOC_FP, ALLOC_GP, Arm64Asm, ArmCond, D_SCR0, D_SCR1, X_CAGE, X_FP, X_FP_REG, X_FP_REGS,
     X_LR, X_OUT, X_ROOTS, X_SCR0, X_SCR1, X_SCR2, X_SCR3, X_SP, X_TMP, X_VM, X_ZR,
@@ -37,6 +36,8 @@ mod stencil;
 mod bilinear;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 pub(crate) mod regexp;
+#[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+pub(crate) mod filter;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod call;
 #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
@@ -1460,9 +1461,8 @@ mod int32_tests {
 
     #[test]
     fn jscvt_is_optional_in_cross_target_code() {
-        let has_jscvt = |bytes: &[u8]| {
-            bytes.as_chunks::<4>().0.contains(&0x1e7e_0009_u32.to_le_bytes())
-        };
+        let jscvt = 0x1e7e_0009_u32.to_le_bytes();
+        let has_jscvt = |bytes: &[u8]| bytes.as_chunks::<4>().0.contains(&jscvt);
         assert!(!has_jscvt(&conversion(false)));
         assert!(has_jscvt(&conversion(true)));
         assert_eq!(crate::CompileConfig::default().aarch64_jscvt, ibex_vm::simd::has_hw_jscvt());

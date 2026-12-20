@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [compiling numeric filters over arrays of records](#native-array-filters-on-macos-arm64) cut position-feed execution time by 21.71% against the fixed baseline. Ibex beat both Bun and Node on that application on two M6 Macs. The full run on mini F recorded 3 of 13 application wins and 2 of 8 V8-v7 wins under heavy load.
+
 On December 20, 2026, [checking ARM64 objects after method calls](#arm64-object-checks-after-method-calls) cut fixed Richards CPU by 3.89% across three M6 Macs. The isolated Richards score rose 4.28%. Ibex still trailed Bun and Node on that workload. Total M6 CPU fell 0.78% across the eight fixed workloads and 0.17% across 13 applications. Small increases remained on RegExp and the access log.
 
 On December 20, 2026, [resuming vector loads after mixed closure captures](#resuming-vector-loads-after-mixed-closure-captures) reduced PostCSS execution time by 2.08% with the JIT and 2.02% with it compiled out on three M6 Macs. Across 13 applications the total fell 0.24% in each configuration. GraphQL and async SSE slowed in both.
@@ -14065,3 +14067,39 @@ The standard harness also ran the first ten applications 48 times per engine. Wh
 | M6 E | 3/8 | 2/13 | 3/13 | 11/13 |
 | M6 F | 3/8 | 2/13 | 3/13 | 10/13 |
 | Ryzen 450b | 5/8 | 2/13 | 3/13 | 13/13 |
+
+## Native array filters on macOS ARM64
+
+The [new loop region](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md#23) keeps numeric field reads and comparisons in ARM64 registers. A rejected row can go straight to the next iteration. Accepted rows return to the interpreter before any processing that can have side effects. A guard miss resumes at the current row. The position feed compiled 640 bytes for this loop and retained the separate 96-byte string walk.
+
+On December 20, 2026 we built the fixed baseline `4e00e064809260b5a273c24989a5d0aaaa917743`, parent `86c64546f9fd84c16bbc5ab2e6719f849d8088b5` and candidate with Rust 1.99.1 in release mode with the JIT. All three minis produced the same candidate executable. We verified the output of −994722320 and fuel of 175790 for eight timed calls and 2273030 for 128. Each process warmed up twice. The table shows median paired changes and 95% bootstrap intervals, resampling whole rotations within each host. Negative values mean less time.
+
+| Position feed | Pairs | Against baseline | Against parent |
+|---|---:|---:|---:|
+| Execution on E and F | 102 | −21.71% (−22.88 to −19.90) | −21.53% (−22.51 to −19.70) |
+| Process CPU on E and F | 102 | −13.27% (−15.18 to −11.74) | −14.10% (−15.39 to −12.21) |
+| Execution on D, 128 calls | 80 | −22.52% (−25.41 to −20.92) | −22.84% (−24.69 to −19.63) |
+
+On D the longer test also saved 24.15% (21.60 to 27.14%) against the same executable with `IBEX_JIT_NO_ARRAY_FILTER=1`. On F, six measurements per build showed 17.88% fewer retired instructions than the baseline. The remaining 12 applications were each within 0.30% of the baseline by instruction count.
+
+### How many tests did Ibex win?
+
+We rechecked the official stable releases of Bun 1.5.0 and Node 26.15.1 on December 20. The position feed beat both peers in the full run and in two targeted runs. Values below are median execution times in milliseconds.
+
+| Host and samples per engine | Ibex JIT | Bun | Node |
+|---|---:|---:|---:|
+| E, 96 | 0.572 | 0.593 | 0.963 |
+| F, 96 | 0.463 | 0.488 | 0.792 |
+| F, 36 in the full suite | 0.514 | 0.546 | 0.859 |
+
+Mini F had one-minute load averages from 11.1 to 38.4 across nine V8-v7 launches. Ibex led on RegExp and NavierStokes and trailed on Richards, DeltaBlue, Crypto, RayTrace, EarleyBoyer and Splay. A separate Splay run with eight rotations per engine also lost to Node on both E and F. Fixed Splay CPU against the parent changed by +0.15% (−2.20 to +1.67%) in 48 pairs. The score loss is real in these runs, but we could not tie it to the filter.
+
+The application suite on F gave Ibex 3/13 wins by execution time with either clock and 10/13 by whole-process time. Exact shop, access log and position feed led on execution. The standard harness measured 48 samples per engine for the first ten applications and 36 for the remaining three. The higher-resolution comparison used 32 rotations with only the clock changed on the first ten. Hono lost in that run, then won a separate 64-round comparison at 5.413 ms against Bun at 5.643 and Node at 6.333. MiniSearch trailed Bun at 31.035 against 30.393 ms in that repeat. We keep the original scorecard.
+
+### Cumulative change and regressions
+
+On E, 45 rotations of 13 applications took 0.73% less total process CPU than the baseline (−1.28 to +0.35%). Nine rotations of the eight fixed V8 workloads took 1.69% less (−3.85 to −0.70%). Against the immediate parent those totals rose 0.52% and 0.46%, both intervals crossing zero. The [application regression investigation](../issues/20261219-recover-m6-regexp-and-application-time.md) records the costs on E and their repeat on D. Suite-wide gains remain uncertain.
+
+The Linux x86-64 executable on 450b matched the parent byte for byte. This change only affects the macOS ARM64 JIT. It leaves the interpreter-only mobile configuration unchanged. Both targets passed SSA and VM tests, OOM checks, conformance with and without GC stress, and real-library checks. The ARM64 differential test checks branch, fuel and register state with getters, holes, coercion and exceptions.
+
+The [measurements](results-js-engines-m6-jit-followup.json) under `armDenseFilter` include input, source and binary hashes, paired samples, instruction counts and the full engine tables. The separate `trial` object records the earlier build before moving selection into the ARM64 module. Those runs are excluded from the shipping estimates.
