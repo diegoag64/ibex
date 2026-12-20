@@ -458,9 +458,8 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp_with_reason(
     if status == DISPATCH_OK && !out_ret.is_null() {
         unsafe { *out_ret = vm.state.return_val.raw() };
     }
-    // Hot-deopt adaptive recompile / eviction (`LLP 0032.000` §2.3):
-    // Evict stale JIT code after 8 speculation deopts (NEVER on fuel/budget pause or throw!),
-    // recording the deopting `bc_pc` so recompile de-speculates specifically that site!
+    // @ref LLP 0032.000#2.3 — only successful speculation exits count.
+    // The first eviction records failed PCs for the sole recompile.
     #[cfg(feature = "jit")]
     if reason == crate::jit_exit::JIT_EXIT_REASON_SPEC_GUARD
         && status != DISPATCH_BUDGET
@@ -515,7 +514,7 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp_with_reason(
                     pcs.push(deopt_pc);
                 }
                 let hc = m.jit_hotness[fn_id as usize];
-                if hc > 0xFFF7 {
+                if crate::jit_exit::keep_after_guard(m, fn_id as usize) {
                     m.jit_hotness[fn_id as usize] = hc - 1;
                     None
                 } else {

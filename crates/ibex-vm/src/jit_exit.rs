@@ -38,6 +38,25 @@ pub const JIT_EXIT_REASON_FUEL: u8 = 1;
 pub const JIT_EXIT_REASON_COLD_OP: u8 = 2;
 pub const JIT_EXIT_REASON_THROW: u8 = 3;
 
+// @ref LLP 0032.000#2.3 — a recompiled body can have several independent
+// guards that fail rarely. Share a bounded allowance across their PCs.
+#[cfg(feature = "jit")]
+pub(super) fn keep_after_guard(module: &crate::vm::LoadedModule, index: usize) -> bool {
+    let misses = u16::MAX - module.jit_hotness[index];
+    if misses < 8 {
+        return true;
+    }
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        || module.jit_evictions[index] != 1
+    {
+        return false;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sites = module.jit_despec_pcs[index].len();
+    misses < 8 * sites.min(8) as u16
+        && *ENABLED.get_or_init(|| std::env::var_os("IBEX_JIT_NO_ARM_GUARD_GRACE").is_none())
+}
+
 /// Location tag packed into `JitExitReg::loc_kind`.
 pub const JIT_LOC_GP_REG: u8 = 0;
 pub const JIT_LOC_FP_REG: u8 = 1;
@@ -384,4 +403,30 @@ fn only_compiled_code_needs_the_exit_table() {
     ensure_jit_root_stack(&mut vm);
     assert_eq!(vm.state.jit_helpers, jit_helper_table());
     assert!(!vm.state.jit_root_sp.is_null());
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn recompiled_guards_share_a_bounded_miss_count() {
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    let code = ibex_compile::compile_source("1", &Default::default()).unwrap();
+    let id = vm.load_module_id(code).unwrap();
+    let m = &mut vm.modules[id as usize];
+    let enabled = cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && std::env::var_os("IBEX_JIT_NO_ARM_GUARD_GRACE").is_none();
+    for evictions in 0..=2 {
+        m.jit_evictions[0] = evictions;
+        for (sites, allowance) in [(0, 8), (1, 8), (2, 16), (5, 40), (8, 64), (9, 64)] {
+            m.jit_despec_pcs[0] = (0..sites).collect();
+            let limit = if enabled && evictions == 1 { allowance } else { 8 };
+            for misses in [0, 7, 8, limit - 1, limit, 64, u16::MAX] {
+                m.jit_hotness[0] = u16::MAX - misses;
+                assert_eq!(
+                    keep_after_guard(m, 0),
+                    misses < limit,
+                    "{evictions} evictions, {sites} sites, {misses} misses"
+                );
+            }
+        }
+    }
 }

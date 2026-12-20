@@ -1,5 +1,8 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [keeping recompiled code after scattered guard misses](#recompiled-functions-with-several-failing-guards) raised the M6 Splay score by 53% in a same-binary comparison. Across six full V8-v7 runs on mini E the median scores were **79,645 for Ibex**, 72,839 for Bun and 48,740 for Node. Node won two of those runs and was faster when Splay ran on its own.
+
+
 On December 20, 2026, [shorter field checks in the macOS ARM64 JIT](#field-checks-and-splay-on-macos-arm64) reduced CPU time on fixed Splay work by 5.20%. The gain faded during longer runs. On the full V8-v7 suite, Ibex scored 51,812 on Splay, behind Bun at 72,967 and ahead of Node at 48,650 on mini E.
 
 
@@ -12891,3 +12894,68 @@ The standard harness also ran the first ten applications 48 times per engine. Wh
 |---|---:|---:|---:|---:|
 | M6 E | 2/8 | 2/13 | 3/13 | 11/13 |
 | Ryzen 450b | 6/8 | 1/13 | 3/13 | 13/13 |
+
+## Recompiled functions with several failing guards
+
+The previous [field checks](#field-checks-and-splay-on-macos-arm64) made short tree traversals faster. In long runs the VM eventually retired the compiled traversal after rare exits at five different bytecode locations. On macOS ARM64, the opt-in JIT now lets the recompiled function share eight misses per recorded location, capped at 64. The first eviction still schedules just one recompile. All exits resume at their original bytecode locations.
+
+In 18 interleaved rounds on D and E, enabling the change in the **same executable** raised the isolated Splay score by 53.09% (42.17 to 53.73%) and cut the time for the last 6,400 of 12,800 calls by 33.63% (30.93 to 33.78%). Disabling it with `IBEX_JIT_NO_ARM_GUARD_GRACE=1` gave a score change of +0.41% (−0.05 to +0.75) against [9a89b24c](https://github.com/expo/ibex/commit/9a89b24cb46b3de59ad2b9f7b8d2faf94b028ef2). The runs with a fixed call count used 119,204,780 units of fuel. All three bounded policies tested on F recovered the longer traversal. This one scales with the observed sites and preserves the previous limit for a single failing guard.
+
+### Full suite and isolated Splay scores
+
+The first three rotations on E put Ibex ahead on RegExp, Splay and NavierStokes. One Node Splay score reached 114,267. We repeated all three rotations on E, ran another three on F, then ran Splay alone 15 times per engine per host. For the isolated runs we selected only Splay immediately before the upstream driver started, with the same warm-up and timing. Node led Ibex in all 15 isolated runs on E. We kept every score. A round counts as a win when Ibex beat both engines in that round.
+
+| Host and workload | Ibex JIT | Bun | Node | Ibex wins |
+|---|---:|---:|---:|---:|
+| E, Splay in the suite | 79,645 | 72,839 | 48,740 | 4/6 |
+| F, Splay in the suite | 54,876 | 49,794 | 36,761 | 2/3 |
+| E, Splay alone | 79,763 | 73,839 | 115,073 | 0/15 |
+| F, Splay alone | 78,068 | 68,224 | 112,808 | 0/15 |
+
+The six full-suite Node results on E were 48,561, 47,984, 114,267, 48,585, 114,047 and 48,895. On F the one-minute load average ranged from 4.4 to 5.9 at the start of the full runs. Treat the median advantage as specific to the suite and machine. A consistent lead on this workload remains open.
+
+### Effects on the other workloads
+
+The total CPU change over 16 paired rounds of eight fixed workloads was −0.09% (−0.34 to +1.20%). Across 212 paired rounds of all 13 applications the change was −0.36% (−0.42 to −0.25%) for process CPU and −0.37% (−0.47 to −0.29%) for process elapsed time. The executable with the switch turned off also had lower application CPU time on E. These measurements include changes in code placement.
+
+The [access-log follow-up](../issues/20261219-recover-m6-regexp-and-application-time.md#two-layout-field-checks-after-f6ba7aaf) rotated four configurations on all three minis. Relative to `9a89b24c`, execution fell 0.55% (0.32 to 0.74% faster) over 360 rounds with eight calls. Over 192 rounds with 128 calls, the change was −0.21% (−0.52 to +0.10%). Relative to `f6ba7aaf`, the build before the field checks, the longer test changed by −0.08% (−0.52 to +0.27%).
+
+The [results under `armGuardAllowance`](results-js-engines-m6-jit-followup.json) include 12,052 timed launches in the fixed and application comparisons and 2,208 additional access-log launches. Engine order rotated within each group. We checked each result and fuel count and used median paired percentage changes with 4,000 bootstrap resamples for each 95% interval. The cross-engine table uses the first three full-suite rotations on each machine so the extra Splay investigation leaves the original comparison intact.
+
+### Per-workload comparison with Bun 1.5.0 and Node 26.15.1
+
+Each cell lists Ibex with the JIT, Bun and Node, in that order. Bold indicates that Ibex strictly beat both. The V8-v7 scores use three rotations per engine with higher scores better. Application execution times use milliseconds with lower times better. The first ten use 32 rounds with high-resolution clocks. The three smaller applications use the standard harness with 36 samples, two warm-ups and eight inner runs.
+
+| V8-v7 | M6 E | Ryzen 450b |
+|---|---:|---:|
+| Richards | 14650 / 104550 / 89529 | **46754 / 45031 / 34861** |
+| DeltaBlue | 16999 / 171861 / 225965 | **97603 / 68809 / 92248** |
+| Crypto | 48219 / 168316 / 120742 | **58244 / 53177 / 47909** |
+| RayTrace | 43024 / 345797 / 249376 | 76811 / 110628 / 104412 |
+| EarleyBoyer | 33213 / 181344 / 213167 | 56332 / 72614 / 72904 |
+| RegExp | **54750 / 49872 / 28394** | **19840 / 18074 / 10546** |
+| Splay | **79421 / 70903 / 48561** | **44967 / 25788 / 17421** |
+| NavierStokes | **121836 / 74942 / 85924** | **69006 / 42907 / 48282** |
+
+| Application | M6 E | Ryzen 450b |
+|---|---:|---:|
+| react-tsx-native | 6.242 / 4.351 / 8.864 | **12.977 / 13.026 / 29.683** |
+| react-dom-ssr | 14.728 / 8.893 / 12.275 | 42.601 / 30.992 / 38.668 |
+| edge-api-hono | **2.740 / 2.825 / 3.183** | 11.234 / 9.469 / 13.567 |
+| graphql-engine | 20.133 / 13.561 / 14.295 | **46.207 / 47.207 / 50.887** |
+| search-etl-minisearch | 16.795 / 14.031 / 18.953 | 44.341 / 41.970 / 57.576 |
+| css-linter-postcss | 12.450 / 6.539 / 7.082 | 30.463 / 22.241 / 31.147 |
+| prettier-format-js | 47.194 / 27.752 / 28.132 | 119.416 / 102.113 / 99.119 |
+| async-sse-pipeline | 2.511 / 1.782 / 2.524 | 7.927 / 5.946 / 9.140 |
+| protocols-msgpack-xml-csv | 24.038 / 11.967 / 14.421 | 53.528 / 38.915 / 53.778 |
+| spatial-delaunay-rbush | 14.337 / 8.642 / 10.517 | 26.635 / 21.913 / 34.846 |
+| exact3-shop-page | **0.146 / 0.150 / 0.234** | 0.452 / 0.441 / 0.737 |
+| server-access-log | **0.320 / 0.324 / 0.537** | **1.023 / 1.189 / 1.957** |
+| server-position-feed | 0.488 / 0.366 / 0.601 | 1.420 / 1.002 / 1.755 |
+
+The standard harness also ran the first ten applications 48 times per engine. Whole-process time includes startup. The Ryzen comparison used the rebuilt Linux release. Its `.text` section matched the parent byte for byte. The counts exclude the V8-v7 composite.
+
+| Host | V8-v7 | Standard execution | Higher-resolution execution | Whole process |
+|---|---:|---:|---:|---:|
+| M6 E | 3/8 | 2/13 | 3/13 | 9/13 |
+| Ryzen 450b | 6/8 | 2/13 | 3/13 | 13/13 |
