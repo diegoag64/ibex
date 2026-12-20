@@ -176,6 +176,7 @@ fn compile_with_layout(
                 lir.selection = arch::aarch64::forward::Selection::select(vm, module, &hir, snap).map(Box::new);
             }
             lir.delegate = arch::aarch64::forward::Forward::select(vm, module, &hir, snap).map(Box::new);
+            lir.transfer = arch::aarch64::forward::transfer::Transfer::select(vm, module, &hir).map(Box::new);
         }
         lir
     };

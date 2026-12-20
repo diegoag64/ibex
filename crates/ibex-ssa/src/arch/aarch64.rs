@@ -3,7 +3,6 @@
 //!
 //! Calling convention (AAPCS64, exact `IbexAotFn` signature):
 //!   `extern "C" fn(vm: *mut VmState [x0], fp: *mut CallFrame [x1], out_ret: *mut u64 [x2]) -> i32 [w0]`
-//!
 //! Pinned callee-saved registers:
 //! - `x19` = `vm: *mut VmState`
 //! - `x20` = `fp: *mut CallFrame`
@@ -133,9 +132,7 @@ pub fn emit_aarch64(
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         boxes_first: super::prefer_boxed_fields(hir),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-        direct_stores: slot::enabled() && !hir.insts.iter().any(|i| {
-            !i.dead && matches!(i.op, HirOp::ChargeCallFuel { .. })
-        }),
+        direct_stores: slot::enabled() && !hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::ChargeCallFuel { .. })),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         iterators: hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::IterNext { .. }))
             && std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none(),
@@ -627,7 +624,10 @@ impl<'a> Arm64Emitter<'a> {
         let lbl = self.bb_labels[bi];
         self.buf.bind(lbl);
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
-        self.emit_predicate_walk(bi);
+        {
+            self.emit_copy_walk(bi);
+            self.emit_predicate_walk(bi);
+        }
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         if let Some(product) = super::products::select(self.hir, bi)
             && std::env::var_os("IBEX_JIT_NO_WIDE_PRODUCTS").is_none()

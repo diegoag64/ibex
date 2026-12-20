@@ -156,7 +156,7 @@ pub(super) fn fill_unused(a: &mut Arm64Asm<'_>, base: u32, count: u32, end: u32,
 // @ref LLP 0032.003#2.1 — inlining still has to observe stack exhaustion.
 // The closure has been checked and X9–X11 are now scratch.
 #[cfg(target_os = "macos")]
-fn check_child_space(a: &mut Arm64Asm<'_>, regs: u16, miss: Label) {
+pub(super) fn check_child_space(a: &mut Arm64Asm<'_>, regs: u16, miss: Label) {
     a.add_x_imm(X_SCR0, X_FP, SIZE_CALL_FRAME as u32);
     a.ldr_x(X_SCR1, X_VM, VM_OFF_FRAMES_END as u32);
     a.cmp_x(X_SCR0, X_SCR1);

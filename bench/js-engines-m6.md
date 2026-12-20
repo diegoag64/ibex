@@ -14272,3 +14272,17 @@ The shop workload parses prices and later formats them with two decimal places. 
 Each mini rotated all three builds through 81 regular and 162 extended rounds. The extended execution change against the parent was −2.70% on one mini and −2.88% on the other. The interpreter binary was unchanged from `0bddc8c4` through the parent. Percentages use median paired ratios, with times summed within each round for totals. Intervals use 4,000 bootstrap samples of complete rotations within each host and experiment. Every answer and fuel total matched.
 
 Across the complete fixed V8 suite on the first mini, the total change relative to the parent was +0.06% (−1.65 to +0.71%). Repeats included five workloads on the second mini and two more sets of Richards and DeltaBlue on the first. Background load rose during the last repeat. Pooling 54 rounds, Richards and DeltaBlue cost 1.08% and 0.79% more than the parent, respectively. Relative to the fixed baseline they changed by +0.003% and −2.80%. See `interpreterDecimalInputs` in the [raw results](results-js-engines-m6-jit-followup.json) and the [regression log](../issues/20261219-recover-m6-regexp-and-application-time.md).
+
+## Copying fields in a packed array on macOS ARM64
+
+The x86-64 JIT could already recognize a counted loop that calls methods on consecutive receivers. The ARM64 JIT now shares that analysis and emits a native loop for the case where two methods select the ends of a field copy. It rechecks each receiver, selector and destination. Changed methods, different row types and fuel boundaries resume in the original loop at the first unprocessed row.
+
+| Process CPU on two M6 minis | vs. `aba421ea` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| DeltaBlue | −22.31% (−23.33 to −19.32%) | −23.19% (−23.36 to −22.71%) |
+| All eight fixed V8 workloads | −5.88% (−6.08 to −5.36%) | −7.18% (−7.31 to −5.90%) |
+| All 13 applications | −0.07% (−0.26 to +0.15%) | −0.49% (−0.55 to −0.30%) |
+
+Each mini completed 12 fixed-work and 54 application rounds with all three builds. The parent JIT is unchanged from `25fdd721`. A separate 36-round DeltaBlue comparison on one mini measured −23.12% (−23.81 to −21.60%) relative to the same executable with `IBEX_JIT_NO_COPY_WALK=1`. Median retired instructions fell from 34.61 billion to 25.70 billion. All answers and fuel totals matched. Entries are median paired ratios, summing workloads per round for totals. Intervals use 4,000 bootstrap samples of complete rotations within each host.
+
+On 450b the x86-64 JIT measured −0.22% (−0.70 to +0.24%) for the fixed suite and −0.25% (−0.37 to −0.02%) for applications against the parent. See `armCopyWalk` in the [raw results](results-js-engines-m6-jit-followup.json) and the [regression log](../issues/20261219-recover-m6-regexp-and-application-time.md).

@@ -1,0 +1,392 @@
+//! @ref LLP 0032.003#2.1 — keep the cursor at the first uncommitted row.
+//! The selector and prototype chain are stable only until the ordinary
+//! loop resumes. Each call to this code validates them anew.
+use super::*;
+use crate::arch::copy_walk::{self, Method, Sample, Selector, Walk};
+use crate::snapshot::{IcHint::*, classify_live_pic};
+use ibex_bc::decode::{DecodedOp::*, decode_all};
+use ibex_vm::{Vm, abi::Pic4};
+
+#[derive(Clone, Debug)]
+pub(crate) struct Transfer {
+    walk: Walk,
+    module: u32,
+    epoch: u32,
+    method: [Method; 3],
+    selector: Selector,
+    output: u16,
+    shape: u32,
+    slot: u16,
+    ticks: u32,
+}
+
+impl Transfer {
+    pub(crate) fn select(vm: &Vm, module: u32, h: &HirFunction) -> Option<Self> {
+        if h.entry_bc_pc != 0
+            || module != vm.state.cur_module_id
+            || h.blocks.len() < 4
+            || !matches!(
+                crate::arch::x86_64_ring::live(h, &h.blocks[0]).next()?.op,
+                HirOp::LoadThis
+            )
+            || std::env::var_os("IBEX_JIT_NO_COPY_WALK").is_some()
+        {
+            return None;
+        }
+        let m = vm.modules.get(module as usize)?;
+        // A different row type (including the first row) can use a
+        // different method. Pick one candidate from a polymorphic site.
+        h.insts.iter().filter(|i| !i.dead).find_map(|i| {
+            let HirOp::CallProp { ic, atom, args, .. } = &i.op else {
+                return None;
+            };
+            if !args.is_empty() {
+                return None;
+            }
+            let pics = m.ics_storage.get(h.fn_id as usize)?.get(*ic as usize)?;
+            pics.entries.iter().find_map(|e| {
+                let mut pic = Pic4::default();
+                pic.entries[0] = *e;
+                let ProtoJsMethod {
+                    recv_shape_id: recv,
+                    fn_id: id,
+                    proto_mutation_epoch: epoch,
+                    ..
+                } = hint(vm, &pic)?
+                else {
+                    return None;
+                };
+                if id == h.fn_id {
+                    return None;
+                }
+                let v = m.view();
+                let meta = v.function_meta(id)?;
+                if meta.code_len > 60 || meta.num_ics < 4 {
+                    return None;
+                }
+                let code = decode_all(v.function_code(&meta)?).ok()?;
+                let [_, _, _, read, write, _] = code.as_slice() else {
+                    return None;
+                };
+                let GetById { ic: load, .. } = read.op else {
+                    return None;
+                };
+                let PutById { ic: put, .. } = write.op else {
+                    return None;
+                };
+                let row = m.ics_storage.get(id as usize)?;
+                let MonoOwnInline {
+                    shape_id: shape,
+                    slot,
+                } = hint(vm, row.get(load as usize)?)?
+                else {
+                    return None;
+                };
+                if hint(vm, row.get(put as usize)?)?
+                    != (MonoOwnInline {
+                        shape_id: shape,
+                        slot,
+                    })
+                    || shape == recv
+                    || !vm.shapes.is_valid_id(shape)
+                    || !vm.shapes.all_own_props_writable(shape)
+                    || vm.shapes.is_dict(shape)
+                    || vm.shapes.is_immutable_proto(shape)
+                    || vm.shapes.is_proto(shape)
+                    || vm.shapes.is_frozen(shape)
+                    || slot >= INLINE_SLOTS
+                {
+                    return None;
+                }
+                // Prove all loop effects, then check the bytecode and
+                // actual data properties independently of the feedback.
+                let walk = copy_walk::select(h, i.val, shape, epoch)?;
+                let sample = Sample {
+                    vm,
+                    module,
+                    written: shape,
+                };
+                let body = sample.body(recv, *atom, 0)?;
+                if body.method.id != id {
+                    return None;
+                }
+                let (method, selector, output) = sample.copies(body, slot)?;
+                if walk.fields.iter().any(|f| f.slot >= INLINE_SLOTS)
+                    || selector
+                        .path
+                        .iter()
+                        .any(|f| f.overflow || f.slot >= INLINE_SLOTS)
+                    || [selector.test, selector.selected, output]
+                        .into_iter()
+                        .any(|s| s >= INLINE_SLOTS)
+                    || method.iter().any(|f| {
+                        f.field.overflow
+                            || f.field.slot >= INLINE_SLOTS
+                            || !m.jit_despec_pcs[f.id as usize].is_empty()
+                    })
+                {
+                    return None;
+                }
+                // The walk includes both accessors and the backedge. The
+                // copy adds the outer visit and two selector calls.
+                let ticks = u32::try_from(walk.overhead).ok()?.checked_add(3)?;
+                if ticks >= 4096 {
+                    return None;
+                }
+                Some(Self {
+                    walk,
+                    module,
+                    epoch,
+                    method,
+                    selector,
+                    output,
+                    shape,
+                    slot,
+                    ticks,
+                })
+            })
+        })
+    }
+    fn emit(&self, e: &mut Arm64Emitter<'_>) {
+        #[cfg(test)]
+        EMITTED.set(true);
+        let walk = &self.walk;
+        // Keep x14 (frame registers) and all allocated registers intact.
+        // x15 is the integer cursor, x16 the initialized limit, x4 the
+        // backing, x5 the budget and x17 the first row's prototype.
+
+        let off = |n: u16| OBJ_OFF_SLOTS as u32 + 4 * u32::from(n);
+        let scalar = e.buf.new_label();
+        let done = e.buf.new_label();
+        let next = e.buf.new_label();
+        let ready = e.buf.new_label();
+        let shape = |a: &mut Arm64Asm<'_>, obj: u32, id: u32, min: u16, miss: Label| {
+            a.cbz_w(obj, miss);
+            a.and_w_low_three(0, obj);
+            a.cbnz_w(0, miss);
+            a.mov_w(X_SCR0, obj);
+            a.guard_shape(id, min, None, true, miss);
+        };
+        e.load_fp(D_SCR0, walk.index);
+        e.load_gp(6, walk.receiver);
+        let mut enc = Arm64Asm::new(&mut e.buf);
+        let a = &mut enc;
+        a.fcvtzs_x_d(15, D_SCR0);
+        a.mov_w(15, 15);
+        a.scvtf_d_w(D_SCR1, 15);
+        a.fcmp_d(D_SCR1, D_SCR0);
+        a.b_cond(ArmCond::Ne, scalar);
+        a.ldr_w(0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+        a.cmp_w_const(0, 1, self.module);
+        a.b_cond(ArmCond::Ne, scalar);
+        a.ldr_w(0, X_VM, VM_OFF_PROTO_MUTATION_EPOCH as u32);
+        a.cmp_w_const(0, 1, self.epoch);
+        a.b_cond(ArmCond::Ne, scalar);
+        a.ldrb_w(0, X_VM, VM_OFF_GC_STRESS as u32);
+        a.cbnz_w(0, scalar);
+        // @ref LLP 0032.003#2.1 — the shared body proof caps each
+        // inlined method at 24 registers. Leave room for three frames.
+        for o in [VM_OFF_AOT_DEPTH, VM_OFF_JIT_DEPTH] {
+            a.ldr_w(0, X_VM, o as u32);
+            a.cmp_w_imm(0, C_AOT_MAX_DEPTH - 2);
+            a.b_cond(ArmCond::Cs, scalar);
+        }
+        a.add_x_imm(0, X_FP, 3 * SIZE_CALL_FRAME as u32);
+        a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+        a.cmp_x(0, 1);
+        a.b_cond(ArmCond::Cs, scalar);
+        crate::arch::aarch64::call::check_child_space(a, 3 * 24, scalar);
+        a.ldr_x(0, X_VM, VM_OFF_JIT_ROOT_SP as u32);
+        a.add_x_imm(0, 0, 2048);
+        a.ldr_x(1, X_VM, VM_OFF_JIT_ROOT_END as u32);
+        a.cmp_x(0, 1);
+        a.b_cond(ArmCond::Hi, scalar);
+        a.cmp_pointer_tag(6, 0, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, scalar);
+        for f in &walk.fields {
+            shape(a, 6, f.shape, f.cap, scalar);
+            a.ldr_w(6, X_SCR2, off(f.slot));
+        }
+        a.cbz_w(6, scalar);
+        a.and_w_low_three(0, 6);
+        a.cbnz_w(0, scalar);
+        a.add_x_uxtw(6, X_CAGE, 6);
+        a.ldr_w(0, 6, 0);
+        a.mov_imm64(1, u64::from(0xffff_00ff | C_FLAG_ARRAY_HAS_INDEX_PROPS));
+        a.and_w(0, 0, 1);
+        a.cmp_w_const(
+            0,
+            1,
+            u32::from(CELL_ARRAY) | ((ibex_heap::ElementsKind::PackedValues as u32) << 16),
+        );
+        a.b_cond(ArmCond::Ne, scalar);
+        a.ldr_w(16, 6, 4);
+        a.cmp_w_imm(16, 0);
+        a.b_cond(ArmCond::Lt, scalar);
+        a.ldr_w(4, 6, ARR_OFF_STORAGE as u32);
+        a.cbz_w(4, scalar);
+        a.add_x_uxtw(4, X_CAGE, 4);
+        a.ldr_w(0, 4, SVA_OFF_LEN as u32);
+        a.cmp_w(0, 16);
+        a.csel_w(16, 0, 16, ArmCond::Cc);
+        a.cmp_w(15, 16);
+        a.b_cond(ArmCond::Cs, scalar);
+        a.add_x_imm(4, 4, SVA_OFF_DATA as u32);
+        let [outer, left, right] = &self.method;
+        let sel = &self.selector;
+        let cap = sel.test.max(sel.selected).max(self.output) + 1;
+        // Every later row must have this shape and the same immediate
+        // prototype. No called method can mutate the path we validate.
+        a.ldr_w_scaled(6, 4, 15);
+        shape(a, 6, outer.recv, cap, scalar);
+        a.ldr_w(17, X_SCR2, OBJ_OFF_PROTO as u32);
+        for f in [outer, left, right] {
+            a.add_x_uxtw(X_SCR2, X_CAGE, 6);
+            for &hop in &f.prototypes {
+                a.ldr_w(2, X_SCR2, OBJ_OFF_PROTO as u32);
+                shape(a, 2, hop, 0, scalar);
+            }
+            a.ldr_w(2, X_SCR2, OBJ_OFF_PROTO as u32);
+            shape(a, 2, f.field.shape, f.field.slot + 1, scalar);
+            a.ldr_w(2, X_SCR2, off(f.field.slot));
+            a.cbz_w(2, scalar);
+            a.and_w_low_three(0, 2);
+            a.cbnz_w(0, scalar);
+            a.add_x(2, X_CAGE, 2);
+            a.ldrb_w(0, 2, 0);
+            a.cmp_w_imm(0, u32::from(CELL_CLOSURE));
+            a.b_cond(ArmCond::Ne, scalar);
+            a.ldr_w(0, 2, CL_OFF_MOD_ID as u32);
+            a.cmp_w_const(0, 3, self.module);
+            a.b_cond(ArmCond::Ne, scalar);
+            a.ldr_w(0, 2, 4);
+            a.cmp_w_const(0, 3, f.id);
+            a.b_cond(ArmCond::Ne, scalar);
+        }
+        a.ldr_w(3, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        for f in &sel.path {
+            shape(a, 3, f.shape, f.slot + 1, scalar);
+            a.ldr_w(3, X_SCR2, off(f.slot));
+        }
+        a.and_w_low_three(0, 3);
+        a.cmp_w_imm(0, SV_TAG_SMI);
+        a.b_cond(ArmCond::Ne, scalar);
+        a.ldr_w(5, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        a.add_x_uxtw(X_SCR2, X_CAGE, 6);
+        a.b(ready);
+        a.buf.bind(next);
+        a.ldr_w_scaled(6, 4, 15);
+        shape(a, 6, outer.recv, cap, done);
+        a.ldr_w(2, X_SCR2, OBJ_OFF_PROTO as u32);
+        a.cmp_w(2, 17);
+        a.b_cond(ArmCond::Ne, done);
+        a.buf.bind(ready);
+        a.cmp_w_imm(5, self.ticks);
+        a.b_cond(ArmCond::Ls, done);
+        a.ldr_w(1, X_SCR2, off(sel.test));
+        a.ldr_w(7, X_SCR2, off(sel.selected));
+        a.ldr_w(8, X_SCR2, off(self.output));
+        a.cmp_w(1, 3);
+        a.b_cond(ArmCond::Ne, done);
+        shape(a, 7, self.shape, self.slot + 1, done);
+        a.ldr_w(1, X_SCR2, off(self.slot));
+        a.and_w_low_three(0, 1);
+        a.cmp_w_imm(0, SV_TAG_SMI);
+        a.b_cond(ArmCond::Ne, done);
+        shape(a, 8, self.shape, self.slot + 1, done);
+        a.tst_write_flags(X_SCR1);
+        a.b_cond(ArmCond::Ne, done);
+        // Commit one SMI copy, then advance. A guard failure below
+        // always resumes with the first unprocessed row.
+        a.str_w(1, X_SCR2, off(self.slot));
+        a.sub_w_imm(5, 5, self.ticks);
+        a.add_x_imm(15, 15, 1);
+        a.cmp_w(15, 16);
+        a.b_cond(ArmCond::Cc, next);
+        a.buf.bind(done);
+        a.str_w(5, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        a.scvtf_d_w(D_SCR0, 15);
+        e.store_fp(walk.index, D_SCR0);
+        e.buf.bind(scalar);
+    }
+}
+fn hint(vm: &Vm, pic: &Pic4) -> Option<crate::snapshot::IcHint> {
+    classify_live_pic(
+        vm,
+        pic,
+        vm.shapes.proto_epoch & 0x00ff_ffff,
+        vm.shapes.proto_mutation_epoch,
+    )
+}
+
+impl Arm64Emitter<'_> {
+    pub(in crate::arch::aarch64) fn emit_copy_walk(&mut self, bi: usize) {
+        if let Some(p) = self.lir.transfer.as_deref().filter(|p| p.walk.header == bi) {
+            p.emit(self);
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static EMITTED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+
+#[test]
+fn guarded_copy_walk_resumes_at_mixed_rows_and_budget_boundaries() {
+    use crate::arch::aarch64::packed::tests::run;
+    let src = r#"
+// Keep the global in an inline slot. Global declarations sort by name.
+var A={forward:1};
+function Edge(a,b){this.a=a;this.b=b;this.mode=1;}
+function Pair(){}
+Pair.prototype.from=function(){return this.mode==A.forward?this.a:this.b;};
+Pair.prototype.to=function(){return this.mode==A.forward?this.b:this.a;};
+Edge.prototype=Object.create(Pair.prototype);
+Edge.prototype.copy=function(){this.to().n=this.from().n;};
+function Log(){}
+var visits=0;
+Log.prototype.copy=function(){visits++;};
+function List(a){this.a=a;}
+List.prototype.count=function(){return this.a.length;};
+List.prototype.item=function(i){return this.a[i];};
+function Group(a){this.rows=new List(a);}
+Group.prototype.size=function(){return this.rows.count();};
+Group.prototype.at=function(i){return this.rows.item(i);};
+Group.prototype.run=function(){
+  for(var i=0;i<this.size();i=i+1)this.at(i).copy();
+};
+var x={n:1},y={n:2},z={n:3},e=new Edge(x,y),f=new Edge(y,z),log=new Log();
+var a=[log,e,f],g=new Group(a);
+for(var j=0;j<20;j++)e.copy();
+for(var j=0;j<36;j++){x.n=j;g.run();if(z.n!==j)throw 1;}
+function check(){g.run();print(x.n,y.n,z.n,visits);}
+x.n=90;a.push(log);check();
+x.n=92;z.n=94;f.mode=-1;check();
+f.mode=1;A.forward=2;check();
+A.forward=1;x.n=2.5;check();
+x.n=7;Object.freeze(z);
+try{g.run();throw 2;}catch(err){if(!(err instanceof TypeError))throw err;print(y.n,z.n,visits);}
+z=f.b={n:12};
+Object.defineProperty(y,'n',{get(){visits++;return 13;},set(v){visits+=v;}});
+check();
+Pair.prototype.from=function(){visits++;return this.b;};
+check();
+"#;
+    EMITTED.set(false);
+    for step in [1, 2, 7, 8, 9, 19, 23, 101, u64::MAX] {
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if crate::arch::aarch64::fields::enabled()
+        && [
+            "IBEX_JIT_NO_COPY_WALK",
+            "IBEX_JIT_NO_UPDATE_SCAN",
+            "IBEX_JIT_NO_FORWARD_CALL",
+            "IBEX_GC_STRESS",
+        ]
+        .iter()
+        .all(|k| std::env::var_os(k).is_none())
+    {
+        assert!(EMITTED.get());
+    }
+}

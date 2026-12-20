@@ -193,3 +193,7 @@ In the [conditional update comparison](../bench/js-engines-m6.md#conditional-upd
 ## Interpreter decimal inputs on December 20
 
 In the [no-JIT decimal trial](../bench/js-engines-m6.md#reusing-decimal-inputs-in-the-arm64-interpreter), process CPU rose 0.30% for Spatial (+0.11 to +0.96%), 1.08% for Richards (+0.66 to +1.22%) and 0.79% for DeltaBlue (+0.27 to +1.40%) relative to `25fdd721`. The two V8 workloads were level or faster against the fixed baseline. Repeat during quiet hours to distinguish layout effects from load on the hosts.
+
+## Array field copies on December 20
+
+In the [field copy comparison](../bench/js-engines-m6.md#copying-fields-in-a-packed-array-on-macos-arm64), NavierStokes used 0.39% more CPU than the parent (+0.12 to +0.59%). Against fixed `4e00e064`, Splay was +1.10%, Exact shop +0.77%, React server rendering +0.25%, React TSX +0.37% and access log +0.46%. No application showed a clear increase against the parent across both hosts. On the first mini, repeat runs of RegExp (114 rotations) and Exact shop, Prettier and React server rendering (96) found no increase against either the parent or the same binary with the new loop disabled.
