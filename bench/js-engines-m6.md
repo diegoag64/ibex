@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [checking short JSON records as they are read](#checking-short-json-records-as-they-are-read) cut access-log execution time by 4.97% in longer M6 runs with JIT support, 3.49% on M6 without it and 5.73% on Ryzen 450b. Ibex finished ahead of both Bun and Node on the access log and the Exact shop page on all three comparison hosts.
+
 On December 20, 2026, [parsing repeated nested JSON records](#parsing-repeated-nested-json-records) cut Exact shop execution time by 5.41% in longer interpreter-only M6 runs. Ibex finished ahead of Bun and Node on that page on both M6 minis in the engine comparison and on 450b. Fixed Splay used 0.41% more CPU on M6.
 
 
@@ -13199,4 +13201,103 @@ The standard harness also ran the first ten applications 48 times per engine. Wh
 |---|---:|---:|---:|---:|
 | M6 D | 3/8 | 1/13 | 2/13 | 11/13 |
 | M6 F | 1/8 | 2/13 | 2/13 | 10/13 |
+| Ryzen 450b | 6/8 | 3/13 | 4/13 | 13/13 |
+
+## Checking short JSON records as they are read
+
+The access-log worker splits 2,048 lines on every call. In a release with sampling enabled, 896 of 12,074 program counter samples on M6 D landed in the short record scanner. Another 233 landed in the ASCII check. On 450b the counts were 1,324 and 314 of 27,739. The JIT compiled no functions for this worker.
+
+The [reader](../llp/0007.011-wave9-json-snapshot-promise-nursery.rfc.md#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs) now checks ASCII as it matches each key and scans each string. The other accepted tokens already have ASCII spellings. Matching a key through the colon still requires the correct parent shape and destination slot. For Latin-1 input, the reader rejects non-ASCII predictions even if the cached UTF-8 bytes match exactly. For example, the Latin-1 spelling of `Ã©` shares its bytes with the UTF-8 spelling of `é`.
+
+We tried five variants alongside [3f34bf27](https://github.com/expo/ibex/commit/3f34bf271f269bed55fb3bcfb6a7e9ec55186cf5) in 72 rotations per M6 host with 128 timed calls. Comparing overlapping words at both ends of a key reduced execution time by 0.26%. Combining that comparison with ASCII checks on the key saved 1.92%. Checking strings eight bytes at a time while retaining the whole-input ASCII check saved 2.00% with the overlapping reads. Combining all three changes saved 3.30%. The release also preserves the UTF-8 reader’s existing ability to reuse a non-ASCII key.
+
+The parent, the candidate, Bun and Node agreed on 11,326 valid inputs and rejected the same 7,949 malformed ones. The comparison included aliases between Latin-1 and UTF-8, partial keys, control bytes, invalid escapes, duplicate fields and lengths around the 256-byte limit. The digest was −761480244 over 967,408 UTF-16 code units with 23,926 reviver calls. Both Ibex builds used 1,033,625 fuel with and without JIT execution.
+
+### Comparisons with the parent
+
+We compared release builds using Rust 1.99.1 and `cargo build --offline --locked --release -p ibex-cli --bin ibex3 --features jit`. For interpreter-only builds we replaced `--features jit` with `--no-default-features`. The two stripped M6 interpreter CLIs each occupied 3,351,360 bytes and excluded the JIT, compiler and Node runtime. These are CLI measurements. The [Android comparison](jitless-arm-mobile.md#android-at-exacts-eb230598-pin) uses Exact’s earlier pin.
+
+Each group used the same bytecode in fresh processes. In the M6 pairs we randomized launch order and reversed it in the next round of the workload. On 450b we rotated three builds from a randomized start over blocks of three rounds and paired the revised build with the parent. Every run had to match the parent’s answer and fuel. Values are median percentage changes with individual 95% intervals from 4,000 bootstrap resamples of host and round pairs. Negative values mean less time. CPU totals sum all 13 applications within each round. The M6 rows pool D, E and F. Short access-log runs used two warm-ups and eight timed calls. Longer runs used two warm-ups and 128 timed calls.
+
+| Build | Pairs | Total CPU | Access-log execution | Longer pairs | Longer access-log execution |
+|---|---:|---:|---:|---:|---:|
+| M6 with JIT | 162 | +0.38% (−0.56 to +1.13) | −4.96% (−8.98 to −1.02) | 240 | −4.97% (−6.13 to −4.12) |
+| M6 interpreter only | 156 | −0.04% (−0.31 to +0.38) | −4.15% (−5.31 to −3.62) | 240 | −3.49% (−4.41 to −2.48) |
+| Ryzen 450b with JIT | 27 | −0.32% (−0.97 to +0.18) | −5.49% (−5.79 to −5.02) | 21 | −5.73% (−6.15 to −5.27) |
+
+On the standard access-log input the median count of instructions retired fell by 3.33%, 3.42% and 3.47% on M6 D, E and F respectively in six further pairs per host.
+
+### Checking effects on other workloads
+
+The first Linux x86-64 JIT build increased RegExp CPU time by 1.77% (+1.54 to +1.91) over 84 additional pairs. It also increased position-feed execution time by 1.73% (+1.28 to +2.25) in 54 pairs. One-argument calls to the standard parser usually try the nursery entry before allocating a rooted native frame. Marking the rooted scalar helper cold on this target recovered the RegExp loss and reduced the cost on the position feed.
+
+We rotated the parent, the first build and the revised build. In 33 rounds, fixed RegExp CPU changed by +1.97% (+1.76 to +2.16) in the first build and −0.37% (−0.70 to −0.15) in the revision. In 66 rounds of the three short applications, the revised build changed access-log execution by −5.42% (−5.69 to −5.15), position-feed execution by −0.12% (−0.31 to +0.22) and shop execution by +0.25% (−1.30 to +2.51).
+
+On three M6 minis the first 18 pairs put total fixed-work CPU at +1.26% (+0.38 to +3.88). DeltaBlue alone was +2.92% (+0.70 to +6.34) and remained slower in 78 more pairs at +2.32% (+0.58 to +3.79). The effect varied across runs. In 72 further rounds with each build launched twice, the change in CPU time was −0.67% (−2.09 to +0.90). The two parent launches differed by −0.99% and the two candidate launches by +0.88%. The median instruction counts changed by less than 0.03% on each host. The [DeltaBlue cost](../issues/20261219-recover-m6-regexp-and-application-time.md#deltablue-after-3f34bf27) remains unresolved.
+
+Trying the cold annotation on macOS gave no clear advantage on DeltaBlue or on the 13 applications together. The final Linux-only annotation left both macOS binaries byte-for-byte identical to the ones measured above.
+
+### Linux follow-up
+
+In 116 more pairs on 450b the access log took 5.17% less time (−5.43 to −4.96). Native React CPU changed by +0.07% (−1.13 to +1.45), after +2.25% in the initial 27 rounds. The position feed took 0.43% longer (+0.18 to +0.69). Pooling the 27, 66 and 116 rounds gave +0.24% (−0.05 to +0.41) on the position feed and +0.49% (−0.63 to +2.31) on the shop page.
+
+In 22 more pairs fixed RegExp used 0.44% less CPU (−0.65 to −0.10), while fixed Crypto used 1.21% more (+0.62 to +2.27). The CPU intervals for Richards, RayTrace, EarleyBoyer and the sum of all five included zero. The [Crypto and position-feed costs](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md#short-json-records-after-3f34bf27) need follow-up. These comparisons measure complete executables.
+
+### Separate array filter experiments
+
+We also tested three ways to reuse values inside the macOS ARM64 array filter on top of the JSON change. Each ran for 66 pairs with 128 calls to the position feed and 24 pairs on all 13 applications. Forwarding the object through a move increased position-feed time by 0.45% (+0.27 to +0.73) on D. Forwarding the latest result to additions and comparisons changed it by +0.27% (−3.83 to +2.70) on E. Forwarding only to additions gave +2.33% (−4.18 to +10.23) on F. All three retired more instructions on the position feed. We kept the existing filter.
+
+On macOS and Linux respectively, the VM suites passed 288 and 282 tests with JIT support and 229 each without it. Both hosts passed 30 JSON tests under forced collection, 27 fuel tests, C ABI comparisons in both configurations and Clippy. The [data file](results-js-engines-m6-jit-followup.json) under `shortRecordScan` includes the parent, input and binary hashes, individual measurements and comparisons.
+
+### Access log against Bun and Node
+
+Each row lists the median milliseconds per call. The standard harness rotates all four engines in fresh processes with two warm-ups and eight timed calls. The M6 minis ran other jobs during the comparison. Their absolute times moved between the full suite and the access-log repeat. Use the paired results above to estimate how much the code change saved.
+
+| Host | Samples per engine | Ibex with JIT | Ibex interpreter | Bun | Node |
+|---|---:|---:|---:|---:|---:|
+| M6 D repeat | 120 | 0.440 | 0.438 | 0.477 | 0.875 |
+| M6 E | 36 | 0.313 | 0.310 | 0.327 | 0.555 |
+| M6 E repeat | 120 | 0.322 | 0.319 | 0.364 | 0.646 |
+| M6 F | 36 | 0.317 | 0.313 | 0.331 | 0.558 |
+| M6 F repeat | 120 | 0.438 | 0.430 | 0.509 | 0.872 |
+| Ryzen 450b | 36 | 0.965 | 1.058 | 1.189 | 1.968 |
+| Ryzen 450b repeat | 120 | 0.966 | 1.058 | 1.185 | 1.978 |
+
+### Per-workload comparison with Bun 1.5.0 and Node 26.15.1
+
+Each cell lists Ibex with the JIT, Bun and Node, in that order. Bold indicates that Ibex strictly beat both. The V8-v7 scores use three rotations per engine with higher scores better. Application execution times use milliseconds with lower times better. The first ten use 32 rounds with high-resolution clocks. The three smaller applications use the standard harness with 36 samples, two warm-ups and eight inner runs.
+
+| V8-v7 | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| Richards | 10291 / 90310 / 59590 | 10446 / 80256 / 81943 | **45896 / 44989 / 36552** |
+| DeltaBlue | 12179 / 164740 / 153076 | 11518 / 153248 / 224537 | **98615 / 68115 / 83910** |
+| Crypto | 34950 / 141168 / 67526 | 35849 / 125254 / 106597 | **57678 / 52856 / 48066** |
+| RayTrace | 33965 / 317825 / 177893 | 30636 / 306429 / 243086 | 77033 / 108778 / 104560 |
+| EarleyBoyer | 23005 / 158152 / 136293 | 24448 / 153661 / 163937 | 56294 / 71930 / 72750 |
+| RegExp | **46004 / 41317 / 23298** | **47280 / 40225 / 23321** | **19021 / 17764 / 10466** |
+| Splay | **63449 / 53320 / 38725** | **63457 / 55292 / 33913** | **45415 / 25895 / 17716** |
+| NavierStokes | **89188 / 52979 / 77684** | **85097 / 61734 / 65527** | **68937 / 42993 / 48182** |
+
+| Application | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| react-tsx-native | 6.247 / 4.363 / 8.853 | 6.965 / 6.175 / 14.368 | **12.828 / 12.996 / 29.854** |
+| react-dom-ssr | 14.764 / 8.932 / 12.270 | 19.865 / 13.319 / 18.387 | 42.800 / 31.186 / 37.671 |
+| edge-api-hono | **2.732 / 2.827 / 3.172** | **2.976 / 4.398 / 4.882** | 11.143 / 9.545 / 13.626 |
+| graphql-engine | 20.112 / 13.593 / 14.330 | 26.496 / 22.269 / 24.763 | **46.060 / 47.158 / 51.030** |
+| search-etl-minisearch | 16.858 / 14.105 / 18.912 | 22.890 / 22.571 / 33.638 | 44.313 / 41.494 / 56.696 |
+| css-linter-postcss | 12.490 / 6.607 / 7.089 | 16.698 / 10.009 / 11.317 | 30.252 / 22.527 / 31.770 |
+| prettier-format-js | 47.507 / 27.804 / 28.237 | 67.014 / 44.135 / 38.335 | 119.451 / 101.612 / 99.845 |
+| async-sse-pipeline | 2.495 / 1.792 / 2.531 | 2.839 / 2.477 / 3.560 | 7.925 / 5.876 / 9.024 |
+| protocols-msgpack-xml-csv | 24.081 / 12.094 / 14.049 | 35.224 / 18.385 / 23.432 | 53.323 / 39.804 / 53.165 |
+| spatial-delaunay-rbush | 14.361 / 8.669 / 10.429 | 19.902 / 12.718 / 16.505 | 26.739 / 21.662 / 34.265 |
+| exact3-shop-page | **0.142 / 0.150 / 0.234** | **0.142 / 0.154 / 0.234** | **0.438 / 0.444 / 0.752** |
+| server-access-log | **0.313 / 0.327 / 0.555** | **0.317 / 0.331 / 0.558** | **0.965 / 1.189 / 1.968** |
+| server-position-feed | 0.434 / 0.373 / 0.672 | 0.617 / 0.515 / 0.940 | 1.253 / 0.994 / 1.753 |
+
+The standard harness also ran the first ten applications 48 times per engine. Whole-process time includes startup. The counts exclude the V8-v7 composite.
+
+| Host | V8-v7 | Standard execution | Higher-resolution execution | Whole process |
+|---|---:|---:|---:|---:|
+| M6 E | 3/8 | 2/13 | 3/13 | 9/13 |
+| M6 F | 3/8 | 3/13 | 3/13 | 9/13 |
 | Ryzen 450b | 6/8 | 3/13 | 4/13 | 13/13 |

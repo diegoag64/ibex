@@ -33,3 +33,9 @@ Across 288 rotations of the full application suite, CPU changes for Hono, protoc
 Recover Linux x86-64 RegExp and access-log time while retaining the [position-feed gain](../bench/js-engines-m6.md#writing-arrays-of-similar-records). Compared with `121e7c51`, fixed RegExp CPU rose 3.40% in the first six pairs, 3.51% (+3.06 to +3.86) in 32 rotations with two earlier versions of the record writer and 3.42% (+2.87 to +3.81) in 24 rotations with a separate row function. The latter variant reduced the RegExp cost to +0.84% but increased access-log execution time by 4.43% and saved less on the position feed.
 
 On the access log, execution time rose 1.26% (+0.95 to +1.51) over 64 normal pairs and 1.33% (+1.22 to +1.49) over 112 additional pairs with 128 timed calls per process. Repeat with the build and flags above, using `--jit --print-fuel` for the applications. Compare complete binaries and confirm which functions run before assigning the cause.
+
+## Short JSON records after 3f34bf27
+
+On 450b the [short JSON reader](../bench/js-engines-m6.md#checking-short-json-records-as-they-are-read) increased fixed Crypto CPU by 3.08% in three initial rounds and 1.21% (+0.62 to +2.27) in 22 further pairs. Position-feed execution rose 0.43% (+0.18 to +0.69) in the 116-pair repeat. Across all 209 paired observations the change was +0.24% (−0.05 to +0.41). Check whether the costs persist with identical copies of each build as controls. Preserve the access-log and RegExp gains.
+
+Use the release build and flags above with the bytecode identified by the hashes under `shortRecordScan.linuxFollowUp` in the [measurements](../bench/results-js-engines-m6-jit-followup.json). Check for 190,155,209 fuel on fixed Crypto and 175,790 on the position feed. The comparison identifies a difference between the two builds. It does not show that either workload uses the short JSON reader.

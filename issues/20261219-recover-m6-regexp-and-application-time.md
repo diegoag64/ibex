@@ -117,3 +117,9 @@ In 300 further rotations on D, E and F the average of two launches of each execu
 ## Interpreter protocol parsing after 23228d5a
 
 In interpreter-only builds the same update increased CPU for protocol parsing by 0.39% (+0.16 to +0.53) in 162 M6 pairs. In 432 four-way rotations on the same hosts, the change was +0.19% (+0.05 to +0.35). The parent labels differed by −0.23% (−0.49 to +0.07) and the new labels by +0.06% (−0.18 to +0.33). Preserve the drop in total CPU while recovering this cost. The diagnostic interpreter recorded no calls to the JSON byte parser. See `nestedRecordParsing.finalInterpreterControls` for the timings.
+
+## DeltaBlue after 3f34bf27
+
+Check the [short JSON reader](../bench/js-engines-m6.md#checking-short-json-records-as-they-are-read) on otherwise idle M6 hardware. Fixed DeltaBlue used 2.92% more CPU (+0.70 to +6.34) in 18 pairs and 2.32% more (+0.58 to +3.79) in 78 additional pairs. The latter was concentrated on mini D. In another 72 rotations including the alternative parser build the change was +0.39% (−0.73 to +1.57).
+
+In 72 rounds with two launches of each executable, the CPU change was −0.67% (−2.09 to +0.90). Four pairs of instruction counts per host differed by less than 0.03% on each. The timing signal remains inconsistent under shared load. Compare the same bytecode with Rust 1.99.1 and the release JIT feature. Require the same output and 312,885,625 fuel. See `shortRecordScan.deltaBlueControls` and `shortRecordScan.deltaBlueInstructions` in the [data file](../bench/results-js-engines-m6-jit-followup.json).
