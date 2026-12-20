@@ -1,5 +1,8 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, we added tests for changes to a function’s methods and for values inside JSON arrays. [The runtime experiments](#function-methods-and-json-array-writes) sped up individual cases but slowed other applications. We kept the existing runtime.
+
+
 On December 20, 2026, incrementing small integers directly cut EarleyBoyer CPU time by **2.18%** on three M6 Minis. Protocol parsing and GraphQL slowed down in repeat tests, so we kept the existing code. See the [experiment and updated comparisons](#incrementing-small-integers-in-arm64-overflow-slots).
 
 On December 19 and 20, 2026, combining constructor checks reduced RayTrace CPU time by **1.00%** on the M6 Minis. The applications took 0.38% more CPU time and the cost repeated. We kept the existing checks. [Trials and engine comparisons](#forwarded-constructor-checks-on-raytrace-and-applications).
@@ -12602,3 +12605,38 @@ We built with Rust 1.99.1 and `cargo build --offline --locked --release -j 6 -p 
 Both final builds on D, F and 450b matched the interpreter on 13 applications at default settings, thresholds 2 through 128 in powers of two, and with either register forwarding or packed overflow updates disabled. A separate conversion, overflow, accessor and frozen-property probe matched Bun and Node and used 448 fuel units in every Ibex mode, including GC stress. A regression test on D compared results and fuel at five budgets. Both builds passed 228 SSA tests on D and 885 on 450b, with and without GC stress, plus the VM, C ABI parity and fuel checks.
 
 See `armOverflowUpdates` in the [measurements](results-js-engines-m6-jit-followup.json) for source and executable hashes, checks, samples, run order and counters. The engine tables above use `enginesComparison`. The separate `compactComparisons` run used the immediate version on D and F.
+
+## Function methods and JSON array writes
+
+We tested release builds against [9da238ee](https://github.com/expo/ibex/commit/9da238eed3317217e6d947ae278524d2dbe0752d) on December 20, 2026. **Keep the existing runtime.** The new [function test](../crates/ibex-vm/src/object_tests.rs) checks method shadowing, prototype replacement and a throwing getter with and without forced collection. The [JSON test](../crates/ibex-vm/src/json_stringify.rs) checks that the compact writer preserves array positions when the same values would be omitted from an object.
+
+### Function calls
+
+One Prettier wrapper built a single-element rest array 144,691 times. Its two method sites repeatedly loaded `call` and `apply` on closures without own properties. We tried reading the current method from the first cache entry after checking receiver type, shape, prototype, property storage and epoch. Across three M6 Minis, total process CPU for 13 apps fell 0.20% in 152 rounds. Higher-resolution in-app timing on Mini E showed the following tradeoffs.
+
+| Workload | 64 paired rounds | 60 rounds including a third build |
+|---|---:|---:|
+| Prettier | −0.72% | −0.69% |
+| React server rendering | −1.11% | −1.13% |
+| Native React TSX | +0.51% | +0.28% |
+| Position feed | +0.47% | +0.61% |
+
+In a separate 450b experiment, comparing the cache kind after XOR with the current packed prototype epoch saved 0.45% of total app CPU in 56 rounds. RegExp took 2.21% more CPU in a 24-round repeat.
+
+### JSON arrays
+
+The read-only walk checked the array’s entire backing length once and visited the packed values directly. A separate element writer reduced time by 30.38% on M6 for records containing nested arrays of flags. It saved 1.26% inside the position feed but cost 0.95% of total app CPU on 450b. Sharing the element writer with object fields saved 27.99% on M6 and 23.47% on 450b in the nested-array test. The application regressions below repeated.
+
+| In-app time with the shared writer | First comparison | Repeat |
+|---|---:|---:|
+| Exact shop on M6 | +0.59% | +0.62% |
+| Native React TSX on M6 | +0.35% | +0.28% |
+| Access log on 450b | +5.26% | +4.98% |
+
+Fixed-work RegExp on 450b also cost 8.95% more CPU across 14 rounds. These comparisons measure entire builds. Layout effects can change unrelated code. For example, the shop page calls `JSON.stringify` during setup, outside its timed body.
+
+### Controls
+
+We used Rust 1.99.1, the release CLI with `--jit`, identical bytecode within comparisons, randomized rotation of engine order, answer checks and exact fuel checks. In-app repeats used high-resolution clocks for the ten standalone apps and 48 timed iterations per launch for the other three. The shared writer ran 54 rounds apiece on Minis E and F, then 104 on F for five apps, and 40 then 50 rounds on 450b. The nested-array test serialized 512 records 160 times per sample, with 48 rotations per Mini and 44 on 450b. Mini F also checked output against Bun 1.5.0 and Node 26.15.1. The function experiment on F led both peers on 2 of 8 V8-v7 scores, 1 of 13 standard in-app times and 9 of 13 process times.
+
+The `functionMethodsAndJsonArrays` entry in [the results](results-js-engines-m6-jit-followup.json) includes binary and input hashes, seeds, timings and test counts. Each percentage is a median of within-round ratios. We resampled rounds 4,000 times for the 95% intervals. Negative changes indicate less time.

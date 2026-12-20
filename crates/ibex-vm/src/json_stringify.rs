@@ -997,6 +997,9 @@ mod tests {
             obj.n = null;
             obj.str = "é\n";
             obj.inner = {a: 1};
+            // @ref LLP 0007.011#2.1 — arrays retain positions that an object omits.
+            obj.list = [obj.skip, obj.sym, obj.lo, obj.f, obj.nan, obj.t, obj.b, obj.n,
+                        obj.str, obj.inner, obj.inner, []];
             globalThis.tree = obj;
         "#;
         let mut vm = Vm::new(VmConfig::default()).unwrap();
@@ -1009,7 +1012,8 @@ mod tests {
         assert!(!ctx.all_ascii);
         assert_eq!(String::from_utf8(out).unwrap(), concat!(
             r#"{"lo":-268435456,"hi":268435455,"f":0.125,"zero":0,"nan":null,"inf":null,"#,
-            r#""t":true,"b":false,"n":null,"str":"é\n","inner":{"a":1}}"#,
+            r#""t":true,"b":false,"n":null,"str":"é\n","inner":{"a":1},"#,
+            r#""list":[null,null,-268435456,0.125,null,true,false,null,"é\n",{"a":1},{"a":1},[]]}"#,
         ));
     }
 

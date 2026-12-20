@@ -81,18 +81,54 @@ fn cached_reads_and_method_calls_follow_prototype_changes() {
         try { read(obj); throw "missing throw"; } catch (e) { if (e !== 2) throw e; }
         globalThis.answer = calls;
     "#;
+    check_cached_calls(src, 2.0, true);
+}
+
+#[test]
+fn closure_method_cache_follows_shadowing_and_prototype_edits() {
+    // @ref LLP 0030.002#4 — warm a single site, then vary both the function and the holder.
+    let src = r#"
+        const receiver = { n: 12 };
+        function invoke(f) { return f.call(receiver); }
+        function first() { return this.n; }
+        function second() { return this.n + 1; }
+        function third() { return this.n + 2; }
+        for (let i = 0; i < 8; ++i) {
+            if (invoke(first) !== 12 || invoke(second) !== 13) throw "warm";
+        }
+        first.call = function() { return this === first ? 20 : -1; };
+        if (invoke(first) !== 20 || invoke(second) !== 13) throw "shadow";
+        Object.setPrototypeOf(first, { call() { return 30; } });
+        delete first.call;
+        if (invoke(first) !== 30 || invoke(second) !== 13) throw "custom prototype";
+        function fourth() { return 0; }
+        Object.setPrototypeOf(fourth, { call() { return 31; } });
+        if (invoke(fourth) !== 31) throw "fresh custom prototype";
+        Function.prototype.call = function() { return this === third ? 40 : -1; };
+        if (invoke(third) !== 40) throw "replacement";
+        let reads = 0;
+        Object.defineProperty(Function.prototype, "call", {
+            get() { ++reads; if (this === third) throw 50; return first; }
+        });
+        try { invoke(third); throw "missing throw"; } catch (e) { if (e !== 50) throw e; }
+        globalThis.answer = reads;
+    "#;
+    check_cached_calls(src, 1.0, false);
+}
+
+fn check_cached_calls(src: &str, answer: f64, lockdown: bool) {
     let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
     let mut ticks = None;
     for stress in [false, true] {
         for step in [1, 7, u64::MAX] {
-            let mut vm = Vm::new(VmConfig { fuel_budget: step, ..Default::default() }).unwrap();
+            let mut vm = Vm::new(VmConfig { fuel_budget: step, lockdown, ..Default::default() }).unwrap();
             vm.heap.gc_stress = stress;
             vm.state.gc_stress = u32::from(stress);
             let mut result = vm.run_module_stepped(code.clone()).unwrap();
             while matches!(result, crate::RunOutcome::OutOfFuel) {
                 result = vm.resume_with_fuel(step).unwrap();
             }
-            assert_eq!(vm.get_global("answer").as_f64(), Some(2.0));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(answer));
             assert_eq!(vm.fuel_spent(), *ticks.get_or_insert(vm.fuel_spent()));
         }
     }

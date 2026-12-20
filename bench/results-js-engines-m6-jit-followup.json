@@ -365404,5 +365404,605 @@
         "server-access-log": [0.48, 0.002, 1.029]
       }
     }
+  },
+  "functionMethodsAndJsonArrays": {
+    "base": "9da238eed3317217e6d947ae278524d2dbe0752d",
+    "date": "2026-12-20",
+    "profiles": {
+      "D": "M6",
+      "E": "M6",
+      "F": "M6",
+      "R": "Ryzen 5 3600"
+    },
+    "variants": {
+      "short": "First cached method on a function",
+      "rxp": "Unsigned packed epoch XOR for synthetic prototype reads",
+      "only": "Shared array and object value writer",
+      "dense": "Array storage checked before the loop",
+      "segments": "Separate array value writer"
+    },
+    "versions": ["Ibex --jit short", "Bun 1.5.0", "Node 26.15.1", "Ibex short without --jit for apps only"],
+    "methodBuildOnF": {
+      "v8": {
+        "Richards": [14294, 99181, 70339],
+        "DeltaBlue": [16913, 123660, 235195],
+        "Crypto": [47805, 114312, 117304],
+        "RayTrace": [43807, 261734, 237240],
+        "EarleyBoyer": [32681, 149593, 191752],
+        "RegExp": [54696, 36804, 24754],
+        "Splay": [50671, 65434, 45858],
+        "NavierStokes": [117681, 60102, 85690],
+        "Score": [37055, 98706, 98631]
+      },
+      "apps": {
+        "react-tsx-native": [6, 4, 9, 6],
+        "react-dom-ssr": [14, 9, 12, 16],
+        "edge-api-hono": [3, 3, 3, 3],
+        "graphql-engine": [20, 14, 14, 21],
+        "search-etl-minisearch": [17, 14, 19, 33],
+        "css-linter-postcss": [12, 7, 7, 14],
+        "prettier-format-js": [51, 28, 28, 51],
+        "async-sse-pipeline": [2, 2, 3, 3],
+        "protocols-msgpack-xml-csv": [24, 12, 14, 31],
+        "spatial-delaunay-rbush": [14, 9, 10, 24],
+        "exact3-shop-page": [0.152, 0.15, 0.232, 0.15],
+        "server-access-log": [0.322, 0.325, 0.534, 0.32],
+        "server-position-feed": [0.492, 0.366, 0.603, 0.554]
+      },
+      "wall": {
+        "react-tsx-native": [8.11095849999981, 11.492458499999998, 28.129291999999964, 8.36558350000007],
+        "react-dom-ssr": [18.38974999999982, 19.46731300000033, 35.16087499999958, 19.548978999999918],
+        "edge-api-hono": [4.811312500000895, 10.26916650000021, 22.42822949999936, 5.28295799999978],
+        "graphql-engine": [24.396436999999423, 25.87708350000048, 38.93162500000017, 25.722541499999352],
+        "search-etl-minisearch": [18.811312499999985, 21.564895499999693, 39.47893750000003, 35.74583349999921],
+        "css-linter-postcss": [14.742520999998305, 14.669479500000307, 27.68627050000032, 16.402020999999877],
+        "prettier-format-js": [56.938521500002025, 41.755582999998296, 54.774687499999345, 57.67289549999987],
+        "async-sse-pipeline": [4.566437000001315, 8.819542000001093, 21.779833000000508, 5.4646874999998545],
+        "protocols-msgpack-xml-csv": [27.08770850000292, 20.961624499999743, 36.03947949999929, 34.63843699999779],
+        "spatial-delaunay-rbush": [16.108854500002053, 15.851270500003011, 29.932749999999942, 25.66112499999872],
+        "exact3-shop-page": [4.329, 11.499, 21.974, 4.077],
+        "server-access-log": [6.615, 13.61, 26.272, 6.322],
+        "server-position-feed": [8.147, 13.824, 26.808, 8.292]
+      }
+    },
+    "measured": "Each triple is the median paired percentage change from base and bounds of a 95% bootstrap interval. Negative time changes are faster.",
+    "inputs": {
+      "react-tsx-native": "57aafce01a45f017e0ade8b558b073cafc3cdae5614020d99401655df533dc57",
+      "react-dom-ssr": "3f76b72d9b6b6f4aad39d13280c5969430ad9d3d36600a002928ee169f482418",
+      "edge-api-hono": "6574741c89085ab00346058868e2b4a488b29fa2a9af139ffed9ef54225d7081",
+      "graphql-engine": "aef52d5a8bd89cfb1c3bdd32cbd5012ad106b2a6dd7a4982b998dd99814bee5c",
+      "search-etl-minisearch": "121fc026be10e27595f00db5b8ee5569ca4394f8120ab440f02b72dc46aa1a48",
+      "css-linter-postcss": "dc2f244e39ac811635389d6cb7846b85dc89f3e5cf8cd1a9642655fbe0160f87",
+      "prettier-format-js": "af2f6627361c69aada8198e74fd11a625c7b1be1b71988a9967df55f501a3165",
+      "async-sse-pipeline": "06d0e6b29df6445d5510e5de8825f474b0c0491d32c219d27913dd5e8c12bc98",
+      "protocols-msgpack-xml-csv": "7e71fbd40178401b19a96eb57a5a3d3ce524ad9b620c38779bef199c2bd54041",
+      "spatial-delaunay-rbush": "b9be02ac9298896159d3069bc9cad7d0c2a205e34bb68187d21bdefc74f66662",
+      "fixed-crypto": "20efa960a1b0136091b0a6a37a0ec0f93eab51dcf79ca33b47af1a886e4860ad",
+      "fixed-deltablue": "cc315417af8aac0a8386c9b20957733f1752490d94211348555be5cbef80e602",
+      "fixed-eb": "4f35a8c2e7b71ec021643dce07650a6964a680779790221adaa1503c4df00a28",
+      "fixed-navier-stokes": "45608fe75522cd809dbe962981b4020f2223e9fc8c32d049d12533487250493b",
+      "fixed-ray": "9be11420294298c90c85e5f24428701943e3fc11539606bf67ae610f4c54cdd5",
+      "fixed-regexp": "2bcbc1fea8ff835a99432fa19675d649babafd8399dc715fcc21622564f5dc61",
+      "fixed-richards": "adb5b647c3b2f33539bc831a48a9856f4198c8c5022e46c11094960a748d4076",
+      "fixed-splay": "732654eb966b5c10df3bb786b19403c262315b55c1ad0eab282e7d00a7d5e2a5",
+      "exact3-shop-page": "8fd80653e080c8c2576a28c86613fcb3179545bb67004aa4aae5dccc69d4eb7c",
+      "server-access-log": "163c5675edbb7a49b8b02c5e2a1458784d432a834ce8179a8ace674722c7d55f",
+      "server-position-feed": "e5b1ada4939944531ba5e0a8b62149b84ef3247ddc138dda95734f0640fc03f5"
+    },
+    "expected": {
+      "react-tsx-native": [221192, "patches=3258 html=79050 snap=205 tick=25"],
+      "react-dom-ssr": [595201, "ssr=127286 static=273841 tick=25"],
+      "edge-api-hono": [70046, "ok=300 err=60 bytes=136355 db=140"],
+      "graphql-engine": [1009940, "nodes=684 err=0 bytes=216600"],
+      "search-etl-minisearch": [1358037, "hits=19800 bytes=66756 facets=data=60,infra=30,lang=60,security=120,web=90"],
+      "css-linter-postcss": [467729, "len=104428 imp=108 vend=150 hex=628 dup=0 unused=3"],
+      "prettier-format-js": [2430343, "len=17270 lines=705 head=export async function handle_0(r"],
+      "async-sse-pipeline": [89819, "streams=16 text=20040 tc=256 ok=256 chk=899424"],
+      "protocols-msgpack-xml-csv": [2064669, "mp=262356/18000 xml=350/51373/90655 csv=350/90655"],
+      "spatial-delaunay-rbush": [888601, "tri=8976 hull=22 near=1346504 verts=6896 hits=11025"],
+      "fixed-crypto": [190155209, ""],
+      "fixed-deltablue": [312885625, ""],
+      "fixed-eb": [126839197, ""],
+      "fixed-navier-stokes": [64130259, ""],
+      "fixed-ray": [113424041, ""],
+      "fixed-regexp": [356668085, ""],
+      "fixed-richards": [104262006, ""],
+      "fixed-splay": [8197471, ""],
+      "exact3-shop-page": [17558, "1834000098"],
+      "server-access-log": [701656, "306537848"],
+      "server-position-feed": [175790, "-994722320"]
+    },
+    "engines": {
+      "D": {
+        "base": "fab7a26eb42c0928dba4ff9e8a5276239d0283f6558c4a2f6ad67e6f71f9808c",
+        "short": "bf7a80b78f245c679dcdbaf3869eac58840a5b373b304fe8b6da9e23f033198a",
+        "dense": "938a63f0f6723ed61689be5fc9eb01e9b1e7dece7b8d3f698d4fbffb165bbfe1",
+        "only": "bda6bc1f85e820a76c6f81d978409e5f4c5085e03d5fc850d5654311b9737166",
+        "segments": "2890df3f10fdfb78555db7242b347227dfc100115c0c49bbb07fca83b13dcc20"
+      },
+      "E": {
+        "base": "fab7a26eb42c0928dba4ff9e8a5276239d0283f6558c4a2f6ad67e6f71f9808c",
+        "short": "bf7a80b78f245c679dcdbaf3869eac58840a5b373b304fe8b6da9e23f033198a",
+        "dense": "938a63f0f6723ed61689be5fc9eb01e9b1e7dece7b8d3f698d4fbffb165bbfe1",
+        "only": "bda6bc1f85e820a76c6f81d978409e5f4c5085e03d5fc850d5654311b9737166",
+        "segments": "2890df3f10fdfb78555db7242b347227dfc100115c0c49bbb07fca83b13dcc20"
+      },
+      "F": {
+        "base": "fab7a26eb42c0928dba4ff9e8a5276239d0283f6558c4a2f6ad67e6f71f9808c",
+        "short": "bf7a80b78f245c679dcdbaf3869eac58840a5b373b304fe8b6da9e23f033198a",
+        "dense": "938a63f0f6723ed61689be5fc9eb01e9b1e7dece7b8d3f698d4fbffb165bbfe1",
+        "only": "bda6bc1f85e820a76c6f81d978409e5f4c5085e03d5fc850d5654311b9737166",
+        "segments": "2890df3f10fdfb78555db7242b347227dfc100115c0c49bbb07fca83b13dcc20",
+        "bun": "1a41a4c12c8d5ea97ae760da50fdd914a8c912214ac12581026530f75f3a3a00",
+        "node": "7bc30ef77e903a8c55b5a37593066215598f18069d0f054d4b90db5011749470"
+      },
+      "R": {
+        "base": "0ac2e2fd1a914c15b4b1d6fda6c9c7d4dba8f2c1f06361263474761ab6014ce9",
+        "dense": "bea48b3114d9678de16df047e9e885b3fe299ab9965b9c2c905e908493399936",
+        "only": "66dc14464ea794093dc61896b5af240c8a5d0ade615e1a0d96bf319bdf97c1a2",
+        "segments": "c6df54ebfde34f7bc0cc17641e3455fe55d4d2c684936b4958f2985a06b94705",
+        "rxp": "335c60c895e53eb5b0aad85caf99d5e6b8309ac6c88f14e7553321d47677aaed"
+      }
+    },
+    "arrayControl": {
+      "order": ["records with nested flags", "rows with a shared child", "sparse arrays", "numeric arrays"],
+      "answers": [
+        "[\"\",false,\"x\",null,42,null]",
+        "[null,null,0,true,false,42.5,null,\"A😀\",{\"nested\":2},{\"nested\":2},[1,2],[],[null,\"🚏\"]]",
+        [34503, 341296732],
+        [23333, 1024515074],
+        [16787, -1382477608],
+        [10385, 885080817]
+      ],
+      "fuel": 86159,
+      "arms": {
+        "hosts": {
+          "E": [84971, 48],
+          "F": [84972, 48]
+        },
+        "change": {
+          "dense": [[-16.835, -17.712, -16.249], [-3.161, -3.749, -2.453], [0.321, -0.652, 1.348], [-4.459, -5.665, -3.137]],
+          "segments": [[-30.375, -31.352, -29.832], [-5.398, -6.0, -4.787], [0.47, -0.435, 1.093], [-3.953, -5.675, -2.159]],
+          "only": [[-27.987, -28.489, -27.18], [0.272, -0.133, 0.958], [-0.169, -0.654, 0.501], [-1.042, -2.192, 0.0]]
+        }
+      },
+      "ryzen": {
+        "hosts": {
+          "R": [84984, 44]
+        },
+        "change": {
+          "dense": [[-14.165, -15.252, -12.575], [-15.981, -17.387, -15.519], [-0.106, -0.621, 0.692], [-17.91, -19.185, -16.443]],
+          "segments": [[-24.679, -26.632, -23.035], [-11.7, -12.181, -10.265], [1.185, 0.385, 2.007], [-14.662, -15.177, -13.095]],
+          "only": [[-23.474, -24.596, -21.564], [-11.074, -11.904, -10.5], [0.801, 0.485, 1.26], [-13.991, -15.306, -11.822]]
+        }
+      }
+    },
+    "patches": {
+      "short": "653f7e968e316de394957ecc11faf9e4691ab34be893e15caf5cb9bd94d7fde3",
+      "rxp": "cb75e8f7ac0dc01cb8e53dfdaadaf05a78d638fb9eee908439375a361a32dbfe",
+      "only": "60bc093de88877eb80d576850333340955cf7a0dc8ac0cacc7f8b8425e9c6149",
+      "dense": "7bd767991d04ec8201db3ebba99da37543e9c98beb54ba65b52d7760fba86e59",
+      "segments": "546910cad7724d70f2ca73a2c1619af8f36cb9bcd76bd864ba80cf70e76f03ce"
+    },
+    "trials": {
+      "callCpu": {
+        "hosts": {
+          "D": {
+            "seed": 465903,
+            "rounds": 44,
+            "engines": ["base", "cl", "plain", "short"]
+          },
+          "E": {
+            "seed": 390132,
+            "rounds": 64,
+            "engines": ["base", "cl", "plain", "short"]
+          },
+          "F": {
+            "seed": 465905,
+            "rounds": 44,
+            "engines": ["base", "cl", "plain", "short"]
+          }
+        },
+        "metric": "processCpu",
+        "change": {
+          "total": [-0.201, -0.278, -0.09],
+          "ten": [-0.254, -0.34, -0.181],
+          "async-sse-pipeline": [-0.193, -0.52, 0.251],
+          "css-linter-postcss": [0.104, -0.181, 0.336],
+          "edge-api-hono": [0.361, 0.009, 0.802],
+          "exact3-shop-page": [0.146, -0.332, 0.72],
+          "graphql-engine": [0.079, -0.096, 0.375],
+          "prettier-format-js": [-0.656, -0.756, -0.52],
+          "protocols-msgpack-xml-csv": [0.078, -0.134, 0.369],
+          "react-dom-ssr": [-0.896, -1.154, -0.5],
+          "react-tsx-native": [0.397, -0.085, 0.702],
+          "search-etl-minisearch": [-0.248, -0.586, 0.043],
+          "server-access-log": [-0.269, -0.481, 0.319],
+          "server-position-feed": [0.294, -0.046, 0.76],
+          "spatial-delaunay-rbush": [0.097, -0.146, 0.493]
+        }
+      },
+      "callInside": {
+        "hosts": {
+          "E": {
+            "seed": 872500,
+            "rounds": 64,
+            "engines": ["base", "short"]
+          }
+        },
+        "metric": "inside",
+        "change": {
+          "total": [-0.268, -0.306, -0.196],
+          "ten": [-0.271, -0.309, -0.197],
+          "async-sse-pipeline": [-0.89, -1.129, -0.539],
+          "css-linter-postcss": [0.079, -0.018, 0.217],
+          "edge-api-hono": [-0.086, -0.448, 0.426],
+          "exact3-shop-page": [0.282, 0.102, 0.397],
+          "graphql-engine": [0.253, 0.106, 0.317],
+          "prettier-format-js": [-0.716, -0.825, -0.649],
+          "protocols-msgpack-xml-csv": [0.01, -0.069, 0.194],
+          "react-dom-ssr": [-1.112, -1.264, -0.879],
+          "react-tsx-native": [0.505, 0.363, 0.897],
+          "search-etl-minisearch": [-0.064, -0.215, 0.059],
+          "server-access-log": [-0.443, -0.725, -0.271],
+          "server-position-feed": [0.473, 0.39, 0.593],
+          "spatial-delaunay-rbush": [0.127, -0.011, 0.301]
+        }
+      },
+      "callRepeat": {
+        "hosts": {
+          "E": {
+            "seed": 138951,
+            "rounds": 60,
+            "engines": ["base", "short", "small"]
+          }
+        },
+        "metric": "inside",
+        "change": {
+          "total": [-0.284, -0.344, -0.257],
+          "ten": [-0.286, -0.346, -0.261],
+          "async-sse-pipeline": [-0.868, -1.261, -0.503],
+          "css-linter-postcss": [0.1, 0.043, 0.289],
+          "edge-api-hono": [-0.122, -0.577, 0.23],
+          "exact3-shop-page": [0.392, 0.144, 0.542],
+          "graphql-engine": [0.179, 0.057, 0.297],
+          "prettier-format-js": [-0.694, -0.845, -0.598],
+          "protocols-msgpack-xml-csv": [0.067, -0.158, 0.274],
+          "react-dom-ssr": [-1.131, -1.259, -0.949],
+          "react-tsx-native": [0.277, 0.086, 0.499],
+          "search-etl-minisearch": [-0.029, -0.413, 0.264],
+          "server-access-log": [-0.442, -0.713, -0.332],
+          "server-position-feed": [0.612, 0.48, 0.839],
+          "spatial-delaunay-rbush": [0.207, 0.019, 0.381]
+        }
+      },
+      "callFixed": {
+        "hosts": {
+          "E": {
+            "seed": 612115,
+            "rounds": 32,
+            "engines": ["base", "short"]
+          }
+        },
+        "metric": "processCpu",
+        "change": {
+          "total": [-0.021, -0.092, 0.026],
+          "fixed-crypto": [0.023, -0.087, 0.141],
+          "fixed-deltablue": [0.002, -0.109, 0.311],
+          "fixed-eb": [0.018, -0.075, 0.17],
+          "fixed-navier-stokes": [-0.491, -0.712, -0.246],
+          "fixed-ray": [-0.106, -0.178, -0.012],
+          "fixed-regexp": [-1.015, -1.272, -0.727],
+          "fixed-richards": [-0.054, -0.299, 0.211],
+          "fixed-splay": [-0.271, -0.588, 0.118]
+        }
+      },
+      "epochCpu": {
+        "hosts": {
+          "R": {
+            "seed": 801715,
+            "rounds": 56,
+            "engines": ["base", "rxp"]
+          }
+        },
+        "metric": "processCpu",
+        "change": {
+          "total": [-0.448, -0.662, -0.133],
+          "ten": [-0.436, -0.677, -0.235],
+          "async-sse-pipeline": [-0.53, -1.765, 1.281],
+          "css-linter-postcss": [-1.008, -1.331, -0.327],
+          "edge-api-hono": [0.122, -1.195, 0.685],
+          "exact3-shop-page": [0.207, -5.126, 6.59],
+          "graphql-engine": [-0.119, -0.468, 0.088],
+          "prettier-format-js": [-0.65, -1.139, -0.299],
+          "protocols-msgpack-xml-csv": [-0.916, -1.351, -0.246],
+          "react-dom-ssr": [0.157, -0.592, 0.549],
+          "react-tsx-native": [-0.44, -2.047, 0.664],
+          "search-etl-minisearch": [-0.76, -1.575, -0.193],
+          "server-access-log": [0.228, -1.375, 1.567],
+          "server-position-feed": [0.616, -0.797, 2.313],
+          "spatial-delaunay-rbush": [0.129, -0.807, 0.849]
+        }
+      },
+      "epochFixed": {
+        "hosts": {
+          "R": {
+            "seed": 108743,
+            "rounds": 24,
+            "engines": ["base", "rxp"]
+          }
+        },
+        "metric": "processCpu",
+        "change": {
+          "total": [0.197, -0.418, 0.471],
+          "fixed-crypto": [-0.107, -0.275, 0.073],
+          "fixed-ray": [-0.371, -1.217, 0.039],
+          "fixed-regexp": [2.21, 1.734, 2.688],
+          "fixed-splay": [-0.541, -1.247, -0.074]
+        }
+      },
+      "arraySeparateInside": {
+        "hosts": {
+          "E": {
+            "seed": 514529,
+            "rounds": 56,
+            "engines": ["base", "segments"]
+          },
+          "F": {
+            "seed": 514530,
+            "rounds": 56,
+            "engines": ["base", "segments"]
+          }
+        },
+        "metric": "inside",
+        "change": {
+          "total": [0.105, 0.008, 0.153],
+          "ten": [0.108, 0.009, 0.15],
+          "async-sse-pipeline": [0.062, -0.205, 0.41],
+          "css-linter-postcss": [0.229, -0.105, 0.376],
+          "edge-api-hono": [-0.212, -0.435, 0.129],
+          "exact3-shop-page": [0.831, 0.492, 1.078],
+          "graphql-engine": [0.261, 0.129, 0.385],
+          "prettier-format-js": [0.027, -0.096, 0.111],
+          "protocols-msgpack-xml-csv": [0.392, 0.299, 0.746],
+          "react-dom-ssr": [-0.045, -0.309, 0.17],
+          "react-tsx-native": [0.056, -0.126, 0.38],
+          "search-etl-minisearch": [-0.037, -0.193, 0.073],
+          "server-access-log": [-0.057, -0.256, 0.23],
+          "server-position-feed": [-1.259, -1.447, -0.982],
+          "spatial-delaunay-rbush": [0.024, -0.157, 0.258]
+        }
+      },
+      "arraySeparateCpuRyzen": {
+        "hosts": {
+          "R": {
+            "seed": 179289,
+            "rounds": 40,
+            "engines": ["base", "segments"]
+          }
+        },
+        "metric": "processCpu",
+        "change": {
+          "total": [0.952, 0.56, 1.38],
+          "ten": [1.076, 0.712, 1.394],
+          "async-sse-pipeline": [0.619, -1.851, 3.041],
+          "css-linter-postcss": [0.283, -0.893, 0.89],
+          "edge-api-hono": [1.375, -0.139, 4.473],
+          "exact3-shop-page": [-0.194, -7.797, 5.952],
+          "graphql-engine": [1.503, 0.796, 1.996],
+          "prettier-format-js": [1.817, 1.174, 2.085],
+          "protocols-msgpack-xml-csv": [1.516, 0.977, 1.889],
+          "react-dom-ssr": [2.472, 1.695, 3.537],
+          "react-tsx-native": [-2.044, -3.488, -0.287],
+          "search-etl-minisearch": [0.378, -0.394, 1.109],
+          "server-access-log": [0.899, -2.213, 3.115],
+          "server-position-feed": [-1.836, -3.281, -0.93],
+          "spatial-delaunay-rbush": [-0.909, -2.046, -0.126]
+        }
+      },
+      "arraySharedCpu": {
+        "hosts": {
+          "E": {
+            "seed": 554608,
+            "rounds": 54,
+            "engines": ["base", "only", "common"]
+          },
+          "F": {
+            "seed": 554609,
+            "rounds": 54,
+            "engines": ["base", "only", "common"]
+          }
+        },
+        "metric": "processCpu",
+        "change": {
+          "total": [-0.049, -0.103, 0.019],
+          "ten": [-0.041, -0.086, 0.018],
+          "async-sse-pipeline": [-0.045, -0.372, 0.315],
+          "css-linter-postcss": [0.142, -0.161, 0.268],
+          "edge-api-hono": [-0.512, -0.955, -0.187],
+          "exact3-shop-page": [0.41, -0.195, 1.295],
+          "graphql-engine": [0.143, -0.008, 0.307],
+          "prettier-format-js": [-0.078, -0.146, 0.035],
+          "protocols-msgpack-xml-csv": [-0.191, -0.383, 0.094],
+          "react-dom-ssr": [-0.051, -0.263, 0.074],
+          "react-tsx-native": [0.263, 0.0, 0.398],
+          "search-etl-minisearch": [-0.258, -0.379, -0.062],
+          "server-access-log": [-0.108, -0.355, 0.07],
+          "server-position-feed": [-0.108, -0.357, 0.093],
+          "spatial-delaunay-rbush": [0.243, -0.056, 0.39]
+        }
+      },
+      "arraySharedInside": {
+        "hosts": {
+          "E": {
+            "seed": 410740,
+            "rounds": 54,
+            "engines": ["base", "only", "common"]
+          },
+          "F": {
+            "seed": 410741,
+            "rounds": 54,
+            "engines": ["base", "only", "common"]
+          }
+        },
+        "metric": "inside",
+        "change": {
+          "total": [-0.049, -0.127, 0.003],
+          "ten": [-0.052, -0.128, 0.008],
+          "async-sse-pipeline": [-0.003, -0.331, 0.173],
+          "css-linter-postcss": [0.077, -0.143, 0.299],
+          "edge-api-hono": [-0.785, -1.068, -0.542],
+          "exact3-shop-page": [0.593, 0.299, 0.956],
+          "graphql-engine": [0.04, -0.109, 0.162],
+          "prettier-format-js": [-0.068, -0.149, 0.048],
+          "protocols-msgpack-xml-csv": [-0.105, -0.341, 0.036],
+          "react-dom-ssr": [-0.055, -0.231, 0.166],
+          "react-tsx-native": [0.348, 0.155, 0.598],
+          "search-etl-minisearch": [-0.247, -0.377, -0.158],
+          "server-access-log": [-0.028, -0.185, 0.263],
+          "server-position-feed": [-0.146, -0.333, 0.0],
+          "spatial-delaunay-rbush": [-0.136, -0.312, 0.006]
+        }
+      },
+      "arraySharedRepeat": {
+        "hosts": {
+          "F": {
+            "seed": 340614,
+            "rounds": 104,
+            "engines": ["base", "only"]
+          }
+        },
+        "metric": "inside",
+        "change": {
+          "total": [0.197, -0.08, 0.406],
+          "edge-api-hono": [-0.113, -0.477, 0.099],
+          "exact3-shop-page": [0.621, 0.023, 0.922],
+          "react-tsx-native": [0.278, 0.076, 0.47],
+          "server-access-log": [0.24, -0.125, 0.652],
+          "server-position-feed": [-0.013, -0.453, 0.306]
+        }
+      },
+      "arraySharedFixed": {
+        "hosts": {
+          "D": {
+            "seed": 390455,
+            "rounds": 8,
+            "engines": ["base", "only"]
+          },
+          "E": {
+            "seed": 390456,
+            "rounds": 16,
+            "engines": ["base", "only"]
+          }
+        },
+        "metric": "processCpu",
+        "change": {
+          "total": [0.128, -0.049, 0.188],
+          "fixed-crypto": [0.056, -0.061, 0.23],
+          "fixed-deltablue": [0.097, -0.203, 0.436],
+          "fixed-eb": [0.093, -0.038, 0.21],
+          "fixed-navier-stokes": [0.377, 0.042, 0.672],
+          "fixed-ray": [0.083, 0.007, 0.596],
+          "fixed-regexp": [-0.367, -0.726, -0.197],
+          "fixed-richards": [0.152, -0.213, 0.46],
+          "fixed-splay": [0.053, -0.611, 0.851]
+        }
+      },
+      "arraySharedRyzen": {
+        "hosts": {
+          "R": {
+            "seed": 179289,
+            "rounds": 40,
+            "engines": ["base", "only"]
+          }
+        },
+        "metric": "inside",
+        "change": {
+          "total": [0.02, 0.009, 0.252],
+          "ten": [0.0, 0.0, 0.253],
+          "async-sse-pipeline": [0.0, 0.0, 0.0],
+          "css-linter-postcss": [0.0, 0.0, 0.0],
+          "edge-api-hono": [0.0, 0.0, 8.333],
+          "exact3-shop-page": [0.369, -3.417, 2.385],
+          "graphql-engine": [0.0, 0.0, 0.0],
+          "prettier-format-js": [0.0, -0.833, 0.0],
+          "protocols-msgpack-xml-csv": [0.0, 0.0, 1.887],
+          "react-dom-ssr": [0.0, 0.0, 0.0],
+          "react-tsx-native": [0.0, 0.0, 0.0],
+          "search-etl-minisearch": [0.0, 0.0, 0.0],
+          "server-access-log": [5.256, 4.973, 5.878],
+          "server-position-feed": [0.387, -0.295, 0.695],
+          "spatial-delaunay-rbush": [0.0, 0.0, 0.0]
+        }
+      },
+      "arraySharedRepeatRyzen": {
+        "hosts": {
+          "R": {
+            "seed": 390458,
+            "rounds": 50,
+            "engines": ["base", "only"]
+          }
+        },
+        "metric": "inside",
+        "change": {
+          "total": [-0.208, -0.484, 0.13],
+          "ten": [-0.25, -0.502, 0.126],
+          "async-sse-pipeline": [0.0, 0.0, 0.0],
+          "css-linter-postcss": [0.0, 0.0, 0.0],
+          "edge-api-hono": [0.0, 0.0, 0.0],
+          "exact3-shop-page": [-0.866, -3.559, 2.034],
+          "graphql-engine": [0.0, 0.0, 0.0],
+          "prettier-format-js": [-0.833, -0.833, 0.0],
+          "protocols-msgpack-xml-csv": [0.0, 0.0, 0.0],
+          "react-dom-ssr": [0.0, -1.136, 0.0],
+          "react-tsx-native": [0.0, 0.0, 0.0],
+          "search-etl-minisearch": [0.0, 0.0, 0.0],
+          "server-access-log": [4.975, 4.808, 5.31],
+          "server-position-feed": [0.112, -0.496, 0.387],
+          "spatial-delaunay-rbush": [0.0, 0.0, 0.0]
+        }
+      },
+      "arraySharedFixedRyzen": {
+        "hosts": {
+          "R": {
+            "seed": 390458,
+            "rounds": 14,
+            "engines": ["base", "only"]
+          }
+        },
+        "metric": "processCpu",
+        "change": {
+          "total": [0.83, -0.449, 1.16],
+          "fixed-crypto": [0.245, -0.262, 0.722],
+          "fixed-deltablue": [-0.142, -0.582, 0.84],
+          "fixed-eb": [-0.285, -0.656, -0.087],
+          "fixed-navier-stokes": [-0.01, -0.44, 0.339],
+          "fixed-ray": [-1.201, -4.148, -0.132],
+          "fixed-regexp": [8.95, 8.722, 9.352],
+          "fixed-richards": [-0.043, -0.51, 0.521],
+          "fixed-splay": [-0.493, -1.237, 0.394]
+        }
+      }
+    },
+    "checks": {
+      "D": {
+        "nonjit": 221,
+        "parity": 3,
+        "jit": 278,
+        "unitstress": 25,
+        "plainparity": 3,
+        "jsonstress": 11,
+        "fuel": 27
+      },
+      "R": {
+        "fuel": 27,
+        "jsonstress": 11,
+        "parity": 3,
+        "nonjit": 221,
+        "plainparity": 3,
+        "unitstress": 25,
+        "jit": 273
+      }
+    }
   }
 }
