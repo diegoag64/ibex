@@ -14179,3 +14179,28 @@ In 60 additional rounds on E, high-resolution execution time inside the applicat
 The builds used Rust 1.99.1. All comparisons checked answers and fuel on every invocation and rotated launch order. Estimates use the median of within-round ratios. The 95% intervals resample complete rotation blocks within each host 4,000 times. See `interpreterChildVerification` in the [raw results](results-js-engines-m6-jit-followup.json) for every application, including repeats, instructions, intervals and binary hashes.
 
 On both architectures, 235 VM tests and 25 bytecode tests passed without JIT support. The new test loads the same module twice, checks that the proof belongs to just one instance, exercises lazy initialization of inline caches and confirms that an incomplete closure is still rejected at first entry. Tests on E included 83 conformance cases with and without GC stress, five real libraries and 107 core Test262 cases. The [mobile builds](jitless-arm-mobile.md#interpreter-builds-on-december-20-2026) also passed. Mobile execution times remain unmeasured for this change.
+
+## Byte-backed edit distance in the interpreter
+
+On December 20, 2026, the ARM64 interpreter gained a [guarded loop for edit distance](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md). When the bytecode and live objects match, a single interpreter operation can compute part or all of a row in a Uint8Array. It carries the previous byte between cells while retaining the full minimum for comparisons. It can stop before a fuel refill, resume ordinary execution at a non-ASCII character and handle overlapping rows. The optimization requires a build without a JIT.
+
+E and F each ran 81 rounds of all 13 applications using three Rust 1.99.1 release builds. The table shows median changes in process CPU time, with negative numbers indicating improvements.
+
+| Workload | Fixed baseline `4e00e064` | Parent `bd6b66ba` |
+|---|---:|---:|
+| All 13, summed within each round | −6.61% (−6.70 to −6.42%) | −4.46% (−4.63 to −4.28%) |
+| MiniSearch | −28.73% (−29.06 to −28.40%) | −28.27% (−28.66 to −27.94%) |
+| PostCSS | −11.92% | −0.03% |
+| Exact shop | −3.69% (−4.16 to −2.93%) | −0.18% (−0.94 to +0.36%) |
+| Protocols | +0.13% | +0.50% |
+| Delaunay and RBush | +0.09% | +0.49% |
+
+**MiniSearch accounts for most of this change.** In 60 additional rounds on E with a high-resolution application clock, median execution fell from 35.22 to 24.65 ms. The median paired reduction was 30.06% (29.79 to 30.27%). In separate runs the workload retired about 851 million instructions on each Mac, down from 1,207 million on the parent. Exact shop saw no clear additional reduction. The [regression investigation](../issues/20261219-recover-m6-regexp-and-application-time.md) tracks small increases on three other workloads.
+
+The eight fixed V8 workloads together used 1.32% less CPU on E versus the parent. These eight paired rounds give only four independent order rotations. All runs checked the answer and fuel. Intervals use the 2.5th and 97.5th percentiles of 4,000 bootstrap samples of complete rotation blocks within each host.
+
+**Rejected x86-64 trials.** On 450b the first port saved 24.23% of MiniSearch CPU and 4.73% overall in 54 rounds. Access-log execution rose 6.00% in 240 further rounds, then 7.22% with 128 timed runs per process in 180 rounds. Two alternatives changed how the loop published its fuel. One increased Exact shop execution by 4.64% and the other increased access-log execution by 5.68%. We kept the Linux x86-64 interpreter unchanged. Its binary matched the parent byte for byte, as did the JIT builds on both platforms.
+
+Both platforms passed 236 VM tests without JIT support, 25 bytecode tests and three fuel and allocation stress tests. The new test compares both assignment orders against ordinary dispatch, including fuel pauses, aliased rows, byte wraparound, accessors and replaced methods. E also passed 83 conformance tests with and without GC stress, five real libraries and 107 core Test262 cases. The [mobile builds](jitless-arm-mobile.md#interpreter-builds-on-december-20-2026) passed. There are no new device measurements.
+
+See `interpreterDistanceRows` in the [raw measurements](results-js-engines-m6-jit-followup.json) for the clocks, intervals, hashes, instruction counts and rejected experiments.

@@ -4,6 +4,8 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## Interpreter builds on December 20, 2026
 
+Both release VM libraries passed again with the [edit-distance loop](js-engines-m6.md#byte-backed-edit-distance-in-the-interpreter) and the same feature sets below. The stripped Android CLI grew by 6,208 bytes to 3,577,048 bytes. All load segments retained 16 KiB alignment. This measures the CLI separately from Exact. The MiniSearch timings are from macOS.
+
 With [reuse of completed bytecode checks](js-engines-m6.md#reusing-completed-bytecode-checks-in-the-interpreter), the same iOS and Android library builds passed again. The stripped Android CLI was 3,570,840 bytes with 16 KiB load segment alignment. The CLI size excludes Exact. No new device timings were collected.
 
 We cross-compiled the release VM with [native calls and literal suffixes](js-engines-m6.md#native-calls-and-literal-suffixes-without-a-jit) for `aarch64-apple-ios` and `aarch64-linux-android` with Rust 1.100.1, the iPhoneOS 27.3 SDK and the Android r27b NDK at API level 26. Both dependency trees selected `default`, `host-time-zone`, `laser-vm-simd` and `web-apis` for the VM. They excluded JIT, Node-API, libuv and the Ibex compiler. These checks cover library builds. The new Exact shop measurements were on macOS. The Android device results below still cover the earlier pin.

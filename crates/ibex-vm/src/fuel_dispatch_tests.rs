@@ -158,3 +158,69 @@ fn literal_suffix_cache_keeps_all_three_operands_and_ordinary_pairs_distinct() {
         assert_eq!(stops.last(), fuel.last());
     }
 }
+
+// @ref LLP 0032.003#2.2 — exercise both assignment orders against ordinary dispatch.
+#[test]
+fn edit_distance_keeps_wrapping_aliases_and_fuel_pauses() {
+    let source = r#"
+    function row(a, s, key, upper, lower, start, end, best) {
+        let i;
+        for (i = start; i < end; i++) {
+            let mismatch = key !== s[i];
+            let sub = a[upper + i] + (+mismatch);
+            let del = a[upper + i + 1] + 1;
+            let ins = a[lower + i] + 1;
+            let v = a[lower + i + 1] = Math.min(sub, del, ins);
+            if (v < best) best = v;
+        }
+        print(i, best, 1 / best, a.join(","));
+    }
+    const a = new Uint8Array(28).subarray(2, 26);
+    for (let i = 0; i < a.length; i++) a[i] = i;
+    for (let i = 0; i < 5; i++) row(a, "letters", "e", 0, 8, 0, 7, 300);
+    row(a, "letters", "e", 0, 8, 0, 7, -0);
+    a.fill(255);
+    row(a, "x", "z", 0, 8, 0, 1, 300);
+    a.fill(255);
+    row(a, "xxx", "z", 0, 8, 0, 3, 300);
+    row(a, "overlap", "p", 2, 1, 1, 7, 9);
+    row(a, "overlap", "e", 0, 2, 0, 7, 9);
+    row(a, "abécd", "b", 0, 8, 0, 5, 9);
+    row(a, "ab丼cd", "a", 0, 8, 0, 5, 9);
+    row(a, "abc", "ab", 0, 8, 0, 3, -0);
+    row(a, "abc", "a", 0, 8, 0, 4, 9);
+    row(a, "abc", "a", 0, 22, 0, 3, 9);
+    row(a, "abc", "a", 0, 1, 0.5, 3, 9);
+    row(a, "abc", "a", 0, 1, 0, 2.5, 9);
+    row(new Uint16Array(9), "abc", "a", 0, 4, 0, 3, 9);
+    const original = Math.min;
+    Math.min = original.bind(null, -5);
+    row(a, "abc", "a", 0, 8, 0, 3, 9);
+    Math.min = (x,y,z) => { print("replaced"); return 37; };
+    row(a, "abc", "a", 0, 8, 0, 3, 9);
+    Object.defineProperty(Math, "min", {configurable: true, get() {
+        print("read"); return original;
+    }});
+    row(a, "abc", "a", 0, 8, 0, 3, 9);
+"#;
+    let separate = source.replace(
+        "let v = a[lower + i + 1] = Math.min(sub, del, ins);",
+        "let v = Math.min(sub, del, ins); a[lower + i + 1] = v;",
+    );
+    // Mismatch is a boolean, so this conversion agrees for every cell.
+    let scalar = source.replace("(+mismatch)", "(mismatch ? 1 : 0)");
+    let expected = run(&scalar, u64::MAX).0;
+    for marker in ["1 256 ", "7 0 -Infinity", "3 -5 "] {
+        assert!(expected.contains(marker), "{marker}: {expected}");
+    }
+    for marker in ["replaced", "read"] {
+        assert_eq!(expected.matches(marker).count(), 3);
+    }
+    for step in [1, 2, 3, 5, 11, u64::MAX] {
+        let reference = run(&scalar, step);
+        assert_eq!(reference.0, expected);
+        for src in [source, &separate] {
+            assert_eq!(run(src, step), reference, "step {step}");
+        }
+    }
+}

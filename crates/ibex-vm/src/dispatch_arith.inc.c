@@ -512,6 +512,11 @@ L_add_after_one:
                 int32_t rel = (int8_t)ip[3];
                 if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
 #if defined(__aarch64__) && !defined(IBEX_JIT)
+                if (rel == ROW_ENTER && ip[OP_LEN_JLESS8] == OP_JMP8 &&
+                    ip[OP_LEN_JLESS8 + 1] == ROW_EXIT) {
+                    const uint8_t *next = distance_row(vm, cage, ics, regs, ip, &budget);
+                    NEXT_AT(next);
+                }
                 if (__builtin_expect(rel == -INTERVAL_LEN, 0)) {
                     const uint8_t *next = search_interval(cage, regs, ip + rel, ip, &budget);
                     NEXT_AT(next);
