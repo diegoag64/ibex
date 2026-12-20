@@ -251,7 +251,7 @@ impl Arm64Emitter<'_> {
             self.alloc_deopt_stub(deopt)
         };
         #[cfg(target_os = "macos")]
-        if let Some(done) = self.reader(inst).or_else(|| self.compose(inst)) {
+        if let Some(done) = self.reader(inst).or_else(|| self.construct_pair(inst)).or_else(|| self.compose(inst)) {
             if !self.compact_call(inst, miss) {
                 Arm64Asm::new(&mut self.buf).b(miss);
             }

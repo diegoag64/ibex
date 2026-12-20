@@ -1,5 +1,6 @@
 //! @ref LLP 0032.002#2.4 — construct three-field records or compose their arithmetic factories.
 use super::*;
+pub(crate) mod linked;
 
 use crate::arch::composition::{Method, Operation};
 use crate::arch::leaf as forward;

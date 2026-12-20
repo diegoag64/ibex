@@ -913,6 +913,7 @@ pub(super) mod tests {
     #[test]
     fn pair_constructor_preserves_hooks_charges_and_live_arguments() {
         call::PAIR_SITE.set(false);
+        call::composition::linked::EMITTED.set(false);
         check_records(r#"
           var calls=0, writes=0;
           function Pair(h,t) { this.head=h; this.tail=t; }
@@ -925,12 +926,10 @@ pub(super) mod tests {
           }
           var x=new Pair(2,new Pair(4,new Pair(6,null))), total=0;
           for(var i=0;i<60;i++){
-            var y=map(x);
-            total+=y.head+y.tail.head+y.tail.tail.head;
+            var y=map(x); total+=y.head+y.tail.head+y.tail.tail.head;
           }
           print(total,calls);
-          x.head="name"; x.tail.head=x;
-          var linked=map(x);
+          x.head="name"; x.tail.head=x; var linked=map(x);
           print(linked.head,linked.tail.head===x,linked.tail.tail.tail===null,calls);
           x.head=-0; x.tail.head=4;
           print(Object.is(map(x).head,-0),calls);
@@ -944,6 +943,7 @@ pub(super) mod tests {
         if ["IBEX_JIT_NO_ARM_PAIR", "IBEX_JIT_NO_ARM_CALL", "IBEX_JIT_NO_ARM_COLD",
             "IBEX_JIT_NO_RECORD_REBUILD"].iter().all(|k| std::env::var_os(k).is_none()) {
             assert!(call::PAIR_SITE.get());
+            call::composition::linked::check_emitted();
         }
     }
 

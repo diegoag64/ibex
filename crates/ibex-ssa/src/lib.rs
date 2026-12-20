@@ -154,6 +154,7 @@ fn compile_with_layout(
             if std::env::var_os("IBEX_JIT_NO_COMPOSITE").is_none() {
                 // @ref LLP 0032.002#2.4 — recheck the evaluated callee even after
                 // unrelated properties have lost their shape specialization.
+                lir.pairs = arch::aarch64::call::composition::linked::plans(vm, module, &hir);
                 lir.compositions = arch::aarch64::call::composition::plans(vm, module, &hir);
             }
         }

@@ -14437,3 +14437,17 @@ Minis D and E each ran 15 balanced triples of all fixed V8 workloads and 54 of a
 For Richards, a separate 30 triples per Mini gave a smaller 4.48% reduction from the parent (3.11 to 5.58%). The reduction was 4.25% (2.54 to 5.72%) against the same executable with both caches disabled. Both machines retired 3.3% fewer instructions. On D the initial spatial test took 2.47% more CPU. That increase did not hold across hosts or in 114 more triples on D.
 
 On 450b the x86-64 ELF `.text` sections match exactly. Ten V8 pairs and 48 application pairs showed no clear change to either total, though DeltaBlue and PostCSS measured 0.95% and 0.63% higher respectively. The [paired measurements](results-js-engines-m6-jit-followup.json) under `armRootedMethods` include the individual timings, counters, controls and code hashes.
+
+### Constructing pairs in the compiled caller on ARM64, 2026-12-20
+
+Two M6 Minis ran the same macOS JIT release against parent `95aa530f` and fixed baseline `4e00e064`. Each ran 15 balanced triples of the eight fixed V8 workloads and 54 of the 13 applications. Values are median changes in process CPU time with 95% bootstrap intervals over complete rotations within each host. Raw timings, binary hashes and counters are in `armPairRecords` in [the follow-up data](results-js-engines-m6-jit-followup.json).
+
+| Workload | Change from parent | Change from fixed baseline |
+| --- | ---: | ---: |
+| EarleyBoyer | −3.60% (−4.59 to −1.08%) | −13.91% (−15.41 to −13.00%) |
+| All eight fixed V8 workloads | −0.35% (−0.94 to +1.00%) | −15.60% (−16.94 to −14.75%) |
+| All 13 applications | −0.16% (−0.46 to +0.06%) | −0.49% (−0.63 to +0.05%) |
+
+In a separate 24 triples per host, EarleyBoyer took 4.91% less CPU than the parent (3.70 to 5.69%) and 5.66% less than the same executable with pair construction disabled (5.08 to 7.27%). Retired instructions fell from 30.77 to 29.27 billion on both hosts. The intervals for the suite totals against the parent include zero. RegExp remains uncertain at +1.71% (−0.14 to +6.24%) against the fixed baseline.
+
+On 450b the x86-64 machine code sections matched byte for byte. Ten V8 pairs and 48 application pairs showed no clear change to either total. Splay and access-log timings rose by 0.39% and 1.73% respectively in that sample despite identical code.

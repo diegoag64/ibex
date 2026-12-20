@@ -52,6 +52,8 @@ pub struct LirFunction {
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) relay: Option<Box<crate::arch::aarch64::forward::Relay>>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) pairs: Vec<crate::arch::aarch64::call::composition::linked::Pair>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) compositions: Vec<crate::arch::aarch64::call::composition::Plan>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) mismatch: Option<Box<crate::arch::aarch64::call::mismatch::Mismatch>>,
@@ -774,6 +776,8 @@ pub fn allocate_registers_for_target(
         transfer: None,
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
         relay: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        pairs: Vec::new(),
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
         compositions: Vec::new(),
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
