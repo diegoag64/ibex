@@ -349,6 +349,19 @@ impl Arm64Emitter<'_> {
             a.b(ready);
             return Some(ready);
         }
+        #[cfg(target_os = "macos")]
+        if let [head] = args && let Some(p) = self.lir.links.iter().find(|p| p.pc == pc).copied() {
+            let ready = a.buf.new_label();
+            a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+            a.cmp_w_imm(2, C_AOT_MAX_DEPTH);
+            a.b_cond(ArmCond::Cs, slow);
+            check_child_space(&mut a, p.regs, slow);
+            self.load_gp(7, *head);
+            let mut a = Arm64Asm::new(&mut self.buf);
+            p.emit(&mut a, FID, FUEL, slow);
+            a.b(ready);
+            return Some(ready);
+        }
         a.ldr_w(REGS, X_VM, VM_OFF_NUM_FUNCS as u32);
         a.cmp_w(FID, REGS);
         a.b_cond(ArmCond::Cs, slow);

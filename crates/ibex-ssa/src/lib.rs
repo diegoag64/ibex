@@ -169,6 +169,9 @@ fn compile_with_layout(
             && !hir.has_exc_handlers && !snap.ic_hints.is_empty()
             && std::env::var_os("IBEX_JIT_NO_FORWARD_CALL").is_none()
         {
+            if std::env::var_os("IBEX_JIT_NO_ARM_LINKS").is_none() {
+                lir.links = arch::aarch64::forward::Append::select(vm, module, &hir, snap);
+            }
             lir.delegate = arch::aarch64::forward::Forward::select(vm, module, &hir, snap).map(Box::new);
         }
         lir

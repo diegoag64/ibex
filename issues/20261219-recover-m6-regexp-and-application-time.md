@@ -181,3 +181,7 @@ Against `bd6b66ba`, the [row change](../bench/js-engines-m6.md#byte-backed-edit-
 ## Interpreter collection calls on December 20
 
 Against `50fc2076`, the [Map change](../bench/js-engines-m6.md#scanning-map-keys-in-the-arm64-interpreter) raised process CPU in 162 paired rounds for GraphQL (+0.38%, +0.20 to +0.54%), Prettier (+0.21%, +0.03 to +0.41%) and React server rendering (+0.42%, +0.22 to +0.71%). In 60 high-resolution execution rounds on F, React server rendering rose 0.58% (+0.27 to +0.99%), PostCSS 0.76% (+0.46 to +1.13%) and async SSE 0.42% (+0.08 to +0.93%). Each CPU result remains below the fixed baseline `4e00e064`. Keep the MiniSearch reduction while recovering these increases.
+
+## Short appends on December 20
+
+In the [JIT trials](../bench/js-engines-m6.md#short-list-appends-on-macos-arm64), Prettier used 0.57% more process CPU against `0bddc8c4` across 102 rounds. A 96-round repeat was inconclusive on its own. Pooling both experiments gave +0.25% (+0.05 to +0.69%). Async SSE used 1.37% more CPU than the fixed baseline `4e00e064` (+0.27 to +2.83%), with no clear change against the parent. Check both again on subsequent JIT builds.

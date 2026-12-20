@@ -451,3 +451,268 @@ fn forwarded_updates_resume_at_the_wrapper_return() {
         assert!(EMITTED.get());
     }
 }
+
+// @ref LLP 0032.003#2.1 — carry the proof of a short linked append to
+// a saved method call. The method is checked after evaluating the argument.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Append {
+    pub(super) pc: u32,
+    pub(super) regs: u16,
+    id: u32,
+    shape: u32,
+    slot: u16,
+    pair: bool,
+    module: u32,
+}
+
+impl Append {
+    pub(crate) fn select(
+        vm: &ibex_vm::Vm,
+        module: u32,
+        hir: &HirFunction,
+        snap: &crate::snapshot::FeedbackSnapshot,
+    ) -> Vec<Self> {
+        use crate::arch::forward::walk;
+        use crate::snapshot::{FeedbackSnapshot, IcHint};
+        use ibex_bc::decode::{decode_all, distinct_inline_caches};
+        hir.insts
+            .iter()
+            .filter(|i| !i.dead)
+            .filter_map(|i| {
+                let HirOp::Call {
+                    args,
+                    callee,
+                    bc_pc,
+                    ..
+                } = &i.op
+                else {
+                    return None;
+                };
+                if args.len() != 1 {
+                    return None;
+                }
+                let HirOp::GetById { ic, .. } = hir.inst(*callee).op else {
+                    return None;
+                };
+                let IcHint::ProtoJsMethod {
+                    fn_id: id,
+                    recv_shape_id: shape,
+                    ..
+                } = *snap.ic_hints.get(&ic)?
+                else {
+                    return None;
+                };
+                let m = vm.modules.get(module as usize)?;
+                let entry = m.funcs.get(id as usize)?;
+                if entry.aot_fn.is_some()
+                    || entry.code.is_null()
+                    || !m.jit_despec_pcs.get(id as usize)?.is_empty()
+                    || !vm.shapes.is_valid_id(shape)
+                    || vm.shapes.is_dict(shape)
+                    || !vm.shapes.all_own_props_writable(shape)
+                    || vm.shapes.is_frozen(shape)
+                    || vm.shapes.is_immutable_proto(shape)
+                    || vm.shapes.is_proto(shape)
+                {
+                    return None;
+                }
+                let view = m.view();
+                let meta = view.function_meta(id)?;
+                if meta.num_params != 1
+                    || meta.exc_count != 0
+                    || meta.flags != 0
+                    || meta.num_upvalues != 0
+                    || meta.num_regs > 255
+                    || meta.code_len > 96
+                {
+                    return None;
+                }
+                let bytes = view.function_code(&meta)?;
+                let ops = decode_all(bytes).ok()?;
+                if !distinct_inline_caches(bytes, &ops) {
+                    return None;
+                }
+                let inner = FeedbackSnapshot::capture_with_body(vm, module, id, None, &ops);
+                let slot = walk(&ops, &inner, shape, 0)?;
+                if slot >= INLINE_SLOTS || walk(&ops, &inner, shape, 1)? != slot {
+                    return None;
+                }
+                let pair = walk(&ops, &inner, shape, 2) == Some(slot);
+                Some(Self {
+                    pc: *bc_pc,
+                    regs: meta.num_regs,
+                    shape,
+                    id,
+                    slot,
+                    pair,
+                    module,
+                })
+            })
+            .take(4)
+            .collect()
+    }
+
+    fn header(self, a: &mut Arm64Asm<'_>, obj: u32, addr: u32, miss: Label) {
+        a.cbz_w(obj, miss);
+        a.and_w_low_three(0, obj);
+        a.cbnz_w(0, miss);
+        a.cmp_w(obj, 8);
+        a.b_cond(ArmCond::Eq, miss);
+        a.add_x_uxtw(addr, X_CAGE, obj);
+        a.ldrb_w(0, addr, 0);
+        a.cmp_w_imm(0, u32::from(CELL_OBJECT));
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(0, addr, 4);
+        a.cmp_w_const(0, 1, self.shape);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldrh_w(0, addr, 2);
+        a.cmp_w_imm(0, u32::from(self.slot));
+        a.b_cond(ArmCond::Ls, miss);
+        a.ldr_w(0, addr, 0);
+        a.tst_write_flags(0);
+        a.b_cond(ArmCond::Ne, miss);
+    }
+
+    pub(super) fn emit(self, a: &mut Arm64Asm<'_>, fid: u32, fuel: u32, miss: Label) {
+        use ibex_value::SmallValue;
+        let done = a.buf.new_label();
+        let empty = a.buf.new_label();
+        let last = a.buf.new_label();
+        let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.slot);
+        #[cfg(test)]
+        APPEND_EMITTED.set(true);
+        a.ldr_w(0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+        a.cmp_w_const(0, 1, self.module);
+        a.b_cond(ArmCond::Ne, miss);
+        a.cmp_w_const(fid, 0, self.id);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        a.cmp_w_imm(fuel, if self.pair { 2 } else { 1 });
+        a.b_cond(ArmCond::Ls, miss);
+        a.ldr_w(8, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        a.cmp_pointer_tag(6, 0, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, miss);
+        self.header(a, 6, 9, miss);
+        a.test_nullish(7, 0);
+        a.b_cond(ArmCond::Eq, empty);
+        a.cmp_pointer_tag(7, 0, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, miss);
+        a.mov_w(4, 7);
+        let node = a.buf.new_label();
+        a.mov_w(12, X_ZR);
+        a.buf.bind(node);
+        a.cmp_w(4, 6);
+        a.b_cond(ArmCond::Eq, miss);
+        self.header(a, 4, 10, miss);
+        a.ldr_w(2, 10, offset);
+        a.cmp_w_imm(2, SmallValue::NULL.0);
+        a.b_cond(ArmCond::Eq, last);
+        a.cmp_w_imm(2, SV_UNDEFINED_BITS);
+        if self.pair {
+            a.b_cond(ArmCond::Eq, last);
+            a.cbnz_w(12, miss);
+            a.mov_imm64(12, 1);
+            a.mov_w(4, 2);
+            a.b(node);
+        } else {
+            a.b_cond(ArmCond::Ne, miss);
+        }
+        a.buf.bind(last);
+        // No write on a guard miss, including the old-to-young case.
+        a.ldr_w(0, X_VM, VM_OFF_NURSERY_START as u32);
+        a.ldr_w(1, X_VM, VM_OFF_NURSERY_SIZE as u32);
+        a.sub_w(2, 4, 0);
+        a.sub_w(3, 6, 0);
+        a.cmp_w(2, 1);
+        a.ccmp_w(3, 1, 2, ArmCond::Cs);
+        a.b_cond(ArmCond::Cc, miss);
+        a.sub_w(fuel, fuel, 12);
+        a.mov_imm64(0, u64::from(SmallValue::NULL.0));
+        a.str_w(0, 9, offset);
+        a.str_w(6, 10, offset);
+        a.mov_x(X_SCR2, 7);
+        a.b(done);
+        a.buf.bind(empty);
+        a.mov_x(X_SCR2, 6);
+        a.mov_imm64(0, u64::from(SmallValue::NULL.0));
+        a.str_w(0, 9, offset);
+        a.buf.bind(done);
+        a.sub_w_imm(fuel, fuel, 1);
+        a.str_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static APPEND_EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn short_appends_handle_aliases_cold_targets_and_fuel_pauses() {
+    use super::packed::tests::run;
+    let src = r#"
+        function Item(id) { this.link = null; this.id = id; }
+        Item.prototype.attach = function(head) {
+            this.link = null;
+            if (head == null) return this;
+            var tail = head, next;
+            while ((next = tail.link) != null) tail = next;
+            tail.link = this;
+            return head;
+        };
+        function List() { this.head = null; this.count = 0; this.total = 0; }
+        List.prototype.push = function(item) {
+            if (this.head == null) this.count = 0;
+            this.count = this.count + 1;
+            this.total = this.total + item.id;
+            this.head = item.attach(this.head);
+            return this;
+        };
+        var q = new List(), a = new Item(1), b = new Item(2), c = new Item(3);
+        for (var i = 0; i < 80; i++) {
+            q.head = null;
+            q.push(a); q.push(b); q.push(c);
+            if (q.head !== a || a.link !== b || b.link !== c || c.link !== null) throw i;
+        }
+        var x = new Item(4);
+        q.push(x);
+        print(q.total,q.count,c.link === x,x.link === null);
+        q.push(b);
+        print(q.head === a, a.link === b, b.link === b);
+        q.head = null;
+        q.push(a); q.push(a);
+        print(q.head === a, a.link === a);
+        var calls = 0;
+        q.head = {get link(){ calls++; return null; }, set link(v){ calls++; print(v.id); }};
+        q.push(c);
+        print(calls, c.link === null);
+        var old = Item.prototype.attach;
+        Item.prototype.attach = function(head){ print('new', this.id); return head; };
+        q.push(c);
+        Item.prototype.attach = old;
+        q.head = null;
+        q.push(a);
+        Object.freeze(a);
+        try { q.push(b); } catch (e) { print('frozen'); }
+        print(a.link, b.link);
+    "#;
+    APPEND_EMITTED.set(false);
+    for step in [1, 2, 7, 17, 19, 53, u64::MAX] {
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if super::fields::enabled()
+        && [
+            "IBEX_JIT_NO_ARM_LINKS",
+            "IBEX_JIT_NO_FORWARD_CALL",
+            "IBEX_JIT_NO_ARM_CALL",
+            "IBEX_JIT_NO_ARM_ENTRY",
+            "IBEX_JIT_NO_ARM_COLD",
+            "IBEX_JIT_NO_STATE_METHODS",
+            "IBEX_GC_STRESS",
+        ]
+        .iter()
+        .all(|k| std::env::var_os(k).is_none())
+    {
+        assert!(APPEND_EMITTED.get());
+    }
+}

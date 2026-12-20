@@ -57,3 +57,7 @@ Recover fixed RegExp CPU time in the [dense JSON rows build](../bench/js-engines
 ## Cursor continuation after 4e00e064
 
 Recheck [PostCSS and MiniSearch on 450b](../bench/js-engines-m6.md#arm64-object-checks-after-method-calls) after sharing the loop analysis. In 40 rotations of two copies per build, process CPU rose 1.00% (+0.48 to +1.67%) on PostCSS and 0.78% (+0.03 to +1.47%) on MiniSearch. Both intervals included zero in 60 single pairs, as did total CPU in both comparisons. Recheck with the next x86 changes before attributing these differences to the compiler.
+
+## Shared list walk on December 20
+
+On 450b the [shared compiler proof](../bench/js-engines-m6.md#short-list-appends-on-macos-arm64) changed the x86-64 JIT binary. In ten balanced pairs against `0bddc8c4`, EarleyBoyer used 0.25% more CPU (+0.06 to +0.46%). Richards used 0.65% less and the suite total was inconclusive. Repeat after the next shared compiler change.

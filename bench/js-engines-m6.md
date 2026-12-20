@@ -14226,3 +14226,19 @@ On December 20, 2026, E and F each ran 81 rounds of 13 applications with Rust 1.
 MiniSearch retired about 788 million instructions on each Mac, down from 851–852 million. In 60 more rounds on F with a high-resolution application clock, execution fell 7.62% against the parent (7.10 to 8.66%). The [regression issue](../issues/20261219-recover-m6-regexp-and-application-time.md) tracks the smaller increases. Twelve additional rounds on E covered fixed DeltaBlue, RayTrace and Richards. No individual difference was conclusive. All measured executions checked the result and fuel.
 
 E passed 237 VM tests, 25 bytecode tests, three allocation and fuel tests, 83 conformance tests both normally and with GC stress, five real libraries and 107 core Test262 cases. The new test compares short and long branches with ordinary dispatch at six fuel budgets. F passed 297 JIT-enabled VM tests and its release JIT binary matched the parent byte for byte. The [mobile builds](jitless-arm-mobile.md#interpreter-builds-on-december-20-2026) passed. See `interpreterMapKeys` in the [raw measurements](results-js-engines-m6-jit-followup.json).
+
+## Short list appends on macOS ARM64
+
+The [saved method path](../crates/ibex-ssa/src/arch/aarch64/forward.rs) can now perform a short linked append without building a child frame. The same binary on M6 D used **4.48% less Richards CPU time** with the path enabled (95% interval 2.87 to 5.93% less). It retired 16.25 billion instructions, down from 16.68 billion. The toggle ran in 30 balanced rounds with the parent and six counter samples per configuration.
+
+D and F each ran nine rounds of all eight fixed V8 workloads. They also ran 54 and 48 rounds of the 13 applications respectively. Each rotation balanced launch order across the fixed baseline `4e00e064`, parent `0bddc8c4` and candidate. The parent JIT executable still matched `15e979c7`. All launches checked the result and fuel. The table gives median paired changes in process CPU time, with 95% bootstrap intervals over complete rotations within each host. Totals sum times within each round. The [raw data](results-js-engines-m6-jit-followup.json) are under `armShortAppend`.
+
+| Workload | Against fixed baseline | Against parent |
+| --- | ---: | ---: |
+| Richards | −7.21% (−8.28 to −3.25%) | −4.41% (−4.58 to −0.63%) |
+| All eight fixed workloads | −0.46% (−1.03 to +1.31%) | −1.36% (−3.02 to −0.78%) |
+| All 13 applications | −0.65% (−1.34 to +0.04%) | +0.20% (−0.10 to +1.25%) |
+
+On F, 24 additional parent comparisons put Richards at −4.69% (−5.00 to −4.17%). Another 96 application pairs put the total at +0.14% (−0.38 to +0.32%). The [M6 regression issue](../issues/20261219-recover-m6-regexp-and-application-time.md) tracks Prettier and async SSE. On 450b the x86-64 JIT build changed after moving the shared proof. The total across all eight workloads moved +0.19% in ten pairs (−0.58 to +0.44%) and all 13 applications moved −0.08% in 48 pairs (−0.30 to +0.29%). The [Linux issue](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md) tracks EarleyBoyer.
+
+D and F each passed 240 SSA tests and 297 VM tests. Tests covered aliasing, a longer list, a getter, replacement of the saved method, frozen objects and seven fuel budgets. The append test also passed with collection stress. On 450b, 887 SSA and 291 VM tests passed. All three hosts passed the three allocation and fuel tests.
