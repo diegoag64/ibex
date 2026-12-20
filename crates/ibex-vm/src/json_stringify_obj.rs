@@ -88,7 +88,7 @@ fn write_plain_container(
             let mut first = 0;
             if header.extra >= 32 && depth + 5 < walk.parents.len() {
                 let start = out.len();
-                match write_rows(vm, ptr, header.extra as usize, ctx, out) {
+                match write_rows(vm, ptr, ctx, out) {
                     Some(written) => first = written,
                     None => out.truncate(start),
                 }
@@ -300,11 +300,26 @@ fn check_row(vm: &Vm, ptr: HeapPtr32, shape: u32) -> Option<()> {
 
 #[inline(never)]
 fn write_rows(
-    vm: &Vm, ptr: HeapPtr32, len: usize, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>,
+    vm: &Vm, ptr: HeapPtr32, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>,
 ) -> Option<usize> {
-    let row = |i| {
-        let v = crate::array::array_get_dense(vm, ptr, i)?;
-        if v.is_object() { v.as_ptr() } else { None }
+    use ibex_heap::ElementsKind;
+    // SAFETY: plain_container checked that ptr is an ordinary array.
+    let array = unsafe { &*vm.heap.ptr_to_raw(ptr).cast::<ArrayCell>() };
+    let kind = array.header.aux();
+    if array.storage.is_null()
+        || (kind != ElementsKind::PackedValues as u16 && kind != ElementsKind::HoleyValues as u16)
+    {
+        return None;
+    }
+    // @ref LLP 0007.011#2.1 — borrow only the initialized, visible prefix.
+    // SAFETY: both kinds store SmallValues after the header. The shared VM
+    // borrow prevents resizing or moving them during this walk.
+    let data = vm.heap.ptr_to_raw(array.storage).cast::<SmallValueArrayCell>();
+    let len = array.header.extra.min(unsafe { (*data).len }) as usize;
+    let values = unsafe { core::slice::from_raw_parts(data.add(1).cast::<SmallValue>(), len) };
+    let row = |i: usize| {
+        let v = values.get(i)?;
+        if v.tag() == STAG_OBJECT { v.as_ptr() } else { None }
     };
     let a = row(0)?;
     let b = row(1)?;
@@ -1174,7 +1189,7 @@ fn record_array_checks_each_row_and_resumes_before_a_mismatch() {
     for (name, count) in [("full", 40), ("changed", 37)] {
         let rows = vm.get_global(name);
         let mut out = vec![b'['];
-        assert_eq!(write_rows(&vm, rows.as_ptr().unwrap(), 40, &mut ctx, &mut out), Some(count));
+        assert_eq!(write_rows(&vm, rows.as_ptr().unwrap(), &mut ctx, &mut out), Some(count));
         assert_eq!(out, format!("[{}", expected[..count].join(",")).as_bytes());
         if name == "changed" {
             expected[37] = r#"{"k":"c","name":"other","nested":{"s":"b","a":[1.25,2.5]},"z":3}"#.into();
@@ -1182,6 +1197,35 @@ fn record_array_checks_each_row_and_resumes_before_a_mismatch() {
         out.clear();
         assert!(write_plain(&vm, rows, &mut out, &mut ctx));
         assert_eq!(out, format!("[{}]", expected.join(",")).as_bytes());
+    }
+}
+
+#[test]
+fn record_prefix_stops_before_holes_missing_storage_and_primitives() {
+    let source = r#"
+        function make() {
+            const a = new Array(40);
+            for (let i = 0; i < 40; ++i) a[i] = {n:i};
+            return a;
+        }
+        const hole = make(), longer = make(), mixed = make();
+        delete hole[35];
+        longer.length = 100;
+        mixed[34] = 3.5;
+        globalThis.hole = hole;
+        globalThis.longer = longer;
+        globalThis.mixed = mixed;
+    "#;
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    vm.run_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+    let atom = vm.roots.atoms.intern("toJSON");
+    let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
+    let expected = (0..40).map(|i| format!(r#"{{"n":{i}}}"#)).collect::<Vec<_>>();
+    for (name, count) in [("hole", 35), ("longer", 40), ("mixed", 34)] {
+        let ptr = vm.get_global(name).as_ptr().unwrap();
+        let mut out = vec![b'['];
+        assert_eq!(write_rows(&vm, ptr, &mut ctx, &mut out), Some(count), "{name}");
+        assert_eq!(out, format!("[{}", expected[..count].join(",")).as_bytes());
     }
 }
 

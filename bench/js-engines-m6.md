@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [reading dense JSON rows](#reading-dense-json-rows) cut position-feed execution time by 2.90% across three M6 Macs and 5.13% on 450b with the JIT. With JIT support excluded, the gains were 3.18% and 2.48% respectively. Fixed RegExp took more CPU on both architectures.
+
 On December 20, 2026, [forwarding through an ARM64 method](#forwarding-through-an-arm64-method) cut fixed Richards CPU time by 9.30% across 60 M6 pairs. All three Macs retired about 7.8% fewer instructions. In the full V8-v7 suite, Ibex beat both Bun and Node on 3 of 8 tests on each of minis E and F and on 5 of 8 on Ryzen 450b. Richards still trails Bun on all three.
 
 On December 20, 2026, [reading the RegExp replay switch at table allocation](#regexp-trial-replay-policy) cut fixed RegExp CPU time by 1.18% in 48 M6 confirmation pairs and 0.36% in 68 pairs on 450b. The isolated RegExp score on 450b remained close to Bun.
@@ -13593,3 +13595,138 @@ The standard harness also ran the first ten applications 48 times per engine. Wh
 | M6 E | 3/8 | 3/13 | 4/13 | 10/13 |
 | M6 F | 3/8 | 2/13 | 3/13 | 10/13 |
 | Ryzen 450b | 5/8 | 2/13 | 2/13 | 13/13 |
+
+## Reading dense JSON rows
+
+Each pass through the map benchmark serializes thousands of records across twelve responses. The row writer used to check the array header, locate the backing storage and expand a value for every record. It now borrows the visible, initialized part of a packed or holey array once. It checks each tag before reading an object pointer. The first missing or unexpected value returns control to the ordinary walk before that row's comma. An inherited index or accessor can still require a restart in the rooted writer.
+
+For unescaped ASCII strings four to eight bytes long, the string writer copies the same first and last four bytes it checked. For example, the two copies of `abcde` write `abcd` at offset zero and `bcde` at offset one. They agree on the three shared bytes. The fast path keeps the original escape and encoding checks.
+
+We compared [9d97417e](https://github.com/expo/ibex/commit/9d97417eb65ed0fc5275289b4bb5045281692035) with this change on December 20, 2026. We used Rust 1.99.1 and `cargo build --offline --locked --release -p ibex-cli --bin ibex3` with either `--features jit` or `--no-default-features`. The latter build excludes the JIT, compiler, Node-API and libuv. The JIT runs used `--jit`. We checked identical bytecode, output and fuel with `--print-fuel`, adding `--no-lockdown --max-heap-mb 512` for fixed V8-v7 work. The position feed used 175,790 fuel for eight timed calls and 2,273,030 for 128.
+
+The [data file](results-js-engines-m6-jit-followup.json) records the inputs, builds, launch orders and outcomes under `denseRows`. Each block rotated a random starting order for each workload. Changes are medians of within-round ratios. We summed times within each round for totals. Parentheses give individual 95% bootstrap intervals from 4,000 resamples. Negative time changes favor the new build. Host load varied substantially, especially on the Macs.
+
+### Which changes helped
+
+Three experiments ran on all three Macs, with 52 rounds per host and 128 timed calls per launch. Reading packed values directly saved 1.43% in the position feed. Inlining short string handling in the row loop saved 2.62% on its own. Formatting exact tenths in that loop changed execution time by +0.37% (−1.58 to +1.61%).
+
+Combining direct reads with inline quoting lost the gain on 450b. The combined version used 0.86% more CPU in 42 rounds, while direct reads alone saved 2.13%. We also tried wider prefix copies, cached slot addresses, precomputed offsets and an early number-pair cache probe. Keeping the two fixed-width copies inside the existing string writer saved 3.23% of CPU on 450b with direct reads. The final implementation also handles holey arrays and an initialized prefix shorter than the logical length.
+
+### Position feed and the rest of the suite
+
+In the first 60 pairs per host the position feed took 3.00% less execution time across three M6s and 4.54% less on Ryzen 450b. For a second comparison we timed 128 calls instead of eight. Each of the four builds occupied every launch position equally often over 48 rounds per host.
+
+| Execution time, 128 calls | M6, 144 rotations | 450b, 48 rotations |
+|---|---:|---:|
+| JIT | −2.90% (−3.27 to −2.60%) | −5.13% (−5.31 to −4.82%) |
+| Interpreter only | −3.18% (−3.49 to −2.76%) | −2.48% (−2.67 to −2.24%) |
+
+On the three Macs, median instructions retired per process fell 2.86–2.89% with the JIT and 2.47–2.56% without it. Each host alternated the four builds in forward and reverse order for ten rounds.
+
+In the first 180 M6 pairs total CPU across 13 applications changed by −0.29% (−0.87 to +0.01%). With two fresh copies of each build the change was −0.01% (−0.23 to +0.31%) in 108 rotations. React server rendering initially cost 0.40% more CPU. That difference shrank to +0.10% (−0.11 to +0.37%) in 264 follow-up rotations. Protocol parsing used 0.38% less CPU in the follow-up.
+
+MiniSearch used 0.54% more CPU in the second set of M6 runs. The difference was −0.07% (−0.33 to +0.14%) across another 264 rotations. Fixed RegExp was consistently slower. It used 0.51% more CPU across 108 rotations with two copies of each build and 0.62% more (+0.29 to +1.03%) in 120 rotations with fresh files. Median retired instructions on fixed RegExp changed by less than 0.1% on each Mac. The [M6 issue](../issues/20261219-recover-m6-regexp-and-application-time.md#dense-rows-after-9d97417e) tracks the cost.
+
+On 450b the first 60 pairs saved 0.41% (0.09 to 0.65%) of CPU across 13 apps. Across the eight fixed workloads, CPU changed by +0.28% (−0.45 to +0.51%). RegExp used 1.72% more CPU in those eight pairs and 1.80% more (+1.68 to +1.97%) in 36 rotations of two copies per build.
+
+Another 24 rotations on fresh files found +2.17% for RegExp. The initial +0.51% on fixed Crypto did not repeat. With four files per build on each of logical CPUs 1, 3 and 5, fixed RegExp used 1.49% more CPU (+1.20 to +2.68%) in 24 rotations. The position feed took 4.86% less execution time (4.78 to 4.98%) in 72 longer rotations. The [Linux issue](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md#dense-rows-after-9d97417e) tracks the fixed RegExp cost. The comparison measures changes between executables. It cannot establish that the slower tests call either changed function.
+
+### Position feed versus Bun and Node
+
+The standard 36-sample harness put the combined build 0.001 ms ahead of Bun on E and 0.050 ms behind on F. The ordering reversed on both hosts with 128 samples in a different engine order. With 128 timed calls in each process, Bun was faster on all three hosts. Those longer rounds rotated six executables through every launch position and checked the same answer, `-994722320`.
+
+| Host | Standard test repeated, 128 samples | 128 calls, 48 rotations |
+|---|---:|---:|
+| M6 E | 0.599 / 0.520 / 0.953 | 0.645 / 0.521 / 0.945 |
+| M6 F | 0.452 / 0.518 / 1.071 | 0.492 / 0.408 / 0.628 |
+| Ryzen 450b | 1.209 / 0.993 / 1.781 | 1.119 / 0.754 / 1.469 |
+
+Each cell gives execution milliseconds for Ibex with the JIT, Bun and Node, respectively. Relative to the parent JIT, the combined build reduced median paired times in the longer test by 5.36% on E, 2.87% on F and 4.77% on 450b.
+
+### Separating the array and string edits
+
+All three Macs rotated the parent, the array edit alone, the string edit alone and both edits through every launch position. The longer feed used 144 rounds, the short feed 96 and fixed RegExp 108.
+
+| M6 change | Short feed execution | Long feed execution | Fixed RegExp CPU |
+|---|---:|---:|---:|
+| Array only | −1.46% | −1.92% | +0.02% (−0.09 to +0.15%) |
+| Strings only | −2.10% | −1.40% | +0.09% (−0.14 to +0.25%) |
+| Both | −3.10% | −3.18% | +0.57% (+0.41 to +0.77%) |
+
+On 450b we rotated the parent, the array edit and both edits. The longer feed saved 4.75% with the array edit and 4.40% with both in 48 rounds. In 36 rounds of fixed RegExp, the array edit cost 2.49% (+2.31 to +2.94%) and both edits cost 1.90% (+1.64 to +2.07%). We kept both for the larger M6 feed gain and smaller 450b RegExp cost. The decision leaves a measurable RegExp regression on both platforms.
+
+We also ran the array edit alone on all three Macs with JIT support excluded. It saved 1.31% (1.07 to 1.42%) of execution time on the longer feed in 144 rotations and cost 0.36% (+0.14 to +0.48%) on the access log. The combined build had no clear effect on that access-log timing. The data file includes separate comparisons with Bun and Node for this alternative under `denseRows.arrayTest`.
+
+### Array filter experiments
+
+In a separate instrumented build on D, we recorded 25,253 timer samples across 120 launches of the longer position feed. The macOS ARM64 array filter accounted for 23.6% and the row writer for 16.3%. We tried three changes to the filter on top of the JSON change. Each ran for 64 pairs on the longer feed and 24 pairs on all 13 apps.
+
+| Experiment | Feed execution | Instructions on feed | All apps CPU |
+|---|---:|---:|---:|
+| D, skip NaN checks for two integer conversions | −0.33% | −0.69% | +1.01% |
+| E, handle an adjacent comparison before optional loads | −0.16% | −0.13% | +0.05% |
+| F, load four bytes of a comparison together | +0.37% | +0.52% | −1.99% |
+
+All six timing intervals included zero. We left the filter unchanged.
+
+### Comparison with Exact's interpreter revision
+
+[Exact at dbf5008c](https://github.com/expo/exact/commit/dbf5008ce2a2bced0f9e1a85938eca05625598b3) pins [eb230598](https://github.com/expo/ibex/commit/eb230598adfbd4f3bef810cd5325392e8a751203) in both lockfiles. We built its interpreter, the parent and the new interpreter on all three Macs. All three command-line executables were 3,351,360 bytes on each host. The comparison with Exact's pin includes intervening JSON parsing and RegExp changes. For the shop page the immediate parent comparison was −0.07% (−0.51 to +0.22%) in the longer test.
+
+| Execution time relative to Exact's pin | 8 calls, 180 rotations | 128 calls, 108 rotations |
+|---|---:|---:|
+| Exact shop page | −3.37% (−5.18 to −2.43%) | −5.21% (−5.61 to −4.61%) |
+| Access log | −4.81% (−5.94 to −3.65%) | −4.59% (−4.95 to −4.03%) |
+| Position feed | −2.25% (−3.92 to −1.34%) | −2.74% (−3.40 to −2.41%) |
+
+Across all 13 applications the change in total process CPU was below 0.01% (−0.56 to +0.40%). These are macOS ARM64 CLI measurements. Exact's mobile configuration is unchanged. See the [Pixel JIT comparison](jitless-arm-mobile.md#android-at-exacts-eb230598-pin) for Android results.
+
+### Correctness
+
+The new tests check a hole, a length extension, a primitive among records and all short string lengths from zero to 17. A separate script checked inherited array entries, getters that change later rows, cycles, escapes and non-ASCII text. The CLI truncates long console lines, so the script prints up to 1,024 UTF-16 code units per line and avoids splitting surrogate pairs. The output hash matched Bun and Node. Both versions of Ibex used 2,040 fuel, including under GC stress.
+
+The JIT-enabled VM passed 291 library tests on M6 D and 285 on 450b. Each also passed 231 VM tests with JIT support disabled, 32 JSON tests under GC stress, three memory and fuel tests, and Clippy. With the interpreter and with a JIT threshold of four, both hosts passed 83 conformance tests, five real libraries and 107 active Test262-core cases. The conformance tests also passed under GC stress in both modes.
+
+### Reading the close scores
+
+On 450b Ibex led Bun on Richards and RegExp in two of the three V8-v7 rounds. On Richards, Bun ranged from 43,146 to 49,455 while Ibex ranged from 45,758 to 46,472. On RegExp, Bun ranged from 17,655 to 18,892 while Ibex ranged from 18,402 to 18,456. The median wins on both workloads need confirmation under comparable load.
+
+
+### Per-workload comparison with Bun 1.5.0 and Node 26.15.1
+
+Each cell lists Ibex with the JIT, Bun and Node, in that order. Bold indicates that Ibex strictly beat both. The V8-v7 scores use three rotations per engine with higher scores better. Application execution times use milliseconds with lower times better. The first ten use 32 rounds with high-resolution clocks. The three smaller applications use the standard harness with 36 samples, two warm-ups and eight inner runs.
+
+| V8-v7 | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| Richards | 8508 / 73474 / 51241 | 10425 / 76185 / 51393 | **46210 / 44904 / 38221** |
+| DeltaBlue | 8913 / 107005 / 119832 | 11604 / 111812 / 142987 | **96460 / 65450 / 91349** |
+| Crypto | 30159 / 98032 / 54654 | 32936 / 105416 / 62253 | **57960 / 52473 / 48012** |
+| RayTrace | 27944 / 228435 / 142892 | 29200 / 223107 / 164204 | 70003 / 109518 / 105004 |
+| EarleyBoyer | 20293 / 115418 / 92664 | 27425 / 106662 / 112983 | 55928 / 72842 / 72951 |
+| RegExp | **43229 / 24614 / 15213** | **56789 / 28787 / 18948** | **18456 / 18293 / 10404** |
+| Splay | **46735 / 36924 / 26403** | **76569 / 43475 / 25091** | **44633 / 25971 / 17724** |
+| NavierStokes | **77754 / 46014 / 57703** | **115785 / 53519 / 58559** | **68492 / 42993 / 48282** |
+
+| Application | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| react-tsx-native | 6.833 / 5.472 / 10.646 | 6.455 / 4.791 / 9.279 | **12.839 / 13.026 / 29.780** |
+| react-dom-ssr | 16.431 / 11.533 / 14.169 | 15.492 / 10.281 / 12.984 | 42.812 / 30.618 / 38.683 |
+| edge-api-hono | **2.946 / 3.302 / 3.757** | **2.835 / 3.248 / 3.352** | 11.150 / 9.422 / 13.587 |
+| graphql-engine | 21.197 / 15.991 / 16.406 | 20.750 / 14.539 / 14.655 | **45.992 / 46.695 / 50.750** |
+| search-etl-minisearch | 18.241 / 16.246 / 21.426 | 17.461 / 15.326 / 20.584 | 44.430 / 41.625 / 55.795 |
+| css-linter-postcss | 14.232 / 8.396 / 9.329 | 12.998 / 7.278 / 7.880 | 30.505 / 22.209 / 30.905 |
+| prettier-format-js | 55.675 / 38.040 / 37.542 | 49.539 / 30.478 / 32.100 | 119.102 / 101.322 / 99.050 |
+| async-sse-pipeline | 2.703 / 2.364 / 3.041 | 2.596 / 1.923 / 2.749 | 7.913 / 5.907 / 9.231 |
+| protocols-msgpack-xml-csv | 26.850 / 14.224 / 17.003 | 24.853 / 12.966 / 15.186 | 53.607 / 39.061 / 52.630 |
+| spatial-delaunay-rbush | 17.030 / 9.944 / 12.294 | 14.770 / 9.146 / 11.433 | 26.858 / 21.983 / 34.308 |
+| exact3-shop-page | **0.143 / 0.161 / 0.234** | **0.151 / 0.192 / 0.317** | **0.434 / 0.438 / 0.747** |
+| server-access-log | **0.317 / 0.422 / 0.651** | **0.311 / 0.326 / 0.546** | **0.970 / 1.185 / 1.967** |
+| server-position-feed | **0.462 / 0.463 / 0.742** | 0.416 / 0.366 / 0.601 | 1.209 / 1.000 / 1.741 |
+
+The standard harness also ran the first ten applications 48 times per engine. Whole-process time includes startup. The counts exclude the V8-v7 composite. The data file includes source and executable hashes.
+
+| Host | V8-v7 | Standard execution | Higher-resolution execution | Whole process |
+|---|---:|---:|---:|---:|
+| M6 E | 3/8 | 4/13 | 4/13 | 10/13 |
+| M6 F | 3/8 | 2/13 | 3/13 | 11/13 |
+| Ryzen 450b | 6/8 | 3/13 | 4/13 | 13/13 |

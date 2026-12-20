@@ -747,7 +747,16 @@ pub(super) fn write_string_fast(vm: &Vm, ptr: HeapPtr32, out: &mut Vec<u8>, all_
         if short_plain_ascii(raw) {
             out.reserve(raw.len() + 2);
             out.push(b'"');
-            out.extend_from_slice(raw);
+            if (4..=8).contains(&raw.len()) {
+                // @ref LLP 0007.011#2.1 — two fixed-width copies, just as
+                // in the scan. The tail rewrites any overlap identically.
+                let start = out.len();
+                out.extend_from_slice(&raw[..4]);
+                out.truncate(start + raw.len() - 4);
+                out.extend_from_slice(&raw[raw.len() - 4..]);
+            } else {
+                out.extend_from_slice(raw);
+            }
             out.push(b'"');
         } else if crate::simd::is_ascii_simd(raw) {
             write_escaped_ascii(out, raw);
@@ -924,6 +933,18 @@ mod tests {
                 bytes[pos] = b' ';
             }
         }
+    }
+
+    #[test]
+    fn short_strings_preserve_both_ends_and_adjacent_output() {
+        let text = "abcdefghijklmnopq";
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let strings = (0..=text.len()).map(|n| format!(r#""{}""#, &text[..n])).collect::<Vec<_>>();
+        let expected = format!("[{}]", strings.join(","));
+        let source = format!("globalThis.output = JSON.stringify({expected});");
+        vm.run_module(ibex_compile::compile_source(&source, &Default::default()).unwrap()).unwrap();
+        let output = vm.get_global("output");
+        assert_eq!(vm.format_value(output), expected);
     }
 
     // @ref LLP 0007.011#2.1 — the same string can require a different field prefix.
