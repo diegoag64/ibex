@@ -14373,3 +14373,19 @@ On December 20, each of D and F ran 15 balanced triples of fixed V8 work and 54 
 In 24 additional RayTrace triples per Mini, enabling composition in the same binary reduced CPU by 6.52% (6.04 to 10.01%). D measured −9.74% and F −6.18%, with F's interval crossing zero. Median instructions fell from 30.96 to 29.07 billion on D and from 30.85 to 28.98 billion on F. Both hosts also ran other builds. [Repeats on E](../issues/20261219-recover-m6-regexp-and-application-time.md#record-factories-on-december-20) put the individual slowdowns against the parent within measurement uncertainty.
 
 On 450b the existing x86-64 composition path saved 28.69% on RayTrace against the same executable with composition disabled. Against the parent, fixed V8 CPU changed by −0.15% and application CPU by −0.39%. An initial +0.77% on RegExp became +0.04% (−0.15 to +0.22%) in 60 repeats with two copies of each build. See `armRecordComposition` in the [raw data](results-js-engines-m6-jit-followup.json).
+
+## Constructing numeric records on macOS ARM64
+
+**December 20, 2026.** A compiled caller can now allocate a three-field record directly when it has already evaluated the constructor and arguments. The guards from [LLP 0032.002 §2.4](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md) check the saved constructor, its current forwarding method and the three numbers. A miss takes the existing construction path. In nine sampled RayTrace runs on Mini D, generated code accounted for 51.8% of samples, up from 44.9% in the preceding profile.
+
+Each of D and F ran 15 balanced triples of fixed V8 work and 54 of applications. Each launch checked the bytecode, answer and fuel. Values are median changes in process CPU with 95% bootstrap intervals over complete rotations within each host. Totals compare sums within each round.
+
+| Workload | vs. parent `6a91a657` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| RayTrace | −3.95% (−7.69 to −1.40%) | −12.94% (−14.28 to −10.54%) |
+| All eight fixed V8 workloads | −0.68% (−1.83 to +0.50%) | −13.94% (−14.55 to −12.92%) |
+| All 13 applications | −0.16% (−0.51 to +0.44%) | −0.24% (−0.94 to +0.33%) |
+
+In another 24 RayTrace triples per Mini, direct construction saved 4.30% CPU against the parent (3.32 to 5.31%) and 4.50% against the same binary with `IBEX_JIT_NO_ARM_TRIPLE=1` (3.35 to 5.78%). Median instructions fell from 29.01 to 27.79 billion on D and from 28.96 to 27.73 billion on F.
+
+Concurrent builds made timing variable. DeltaBlue changed by +2.06% against the parent in the full runs, then −1.47% (−3.25 to +0.35%) in 30 repeats on D with median instructions within 0.1%. [Application repeats](../issues/20261219-recover-m6-regexp-and-application-time.md#direct-three-field-construction) still show a cost on short access-log runs against the fixed baseline. The x86-64 release executable on 450b was byte-identical to the parent. See `armDirectRecord` in the [raw results](results-js-engines-m6-jit-followup.json).

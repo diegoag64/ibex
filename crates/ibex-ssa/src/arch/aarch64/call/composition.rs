@@ -1,4 +1,4 @@
-//! @ref LLP 0032.002#2.4 — compose two scalar record operations with a binary factory.
+//! @ref LLP 0032.002#2.4 — construct three-field records or compose their arithmetic factories.
 use super::*;
 
 use crate::arch::composition::{Method, Operation};
@@ -39,7 +39,8 @@ pub(crate) struct Plan {
     layout: Layout,
     regs: u16,
     wrapper: Wrapper,
-    c: Composite,
+    shape: u32,
+    operations: Option<Composite>,
 }
 
 fn header(vm: &Vm, p: ibex_value::HeapPtr32) -> Option<(u32, u16)> {
@@ -139,27 +140,61 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Plan> {
     if vm.heap.max_heap_bytes < ibex_heap::DEFAULT_MAX_HEAP_BYTES {
         return Vec::new();
     }
-    h.insts
-        .iter()
-        .filter(|i| !i.dead)
-        .filter_map(|i| {
-            if let HirOp::Call {
+    let mut live = h.insts.iter().filter(|i| !i.dead);
+    // Keep an existing composite site in preference to a single allocation.
+    let plan = live
+        .clone()
+        .find_map(|i| {
+            let HirOp::Call {
                 callee,
                 ref args,
                 bc_pc,
                 deopt,
                 ..
             } = i.op
-                && args.len() == 3
-                && bc_pc == h.deopts[deopt as usize].bc_pc
-            {
-                select(vm, module, h, callee, i.val)
-            } else {
-                None
+            else {
+                return None;
+            };
+            if args.len() != 3 || bc_pc != h.deopts[deopt as usize].bc_pc {
+                return None;
             }
+            select(vm, module, h, callee, i.val)
         })
-        .take(1)
-        .collect()
+        .or_else(|| {
+            if std::env::var_os("IBEX_JIT_NO_ARM_TRIPLE").is_some() {
+                return None;
+            }
+            live.find_map(|i| {
+                let HirOp::Construct {
+                    callee,
+                    ref args,
+                    bc_pc,
+                    deopt,
+                    ..
+                } = i.op
+                else {
+                    return None;
+                };
+                if args.len() != 3 || bc_pc != h.deopts[deopt as usize].bc_pc {
+                    return None;
+                }
+                let v = predict(vm, module, h, callee, 14)?;
+                let cl = forward::closure(vm, module, v)?;
+                let (layout, wrapper, shape, regs, _) = Layout::sample(vm, module, cl)?;
+                wrapper.id.checked_mul(SIZE_FUNC_EXEC_META as u32)?;
+                wrapper.target.checked_mul(SIZE_FUNC_EXEC_META as u32)?;
+                (regs <= 500).then_some(Plan {
+                    result: i.val,
+                    module,
+                    layout,
+                    wrapper,
+                    regs,
+                    shape,
+                    operations: None,
+                })
+            })
+        });
+    plan.into_iter().collect()
 }
 
 fn select(vm: &Vm, module: u32, h: &HirFunction, callee: ValId, result: ValId) -> Option<Plan> {
@@ -196,7 +231,8 @@ fn select(vm: &Vm, module: u32, h: &HirFunction, callee: ValId, result: ValId) -
         layout,
         regs: frame.checked_add(regs)?.checked_add(extra)?,
         wrapper,
-        c,
+        shape: c.shape,
+        operations: Some(c),
     })
 }
 
@@ -230,9 +266,33 @@ impl<'a> Sample<'a> {
             owner = value.as_ptr().filter(|_| value.is_object())?;
             last = Some(dst);
         }
-        let cl = ctor?;
+        let (layout, wrapper, shape, extra, p) = Layout::sample(vm, module, ctor?)?;
+        let (proto_shape, capacity) = header(vm, p)?;
+        Some((
+            Self {
+                vm,
+                module,
+                keys,
+                path,
+                shape,
+                prototype: p,
+                proto_shape,
+                capacity,
+            },
+            layout,
+            wrapper,
+            extra,
+        ))
+    }
+}
+
+impl Layout {
+    fn sample(
+        vm: &Vm,
+        module: u32,
+        cl: &ClosureCell,
+    ) -> Option<(Self, Wrapper, u32, u16, ibex_value::HeapPtr32)> {
         let (props, proto) = Global::sample(vm, cl.props, vm.wk.prototype)?;
-        let layout = Layout { props };
         let m = vm.modules.get(module as usize)?;
         let ctor = cl.header.extra;
         let f = m.funcs.get(ctor as usize)?;
@@ -273,26 +333,12 @@ impl<'a> Sample<'a> {
             way,
         };
         let p = proto.as_ptr().filter(|_| proto.is_object())?;
-        let (proto_shape, capacity) = header(vm, p)?;
+
         let shape = e.final_shape;
         if shape == 0 || !vm.shapes.is_valid_id(shape) || vm.shapes.is_dict(shape) {
             return None;
         }
-        Some((
-            Self {
-                vm,
-                module,
-                keys,
-                path,
-                shape,
-                prototype: p,
-                proto_shape,
-                capacity,
-            },
-            layout,
-            wrapper,
-            extra,
-        ))
+        Some((Self { props }, wrapper, shape, extra, p))
     }
 }
 
@@ -305,9 +351,12 @@ impl Arm64Emitter<'_> {
             .compositions
             .iter()
             .find(|p| p.result == inst.val)?;
-        let HirOp::Call {
+        let (HirOp::Call {
             callee, ref args, ..
-        } = inst.op
+        }
+        | HirOp::Construct {
+            callee, ref args, ..
+        }) = inst.op
         else {
             return None;
         };
@@ -319,7 +368,11 @@ impl Arm64Emitter<'_> {
         let miss = a.buf.new_label();
         let done = a.buf.new_label();
         #[cfg(test)]
-        EMITTED.set(true);
+        if p.operations.is_some() {
+            EMITTED.set(true);
+        } else {
+            TRIPLE.set(true);
+        }
         p.emit(&mut a, miss);
         self.store_gp(inst.val, 0);
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -372,12 +425,25 @@ fn target(a: &mut Arm64Asm<'_>, id: u32, miss: Label) {
     check_target(a, id, miss);
 }
 
+fn checked_box(a: &mut Arm64Asm<'_>, d: u32, miss: Label) {
+    // Reject non-finite results. They include every non-finite intermediate.
+    a.fabs_d(7, d);
+    a.fmov_x_d(9, 7);
+    a.mov_imm64(10, f64::INFINITY.to_bits());
+    a.cmp_x(9, 10);
+    a.b_cond(ArmCond::Cs, miss);
+    // @ref LLP 0032.002#2.4 — publish three independent boxes.
+    // Every signed 29-bit integer has its low 24 fraction bits
+    // clear. Leave those, either zero and other ties to dispatch.
+    a.lsl_w_imm(9, 9, 8);
+    a.cbz_w(9, miss);
+}
 impl Plan {
     fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label) {
-        let c = self.c;
+        let c = self.operations;
         let w = self.wrapper;
-        let cost = 10 + 2 * u32::from(c.blank);
-        check_target(a, c.id, miss);
+        let cost = c.map_or(2, |x| 10 + 2 * u32::from(x.blank));
+        check_target(a, c.map_or(w.id, |x| x.id), miss);
         check(a, X_VM, VM_OFF_CUR_MODULE_ID as u32, self.module, miss);
         a.ldr_w(9, X_VM, VM_OFF_GC_STRESS as u32);
         a.cbnz_w(9, miss);
@@ -387,7 +453,11 @@ impl Plan {
             a.b_cond(ArmCond::Cs, miss);
         }
         check_child_space(a, self.regs, miss);
-        a.add_x_imm(9, X_FP, 4 * SIZE_CALL_FRAME as u32);
+        a.add_x_imm(
+            9,
+            X_FP,
+            if c.is_some() { 4 } else { 2 } * SIZE_CALL_FRAME as u32,
+        );
         a.ldr_x(10, X_VM, VM_OFF_FRAMES_END as u32);
         a.cmp_x(9, 10);
         a.b_cond(ArmCond::Cs, miss);
@@ -398,7 +468,7 @@ impl Plan {
         a.b_cond(ArmCond::Ls, miss);
         a.ldr_w(16, X_VM, VM_OFF_NURSERY_PTR as u32);
         a.cbz_w(16, miss);
-        a.add_x_imm(9, 16, 336 + 64 * u32::from(c.blank));
+        a.add_x_imm(9, 16, c.map_or(112, |x| 336 + 64 * u32::from(x.blank)));
         a.ldr_w(10, X_VM, VM_OFF_NURSERY_END as u32);
         a.cmp_x(9, 10);
         a.b_cond(ArmCond::Hi, miss);
@@ -407,15 +477,19 @@ impl Plan {
         a.ldr_x(1, X_VM, VM_OFF_JIT_HOTNESS as u32);
         a.cbz_x(1, miss);
         a.ldr_x(2, X_VM, VM_OFF_FUNCS as u32);
-        let ids = [
-            c.id,
-            c.leaves[0].method.id,
-            c.leaves[1].method.id,
-            c.join.id,
-            w.target,
-            w.id,
-        ];
-        for (i, &id) in ids.iter().enumerate() {
+        let mut ids = [w.id, w.target, 0, 0, 0, 0];
+        let count = if let Some(c) = c {
+            ids[2..].copy_from_slice(&[
+                c.id,
+                c.leaves[0].method.id,
+                c.leaves[1].method.id,
+                c.join.id,
+            ]);
+            6
+        } else {
+            2
+        };
+        for (i, &id) in ids[..count].iter().enumerate() {
             if ids[..i].contains(&id) {
                 continue;
             }
@@ -434,12 +508,18 @@ impl Plan {
             a.ldr_x(9, 3, FM_OFF_CODE as u32);
             a.cbz_x(9, miss);
         }
-        a.ldr_w(5, X_VM, VM_OFF_GLOBAL_OBJ as u32);
-        for step in c.path.into_iter().flatten() {
-            header_guard(a, 5, step, miss);
-            field(a, 5, 5, step.slot, miss);
+        if let Some(c) = c {
+            a.ldr_w(5, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+            for step in c.path.into_iter().flatten() {
+                header_guard(a, 5, step, miss);
+                field(a, 5, 5, step.slot, miss);
+            }
+            target(a, w.id, miss);
+        } else {
+            // @ref LLP 0007.019#2.2 — X5 is the checked, evaluated constructor.
+            // Re-evaluating the path could observe a write by an argument.
+            a.add_x_uxtw(11, X_CAGE, 5);
         }
-        target(a, w.id, miss);
         check(
             a,
             11,
@@ -450,27 +530,38 @@ impl Plan {
         a.ldr_w(7, 11, offset_of!(ClosureCell, props) as u32);
         header_guard(a, 7, self.layout.props, miss);
         field(a, 8, 7, self.layout.props.slot, miss);
-        let methods = [c.leaves[0].method, c.leaves[1].method, c.join];
-        a.mov_w(7, 8);
-        header_guard(
-            a,
-            7,
-            Global {
-                overflow: None,
-                shape: c.proto,
-                slot: methods.iter().map(|m| m.slot).max().unwrap(),
-            },
-            miss,
-        );
-        for (i, m) in methods.iter().enumerate() {
-            if methods[..i].iter().any(|x| x.slot == m.slot) {
-                continue;
+        a.cbz_w(8, miss);
+        if let Some(c) = c {
+            let methods = [c.leaves[0].method, c.leaves[1].method, c.join];
+            a.mov_w(7, 8);
+            header_guard(
+                a,
+                7,
+                Global {
+                    overflow: None,
+                    shape: c.proto,
+                    slot: methods.iter().map(|m| m.slot).max().unwrap(),
+                },
+                miss,
+            );
+            for (i, m) in methods.iter().enumerate() {
+                if methods[..i].iter().any(|x| x.slot == m.slot) {
+                    continue;
+                }
+                field(a, 5, 7, m.slot, miss);
+                target(a, m.id, miss);
             }
-            field(a, 5, 7, m.slot, miss);
-            target(a, m.id, miss);
         }
         self.forward(a, miss);
-        self.calculate(a, miss);
+        if let Some(c) = c {
+            self.calculate(c, a, miss);
+        } else {
+            // @ref LLP 0007.019#2.2 — three non-integral doubles with no default needed.
+            for (i, reg) in ARG.into_iter().enumerate() {
+                a.fmov_d_x(4 + i as u32, reg);
+                checked_box(a, 4 + i as u32, miss);
+            }
+        }
         self.publish(a, cost);
     }
 
@@ -522,7 +613,7 @@ impl Plan {
         a.mov_x(0, 2);
         for (off, expected) in [
             (offset_of!(ForwardEntry, target), w.target),
-            (offset_of!(ForwardEntry, final_shape), self.c.shape),
+            (offset_of!(ForwardEntry, final_shape), self.shape),
         ] {
             check(a, 0, off as u32, expected, miss);
         }
@@ -552,7 +643,7 @@ impl Plan {
         a.cbnz_w(9, miss);
     }
 
-    fn calculate(&self, a: &mut Arm64Asm<'_>, miss: Label) {
+    fn calculate(&self, c: Composite, a: &mut Arm64Asm<'_>, miss: Label) {
         fn op(a: &mut Arm64Asm<'_>, m: Method, d: u32, x: u32, y: u32) {
             match m.op {
                 Operation::Mul => a.fmul_d(d, x, y),
@@ -561,7 +652,7 @@ impl Plan {
             }
         }
         a.mov_imm64(1, VAL_FIRST_TAG_BITS);
-        for (i, leaf) in self.c.leaves.iter().enumerate() {
+        for (i, leaf) in c.leaves.iter().enumerate() {
             let src = ARG[usize::from(leaf.scalar)];
             let dest = i as u32;
             a.cmp_x(src, 1);
@@ -581,7 +672,7 @@ impl Plan {
                 2 + dest,
                 Global {
                     overflow: None,
-                    shape: self.c.shape,
+                    shape: self.shape,
                     slot: 2,
                 },
                 miss,
@@ -605,21 +696,11 @@ impl Plan {
                 a.asr_w_imm(9, 9, 3);
                 a.scvtf_d_w(2 + i, 9);
                 a.buf.bind(number);
-                op(a, self.c.leaves[i as usize].method, 2 + i, 2 + i, i);
+                op(a, c.leaves[i as usize].method, 2 + i, 2 + i, i);
             }
             let d = 4 + slot;
-            op(a, self.c.join, d, 2, 3);
-            // Reject non-finite results. They include every non-finite intermediate.
-            a.fabs_d(7, d);
-            a.fmov_x_d(9, 7);
-            a.mov_imm64(10, f64::INFINITY.to_bits());
-            a.cmp_x(9, 10);
-            a.b_cond(ArmCond::Cs, miss);
-            // @ref LLP 0032.002#2.4 — publish three independent boxes.
-            // Every signed 29-bit integer has its low 24 fraction bits
-            // clear. Leave those, either zero and other ties to dispatch.
-            a.lsl_w_imm(9, 9, 8);
-            a.cbz_w(9, miss);
+            op(a, c.join, d, 2, 3);
+            checked_box(a, d, miss);
         }
     }
     // Every guard has passed. Publish only the final 12-slot object
@@ -628,7 +709,7 @@ impl Plan {
         a.add_x(1, X_CAGE, 16);
         a.mov_imm64(
             2,
-            (u64::from(self.c.shape) << 32) | (12 << 16) | CELL_OBJECT as u64,
+            (u64::from(self.shape) << 32) | (12 << 16) | CELL_OBJECT as u64,
         );
         a.mov_imm64(3, 0);
         a.add_x_lsl(3, 3, 8, 32);
@@ -659,6 +740,7 @@ impl Plan {
 
 #[cfg(test)]
 thread_local! {
+    static TRIPLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[test]
@@ -740,5 +822,64 @@ fn guarded_composition_preserves_calls_and_pauses() {
             .all(|feature| std::env::var_os(format!("IBEX_JIT_NO_{feature}")).is_none())
     {
         assert!(EMITTED.get());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn guarded_composition_with_a_single_saved_constructor() {
+    use super::super::packed::tests::run;
+    let src = r#"
+        function Record() { this.set.apply(this, arguments) }
+        function initialize(x,y,z){ this.x=x;this.y=y;this.z=z; }
+        Record.prototype.set=initialize;
+        var saved=Record, calls=0;
+        function make(x,y,z){ return new Record(x,y,z); }
+        function delta(a,b) { return new Record(a.x-b.x,a.y-b.y,a.z-b.z); }
+        var a=new Record(4,6,9), b=new Record(1.1,2.1,3.1);
+        for(let i=0;i<32;++i) new Record(0.1,0.2,0.3);
+        for(let i=0;i<64;++i) {
+            let r=delta(a,b);
+            if(r.x!==4-1.1||r.y!==6-2.1||r.z!==9-3.1||!(r instanceof Record))throw 1;
+            let s=make(0.1,0.2,0.3);
+            r.x=7;
+            if(s.x!==0.1||s.y!==0.2||s.z!==0.3) throw 2;
+        }
+        let other=make(-0,NaN,Infinity);
+        if(1/other.x!==-Infinity||!Number.isNaN(other.y)||other.z!==Infinity) throw 3;
+        initialize.apply=function(o,args){++calls;Function.prototype.apply.call(initialize,o,args)};
+        delta(a,b);make(0.1,0.2,0.3);
+        if(calls!==2)throw 4;
+        delete initialize.apply;
+        Record.prototype.set=function(){++calls;throw 5;};
+        try{delta(a,b);throw 6;}catch(e){if(e!==5||calls!==3)throw 7;}
+        Record.prototype.set=initialize;
+        let t=delta(a,{get x(){Record=function(){++calls};return 1.1},y:2.1,z:3.1});
+        if(!(t instanceof saved)||calls!==3)throw 8;
+        delta(a,b);
+        if(calls!==4)throw 9;
+        print(calls);
+    "#;
+    TRIPLE.set(false);
+    for step in [1, 2, 3, 7, 9, 23, 101, u64::MAX] {
+        assert_eq!(
+            run(src, step, true),
+            run(src, step, false),
+            "fuel step {step}"
+        );
+    }
+    if std::env::var_os("IBEX_GC_STRESS").is_none()
+        && [
+            "ARM_CALL",
+            "ARM_ENTRY",
+            "COMPOSITE",
+            "ARM_TRIPLE",
+            "INIT_FORWARD",
+            "FORWARD_CACHE",
+        ]
+        .iter()
+        .all(|feature| std::env::var_os(format!("IBEX_JIT_NO_{feature}")).is_none())
+    {
+        assert!(TRIPLE.get());
     }
 }

@@ -232,3 +232,15 @@ In the [JIT comparison](../bench/js-engines-m6.md#composing-record-factories-on-
 | RegExp | −0.10% (−0.42 to +0.18%) | +0.79% (+0.23 to +1.04%) |
 
 The PostCSS and RegExp gaps against the fixed baseline remain open. The combined time for the two applications also rose 0.18% (+0.005 to +0.31%) against the parent.
+
+### Direct three-field construction
+
+On December 20, the [macOS ARM64 constructor change](../bench/js-engines-m6.md#constructing-numeric-records-on-macos-arm64) kept total application CPU within noise. Access-log CPU remained above the fixed baseline on two Minis. Both had concurrent builds. Values compare median paired ratios with 95% intervals.
+
+| Access-log CPU | vs. parent `6a91a657` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| D, 144 triples | +1.06% (−0.70 to +3.39%) | +2.72% (+0.52 to +6.59%) |
+| E, 120 triples | +2.63% (−0.56 to +5.66%) | +3.64% (+0.70 to +6.32%) |
+| D, 87 triples with 128 timed iterations | −2.81% (−7.81 to −0.01%) | −2.46% (−6.90 to +2.34%) |
+
+The longer access-log runs measured −1.52% in-app time (−5.89 to +3.05%) against the fixed baseline. Keep the short-run cost open. React DOM SSR changed from +1.05% against the fixed baseline in the two-Mini suite to −1.27% (−5.11 to +1.62%) on D. Prettier changed by +1.27% against the parent on E and −1.15% (−5.07 to +1.93%) on D.
