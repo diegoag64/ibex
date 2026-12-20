@@ -149,11 +149,13 @@ fn compile_with_layout(
         if let Some((vm, module)) = _live
             && cfg.optimize && snap.live_realm && cfg.build.specialize_pic_shapes && !hir.has_exc_handlers
             && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
-            && std::env::var_os("IBEX_JIT_NO_COMPOSITE").is_none()
         {
-            // @ref LLP 0032.002#2.4 — recheck the evaluated callee even after
-            // unrelated properties have lost their shape specialization.
-            lir.compositions = arch::aarch64::call::composition::plans(vm, module, &hir);
+            lir.readers = arch::aarch64::call::readers::plans(vm, module, &hir);
+            if std::env::var_os("IBEX_JIT_NO_COMPOSITE").is_none() {
+                // @ref LLP 0032.002#2.4 — recheck the evaluated callee even after
+                // unrelated properties have lost their shape specialization.
+                lir.compositions = arch::aarch64::call::composition::plans(vm, module, &hir);
+            }
         }
         if let Some((vm, _)) = _live
             && cfg.optimize && cfg.build.specialize_pic_shapes

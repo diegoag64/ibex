@@ -4,6 +4,8 @@ use super::*;
 pub(crate) mod mismatch;
 #[cfg(target_os = "macos")]
 pub(crate) mod composition;
+#[cfg(target_os = "macos")]
+pub(crate) mod readers;
 
 // @ref LLP 0032.002#2.2 — AOT_SITE_* in dispatch_abi.h reads these four fields.
 fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
@@ -236,6 +238,10 @@ impl Arm64Emitter<'_> {
             && self.hir.insts.iter().any(|i| !i.dead && i.bc_pc < inst.bc_pc
                 && matches!(i.op, HirOp::PutByVal { val, .. }
                     if matches!(self.hir.inst(val).op, HirOp::LoadPackedValuesElem { .. })));
+        // A neighbouring call can miss even when the guarded reads hit.
+        #[cfg(target_os = "macos")]
+        let filter_tail = filter_tail || (!self.lir.readers.is_empty()
+            && matches!(inst.op, HirOp::Call { .. } | HirOp::CallProp { .. }));
         // @ref LLP 0032.001#2.2 — an unsupported call can leave the loop installed.
         let miss = if filter_tail || (matches!(inst.op, HirOp::Call { .. })
             && (self.cold_calls || self.indexed_calls || self.iterators && iteration::calls()))
@@ -245,7 +251,7 @@ impl Arm64Emitter<'_> {
             self.alloc_deopt_stub(deopt)
         };
         #[cfg(target_os = "macos")]
-        if let Some(done) = self.compose(inst) {
+        if let Some(done) = self.reader(inst).or_else(|| self.compose(inst)) {
             if !self.compact_call(inst, miss) {
                 Arm64Asm::new(&mut self.buf).b(miss);
             }

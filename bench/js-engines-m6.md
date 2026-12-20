@@ -14389,3 +14389,19 @@ Each of D and F ran 15 balanced triples of fixed V8 work and 54 of applications.
 In another 24 RayTrace triples per Mini, direct construction saved 4.30% CPU against the parent (3.32 to 5.31%) and 4.50% against the same binary with `IBEX_JIT_NO_ARM_TRIPLE=1` (3.35 to 5.78%). Median instructions fell from 29.01 to 27.79 billion on D and from 28.96 to 27.73 billion on F.
 
 Concurrent builds made timing variable. DeltaBlue changed by +2.06% against the parent in the full runs, then −1.47% (−3.25 to +0.35%) in 30 repeats on D with median instructions within 0.1%. [Application repeats](../issues/20261219-recover-m6-regexp-and-application-time.md#direct-three-field-construction) still show a cost on short access-log runs against the fixed baseline. The x86-64 release executable on 450b was byte-identical to the parent. See `armDirectRecord` in the [raw results](results-js-engines-m6-jit-followup.json).
+
+## Reading fields through prototype methods on macOS ARM64
+
+**December 20, 2026.** A method that reads a field can see several receiver layouts at one call site. The ARM64 JIT now resolves the appropriate slot for each shape and emits guarded reads in the caller. A changed getter, unexpected type or failed guard goes through the original call. A nearby unsupported call can leave the compiled caller installed.
+
+D and F each ran 15 balanced triples of fixed V8 work and 54 of applications. Each launch checked bytecode, answer and fuel. Values are median paired changes in process CPU time with 95% bootstrap intervals. The raw rotations and counters are in `armFieldReaders` in [the follow-up data](results-js-engines-m6-jit-followup.json).
+
+| Workload | vs. parent `4187cbcd` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| DeltaBlue | −4.12% (−5.49 to −1.69%) | −27.68% (−28.98 to −25.48%) |
+| All eight fixed V8 workloads | −0.96% (−1.80 to +1.12%) | −13.98% (−14.70 to −12.86%) |
+| All 13 applications | −0.25% (−1.72 to +0.92%) | −1.41% (−2.14 to −0.24%) |
+
+In 24 additional DeltaBlue triples per Mini, CPU time fell 4.62% against the parent (0.49 to 5.51%). Both Minis retired 4.7% fewer instructions. Disabling the change in the same binary gave a noisier comparison, with the enabled path at −5.10% (−7.57 to +0.13%). Shared build activity affected timings. The clearest incremental gain is in DeltaBlue.
+
+On 450b the first integration slowed RegExp by 2.20% in a three-way repeat. The revised build preserves the parent’s entire x86-64 ELF `.text` section byte for byte. Across 30 triples RegExp measured −0.89% and the two-workload sum with RayTrace measured −0.17% (−0.64 to +0.38%). Treat the difference as run variation.

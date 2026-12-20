@@ -23,6 +23,14 @@ pub(super) fn decode(code: &[u8]) -> Option<Vec<DecodedInst>> {
 const FIELD_EQ: u8 = 20;
 const FIELD_NE: u8 = 21;
 
+// @ref LLP 0007.019#2.2 — share verified method tags with the ARM64 emitter.
+impl FuncExecMeta {
+    pub const ARRAY_READ: u8 = FIELD_ARRAY_READ;
+    pub const FIELD_CHOICE: u8 = FIELD_CHOICE;
+    pub const FIELD_EQ: u8 = FIELD_EQ;
+    pub const FIELD_NE: u8 = FIELD_NE;
+}
+
 // @ref LLP 0007.019#2.2 — keep the field live across the global lookup.
 // Only the two-arm form needs the original receiver after that first read.
 pub(super) fn comparison(ins: &[DecodedInst], caches: u16) -> Option<u8> {
