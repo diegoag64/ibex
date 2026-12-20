@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [reusing completed bytecode checks](#reusing-completed-bytecode-checks-in-the-interpreter) reduced total application CPU time without a JIT by 1.63% on two M6s and 0.73% on Linux x86-64. The cumulative decrease on the M6s was 2.22% against `4e00e064`.
+
 On December 20, 2026, [shorter native calls and literal concatenation](#native-calls-and-literal-suffixes-without-a-jit) cut Exact shop execution time by 5.00% on M6 Macs with JIT support compiled out. Across all 13 applications the interpreter used 0.95% less CPU than the fixed baseline, including the interval search below.
 
 On December 20, 2026, [running numeric interval searches in the ARM64 interpreter](#numeric-interval-search-in-the-arm64-interpreter) reduced PostCSS CPU time by 10.91% and total CPU across 13 applications by 0.80%. Exact shop showed no clear change. These measurements used M6 Macs with JIT support compiled out.
@@ -14152,3 +14154,28 @@ The eight fixed workloads together used 0.49% less CPU on F in six rounds agains
 The interpreter passed 234 VM tests on both Macs, all 83 conformance tests with and without GC stress, five real libraries and 107 core Test262 cases. The new tests exercise method replacement during argument evaluation, failed writes, accessors, coercion, rounding, cache eviction and non-ASCII concatenation with GC stress and small fuel budgets. The macOS ARM64 and Linux x86-64 JIT executables matched the parent byte for byte. Both [mobile library builds](jitless-arm-mobile.md#interpreter-builds-on-december-20-2026) passed. There are no new device timings in this comparison.
 
 See `armInterpreterBuiltins` in the [raw measurements](results-js-engines-m6-jit-followup.json) for the comparisons, clocks, instruction counts and the initial trial that isolated the calls from the string change.
+
+## Reusing completed bytecode checks in the interpreter
+
+The bytecode verifier can finish checking nested functions while it analyzes the enclosing function. In builds without a JIT, entering a nested function used to repeat that work. The interpreter now reuses the [completed check](../llp/0007.012-wave10-url-json-verifier-cache.rfc.md) from the same immutable module. It still checks functions with incomplete proofs at first entry. This can affect both startup and code first invoked during the timed workload.
+
+On December 20, 2026, E and F each ran 81 rounds of the 13 applications using release builds without a JIT. Each round compared the fixed baseline, parent `cf51fd13` and the new interpreter. The table shows changes in process CPU time. Negative values mean less time.
+
+| Workload | Fixed baseline `4e00e064` | Parent `cf51fd13` |
+|---|---:|---:|
+| All 13, summed within each round | −2.22% (−2.36 to −2.09%) | −1.63% (−1.79 to −1.51%) |
+| Hono | −4.09% | −4.24% |
+| GraphQL | −3.05% | −3.06% |
+| React server rendering | −1.48% | −2.51% |
+| Prettier | −2.57% | −2.44% |
+| React TSX | −1.39% | −1.53% |
+| PostCSS | −11.55% | −1.20% |
+| Exact shop | −2.57% | −0.11% (−0.89 to +0.82%) |
+
+Total CPU time fell by 1.48% on E and 2.08% on F against the parent. A prototype on E included a switch to disable reuse. Across 60 rounds using that same executable, the aggregate decrease was 1.29% (1.02 to 1.57%). Linux x86-64 on 450b showed a 0.73% decrease (0.50 to 1.03%) against the parent across 54 pairs. Exact shop showed no clear additional reduction. The JIT builds on macOS ARM64 and Linux x86-64 matched the parent byte for byte.
+
+In 60 additional rounds on E, high-resolution execution time inside the application fell 6.70% for Hono, 2.51% for Prettier, 2.33% for React server rendering and 2.23% for GraphQL compared with the parent. This comparison measures the first invocation costs that fall inside the timed interval as well as subsequent executions. It does not isolate steady-state throughput.
+
+The builds used Rust 1.99.1. All comparisons checked answers and fuel on every invocation and rotated launch order. Estimates use the median of within-round ratios. The 95% intervals resample complete rotation blocks within each host 4,000 times. See `interpreterChildVerification` in the [raw results](results-js-engines-m6-jit-followup.json) for every application, including repeats, instructions, intervals and binary hashes.
+
+On both architectures, 235 VM tests and 25 bytecode tests passed without JIT support. The new test loads the same module twice, checks that the proof belongs to just one instance, exercises lazy initialization of inline caches and confirms that an incomplete closure is still rejected at first entry. Tests on E included 83 conformance cases with and without GC stress, five real libraries and 107 core Test262 cases. The [mobile builds](jitless-arm-mobile.md#interpreter-builds-on-december-20-2026) also passed. Mobile execution times remain unmeasured for this change.

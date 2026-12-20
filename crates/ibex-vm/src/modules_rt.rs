@@ -535,7 +535,7 @@ impl Vm {
         let checked = self.jit_compile_hook.is_some() && m.verify_cache.verified_child(fn_id)
             && std::env::var_os("IBEX_JIT_NO_CHILD_VERIFY").is_none();
         #[cfg(not(feature = "jit"))]
-        let checked = false;
+        let checked = m.verify_cache.verified_child(fn_id);
         if !m.preverified && !checked {
             verify_function_cached(&view, fn_id, &mut m.verify_cache)
                 .map_err(|e| VmError::Verify(e.to_string()))?;

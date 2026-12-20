@@ -357,6 +357,59 @@ mod tests {
         }
     }
 
+    // @ref LLP 0007.012#2.3 — a demand summary alone cannot authorize entry.
+    #[test]
+    fn child_verification_is_module_local_and_keeps_first_entry_checks() {
+        let mut mb = ModuleBuilder::new();
+        let name_str = mb.intern_string("capture");
+        let function = |code, num_upvalues| FuncBuild {
+            name_str,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 1,
+            num_upvalues,
+            flags: 0,
+            code,
+            handlers: vec![],
+        };
+        let mut leaf = Emitter::new();
+        leaf.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        leaf.emit_u8_u8(Opcode::LoadCell, 1, 0);
+        leaf.emit_u8(Opcode::Ret, 1);
+        let child = mb.add_function(function(leaf.finish(), 1));
+        let mut inner = Emitter::new();
+        inner.emit_u8_u16_u8(Opcode::NewClosure, 0, child, 1);
+        inner.emit_u8(Opcode::Ret, 0); // Missing SetClosureUpval.
+        let parent = mb.add_function(function(inner.finish(), 1));
+        let mut outer = Emitter::new();
+        outer.emit_u8_u16_u8(Opcode::NewClosure, 0, parent, 1);
+        outer.emit_u8(Opcode::Ret, 0);
+        let entry = u32::from(mb.add_function(function(outer.finish(), 0)));
+        mb.set_entry(entry);
+        let bytes = mb.finish();
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let a = vm.load_module_id(bytes.clone()).unwrap();
+        let b = vm.load_module_id(bytes).unwrap();
+        let child = u32::from(child);
+        let parent = u32::from(parent);
+        vm.ensure_verified_in(a, entry).unwrap();
+        let m = &vm.modules[a as usize];
+        assert!(m.verify_cache.verified_child(child));
+        assert!(!m.verify_cache.verified_child(parent));
+        assert!(!vm.modules[b as usize].verify_cache.verified_child(child));
+        assert!(m.funcs[child as usize].code.is_null());
+        assert!(m.ics_storage[child as usize].is_empty());
+        let code = vm.ensure_verified_in(a, child).unwrap();
+        assert!(!code.is_null());
+        assert_eq!(code, vm.ensure_verified_in(a, child).unwrap());
+        assert!(!vm.modules[a as usize].funcs[child as usize].ics.is_null());
+        #[cfg(not(feature = "jit"))]
+        assert!(vm.modules[a as usize].verify_cache.verified_child(child));
+        let err = vm.ensure_verified_in(a, parent).unwrap_err();
+        assert!(matches!(err, VmError::Verify(s) if s.contains("inst.closure_uninit")));
+        assert!(vm.modules[a as usize].funcs[parent as usize].code.is_null());
+    }
+
     #[test]
     fn verified_module_rejects_invalid_non_entry_function_eagerly() {
         // Entry function is valid, but fn#0 contains an out-of-bounds register write.
