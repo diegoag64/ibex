@@ -23,3 +23,7 @@ On D and F, rerun the [macOS ARM64 JIT comparison](../bench/js-engines-m6.md#glo
 ## Linux x86-64 Crypto on December 20
 
 On 450b the [December 20 comparison](../bench/js-engines-20261220.md) measured +0.88% CPU (+0.43% to +1.75%) on fixed Crypto for `b82ecbb8` against `4e00e064` in 16 pairs. Repeat with duplicate builds and inspect shared dispatch changes alongside the 3.55% improvement in RegExp. The raw inputs and rotations are in `twelveHourReview.x86FixedWork` in the [data](../bench/results-js-engines-20261220.json).
+
+## Saved ARM64 calls on December 21
+
+In the [field-reader comparison](../bench/js-engines-m6.md#saved-calls-in-compiled-arm64-readers), React DOM and access-log CPU rose 3.26% and 5.26% against `b577cea1`. Rechecking in 180 triples on each of D and F gave −0.06% (−0.56 to +0.36%) and −0.40% (−1.04 to +0.26%) respectively. Splay was +4.60% and React DOM +3.62% against `4e00e064`. On D, 27 more Splay triples gave +3.66% (−1.17 to +9.04%) and 90 React DOM triples gave +2.35% (−7.15 to +7.87%). Repeat on an idle host before attributing these changes to code layout. Even the byte-identical Linux binaries differed by 2.16% for Crypto. See `armReaderCalls` in the [raw data](../bench/results-js-engines-20261220.json).

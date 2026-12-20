@@ -687,9 +687,9 @@ IBEX_ALWAYS_INLINE int compare_arguments(
 
 /* @ref LLP 0007.019#2.2 — check the method on the saved receiver before
  * comparing the original arguments. Publish only the selected object. */
-static __attribute__((noinline)) int select_argument(
+__attribute__((noinline)) int ibex_select_argument(
     VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t id, uint64_t receiver,
-    const CallFrame *pending, const uint64_t *base, uint64_t *out
+    const CallFrame *pending, const uint64_t *base, const uint64_t *args, uint64_t *out
 ) {
     uint64_t callee;
     if ((receiver & PTAG_MASK) != PTAG_OBJECT || f->aot_fn || !vm->jit_fns ||
@@ -703,8 +703,8 @@ static __attribute__((noinline)) int select_argument(
     if ((g->init_kind != FIELD_LT && g->init_kind != FIELD_GT) ||
         !g->code || g->aot_fn || !vm->jit_fns[child] ||
         vm->reg_stack_end - base < f->num_regs + g->num_regs ||
-        !compare_arguments(cage, g, base[0], base[1], &take)) return 0;
-    *out = take ? base[0] : base[1];
+        !compare_arguments(cage, g, args[0], args[1], &take)) return 0;
+    *out = take ? args[0] : args[1];
     return 1;
 }
 

@@ -856,7 +856,7 @@
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 #define TRY_ARG_SELECT() do { \
     if (_fm->init_kind == ARG_SELECT && budget > 2u && \
-        select_argument(vm, cage, _fm, _fn_id, this_v, _nxt, new_regs, regs + dst)) { \
+        ibex_select_argument(vm, cage, _fm, _fn_id, this_v, _nxt, new_regs, new_regs, regs + dst)) { \
         budget -= 2u; \
         NEXT_AT(ip + OP_LEN_CALL_THIS2); \
     } \

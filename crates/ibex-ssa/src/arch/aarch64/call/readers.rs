@@ -8,6 +8,9 @@ fn enabled() -> bool {
     std::env::var_os("IBEX_JIT_NO_ARM_READERS").is_none()
 }
 
+// Local plan for an object-valued field. No additional VM method tag.
+const OBJECT_FIELD: u8 = 0;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Read {
     result: ValId,
@@ -249,10 +252,6 @@ impl Read {
             || f.num_regs > 255
             || f.num_upvalues != 0
             || meta.exc_count != 0
-            || !matches!(
-                f.pad0,
-                Method::ARRAY_READ | Method::FIELD_CHOICE | Method::FIELD_EQ | Method::FIELD_NE
-            )
         {
             return None;
         }
@@ -261,6 +260,34 @@ impl Read {
         if !distinct_inline_caches(code, &ops) {
             return None;
         }
+        // A single call site can dispatch to both a conditional reader
+        // and a plain field read. Prove the latter from the full bytecode.
+        let kind = match f.pad0 {
+            Method::ARRAY_READ | Method::FIELD_CHOICE | Method::FIELD_EQ | Method::FIELD_NE => {
+                f.pad0
+            }
+            _ => {
+                let [load, field, ret] = ops.as_slice() else {
+                    return None;
+                };
+                let DecodedOp::LoadThis(this) = load.op else {
+                    return None;
+                };
+                let DecodedOp::GetById {
+                    dst, obj, ic: 0, ..
+                } = field.op
+                else {
+                    return None;
+                };
+                if this != obj
+                    || ret.op != DecodedOp::Ret(dst)
+                    || std::env::var_os("IBEX_JIT_NO_PLAIN_READ").is_some()
+                {
+                    return None;
+                }
+                OBJECT_FIELD
+            }
+        };
         let own = |ic| {
             let atom = ops.iter().find_map(|op| match op.op {
                 DecodedOp::GetById { atom, ic: site, .. } if site == ic => Some(atom),
@@ -291,13 +318,13 @@ impl Read {
             epoch,
             shape,
             field: own(0)?,
-            kind: f.pad0,
+            kind,
             global: None,
             owner: 0,
             value: 0,
             arms: [0; 2],
         };
-        if f.pad0 != Method::ARRAY_READ {
+        if !matches!(kind, OBJECT_FIELD | Method::ARRAY_READ) {
             let key = ops.iter().find_map(|op| match op.op {
                 DecodedOp::GetGlobalById { atom, ic: 1, .. } => {
                     m.mod_str_atoms.get(atom as usize).copied()
@@ -347,7 +374,13 @@ impl Read {
             self.field.max(self.arms[0]).max(self.arms[1]),
         );
         a.ldr_w(4, 0, field(self.field));
-        if self.kind == Method::ARRAY_READ {
+        if self.kind == OBJECT_FIELD {
+            #[cfg(test)]
+            PLAIN.set(true);
+            check_obj(a, 4);
+            a.mov_imm64(X_SCR2, VAL_PTAG_OBJECT);
+            a.orr_x(X_SCR2, X_SCR2, 4);
+        } else if self.kind == Method::ARRAY_READ {
             check_obj(a, 4);
             a.add_x_uxtw(4, X_CAGE, 4);
             a.ldrb_w(2, 4, 0);
@@ -399,6 +432,8 @@ impl Read {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static SAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -485,5 +520,73 @@ fn guarded_readers_preserve_mutation_fallback_and_fuel() {
         && std::env::var_os("IBEX_JIT_NO_READER_OVERFLOW").is_none()
     {
         assert!(OVERFLOW.get());
+    }
+}
+
+#[test]
+fn guarded_readers_preserve_saved_calls_and_plain_fields() {
+    use super::super::packed::tests::run;
+    let src = r#"
+        var Config = { on:1 }, hits=0, sum=0;
+        function Node(v) {
+            this.left={rank:v}; this.right={rank:4};
+            this.key=1; this.queue=[0,1];
+        }
+        Node.prototype.first=function(){return this.left};
+        Node.prototype.second=function(){return this.key==Config.on ? this.right : this.left};
+        Node.prototype.size=function(){return this.queue.length};
+        Node.prototype.active=function(){return this.key==Config.on};
+        var picker={
+            less:function(x,y){return x.rank<y.rank},
+            pick:function(x,y){return this.less(x,y) ? x : y}
+        };
+        function loop(n,p) {
+            var s=0;
+            for(var i=0;i<n.size();i++) {
+                var best=p.pick(n.first(),n.second());
+                if(n.active()) s+=best.rank;
+            }
+            return s;
+        }
+        function Other(v) {
+            this.pad=true; this.left={rank:v}; this.right={rank:4};
+            this.key=1; this.queue=[0,1];
+        }
+        Other.prototype.first=Node.prototype.second;
+        Other.prototype.second=Node.prototype.second;
+        Other.prototype.active=Node.prototype.active;
+        Other.prototype.size=Node.prototype.size;
+        var a=new Other(3), b=new Node(5);
+        for(var i=0;i<80;i++) sum+=loop(i%2?a:b,picker);
+        b.left.rank="6";
+        sum+=loop(b,picker);
+        picker.less=function(x,y){hits++;return x.rank>y.rank};
+        sum+=loop(a,picker);
+        Object.defineProperty(b,"left",{get:function(){
+            hits++; picker.pick=function(x,y){hits++;return y}; return {rank:9}
+        }});
+        sum+=loop(b,picker);
+        Node.prototype.first=function(){hits++;return this.right};
+        sum+=loop(a,picker);
+        print(sum,hits);
+    "#;
+    PLAIN.set(false);
+    SAVED.set(false);
+    for step in [7, u64::MAX] {
+        assert_eq!(run(src, step, true), run(src, step, false), "step {step}");
+    }
+    if enabled()
+        && [
+            "IBEX_JIT_NO_ARM_CALL",
+            "IBEX_GC_STRESS",
+            "IBEX_JIT_NO_FIELD_CHOICE",
+            "IBEX_JIT_NO_READER_CALL",
+            "IBEX_JIT_NO_PLAIN_READ",
+        ]
+        .iter()
+        .all(|k| std::env::var_os(k).is_none())
+    {
+        assert!(PLAIN.get());
+        assert!(SAVED.get());
     }
 }

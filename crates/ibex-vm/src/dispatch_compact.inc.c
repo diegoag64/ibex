@@ -239,6 +239,13 @@ int32_t ibex_jit_compact_call_noleaf(
     if (!jf) {
         /* @ref LLP 0032.002#2.2 — only the checked same-module closure can
          * bypass frame setup. Charge the calls committed by the probe. */
+        /* @ref LLP 0007.019#2.2 — args lives in native scratch.
+         * Check guest register space from nr for both elided frames. */
+        if (cfm->init_kind == ARG_SELECT && argc == 2u && vm->fuel_budget_left > 2u &&
+            vm->jit_hotness && ibex_select_argument(vm, vm->cage_base, cfm, cfid, tv, nxt, nr, args, out_ret)) {
+            vm->fuel_budget_left -= 2u;
+            return DISPATCH_OK;
+        }
         if ((uint32_t)(cfm->init_kind - FIELD_ARRAY_READ) <= FIELD_PUSH - FIELD_ARRAY_READ
             && argc <= 1u && vm->compiled_fields && vm->jit_hotness) {
             uint32_t ticks = ibex_try_field_read(vm, vm->cage_base, cfm, cfid, tv, argc,

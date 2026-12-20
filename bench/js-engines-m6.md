@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 21, 2026, [keeping ARM64 callers compiled across field reads](#saved-calls-in-compiled-arm64-readers) lowered fixed DeltaBlue CPU time by 9.50%. Across all eight fixed workloads, CPU fell 17.19% from `4e00e064`. DeltaBlue still lost to both peers in all 12 timed rounds.
+
 The [December 20 twelve-hour review](js-engines-20261220.md) covers 24 changes, all 21 head-to-head results on ARM64 and x86-64, and the remaining compiler bottlenecks.
 
 On December 20, 2026, [reading global bindings beyond inline storage](#global-bindings-in-compiled-arm64-readers) lowered CPU time by 4.92% for DeltaBlue with the whole V8-v7 suite loaded.
@@ -14475,3 +14477,21 @@ When the whole V8-v7 suite loads, one global binding used by DeltaBlue moves bey
 Two M6 Minis each ran 36 balanced triples with all suite definitions loaded and the final timed driver replaced by 432 DeltaBlue iterations. Every run used 56,321,879 fuel. Relative to the parent, process CPU changed by −4.92% (95% interval −5.08% to −4.76%) and instructions by −4.56%, from 6.51 to 6.21 billion. Relative to the same executable with `IBEX_JIT_NO_READER_OVERFLOW=1`, CPU changed by −4.48% (−4.59% to −4.36%). Restricting the suite list to DeltaBlue and keeping the upstream timer gave +6.20% in score (+5.83% to +6.34%) in 15 more triples per host against the parent. See `armReaderGlobalSlots` in the [data](results-js-engines-m6-jit-followup.json).
 
 In the original isolated fixed test the DeltaBlue change from the parent was inconclusive at −0.15% (−0.40% to +0.18%). For all eight fixed workloads together the change was +0.06% (−0.09% to +0.27%). For the 13 applications the change was −0.08% (−0.13% to −0.04%). Across 15 fixed triples and 54 application triples per machine, CPU fell 15.73% and 0.63% respectively against `4e00e064`. Small increases for RayTrace, EarleyBoyer and React DOM from the parent are [under investigation](../issues/20261219-recover-fixed-workload-time-after-streamlining.md). Intervals resample complete launch rotations within each host.
+
+## Saved calls in compiled ARM64 readers
+
+The macOS ARM64 JIT could inline a conditional field read but exit when the same call site saw a plain field read on another receiver. It also exited to call a saved method after evaluating its arguments. The compiler now handles both field layouts and can resume after the call. A two-argument wrapper that selects an object by comparing integer fields can reuse the interpreter’s guarded comparison. The tests replace a method during argument evaluation, change a field to a string and check results, side effects and fuel with small refills.
+
+On M6 D the isolated fixed DeltaBlue run recorded 3,178,315 exits before this change and 9,887 after. Both spent 312,885,625 fuel. Retired instructions fell 7.25% on D and 7.18% on F. In the complete fixed tests each Mini ran 15 balanced triples of the baseline, parent and candidate. The same builds ran 54 triples each on the 13 applications. The figures below give paired changes in process CPU with 95% intervals from resampling complete rotations within each host.
+
+| Work | From `b577cea1` | From `4e00e064` |
+| --- | ---: | ---: |
+| DeltaBlue | −9.50% (−11.50 to −7.89%) | −34.81% (−36.33 to −33.81%) |
+| All eight fixed V8 workloads | −1.74% (−2.36 to −0.18%) | −17.19% (−18.58 to −15.11%) |
+| All 13 applications | −0.18% (−1.26 to +0.78%) | +0.82% (−0.10 to +1.77%) |
+
+With all suite definitions loaded and a fixed 432 DeltaBlue iterations, CPU fell 5.99% (−6.64 to −4.58%) from the parent and instructions fell 4.29%. Each Mini ran 36 triples. Using the upstream timer with only DeltaBlue selected gave an 8.40% score increase (+7.99 to +10.57%) over 15 triples per Mini. Against the same release with both `IBEX_JIT_NO_PLAIN_READ=1` and `IBEX_JIT_NO_READER_CALL=1`, the score rose 8.48%. These switches leave the compact comparison helper enabled.
+
+In 12 separate four-engine rotations on D the median DeltaBlue score was 11,822 for Ibex, 9,167 at the fixed baseline, 88,942 for Bun 1.5.0 and 129,399.5 for Node 26.15.1. Ibex won zero rounds. The machines were shared and the timed scores varied with load. On 450b, the same comparison for Richards yielded 46,351.5 for Ibex, 46,443 at baseline, 46,475 for Bun and 38,589 for Node. Ibex beat both in six rounds.
+
+The x86-64 JIT and ARM64 interpreter releases each matched their respective parent byte for byte. React DOM and access-log CPU increases in the initial ARM64 JIT run did not reproduce in 180 additional triples per host. [Open timing checks](../issues/20261219-recover-fixed-workload-time-after-streamlining.md) include Splay, whose baseline comparison was inconclusive on repeat. See `armReaderCalls` in the [raw measurements](results-js-engines-20261220.json).

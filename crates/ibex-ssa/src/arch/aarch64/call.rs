@@ -588,6 +588,14 @@ impl Arm64Emitter<'_> {
 
     fn compact_call(&mut self, inst: &crate::hir::HirInst, miss: Label) -> bool {
         let iterator_call = self.iterators && iteration::calls() && matches!(inst.op, HirOp::Call { .. });
+        // @ref LLP 0032.002#2.2 — a caller with guarded reads can also
+        // resume after a saved call. Reuse its exact call-site snapshot.
+        #[cfg(target_os = "macos")]
+        let reader_call = matches!(&inst.op, HirOp::Call { args, .. } if args.len() <= 2)
+            && !self.lir.readers.is_empty()
+            && std::env::var_os("IBEX_JIT_NO_READER_CALL").is_none();
+        #[cfg(not(target_os = "macos"))]
+        let reader_call = false;
         if (self.hir.has_exc_handlers && !iterator_call) || std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_some() {
             return false;
         }
@@ -601,11 +609,15 @@ impl Arm64Emitter<'_> {
                 post_pc,
                 deopt,
             } if (self.cold_calls && args.len() <= 5 || self.indexed_calls && args.len() <= 6
-                || iterator_call && args.len() <= 8)
+                || reader_call || iterator_call && args.len() <= 8)
                 && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
                 #[cfg(all(test, target_os = "macos"))]
                 if self.cold_calls && args.len() == 1 && crate::build_calls::repeated_collection_reads(self.hir) {
                     SAVED_VISIT.set(true);
+                }
+                #[cfg(all(test, target_os = "macos"))]
+                if reader_call && args.len() == 2 {
+                    readers::SAVED.set(true);
                 }
                 self.load_gp(5, *callee);
                 (Some(*this_val), args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)

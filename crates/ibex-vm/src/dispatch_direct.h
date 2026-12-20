@@ -64,6 +64,8 @@ enum {
 };
 
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+int ibex_select_argument(VmState *, uint8_t *, const FuncExecMeta *, uint32_t,
+    uint64_t, const CallFrame *, const uint64_t *, const uint64_t *, uint64_t *);
 uint32_t ibex_try_field_read(VmState *, uint8_t *, const FuncExecMeta *, uint32_t,
     uint64_t, uint32_t, uint64_t, uint32_t, const CallFrame *, const uint64_t *, uint64_t *);
 #endif
