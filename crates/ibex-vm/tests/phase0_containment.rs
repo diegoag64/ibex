@@ -270,14 +270,13 @@ fn wall_clock_deadline_preempts_tight_loop_call_and_regexp() {
         let ibc = compile_js(
             r#"
             const re = /(a+)+b/;
-            // Keep one match under the independent backtracking limit, so even
-            // optimized builds exercise the wall clock across repeated matches.
+            // Keep a single match below the independent backtracking limit.
+            // A fast negative match can finish 100,000 attempts in less
+            // than 30 ms. Only the host deadline should end this loop.
             const s = "aaaaaaaaaaaac";
-            let hits = 0;
-            for (let i = 0; i < 100000; i++) {
-                if (re.test(s)) hits++;
+            for (;;) {
+                if (re.test(s)) throw new Error("unexpected match");
             }
-            hits;
             "#,
         );
         let t0 = Instant::now();

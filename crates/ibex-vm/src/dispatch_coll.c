@@ -417,17 +417,17 @@ IBEX_ALWAYS_INLINE void copy_short_le64(uint8_t *d, const uint8_t *s, uint32_t n
     }
 }
 
-#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
+#ifdef IBEX_DIRECT_METHOD_CALLS
 /* @ref LLP 0024.002#2.1 — the immediately following addition
  * overwrites the intermediate. Prove space for both results before
  * reusing an immutable result or filling one unpublished cell. */
-int ibex_join_three(
+int ibex_add_literal_tail(
     VmState *vm, uint8_t *cage, uint64_t left, uint64_t right, uint32_t literal, uint64_t *out
 ) {
     if (vm->gc_stress || (left & PTAG_MASK) != PTAG_STRING || (right & PTAG_MASK) != PTAG_STRING)
         return 0;
     uint32_t off[3] = {(uint32_t)left, (uint32_t)right, literal}, len[3];
-    if (vm->cage_size < 16u) return 0;
+    if (!literal || vm->cage_size < 16u) return 0;
     uint32_t limit = vm->cage_size - 16u;
     if (off[0] > limit || off[1] > limit || off[2] > limit) return 0;
     uint64_t sum = 0;
@@ -448,6 +448,7 @@ int ibex_join_three(
     uint32_t size = (total + 23u) & ~7u;
     uint32_t temp = (len[0] + len[1] + 23u) & ~7u;
     if ((uint64_t)result + size + temp > vm->nursery_end) return 0;
+#ifndef IBEX_JIT
     /* @ref LLP 0024.002#2.1 — store the literal in an impossible pair key.
      * No valid header can start at UINT32_MAX. The second entry
      * stores both operand offsets and an impossible pair result. */
@@ -460,6 +461,7 @@ int ibex_join_three(
             return 1;
         }
     }
+#endif
     uint64_t h[2] = {CELL_STRING_INLINE | ((uint64_t)total << 32), (uint64_t)total << 32};
     uint8_t *dst = cage + result;
     memcpy(dst, h, 16);
@@ -469,10 +471,12 @@ int ibex_join_three(
         dst += len[i];
     }
     vm->nursery_ptr = result + size;
+#ifndef IBEX_JIT
     vm->concat_keys[0] = tag;
     vm->concat_keys[1] = pair;
     vm->concat_results[0] = result;
     vm->concat_results[1] = UINT32_MAX;
+#endif
     *out = PTAG_STRING | result;
     return 1;
 }

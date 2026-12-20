@@ -238,7 +238,7 @@ mod wave17_tests {
         }
     }
 
-    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    #[cfg(all(target_arch = "aarch64", any(not(feature = "jit"), target_os = "macos")))]
     #[test]
     fn literal_suffix_reserves_only_the_final_string_and_declines_before_writing() {
         unsafe extern "C" {

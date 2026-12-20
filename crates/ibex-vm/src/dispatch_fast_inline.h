@@ -482,7 +482,7 @@ IBEX_ALWAYS_INLINE int ibex_try_call_dataview_fast(
     return 1;
 }
 
-extern int ibex_join_three(
+extern int ibex_add_literal_tail(
     VmState *vm, uint8_t *cage, uint64_t left, uint64_t right, uint32_t literal, uint64_t *out
 );
 

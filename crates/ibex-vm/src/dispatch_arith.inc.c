@@ -224,20 +224,22 @@ L_load_true_plain:
             NEXT_AT(ip + OP_LEN_ADD);
         }
         uint64_t cat;
-#ifdef IBEX_FAST_NUMERIC_STEPS
+#ifdef IBEX_DIRECT_METHOD_CALLS
         const uint8_t *load = ip + OP_LEN_ADD;
+#ifdef IBEX_FAST_NUMERIC_STEPS
         if (*load == OP_CALL2 && budget > 1u &&
             unused_argument(vm, cage, ip, fp, regs, a, b)) {
             --budget;
             NEXT_AT(load + OP_LENGTHS[OP_CALL2]);
         }
+#endif
         /* @ref LLP 0024.002#2.1 — the second sum must overwrite the
          * first one. Keep the literal register for any subsequent use. */
         const uint8_t *plus = after_load_str8(load);
         if (plus && *plus == OP_ADD) {
             uint32_t literal = vm->mod_strings[load[2]];
             if (literal && load[1] != ip[1] && plus[1] == ip[1] && plus[2] == ip[1] &&
-                plus[3] == load[1] && ibex_join_three(vm, cage, a, b, literal, &cat)) {
+                plus[3] == load[1] && ibex_add_literal_tail(vm, cage, a, b, literal, &cat)) {
                 regs[load[1]] = PTAG_STRING | literal;
                 regs[plus[1]] = cat;
                 NEXT_AT(plus + OP_LEN_ADD);
