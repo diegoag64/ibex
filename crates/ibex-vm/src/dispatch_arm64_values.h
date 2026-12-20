@@ -45,10 +45,33 @@ _Static_assert(OP_JSTRICT_NEQ8 == OP_JSTRICT_EQ8 + 1 && !(OP_JSTRICT_EQ8 & 1u),
 /* A short read/compute/write sequence can issue the next opcode load
  * in parallel with the store and keeps one indirect branch per case. */
 #define A64_TMP(name_) [name_] "=&r"(name_)
-#define A64_STATE [pc] "r"(ip), [r] "r"(regs), [table] "r"(jt)
+#define A64_STATE [pc] "r"(ip), [r] "r"(regs), A64_TABLE
 #define A64_DST "ldrb %w[dst], [%x[pc], #1]\n\t"
-#define A64_NEXT "ldrb %w[op], [%x[pc], #%c[len]]\n\t" A64_TARGET
+#ifdef IBEX_WANT_DIRECT_DISPATCH
+/* @ref LLP 0001#3.4 — the direct entry biases the table by minus eight
+ * times the code address. Recover a word only at a verified PC. Dispatch
+ * mode is an immediate input. The assembler emits exactly one sequence. */
+#define IBEX_DIRECT_DISPATCH 1
+typedef struct {
+    uintptr_t base;
+    int direct;
+} Arm64Table;
+IBEX_ALWAYS_INLINE uintptr_t *dispatch_words(Arm64Table jt, const uint8_t *pc) {
+    return (uintptr_t *)(jt.base + (uintptr_t)pc * sizeof(uintptr_t));
+}
+#define A64_TABLE [table] "r"(jt.base), [direct] "i"(jt.direct)
+#define A64_ROUTE(direct_, ordinary_) \
+    ".if %c[direct]\n\t" direct_ ".else\n\t" ordinary_ ".endif\n\t"
+#else
+typedef void *const *Arm64Table;
+#define A64_TABLE [table] "r"(jt)
+#define A64_ROUTE(direct_, ordinary_) ordinary_
+#endif
 #define A64_TARGET "ldr %x[next], [%x[table], %w[op], uxtw #3]\n\t"
+#define A64_NEXT A64_ROUTE( \
+    "add %x[op], %x[pc], #%c[len]\n\t" \
+    "ldr %x[next], [%x[table], %x[op], lsl #3]\n\t", \
+    "ldrb %w[op], [%x[pc], #%c[len]]\n\t" A64_TARGET)
 #define A64_STORE_X "str %x[a], [%x[r], %x[dst], lsl #3]\n\t"
 #define A64_STORE_D "str d0, [%x[r], %x[dst], lsl #3]\n\t"
 #define A64_TWO \
@@ -99,7 +122,7 @@ typedef struct {
 #define A64_NUM_CLOBBERS "v0", "v1", "cc", "memory"
 
 IBEX_ALWAYS_INLINE Arm64Step arm64_numeric(
-    uint8_t operation, const uint8_t *ip, uint64_t *regs, void *const *jt
+    uint8_t operation, const uint8_t *ip, uint64_t *regs, Arm64Table jt
 ) {
     void *next;
     uint64_t a, b, dst, op;
@@ -190,15 +213,18 @@ miss:
     return (Arm64Step){0};
 }
 
-/* Infallible loads use a single writeback addressing instruction.
+/* Infallible loads advance the PC before dispatch.
  * There are no C fallback edges from the asm that updates the PC. */
-#define A64_LOAD_TARGET "ldrb %w[op], [%x[pc], #%c[len]]!\n\t" A64_TARGET
+#define A64_LOAD_TARGET A64_ROUTE( \
+    "add %x[pc], %x[pc], #%c[len]\n\t" \
+    "ldr %x[next], [%x[table], %x[pc], lsl #3]\n\t", \
+    "ldrb %w[op], [%x[pc], #%c[len]]!\n\t" A64_TARGET)
 #define A64_LOAD_OUTPUTS A64_TMP(next), [pc] "+&r"(ip), A64_TMP(a), A64_TMP(dst), A64_TMP(op)
-#define A64_LOAD_INPUTS [r] "r"(regs), [table] "r"(jt)
+#define A64_LOAD_INPUTS [r] "r"(regs), A64_TABLE
 
 IBEX_ALWAYS_INLINE Arm64Step arm64_load(
     uint8_t operation, const VmState *vm, const CallFrame *fp,
-    const uint8_t *ip, uint64_t *regs, void *const *jt
+    const uint8_t *ip, uint64_t *regs, Arm64Table jt
 ) {
     void *next;
     uint64_t a, b, dst, op;
@@ -240,12 +266,6 @@ IBEX_ALWAYS_INLINE Arm64Step arm64_load(
         __asm__ volatile(A64_DST A64_FALSE
             A64_LOAD_TARGET A64_STORE_X
             : A64_LOAD_OUTPUTS : A64_LOAD_INPUTS, [len] "i"(OP_LEN_LOAD_FALSE)
-            : A64_NUM_CLOBBERS);
-        return (Arm64Step){ ip, next, 1 };
-    case OP_LOAD_TRUE:
-        __asm__ volatile(A64_DST A64_FALSE "add %x[a], %x[a], #1\n\t"
-            A64_LOAD_TARGET A64_STORE_X
-            : A64_LOAD_OUTPUTS : A64_LOAD_INPUTS, [len] "i"(OP_LEN_LOAD_TRUE)
             : A64_NUM_CLOBBERS);
         return (Arm64Step){ ip, next, 1 };
     case OP_LOAD_I16:
@@ -328,29 +348,31 @@ _Static_assert(sizeof(PicEntry) == 16 && offsetof(PicEntry, shape_id) == 0 &&
 #define A64_FIELD_VALUE \
     "1: add %x[a], %x[a], %w[slot], uxtw #2\n\t" \
     "ldr %w[a], [%x[a], #16]\n\t" \
+    A64_DECODE_FIELD(A64_NEXT)
+#define A64_DECODE_FIELD(next_) \
     "and %w[kind], %w[a], #7\n\t" \
     "cbnz %w[kind], 2f\n\t" \
     "orr %x[a], %x[a], #0xfffe000000000000\n\t" \
-    A64_NEXT A64_STORE_X "b 9f\n\t" \
+    next_ A64_STORE_X "b 9f\n\t" \
     "2: cmp %w[kind], #4\n\t" \
     "b.ne 3f\n\t" \
     "asr %w[a], %w[a], #3\n\t" \
     "scvtf d0, %w[a]\n\t" \
-    A64_NEXT A64_STORE_D "b 9f\n\t" \
+    next_ A64_STORE_D "b 9f\n\t" \
     "3: cmp %w[kind], #1\n\t" \
     "b.ne 4f\n\t" \
     "sub %w[a], %w[a], #1\n\t" \
     "orr %x[a], %x[a], #0xfffc000000000000\n\t" \
-    A64_NEXT A64_STORE_X "b 9f\n\t" \
+    next_ A64_STORE_X "b 9f\n\t" \
     "4: cmp %w[kind], #3\n\t" \
     "b.eq 5f\n\t" \
     "cmp %w[kind], #7\n\t" \
     "b.ne %l[miss]\n\t" A64_IMMEDIATE "b 6f\n\t" \
-    "5: " A64_BOXED "6: " A64_NEXT A64_STORE_X "b 9f\n\t"
+    "5: " A64_BOXED "6: " next_ A64_STORE_X "b 9f\n\t"
 
 IBEX_ALWAYS_INLINE Arm64Step arm64_get_field(
     const VmState *vm, const uint8_t *cage, const uint8_t *ip,
-    const Pic4 *ics, uint64_t *regs, void *const *jt
+    const Pic4 *ics, uint64_t *regs, Arm64Table jt
 ) {
     void *next;
     uint64_t a, slot, header, key, expected, actual, kind, test, op, dst, receiver;
@@ -445,7 +467,13 @@ IBEX_ALWAYS_INLINE Arm64Step arm64_get_field(
     return (Arm64Step){ ip + OP_LEN_GET_BY_ID8, next, 1 };
 absent: {
     const uint8_t *resume = finish_missing_field(ip, regs);
+#ifdef IBEX_DIRECT_DISPATCH
+    void *target = jt.direct ? (void *)*dispatch_words(jt, resume)
+                             : ((void *const *)jt.base)[*resume];
+    return (Arm64Step){ resume, target, 1 };
+#else
     return (Arm64Step){ resume, jt[*resume], 1 };
+#endif
 }
 miss:
     return (Arm64Step){0};
@@ -470,7 +498,7 @@ _Static_assert(OFF_CL_UPVALS == 24u && OFF_UPVAL_VALUE == 8u && OFF_BD_VALUE == 
 
 IBEX_ALWAYS_INLINE Arm64Step arm64_capture(
     uint8_t operation, const uint8_t *ip, const CallFrame *fp,
-    const uint8_t *cage, uint64_t *regs, void *const *jt
+    const uint8_t *cage, uint64_t *regs, Arm64Table jt
 ) {
     uint64_t a, key, kind, op, dst;
     void *next;
@@ -591,7 +619,7 @@ static const Arm64CaptureData arm_capture_data = {
  * The scalar tail implements every unpack_sv case without allocation. */
 IBEX_ALWAYS_INLINE Arm64Step arm64_capture_range(
     const uint8_t *ip, const CallFrame *fp, const uint8_t *cage,
-    uint64_t *regs, void *const *jt
+    uint64_t *regs, Arm64Table jt
 ) {
     void *next;
     uint64_t a, key, kind, dst, src, count, op, bias;
@@ -635,10 +663,10 @@ IBEX_ALWAYS_INLINE Arm64Step arm64_capture_range(
         "add %x[key], %x[bias], #64\n\t"
         "ldr %x[a], [%x[key], %x[a], lsl #3]\n\t"
         "b 4b\n\t"
-        "9: ldrb %w[op], [%x[pc], #%c[len]]!\n\t" A64_TARGET
+        "9: " A64_LOAD_TARGET
         : A64_TMP(next), [pc] "+&r"(ip), A64_TMP(a), A64_TMP(key), A64_TMP(kind),
           A64_TMP(dst), A64_TMP(src), A64_TMP(count), A64_TMP(op), A64_TMP(bias)
-        : [r] "r"(regs), [table] "r"(jt), [frame] "r"(fp), [cage] "r"(cage),
+        : [r] "r"(regs), A64_TABLE, [frame] "r"(fp), [cage] "r"(cage),
           [data] "r"(&arm_capture_data), [len] "i"(OP_LEN_GET_UPVALS)
         : "v0", "v1", "v2", "v3", "v4", "v5", "cc", "memory");
     return (Arm64Step){ ip, next, 1 };

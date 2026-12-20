@@ -77,7 +77,11 @@ fn emoji_strings() {
 fn main() {
     #[cfg(feature = "intl")]
     emoji_strings();
+    println!("cargo:rustc-check-cfg=cfg(ibex_direct_dispatch)");
     println!("cargo:rerun-if-changed=src/dispatch.c");
+    println!("cargo:rerun-if-changed=src/dispatch_arm64_map.h");
+    println!("cargo:rerun-if-changed=src/dispatch_arm64_templates.h");
+    println!("cargo:rerun-if-changed=src/dispatch_loop.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_native.c");
     println!("cargo:rerun-if-changed=src/dispatch_string_unit.h");
     println!("cargo:rerun-if-changed=src/dispatch_native_regexp.h");
@@ -92,6 +96,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_arm64_calls.h");
     println!("cargo:rerun-if-changed=src/dispatch_numeric_range.h");
     println!("cargo:rerun-if-changed=src/dispatch_integer.h");
+    println!("cargo:rerun-if-changed=src/dispatch_methods.h");
     println!("cargo:rerun-if-changed=src/dispatch_ascii_prefix.h");
     println!("cargo:rerun-if-changed=src/dispatch_edit_row.h");
     println!("cargo:rerun-if-changed=src/dispatch_interval.h");
@@ -361,6 +366,16 @@ fn main() {
                 if target_triple == "aarch64-apple-darwin" && env::var_os("CARGO_FEATURE_JIT").is_some() {
                     build.flag_if_supported("-mno-outline");
                 }
+            }
+            // @ref LLP 0001#3.4 — use direct threading only with the
+            // ARM64 interpreter. Both entries share the same C helpers.
+            if compiler.is_like_clang()
+                && (target_triple == "aarch64-apple-darwin" || mobile_interpreter)
+                && env::var_os("CARGO_FEATURE_JIT").is_none()
+                && env::var_os("CARGO_FEATURE_LASER_ARITH_DISPATCH").is_none()
+            {
+                println!("cargo:rustc-cfg=ibex_direct_dispatch");
+                build.define("IBEX_WANT_DIRECT_DISPATCH", "1");
             }
             add_helpers(&mut build);
         }

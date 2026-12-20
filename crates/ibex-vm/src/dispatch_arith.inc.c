@@ -59,10 +59,8 @@ _Static_assert(OP_JFALSE8 == OP_JTRUE8 + 1u && OP_LEN_JFALSE8 == OP_LEN_JTRUE8,
 #endif
         regs[ip[1]] = ETAG_NULL; NEXT_AT(ip + OP_LEN_LOAD_NULL); }
     OP_LABEL(OP_LOAD_TRUE, load_true) {
-#ifdef IBEX_ARM64_DISPATCH
-        Arm64Step step = arm64_load(OP_LOAD_TRUE, vm, fp, ip, regs, jt);
-        if (step.ready) { ip = step.ip; goto *step.target; }
-#endif
+        /* @ref LLP 0032.003#2.3 — committing the flag must still give the
+         * iterator scan a chance before dispatching the next opcode. */
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
         /* @ref LLP 0032.003#2.3 — the first iterator step owes no backedge tick. */
         if (__builtin_expect(vm->jit_loops != NULL, 0) && fp->fn_id < vm->num_funcs &&
@@ -688,12 +686,18 @@ L_add_after_one:
 #endif
         int32_t rel = (int8_t)ip[1];
         if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
+
+        const uint8_t *next = ip + rel;
 #ifdef IBEX_FAST_NUMERIC_STEPS
-        if (rel <= -16 && rel >= -32 && (ip[rel] == OP_JLESS8 || ip[rel] == OP_JLESS_N8)) {
-            budget -= copy_byte_run(vm, cage, regs, ip + rel, ip, budget);
+        if (rel <= -16 && (*next == OP_JLESS8 || *next == OP_JLESS_N8)) {
+            ShortLoop result = run_short_loop(vm, cage, regs, ip, budget, &cache);
+            next = result.next;
+            budget = result.budget;
+        } else if (rel <= -18 && method_loop_header(next)) {
+            budget -= method_loop(vm, cage, fp, regs, next, ip, budget, ics);
         }
 #endif
-        NEXT_AT(ip + rel);
+        NEXT_AT(next);
     }
     OP_LABEL(OP_JMP32, jmp32) { sh_rel = rd_i32(ip + 1); goto L_jmp_body; }
     OP_LABEL(OP_JTRUE, jtrue) { sh_rel = rd_i16(ip + 2); sh_next = ip + OP_LEN_JTRUE; goto L_jtrue_body; }

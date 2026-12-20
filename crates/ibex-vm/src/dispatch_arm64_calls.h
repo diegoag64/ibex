@@ -95,6 +95,10 @@ _Static_assert(CELL_CLOSURE == 8u && OFF_CL_MOD_ID == 20u, "ARM64 closure layout
     "6:\n\t"
 
 
+#define A64_CALLEE_OPCODE A64_ROUTE("", "ldrb %w[tmp], [%x[code]]\n\t")
+#define A64_CALLEE_HANDLER A64_ROUTE( \
+    "ldr %x[next], [%x[table], %x[code], lsl #3]\n\t", \
+    "ldr %x[next], [%x[table], %w[tmp], uxtw #3]\n\t")
 #define A64_CALL_SOURCE A64_DST "ldrb %w[src], [%x[pc], #2]\n\t"
 #define A64_TARGET_FUNCTION \
         "asr %x[tmp], %x[callee], #48\n\t" \
@@ -146,10 +150,10 @@ _Static_assert(CELL_CLOSURE == 8u && OFF_CL_MOD_ID == 20u, "ARM64 closure layout
         "ccmp %w[budget], #1, #0, hi\n\t" \
         "b.ls %l[miss]\n\t" \
         selection_ \
-        "ldrb %w[tmp], [%x[code]]\n\t" \
+        A64_CALLEE_OPCODE \
         "mov %x[undef], #0x800000000000\n\t" \
         "movk %x[undef], #0xfff9, lsl #48\n\t" \
-        "ldr %x[next], [%x[table], %w[tmp], uxtw #3]\n\t" \
+        A64_CALLEE_HANDLER \
         "add %x[cursor], %x[pc], #%c[len]\n\t" \
         "add %w[dst], %w[dst], #%c[packed_step]\n\t" \
         "stp %x[cursor], %x[r], [%x[frame], #64]\n\t" \
@@ -191,7 +195,7 @@ typedef struct {
  * so the five guards specialize without a second run-time dispatch. */
 IBEX_ALWAYS_INLINE Arm64Entry arm64_call(
     uint8_t operation, const VmState *vm, const uint8_t *ip, uint64_t *regs,
-    CallFrame *fp, const uint8_t *cage, Pic4 *ics, uint32_t budget, void *const *jt
+    CallFrame *fp, const uint8_t *cage, Pic4 *ics, uint32_t budget, Arm64Table jt
 ) {
     void *next;
     const uint8_t *code;

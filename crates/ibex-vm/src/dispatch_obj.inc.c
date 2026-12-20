@@ -37,7 +37,31 @@
     OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER8, new_object_buf8) { sh_u32 = ip[2]; goto L_new_object_buf_body; }
 
     OP_LABEL(OP_GET_BY_ID, get_by_id) { FIELD_HEADER(OP_LEN_GET_BY_ID); goto L_get_by_id_body; }
+#ifdef IBEX_DIRECT_DISPATCH
+    L_promoted_read: {
+        Arm64Step step = arm64_get_promoted(cage, ip, regs, jt);
+        if (step.ready) { ip = step.ip; goto *step.target; }
+        goto L_training_read;
+    }
+#endif
     OP_LABEL(OP_GET_BY_ID8, get_by_id8) {
+#ifdef IBEX_DIRECT_DISPATCH
+        uintptr_t *words = dispatch_words(jt, ip);
+        words[2] = 0;
+        words[0] = (uintptr_t)&&L_training_read;
+    }
+    L_training_read: {
+        uintptr_t *words = dispatch_words(jt, ip);
+        if ((words[2] >> 32) >= 4u) {
+            words[0] = (uintptr_t)&&L_canonical_read;
+            goto L_canonical_read;
+        }
+        words[2] += UINT64_C(1) << 32;
+        FIELD_HEADER(OP_LEN_GET_BY_ID8);
+        goto L_get_by_id_body;
+    }
+    L_canonical_read: {
+#endif
         /* @ref LLP 0030.002#4 — the x86-64 JIT build and both macOS arm64
          * builds enter the shared four-way probe directly. */
 #if defined(IBEX_ARM64_DISPATCH)

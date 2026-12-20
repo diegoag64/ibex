@@ -144,6 +144,8 @@ pub struct FunctionSourceFile {
 
 /// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.
 pub struct LoadedModule {
+    #[cfg(ibex_direct_dispatch)]
+    pub(crate) dispatch_map: crate::dispatch_map::DispatchMap,
     #[cfg(feature = "host-source-text")]
     pub(crate) source_files: Vec<FunctionSourceFile>,
     pub bytes: Arc<[u8]>,
@@ -209,16 +211,6 @@ impl LoadedModule {
 mod execution;
 
 impl Vm {
-    #[inline]
-    pub fn current_module(&self) -> Option<&LoadedModule> {
-        self.modules.get(self.active_module as usize)
-    }
-
-    #[inline]
-    pub fn current_module_mut(&mut self) -> Option<&mut LoadedModule> {
-        self.modules.get_mut(self.active_module as usize)
-    }
-
     /// Bind `VmState` execution pointers to module `mod_id`.
     pub fn activate_module(&mut self, mod_id: u32) {
         self.active_module = mod_id;
@@ -446,6 +438,8 @@ impl Vm {
         let header = view.header;
         let mod_id = self.install_loaded_module(
             LoadedModule {
+                #[cfg(ibex_direct_dispatch)]
+                dispatch_map: Default::default(),
                 #[cfg(feature = "host-source-text")]
                 source_files: Vec::new(),
                 bytes,

@@ -222,6 +222,11 @@ L_jmp_body:
     if (sh_rel <= 0) {
         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
 #ifdef IBEX_FAST_NUMERIC_STEPS
+        if (sh_rel <= -64 && *ip == OP_JMP) {
+            uint8_t op = ip[sh_rel];
+            if (op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE)
+                budget -= method_loop(vm, cage, fp, regs, ip + sh_rel, ip, budget, ics);
+        }
         if (sh_rel <= -128 && *ip == OP_JMP && integer_candidate(ip[sh_rel])) {
             /* @ref LLP 0001#8 — throttle repeated side exits at the same
              * backedge. Only the bytecode address escapes a failed lap. */
@@ -668,6 +673,12 @@ L_get_by_id_body: {
             if (__builtin_expect(kind == PIC_OWN_INLINE, 1)) {
                 uint64_t val;
                 if (__builtin_expect(inline_read_own_slot(cage, obj, meta >> 16, e->slot, &val), 1)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                    if (*ip == OP_GET_BY_ID8) {
+                        train_own_read(dispatch_words(jt, ip), meta, sh, e,
+                                       &&L_canonical_read, &&L_promoted_read);
+                    }
+#endif
                     regs[dst] = val;
                     NEXT_AT(sh_next);
                 }

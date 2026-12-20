@@ -5,6 +5,31 @@
  * @ref LLP 0005.002#step-0--pure-include-split-of-dispatchc-independent-zero-behavioral-change — call/closure/exception slice
  */
 
+#ifdef IBEX_DIRECT_DISPATCH
+    L_observe:
+        observe_call(vm, ip, regs, cage, ics, jt, targets, records);
+        goto *targets[*ip];
+
+#define FRAME_TEMPLATE(name_, label_, kind_) \
+    L_record_##name_: { \
+        RESOLVE_##kind_(name_) \
+        Arm64Entry call = arm64_call_template(OP_##name_, vm, ip, regs, fp, cage, \
+                                               ics, budget, jt, method, receiver); \
+        if (call.ready) { \
+            ip = call.ip; fp = call.frame; \
+            regs = call.regs; ics = call.ics; \
+            --budget; \
+            goto *call.target; \
+        } \
+        *dispatch_words(jt, ip) = (uintptr_t)&&L_##label_; \
+        goto L_##label_; \
+    }
+    FOREACH_FRAME_TEMPLATE(FRAME_TEMPLATE)
+#undef FRAME_TEMPLATE
+#undef RESOLVE_METHOD
+#undef RESOLVE_DIRECT
+#endif
+
 /* @ref LLP 0032.002#2.2 — do not publish the pending frame until the
  * unused part of its register window has been filled with undefined. */
 #define ENTER_CLOSURE_FRAME(meta_, id_, next_, code_, regs_) do { \
@@ -1001,7 +1026,13 @@
             uint64_t header;
             memcpy(&header, cage + (uint32_t)callee_v, 8);
             uint32_t native = (uint32_t)(header >> 32);
-            if ((uint8_t)header == CELL_NATIVE_FN && (native == BID_OBJECT_KEYS || native == BID_ARRAY_PUSH)) {
+            int direct_keys = native == BID_OBJECT_KEYS;
+#ifdef IBEX_FAST_NUMERIC_STEPS
+            /* @ref LLP 0004#enumerable-record-comparisons — the shared call path
+             * checks the exact continuation before materializing the key array. */
+            if (direct_keys && vm->funcs[fp->fn_id].init_kind == RECORD_DIFF) direct_keys = 0;
+#endif
+            if ((uint8_t)header == CELL_NATIVE_FN && (direct_keys || native == BID_ARRAY_PUSH)) {
                 uint64_t result;
                 int hit = native == BID_OBJECT_KEYS ?
                     ibex_try_call_builtin_extra(vm, cage, native, &a0, 1, &result) :

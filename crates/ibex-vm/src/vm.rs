@@ -268,6 +268,8 @@ pub struct Vm {
     pub console_state: crate::console::ConsoleState,
     /// Bytes currently charged to `Heap::aux_bytes` for kernel vectors outside the GC cage (`T2`).
     pub(crate) kernel_aux_charged_bytes: usize,
+    #[cfg(ibex_direct_dispatch)]
+    pub(crate) dispatch_map_bytes: usize,
     /// Surviving `bound_callbacks` count after the most recent major GC (prevents O(N^2) minor-GC scans).
     pub(crate) last_major_live_callbacks: usize,
     /// Surviving dictionary shape count after the most recent major GC (bounds dead dict shape accumulation).
@@ -662,6 +664,8 @@ impl Vm {
             unhandled_rejections_overflow: 0,
             console_state: crate::console::ConsoleState::default(),
             kernel_aux_charged_bytes: 0,
+            #[cfg(ibex_direct_dispatch)]
+            dispatch_map_bytes: 0,
             last_major_live_callbacks: 0,
             last_major_live_dict_shapes: 0,
             callback_gc_threshold: cfg.callback_gc_threshold.max(1024),
@@ -1006,21 +1010,6 @@ impl Vm {
             return;
         }
         self.clamp_nursery_to_heap_limit();
-    }
-
-    #[inline]
-    pub(crate) fn clamp_nursery_to_heap_limit(&mut self) {
-        let rem = self
-            .heap
-            .max_heap_bytes
-            .saturating_sub(self.heap.charged_bytes());
-        let cap_end = self
-            .state
-            .nursery_ptr
-            .saturating_add(rem.min(u32::MAX as usize) as u32);
-        if cap_end < self.state.nursery_end {
-            self.state.nursery_end = cap_end;
-        }
     }
 
     /// GC-safe `ShapeTable` aux-byte sync: if charging fails, runs a major GC to reclaim dead

@@ -1493,3 +1493,6 @@ fn check_stepped_scan(src: &str, expected: f64) {
         }
     }
 }
+
+#[path = "oom_fuel_fuzz/loop_execution.rs"]
+mod loop_execution;

@@ -59,6 +59,8 @@ IBEX_ALWAYS_INLINE int strict_eq_i8(uint64_t a, int8_t n) {
 
 #ifdef IBEX_FAST_NUMERIC_STEPS
 
+enum { RECORD_DIFF = 45 };
+
 /* @ref LLP 0004#enumerable-record-comparisons — commit only the live
  * counter and the exact number of taken backedges on a complete hit. */
 static __attribute__((noinline)) const uint8_t *compare_records(

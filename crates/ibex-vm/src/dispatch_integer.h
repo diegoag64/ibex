@@ -1,13 +1,16 @@
-/* A checked integer register file for long arithmetic loops. Included by dispatch.c. */
+/* A checked integer register file for arithmetic loops. Included by dispatch.c. */
 #ifdef IBEX_FAST_NUMERIC_STEPS
 
 /* @ref LLP 0001#3.1 — leave the JS registers intact during the loop. The
  * private slots hold safe integers, two Boolean codes, or an untouched
  * marker. Borrowed views and cells never share a slot with an output. */
+enum { INT_CACHE_SPAN = 1024, INT_STEP_LIMIT = 320 };
 typedef struct {
     int64_t values[64];
     NumericView views[64];
     uint64_t outputs;
+    uint8_t cache[INT_CACHE_SPAN + 1];
+    int cached;
 } IntegerLoop;
 
 #define INT_SLOT(r) (UINT64_C(1) << ((r) & 63))
@@ -47,9 +50,15 @@ typedef struct {
  * optional block. Ignore its definitions after the join when determining
  * live inputs, but commit its stores on any exit that executed the block. */
 IBEX_ALWAYS_INLINE int integer_join(const uint8_t *p, const uint8_t *end) {
-    const int taken = OP_LEN_JLESS8 + OP_LEN_JMP;
-    if (p[3] != taken || end - p < taken || p[OP_LEN_JLESS8] != OP_JMP) return 0;
-    int target = (int)OP_LEN_JLESS8 + rd_i16(p + OP_LEN_JLESS8 + 1);
+    if (end - p < OP_LEN_JLESS8 + OP_LEN_JMP8) return 0;
+    const uint8_t *q = p + OP_LEN_JLESS8;
+    int delta;
+    if (*q == OP_JMP8) delta = (int8_t)q[1];
+    else if (*q == OP_JMP && end - q >= OP_LEN_JMP) delta = rd_i16(q + 1);
+    else return 0;
+    int taken = OP_LEN_JLESS8 + OP_LENGTHS[*q];
+    if (p[3] != taken) return 0;
+    int target = OP_LEN_JLESS8 + delta;
     return target > taken && target <= end - p ? target : 0;
 }
 
@@ -67,6 +76,94 @@ static inline int integer_candidate(uint8_t op) {
     return can_enter[op];
 }
 
+/* @ref LLP 0001#8 — these selectors address only the integer interpreter.
+ * No selector is accepted as an input opcode. Keep every operand and
+ * branch at its original offset, including entries inside a group. */
+enum {
+    INT_PRIVATE = 224,
+    INT_SHIFT_PAIR = INT_PRIVATE, INT_LEFT_MERGE, INT_RIGHT_MERGE,
+    INT_SUM_SHIFT, INT_MOV_TRIPLE, INT_LOAD_ADD, INT_ONE_ADD,
+    INT_CELL_SHIFT, INT_AND_XOR, INT_DELTA_MASK,
+    INT_ELEMENT_U8, INT_ELEMENT_S8, INT_ELEMENT_S16, INT_ELEMENT_U16,
+    INT_ELEMENT_S32, INT_ELEMENT_U32,
+    INT_WRITE_8, INT_WRITE_16, INT_WRITE_32
+};
+_Static_assert(INT_WRITE_32 <= UINT8_MAX, "integer selector range");
+_Static_assert(OP_LEN_SHL_I8 == 4 && OP_LEN_USHR_I8 == 4 && OP_LEN_BIT_OR == 4 &&
+               OP_LEN_ADD == 4 && OP_LEN_ADD_N == 4 && OP_LEN_MOV == 3 &&
+               OP_LEN_LOAD_CELL == 3 && OP_LEN_LOAD_I8 == 3 && OP_LEN_SHL == 4 &&
+               OP_LEN_BIT_AND == 4 && OP_LEN_BIT_XOR == 4 &&
+               OP_LEN_BIT_AND_I8_N == 4 && OP_LEN_ADD_I8_N == 4, "integer operand widths");
+
+/* Only join consecutive instructions visited on the checked path. A direct
+ * branch to any interior instruction can still execute its own handler. */
+IBEX_ALWAYS_INLINE void integer_group(
+    uint8_t *cache, const uint8_t *start, const uint8_t *first,
+    const uint8_t *prev, const uint8_t *p
+) {
+    if (!prev || prev + OP_LENGTHS[*prev] != p) return;
+    switch (*p) {
+    case OP_SHL_I8:
+        if ((*prev == OP_ADD || *prev == OP_ADD_N) && prev[1] == p[2])
+            cache[prev - start] = INT_SUM_SHIFT;
+        break;
+    case OP_BIT_OR:
+        // A shared source may change at the second shift, but not at the first.
+        if (*prev == OP_SHL_I8 && first && *first == OP_USHR_I8 &&
+            first + OP_LEN_USHR_I8 == prev && first[2] == prev[2] &&
+            first[1] != first[2] && first[1] != prev[1] &&
+            ((p[2] == first[1] && p[3] == prev[1]) || (p[2] == prev[1] && p[3] == first[1]))) {
+            cache[first - start] = p[1] == first[1] ? INT_LEFT_MERGE :
+                                   p[1] == prev[1] ? INT_RIGHT_MERGE : INT_SHIFT_PAIR;
+        }
+        break;
+    case OP_MOV:
+        if (*prev == OP_MOV && first && *first == OP_MOV && first + OP_LEN_MOV == prev)
+            cache[first - start] = INT_MOV_TRIPLE;
+        break;
+    case OP_ADD:
+        if ((*prev == OP_LOAD_I8 || *prev == OP_LOAD_ONE) && p[3] == prev[1])
+            cache[prev - start] = *prev == OP_LOAD_ONE ? INT_ONE_ADD : INT_LOAD_ADD;
+        break;
+    case OP_SHL:
+        if (*prev == OP_LOAD_CELL && p[3] == prev[1]) cache[prev - start] = INT_CELL_SHIFT;
+        break;
+    case OP_BIT_XOR:
+        if (*prev == OP_BIT_AND && p[3] == prev[1]) cache[prev - start] = INT_AND_XOR;
+        break;
+    case OP_BIT_AND_I8_N:
+        if (*prev == OP_ADD_I8_N && p[2] == prev[1]) cache[prev - start] = INT_DELTA_MASK;
+        break;
+    }
+}
+
+/* @ref LLP 0015#4.1 — fixed, nonshared views have just passed their
+ * live table and width checks. Keep the bounds check on every access. */
+static __attribute__((noinline)) void cache_integer_steps(
+    IntegerLoop *loop, const uint8_t *start, const uint8_t *end,
+    const uint16_t *offsets, unsigned steps
+) {
+    static const uint8_t reads[] = {
+        INT_ELEMENT_U8, INT_ELEMENT_S8, INT_ELEMENT_U8, INT_ELEMENT_S16,
+        INT_ELEMENT_U16, INT_ELEMENT_S32, INT_ELEMENT_U32
+    };
+    uint8_t *cache = loop->cache;
+    // The final jump only needs its opcode. Its successor is always start.
+    memcpy(cache, start, (size_t)(end - start) + 1);
+    const uint8_t *first = NULL, *prev = NULL;
+    for (unsigned i = 0; i < steps; ++i) {
+        unsigned off = offsets[i];
+        const uint8_t *p = start + off;
+        if (*p == OP_GET_BY_VAL) cache[off] = reads[loop->views[p[2]].kind];
+        else if (*p == OP_PUT_BY_VAL) {
+            unsigned width = loop->views[p[1]].width;
+            cache[off] = width == 1 ? INT_WRITE_8 : width == 2 ? INT_WRITE_16 : INT_WRITE_32;
+        } else integer_group(cache, start, first, prev, p);
+        first = prev;
+        prev = p;
+    }
+}
+
 /* Zero rules out this immutable instruction stream. A negative result
  * means the current values failed a guard, so a later lap can still run. */
 static __attribute__((noinline)) int enter_integer_loop(
@@ -77,6 +174,9 @@ static __attribute__((noinline)) int enter_integer_loop(
     uint64_t views = 0, stores = 0, cells = 0;
     const uint8_t *join = NULL;
     unsigned steps = 0;
+    const uint8_t *start = p;
+    uint16_t offsets[INT_STEP_LIMIT];
+    int fits = end - start <= INT_CACHE_SPAN;
     while (p < end) {
         if (join && p >= join) {
             if (p != join || logical) return 0;
@@ -84,7 +184,9 @@ static __attribute__((noinline)) int enter_integer_loop(
             defined = saved;
             join = NULL;
         }
-        if (++steps > 320) return 0;
+        if (steps == INT_STEP_LIMIT || *p >= INT_PRIVATE) return 0;
+        if (fits) offsets[steps] = (uint16_t)(p - start);
+        ++steps;
         uint8_t dst = p[1];
         int offset = OP_LENGTHS[*p];
         int write = 0;
@@ -205,6 +307,8 @@ static __attribute__((noinline)) int enter_integer_loop(
         if ((value & STAG_MASK) != STAG_SMI) return -1;
         loop->values[i] = (int32_t)value >> 3;
     }
+    loop->cached = fits && views != 0;
+    if (loop->cached) cache_integer_steps(loop, start, end, offsets, steps);
     loop->outputs = defined;
     return 1;
 }
@@ -212,21 +316,11 @@ static __attribute__((noinline)) int enter_integer_loop(
 /* @ref LLP 0001#8 — enter after charging one unconditional backedge.
  * No safepoint or user call is possible here. Leave one tick for the
  * generic dispatcher, even on the last iteration of a successful loop.
- * A side exit commits the precise prefix and retries the unconsumed op. */
-static __attribute__((noinline)) const uint8_t *run_integer_loop(
-    const VmState *vm, const uint8_t *cage, uint64_t *regs,
-    const uint8_t *start, const uint8_t *end, uint32_t *budget, uintptr_t *miss, uint8_t *retries
+ * The caller commits the precise prefix and retries the unconsumed op. */
+static __attribute__((noinline)) const uint8_t *execute_integer(
+    IntegerLoop *loop, const uint8_t *start, const uint8_t *end, uint32_t *budget
 ) {
-    IntegerLoop loop;
-    *retries = 8;
-    if (vm->gc_stress || *budget <= 1) return start;
-    int accepted = enter_integer_loop(vm, cage, regs, start, end, &loop);
-    if (accepted <= 0) {
-        if (!accepted) *retries = 0;
-        *miss = (uintptr_t)end;
-        return start;
-    }
-    int64_t *values = loop.values;
+    int64_t *values = loop->values;
     uint32_t remaining = *budget;
     const uint8_t *p = start;
 #define INT_SLOT_LABEL(name, expr) [OP_##name] = &&integer_##name,
@@ -247,8 +341,27 @@ static __attribute__((noinline)) const uint8_t *run_integer_loop(
         [OP_MUL] = &&multiply,
         [OP_MUL_N] = &&multiply,
         [OP_MOD] = &&remainder,
-        [OP_JMP8] = &&skip,
+        [OP_JMP8] = &&jump,
         [OP_JMP] = &&jump,
+        [INT_LEFT_MERGE] = &&integer_left_merge,
+        [INT_RIGHT_MERGE] = &&integer_right_merge,
+        [INT_SHIFT_PAIR] = &&integer_shift_pair,
+        [INT_SUM_SHIFT] = &&integer_sum_shift,
+        [INT_MOV_TRIPLE] = &&integer_mov_triple,
+        [INT_ONE_ADD] = &&integer_load_add,
+        [INT_LOAD_ADD] = &&integer_load_add,
+        [INT_CELL_SHIFT] = &&integer_cell_shift,
+        [INT_AND_XOR] = &&integer_and_xor,
+        [INT_DELTA_MASK] = &&integer_delta_mask,
+        [INT_ELEMENT_U8] = &&integer_read_u8,
+        [INT_ELEMENT_S8] = &&integer_read_s8,
+        [INT_ELEMENT_U16] = &&integer_read_u16,
+        [INT_ELEMENT_S16] = &&integer_read_s16,
+        [INT_ELEMENT_U32] = &&integer_read_u32,
+        [INT_ELEMENT_S32] = &&integer_read_s32,
+        [INT_WRITE_8] = &&integer_write_8,
+        [INT_WRITE_16] = &&integer_write_16,
+        [INT_WRITE_32] = &&integer_write_32,
     };
 #undef INT_SLOT_LABEL
 #define INT_DST values[p[1]]
@@ -287,6 +400,98 @@ static __attribute__((noinline)) const uint8_t *run_integer_loop(
     INT_BRANCH8(INT_FORK)
     INT_BRANCH(INT_LONG)
     INT_IF(INT_BOOLEAN_JUMP)
+    /* Keep each distinct intermediate visible on a later side exit. When
+     * the final write replaces one shift we can omit just that store. */
+integer_left_merge: {
+        uint32_t bits = (uint32_t)INT_A;
+        uint32_t a = bits >> (p[3] & 31), b = bits << (p[7] & 31);
+        values[p[5]] = (int32_t)b;
+        INT_DST = (int32_t)(a | b);
+        INT_STEP(12);
+    }
+integer_right_merge: {
+        uint32_t bits = (uint32_t)INT_A;
+        uint32_t a = bits >> (p[3] & 31), b = bits << (p[7] & 31);
+        INT_DST = a;
+        values[p[5]] = (int32_t)(a | b);
+        INT_STEP(12);
+    }
+integer_shift_pair: {
+        uint32_t bits = (uint32_t)INT_A;
+        uint32_t a = bits >> (p[3] & 31), b = bits << (p[7] & 31);
+        INT_DST = a;
+        values[p[5]] = (int32_t)b;
+        values[p[9]] = (int32_t)(a | b);
+        INT_STEP(12);
+    }
+integer_sum_shift: {
+        int64_t value = INT_A + INT_B;
+        if (!INT_EXACT(value)) goto done;
+        INT_DST = value;
+        values[p[5]] = (int32_t)((uint32_t)value << (p[7] & 31));
+        INT_STEP(8);
+    }
+integer_mov_triple:
+    INT_DST = INT_A;
+    values[p[4]] = values[p[5]];
+    values[p[7]] = values[p[8]];
+    INT_STEP(9);
+integer_load_add: {
+        int64_t delta = *p == INT_ONE_ADD ? 1 : (int8_t)p[2];
+        INT_DST = delta;
+        // The literal has executed even when the sum requires a double.
+        p += *p == INT_ONE_ADD ? OP_LEN_LOAD_ONE : OP_LEN_LOAD_I8;
+        int64_t value = INT_A + delta;
+        if (!INT_EXACT(value)) goto done;
+        INT_DST = value;
+        INT_STEP(OP_LEN_ADD);
+    }
+integer_cell_shift: {
+        int64_t count = INT_A;
+        INT_DST = count;
+        values[p[4]] = (int32_t)((uint32_t)values[p[5]] << (count & 31));
+        INT_STEP(7);
+    }
+integer_and_xor: {
+        int32_t mask = (int32_t)(INT_A & INT_B);
+        INT_DST = mask;
+        values[p[5]] = mask ^ (int32_t)values[p[6]];
+        INT_STEP(8);
+    }
+integer_delta_mask: {
+        int64_t value = INT_A + (int8_t)p[3];
+        if (!INT_EXACT(value)) goto done;
+        INT_DST = value;
+        values[p[5]] = (int32_t)value & (int8_t)p[7];
+        INT_STEP(8);
+    }
+#define INT_LOAD_ELEMENT(type, size, expr) integer_read_##type: { \
+        const NumericView *view = loop->views + p[2]; \
+        uint64_t i = INT_B; \
+        if (i >= view->length) goto done; \
+        const uint8_t *item = view->bytes + i * (size); \
+        INT_DST = (expr); \
+        INT_STEP(OP_LEN_GET_BY_VAL); \
+    }
+    INT_LOAD_ELEMENT(u8, 1, *item)
+    INT_LOAD_ELEMENT(s8, 1, (int8_t)*item)
+    INT_LOAD_ELEMENT(u16, 2, rd_u16(item))
+    INT_LOAD_ELEMENT(s16, 2, rd_i16(item))
+    INT_LOAD_ELEMENT(u32, 4, rd_u32(item))
+    INT_LOAD_ELEMENT(s32, 4, rd_i32(item))
+#undef INT_LOAD_ELEMENT
+#define INT_WRITE_ELEMENT(type, size) integer_write_##type: { \
+        const NumericView *view = loop->views + p[1]; \
+        uint64_t i = INT_A; \
+        if (i >= view->length) goto done; \
+        uint32_t value = (uint32_t)INT_B; \
+        memcpy((uint8_t *)view->bytes + i * (size), &value, (size)); \
+        INT_STEP(OP_LEN_PUT_BY_VAL); \
+    }
+    INT_WRITE_ELEMENT(8, 1)
+    INT_WRITE_ELEMENT(16, 2)
+    INT_WRITE_ELEMENT(32, 4)
+#undef INT_WRITE_ELEMENT
 negate:
     if (INT_A == 0) goto done;
     INT_DST = -INT_A;
@@ -306,7 +511,7 @@ remainder: {
         INT_STEP(OP_LEN_MOD);
     }
 read_element: {
-        const NumericView *v = loop.views + p[2];
+        const NumericView *v = loop->views + p[2];
         uint64_t i = INT_B;
         if (i >= v->length) goto done;
         const uint8_t *a = v->bytes + i * v->width;
@@ -323,7 +528,7 @@ read_element: {
         INT_STEP(OP_LEN_GET_BY_VAL);
     }
 write_element: {
-        const NumericView *v = loop.views + p[1];
+        const NumericView *v = loop->views + p[1];
         uint64_t i = INT_A;
         if (i >= v->length) goto done;
         uint8_t *a = (uint8_t *)v->bytes + i * v->width;
@@ -333,17 +538,39 @@ write_element: {
         else memcpy(a, &value, 4);
         INT_STEP(OP_LEN_PUT_BY_VAL);
     }
-skip:
-    INT_STEP(p[1]);
 jump:
     if (p == end) {
         p = start;
         if (--remaining == 1) goto done;
     } else {
-        p += rd_i16(p + 1);
+        p += *p == OP_JMP8 ? (int8_t)p[1] : rd_i16(p + 1);
     }
     INT_DISPATCH();
 done:
+    *budget = remaining;
+    return p;
+}
+
+static __attribute__((noinline)) const uint8_t *run_integer_loop(
+    const VmState *vm, const uint8_t *cage, uint64_t *regs,
+    const uint8_t *start, const uint8_t *end, uint32_t *budget, uintptr_t *miss, uint8_t *retries
+) {
+    IntegerLoop loop;
+    *retries = 8;
+    if (vm->gc_stress || *budget <= 1) return start;
+    int accepted = enter_integer_loop(vm, cage, regs, start, end, &loop);
+    if (accepted <= 0) {
+        if (!accepted) *retries = 0;
+        *miss = (uintptr_t)end;
+        return start;
+    }
+    uint32_t remaining = *budget;
+    // A cached run returns a byte offset in its private copy. Translate
+    // it before exposing the next instruction to the ordinary interpreter.
+    const uint8_t *code = loop.cached ? loop.cache : start;
+    const uint8_t *resume = execute_integer(&loop, code, code + (end - start), &remaining);
+    const uint8_t *p = start + (resume - code);
+    int64_t *values = loop.values;
     for (uint64_t mask = loop.outputs; mask; mask &= mask - 1) {
         unsigned i = __builtin_ctzll(mask);
         int64_t v = values[i];
@@ -378,4 +605,26 @@ done:
 #undef INT_FORK
 #undef INT_LONG
 #undef INT_BOOLEAN_JUMP
+
+typedef struct { const uint8_t *next; uint32_t budget; } ShortLoop;
+
+/* @ref LLP 0001#8 — the short backedge has already paid its first tick.
+ * Preserve the existing byte-copy path and isolate longer numeric loops. */
+static __attribute__((noinline)) ShortLoop run_short_loop(
+    const VmState *vm, const uint8_t *cage, uint64_t *regs,
+    const uint8_t *ip, uint32_t budget, DispatchCache *cache
+) {
+    int rel = (int8_t)ip[1];
+    const uint8_t *next = ip + rel;
+    if (rel >= -32) {
+        budget -= copy_byte_run(vm, cage, regs, next, ip, budget);
+    } else {
+        unsigned slot = ((uintptr_t)ip >> 2) & 7;
+        uint8_t *retry = &cache->retry_count[slot];
+        uintptr_t *miss = &cache->skipped_loops[slot];
+        if (*miss != (uintptr_t)ip || (*retry && --*retry == 0))
+            next = run_integer_loop(vm, cage, regs, next, ip, &budget, miss, retry);
+    }
+    return (ShortLoop){next, budget};
+}
 #endif

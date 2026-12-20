@@ -197,6 +197,13 @@ impl Vm {
             self.state.parent_warm.fill(0);
         }
 
+        // @ref LLP 0007.004#2.2 — module and shape IDs can acquire new
+        // meanings on rewind. Drop maps even when the bytecode is reused.
+        // Reconcile all auxiliary bytes below against the restored heap.
+        #[cfg(ibex_direct_dispatch)]
+        {
+            self.dispatch_map_bytes = 0;
+        }
         if can_reuse_modules {
             if self.modules.len() > tmpl.modules.len() {
                 self.modules.truncate(tmpl.modules.len());
@@ -214,6 +221,10 @@ impl Vm {
             let old_end = old_start.saturating_add(tmpl.old_bytes.len() as u32);
             for (mid, tm) in tmpl.modules.iter().enumerate() {
                 let m = &mut self.modules[mid];
+                #[cfg(ibex_direct_dispatch)]
+                {
+                    m.dispatch_map = Default::default();
+                }
                 // Keep any functions verified during earlier turns on the same immutable Arc<[u8]>;
                 // selectively prune reclaimed-shape PICs on O(Δ) rewind so SYNTH_SHAPE_* and
                 // template-shape PICs stay hot across resets!
@@ -393,6 +404,8 @@ impl Vm {
                 self.roots.mod_strings.push(tm.mod_strings.clone());
                 self.roots.obj_tmpl_slots.push(obj_slots);
                 self.modules.push(LoadedModule {
+                    #[cfg(ibex_direct_dispatch)]
+                    dispatch_map: Default::default(),
                     #[cfg(feature = "host-source-text")]
                     source_files: Vec::new(),
                     bytes: Arc::clone(&tm.bytes),
@@ -572,6 +585,8 @@ impl Vm {
                 unhandled_rejections_overflow,
                 console_state,
                 kernel_aux_charged_bytes,
+                #[cfg(ibex_direct_dispatch)]
+                dispatch_map_bytes: _dispatch_map_bytes_cleared,
                 last_major_live_callbacks,
                 last_major_live_dict_shapes,
                 callback_gc_threshold: _callback_gc_threshold_preserved,
