@@ -81,3 +81,9 @@ Neither executable compiled a function on the timed Hono input. The changed cons
 Recover GraphQL and protocol parsing time while retaining the [Prettier improvement](../bench/js-engines-m6.md#forwarding-a-relative-array-index-on-macos-arm64). Across 264 interleaved high-resolution rounds, execution time rose 0.430% (+0.312 to +0.511) and 0.300% (+0.137 to +0.461) respectively. Turning off forwarding in the same binary left both increases in place. Check code layout and startup costs independently of the emitted entry.
 
 On mini E, 42 additional pairs using the fixed inputs measured +0.718% (+0.609 to +0.868) for RayTrace and +0.467% (+0.283 to +0.585) for NavierStokes. Retest both alongside RegExp, which improved by 0.436%. Check the smaller PostCSS and React TSX increases in the application repeat as well. See `armForwardedIndex` in the [measurement record](../bench/results-js-engines-m6-jit-followup.json).
+
+## Short string suffixes after e120218a
+
+Recover the position feed and React server rendering while preserving the [shop page gain](../bench/js-engines-m6.md#joining-three-strings-on-macos-arm64). Across 262 paired rounds on minis D, E and F, process CPU changed by +0.774% (+0.418 to +0.968) on the position feed, +0.438% (+0.337 to +0.589) on React server rendering, +0.374% (+0.237 to +0.514) on PostCSS and +0.186% (+0.089 to +0.294) on MiniSearch. Shop execution improved 3.03%.
+
+On E, 72 extended pairs increased position feed execution by 0.594% (+0.326 to +0.834) and access log execution by 0.338% (+0.252 to +0.468). With 42 further pairs of fixed work, RayTrace used 0.252% more CPU (+0.092 to +0.456), while NavierStokes and RegExp used 0.502% and 0.337% less. Check changes to the interpreter’s addition handler against all three fixed inputs. Separate the cost of checking for a literal from changes in code layout.

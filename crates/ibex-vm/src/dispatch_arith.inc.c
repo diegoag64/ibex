@@ -127,6 +127,22 @@ L_load_true_plain:
             NEXT_AT(ip + OP_LEN_ADD);
         }
         uint64_t cat;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        const uint8_t *load = ip + OP_LEN_ADD;
+        /* @ref LLP 0024.002#2.1 — the literal must survive, and the second
+         * addition must overwrite the only copy of the first sum. */
+        if (*load == OP_LOAD_STR8 && load[1] != ip[1]) {
+            const uint8_t *sum = load + OP_LEN_LOAD_STR8;
+            if (*sum == OP_ADD && sum[1] == ip[1] && sum[2] == ip[1] && sum[3] == load[1]) {
+                uint32_t lit = vm->mod_strings[load[2]];
+                if (ibex_add_literal_tail(vm, cage, a, b, lit, &cat)) {
+                    regs[load[1]] = PTAG_STRING | lit;
+                    regs[sum[1]] = cat;
+                    NEXT_AT(sum + OP_LEN_ADD);
+                }
+            }
+        }
+#endif
         if (inline_short_ascii_concat(vm, cage, a, b, &cat)
             || ibex_try_add_str_i32_fast(vm, cage, a, b, &cat)
             || ibex_try_add_str_prim_fast(vm, cage, a, b, &cat)) {

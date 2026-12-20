@@ -494,6 +494,9 @@ extern int ibex_try_number_to_fixed_fast(
 #endif
 extern int ibex_try_array_slice_fast(
     VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+extern int ibex_add_literal_tail(VmState *, uint8_t *, uint64_t, uint64_t, uint32_t, uint64_t *);
+#endif
 extern int ibex_try_add_str_fast(
     VmState *vm,
     uint8_t *cage,

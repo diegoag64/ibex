@@ -210,6 +210,95 @@ mod wave17_tests {
         }
     }
 
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn literal_suffix_reserves_only_the_final_string_and_declines_before_writing() {
+        unsafe extern "C" {
+            fn ibex_add_literal_tail(
+                state: *mut crate::abi::VmState,
+                cage: *mut u8,
+                a: u64,
+                b: u64,
+                suffix: u32,
+                out: *mut u64,
+            ) -> i32;
+        }
+
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        let left = Value::from_string(vm.alloc_str("abc").unwrap());
+        let root = vm.push_root(left);
+        let right = Value::from_string(vm.alloc_str("def").unwrap());
+        let other = vm.push_root(right);
+        let suffix = vm.alloc_str("ghi").unwrap();
+        let a = vm.root_at(root).raw();
+        let b = vm.root_at(other).raw();
+        let attempt = |vm: &mut Vm, tail: u32| {
+            let mut out = Value::UNDEFINED.raw();
+            // SAFETY: all three strings are live in this cage. The helper cannot collect.
+            let hit = unsafe {
+                ibex_add_literal_tail(vm.state.as_ptr(), vm.state.cage_base, a, b, tail, &mut out)
+            };
+            (hit, Value(out))
+        };
+        let start = vm.state.nursery_ptr;
+        let end = vm.state.nursery_end;
+        assert!(end - start >= 56);
+        assert_eq!(attempt(&mut vm, 0), (0, Value::UNDEFINED));
+        vm.state.gc_stress = 1;
+        assert_eq!(attempt(&mut vm, suffix.raw()), (0, Value::UNDEFINED));
+        vm.state.gc_stress = 0;
+        vm.state.nursery_end = start + 48;
+        assert_eq!(attempt(&mut vm, suffix.raw()), (0, Value::UNDEFINED));
+        assert_eq!(vm.state.nursery_ptr, start);
+        vm.state.nursery_end = end;
+        let (hit, result) = attempt(&mut vm, suffix.raw());
+        assert_eq!(hit, 1);
+        assert_eq!(vm.state.nursery_ptr, start + 32);
+        let saved = vm.push_root(result);
+        vm.collect_minor().unwrap();
+        assert_eq!(vm.format_value(vm.root_at(saved)), "abcdefghi");
+        vm.pop_roots(root);
+    }
+
+    #[test]
+    fn string_suffix_preserves_the_intermediate_if_live_and_converts_once() {
+        let src = r#"
+            function suffix(a, b) { return a + b + "!"; }
+            function wide(a, b) { return a + b + "雪"; }
+            function keep(a, b) {
+                const before = a + b;
+                const after = before + "!";
+                return [before, after];
+            }
+            let ok = true;
+            for (const n of [1, 7, 8, 15, 16, 31, 32, 61, 62, 63]) {
+                const a = "a".repeat(n);
+                ok = ok && suffix(a, "b") === a.concat("b!")
+                    && suffix("b", a) === "b".concat(a, "!")
+                    && suffix(a, "b") === a.concat("b!");
+            }
+            const both = keep("x", "y");
+            ok = ok && both[0] === "xy" && both[1] === "xy!"
+                && suffix("a", "") === "a!" && suffix("", "b") === "b!"
+                && suffix("a", "雪") === "a雪!" && wide("a", "b") === "ab雪"
+                && suffix(1, 2) === "3!" && suffix("x", 2) === "x2!";
+            let order = "";
+            const left = { valueOf() { order += "l"; return "x"; } };
+            const right = { valueOf() { order += "r"; return "y"; } };
+            ok = ok && suffix(left, right) === "xy!" && order === "lr";
+            try {
+                suffix({ valueOf() { throw 42; } }, right);
+                ok = false;
+            } catch (e) { ok = ok && e === 42 && order === "lr"; }
+            globalThis.__out = ok ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            assert_eq!(run_vm(src, stress).as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
     #[test]
     fn short_decimals_and_native_calls_check_inputs_and_live_methods() {
         let src = r#"

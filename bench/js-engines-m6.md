@@ -1,5 +1,8 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [joining three strings in one allocation](#joining-three-strings-on-macos-arm64) cut Exact shop execution time by 3.03% across three M6 minis. On mini E the standard shop test took **0.148 ms** with Ibex, 0.151 ms with Bun and 0.233 ms with Node.
+
+
 On December 20, 2026, the [macOS ARM64 JIT update for relative array reads](#forwarding-a-relative-array-index-on-macos-arm64) saved 3.98 ms per Prettier launch and reduced elapsed time across 13 applications by 1.67%. GraphQL, protocol parsing, RayTrace and NavierStokes still have [small regressions to recover](../issues/20261219-recover-m6-regexp-and-application-time.md#relative-index-forwarding-after-37fe55ef).
 
 On December 20, 2026, we kept the existing runtime and added [ARM64 comparison tests](#numeric-branches-and-avx2-record-copies). Branching directly saved 0.78% CPU on DeltaBlue but cost 0.23% across 13 apps. All three Ryzen record copy trials slowed RegExp.
@@ -12757,3 +12760,65 @@ We also ran the standard application harness with 48 samples per engine on the f
 | M6 E | 2/8 | 1/13 | 2/13 | 9/13 |
 | M6 F | 2/8 | 2/13 | 5/13 | 9/13 |
 | Ryzen 450b | 6/8 | 2/13 | 2/13 | 13/13 |
+
+## Joining three strings on macOS ARM64
+
+The Exact shop page appends a separator and an image width to a URL. In JIT-enabled macOS ARM64 builds the interpreter now copies three short Latin-1 strings directly into the final result when the last operand is a literal and the second addition overwrites the first. [LLP 0024.002 §2.1](../llp/0024.002-inline-short-latin1-concat-and-fresh-literal-init.rfc.md#21-in-cage-safe-short-latin-1-concat-fast-path-zero-aot-text-bloat) gives the guards. The shop workload compiled zero functions.
+
+We compared the release to [e120218a](https://github.com/expo/ibex/commit/e120218a00fa5c93776018183aeb7793be86abb5). Across 262 paired rounds of 13 applications, shop execution fell **3.03%** (2.60 to 3.23% faster). Its whole-process CPU time fell 1.41%. The total CPU change across the 13 applications was −0.057% (−0.109 to +0.010). Across 20 rounds of eight fixed V8-v7 workloads, CPU changed by +0.03% (−0.24 to +0.75). Individual workloads moved in both directions.
+
+### Shop execution in fresh processes
+
+Each process ran two warm-ups and eight timed calls to the standard shop workload. We shuffled engine order each round. The table shows median milliseconds per call. The last column gives the paired percentage change from the parent, with a central 95% interval from 4,000 bootstrap resamples of rounds. Negative values favor the release. Mini E had the lowest load. The comparison on F was particularly noisy.
+
+| M6 mini | Rounds | Parent | Release | Bun 1.5.0 | Node 26.15.1 | Release vs parent |
+|---|---:|---:|---:|---:|---:|---:|
+| E | 144 | 0.1512 | 0.1461 | 0.1478 | 0.2311 | −3.37% (−3.95 to −2.84) |
+| E repeat | 192 | 0.1502 | 0.1449 | 0.1483 | 0.2305 | −3.29% (−3.68 to −3.03) |
+| D | 216 | 0.1517 | 0.1471 | 0.1571 | 0.2327 | −3.16% (−3.49 to −2.92) |
+| F | 216 | 0.1677 | 0.1567 | 0.1964 | 0.3013 | −3.52% (−4.59 to −2.96) |
+
+The lead over Bun is small. On E the first comparison with Bun gave −0.47% (−1.70 to +0.94) and the repeat gave −1.88% (−2.57 to −0.88). The release retired 69,977,310 instructions on the shop page against 71,051,060 for its parent. We rebuilt the release on D after adding regression tests and limiting the code to macOS ARM64. Its SHA-256 matched the trial executable from F.
+
+The changes in unrelated workloads apply to the entire build. Across the 262 rounds, whole-process CPU fell 0.78% on GraphQL and 0.23% on protocol parsing. It rose 0.77% on the position feed, 0.44% on React server rendering, 0.37% on PostCSS and 0.19% on MiniSearch. We [tracked these regressions](../issues/20261219-recover-m6-regexp-and-application-time.md#short-string-suffixes-after-e120218a) for follow-up.
+
+We dropped the price conversion and method dispatch alternatives. Reusing the input spelling for two decimal places raised overall application CPU by 0.18% on E. On Linux x86-64, direct calls to the formatter and slice helpers cost 11.33% on fixed RegExp. The three-string trial cost 4.03% on that workload and trailed Bun on the standard shop test. The final Linux executable matched its parent byte for byte.
+
+Both lockfiles at [Exact d4b9a8c2](https://github.com/expo/exact/commit/d4b9a8c2d253796e2bcbde6b038f6cec69b63e55) pin Ibex `d35921cb`. The two Android runtime trees and the iOS session still exclude the JIT, compiler, Node API and libuv. The [Android timing and memory comparison](jitless-arm-mobile.md#android-after-exact-updated-to-d35921cb) used that pin.
+
+In 72 additional rounds on E with 128 timed calls per process, shop execution fell 2.81% (2.68 to 2.90% faster), while the position feed rose 0.59% and the access log rose 0.34%. Another 42 paired rounds of fixed work on E measured CPU changes of −0.50% on NavierStokes, −0.34% on RegExp and +0.25% on RayTrace.
+
+### Engine comparisons on M6 E
+
+Ibex beat both peers on **2 of 8 V8-v7 scores**, **2 of 13 standard execution times** and **9 of 13 whole-process times**. With higher-resolution clocks it won 3 execution comparisons. Hono tied at 3 ms in the standard run.
+
+The V8-v7 numbers are median scores across three engine-order rotations. Higher is better. Execution times are medians in milliseconds. The first ten applications use 32 rounds with high-resolution clocks, and the final three use the standard harness with 36 samples. The separate standard run for the first ten applications used 48 samples per engine. Bold marks strict wins against both peers.
+
+| V8-v7 score | Ibex with JIT | Bun 1.5.0 | Node 26.15.1 |
+|---|---:|---:|---:|
+| Richards | 14728 | 102160 | 89784 |
+| DeltaBlue | 16992 | 171656 | 220385 |
+| Crypto | 48308 | 168325 | 120671 |
+| RayTrace | 43289 | 344021 | 243752 |
+| EarleyBoyer | 33427 | 180435 | 212930 |
+| RegExp | **55206** | 49558 | 28849 |
+| Splay | 51519 | 72249 | 48895 |
+| NavierStokes | **122133** | 75832 | 85924 |
+
+| Application, ms | Ibex with JIT | Bun 1.5.0 | Node 26.15.1 |
+|---|---:|---:|---:|
+| react-tsx-native | 6.246 | 4.351 | 8.890 |
+| react-dom-ssr | 14.774 | 9.023 | 12.338 |
+| edge-api-hono | **2.731** | 2.822 | 3.175 |
+| graphql-engine | 20.052 | 13.703 | 14.383 |
+| search-etl-minisearch | 16.834 | 14.228 | 18.941 |
+| css-linter-postcss | 12.506 | 6.581 | 7.144 |
+| prettier-format-js | 47.247 | 27.972 | 28.221 |
+| async-sse-pipeline | 2.511 | 1.785 | 2.530 |
+| protocols-msgpack-xml-csv | 24.049 | 12.033 | 14.252 |
+| spatial-delaunay-rbush | 14.336 | 8.650 | 10.465 |
+| exact3-shop-page | **0.148** | 0.151 | 0.233 |
+| server-access-log | **0.322** | 0.324 | 0.538 |
+| server-position-feed | 0.493 | 0.369 | 0.606 |
+
+The [measurement record](./results-js-engines-m6-jit-followup.json) under `armLiteralSuffix` covers 36,593 timed launches, including the trials. The standard paired comparisons used identical bytecode and verified answers and fuel. Extended runs used the same JavaScript on each host with 128 timed calls per process. They checked the answer and fuel separately for that workload length.
