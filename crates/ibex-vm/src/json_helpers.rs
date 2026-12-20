@@ -542,6 +542,81 @@ mod tests {
     }
 
     #[test]
+    fn nested_record_commits_only_after_the_last_field() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        let text = r#"{"parent":{"child":"hello"}}"#;
+        let misses = [
+            r#"{"parent":{"child":"hello"}"#,
+            r#"{"parent":{"child":"hello"},"parent":null}"#,
+            r#"{"parent":{"child":"hello"}!}"#,
+            r#"{"parent":{"child":"hi\t"}}"#,
+            r#"{"parent":{"child":"é"}}"#,
+            r#"{"parent":{"other":"hello"}}"#,
+        ];
+        let input = format!("{text}{}", misses.concat());
+        let mut parser = Parser::<32, 64> {
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 1,
+            allow_wtf8: false,
+            key_cache: [(0, 0, 0); 32],
+            trans_cache: [(0, 0, 0, 0); 32],
+            key_pred: [KeyPred::EMPTY; 64],
+        };
+        parser.parse_value(&mut vm).unwrap();
+        parser.pos = 0;
+        // The two first keys share a parent shape. Force the outer one
+        // through the VM cache, leaving the nested one in the parser.
+        let root = vm.shapes.root_shape_id();
+        parser.key_pred[(root as usize ^ b'p' as usize) & 63] = KeyPred::EMPTY;
+        let start = vm.state.nursery_ptr;
+        let end = vm.state.nursery_end;
+        let size = (ibex_heap::object_size(8) * 2 + ibex_heap::string_inline_size(5)) as u32;
+        vm.state.nursery_end = start + size - 1;
+        assert!(parser.try_record(&mut vm).is_none());
+        vm.state.nursery_end = start + size;
+        let mut offset = text.len();
+        for miss in misses {
+            parser.pos = offset;
+            assert!(parser.try_record(&mut vm).is_none(), "{miss}");
+            assert_eq!(parser.pos, offset);
+            assert_eq!((vm.heap.nursery_ptr, vm.state.nursery_ptr), (start, start));
+            offset += miss.len();
+        }
+        parser.pos = 0;
+        parser.depth = 509;
+        assert!(parser.try_record(&mut vm).is_none());
+        parser.depth = 508;
+        let record = parser.try_record(&mut vm).unwrap();
+        assert_eq!(parser.pos, text.len());
+        assert_eq!(vm.heap.nursery_ptr, start + size);
+        assert_eq!(vm.state.nursery_ptr, start + size);
+        vm.state.nursery_end = end;
+        let out = json_stringify(&mut vm, record).unwrap();
+        assert_eq!(vm.format_value(out), text);
+    }
+
+    #[test]
+    fn nested_record_fallback_keeps_the_prefix_and_json_errors() {
+        let row = r#"{"data":{"name":"some text","url":null}}"#;
+        let prefix = format!("[{},", [row; 8].join(","));
+        for stress in [false, true] {
+            let mut vm = Vm::new(VmConfig::default()).unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let text = format!(r#"{prefix}{{"data":{{"name":"x","name":"\u00e9"}}}},{{"data":false}},42]"#);
+            let value = json_parse(&mut vm, &text).unwrap();
+            let out = json_stringify(&mut vm, value).unwrap();
+            assert_eq!(vm.format_value(out), format!(r#"{prefix}{{"data":{{"name":"é"}}}},{{"data":false}},42]"#));
+            for bad in [r#"{"data":{"name":"ok","url":nul}}"#, r#"{"data":{"name":"ok"}"#, r#"{"data":null,}"#] {
+                assert!(json_parse(&mut vm, &format!("{prefix}{bad}]")).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn inline_record_declines_before_allocating() {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         vm.heap.gc_stress = false;

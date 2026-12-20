@@ -400,6 +400,25 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
         }
     }
 
+    #[inline(always)]
+    fn predicted_key(&self, vm: &Vm, pos: usize, shape: u32, pred: KeyPred) -> Option<(usize, u32, u16)> {
+        let start = pred.raw_start as usize;
+        let len = usize::from(pred.raw_len);
+        if len > 0 && pred.parent_shape == shape && pos + len <= self.bytes.len()
+            && bytes_eq_short(&self.bytes[pos..pos + len], &self.bytes[start..start + len])
+        {
+            return Some((len, pred.next_shape, pred.slot));
+        }
+        let key = &vm.caches.json_pred[record_prediction_slot(shape, vm.shapes.root_shape_id())];
+        let len = usize::from(key.raw_len);
+        if len > 0 && key.parent_shape == shape && pos + len <= self.bytes.len()
+            && bytes_eq_short(&self.bytes[pos..pos + len], &key.raw_bytes[..len])
+        {
+            return Some((len, key.next_shape, key.slot));
+        }
+        None
+    }
+
     #[inline(never)]
     fn parse_object(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.pos += 1; // '{'
@@ -424,34 +443,8 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
             // Checks per-parse predictor first, then persistent cross-call `vm.caches.json_pred` (`LLP 0026`).
             // @ref LLP 0007.012#22-tight-jsonparse-hot-loop-cratesibex-vmsrcjsonrs — inline word-wise key compare & deferred shape write
             if fast_inline {
-                let mut matched_pred: Option<(usize, u32, u16)> = None;
                 let pred = self.key_pred[prediction_slot];
-                let plen = pred.raw_len as usize;
-                let rstart = pred.raw_start as usize;
-                if plen > 0
-                    && pred.parent_shape == cur_shape
-                    && self.pos + plen <= self.bytes.len()
-                    && bytes_eq_short(
-                        &self.bytes[self.pos..self.pos + plen],
-                        &self.bytes[rstart..rstart + plen],
-                    )
-                {
-                    matched_pred = Some((plen, pred.next_shape, pred.slot));
-                } else {
-                    let vp = &vm.caches.json_pred[record_prediction_slot(cur_shape, vm.shapes.root_shape_id())];
-                    let vlen = vp.raw_len as usize;
-                    if vlen > 0
-                        && vp.parent_shape == cur_shape
-                        && self.pos + vlen <= self.bytes.len()
-                        && bytes_eq_short(
-                            &self.bytes[self.pos..self.pos + vlen],
-                            &vp.raw_bytes[..vlen],
-                        )
-                    {
-                        matched_pred = Some((vlen, vp.next_shape, vp.slot));
-                    }
-                }
-                if let Some((mlen, next_shape, slot)) = matched_pred {
+                if let Some((mlen, next_shape, slot)) = self.predicted_key(vm, self.pos, cur_shape, pred) {
                     self.pos += mlen;
                     let val = match self.parse_value(vm) {
                         Ok(v) => v,
@@ -596,6 +589,111 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
         Ok(res)
     }
 
+    // @ref LLP 0007.012#2.2 — build a single array element in unpublished
+    // nursery space. No calls into JS or allocation through the VM here.
+    fn try_record(&mut self, vm: &mut Vm) -> Option<Value> {
+        if self.depth > 508 || !vm.can_nursery_bump() {
+            return None;
+        }
+        let mut next = vm.state.nursery_ptr;
+        let mut pos = self.pos;
+        // SAFETY: next starts at the aligned nursery cursor. The exclusive
+        // borrow prevents collection until we publish both cursors together.
+        let object = unsafe { self.read_record(vm, &mut pos, &mut next, 4)? };
+        self.pos = pos;
+        vm.heap.nursery_ptr = next;
+        vm.state.nursery_ptr = next;
+        Some(Value::from_object(object))
+    }
+
+    // SAFETY: next must point to unused, aligned nursery space.
+    // Never expose partial cells to the collector, even on a miss.
+    #[cfg_attr(not(feature = "jit"), cold)]
+    unsafe fn read_record(
+        &self, vm: &mut Vm, pos: &mut usize, next: &mut u32, depth: u8,
+    ) -> Option<HeapPtr32> {
+        if depth == 0 {
+            return None;
+        }
+        let object = *next;
+        *next = object.checked_add(ibex_heap::object_size(8) as u32)?;
+        if *next > vm.state.nursery_end {
+            return None;
+        }
+        let mut shape = vm.shapes.root_shape_id();
+        let mut fields = [SmallValue::EMPTY; 8];
+        for (i, field) in fields.iter_mut().enumerate() {
+            // The caller checked the opening brace or the preceding comma.
+            *pos += 1;
+            let first = *self.bytes.get(*pos + 1)?;
+            let pred = self.key_pred[(shape as usize ^ usize::from(first)) & (PRED - 1)];
+            let (len, next_shape, slot) = self.predicted_key(vm, *pos, shape, pred)?;
+            if usize::from(slot) != i {
+                return None;
+            }
+            *pos += len;
+            shape = next_shape;
+            *field = match *self.bytes.get(*pos)? {
+                b'{' => {
+                    // SAFETY: the parent cell is reserved and next is aligned.
+                    let child = unsafe { self.read_record(vm, pos, next, depth - 1)? };
+                    SmallValue::from_object(child)
+                }
+                b'"' => {
+                    let bytes = &self.bytes[*pos + 1..];
+                    let (n, ascii) = scan_json_string_ascii(&bytes[..bytes.len().min(65)]);
+                    // Leave empty and one-byte strings to the VM's shared cells.
+                    if !ascii || !(2..=64).contains(&n) || *bytes.get(n)? != b'"' {
+                        return None;
+                    }
+                    *pos += n + 2;
+                    let off = *next;
+                    *next = off.checked_add(ibex_heap::string_inline_size(n) as u32)?;
+                    if *next > vm.state.nursery_end {
+                        return None;
+                    }
+                    // SAFETY: the checked reservation covers the header and
+                    // exactly n bytes from the validated input string.
+                    unsafe {
+                        let cell = vm.state.cage_base.add(off as usize).cast::<ibex_heap::StringInlineCell>();
+                        cell.write(ibex_heap::StringInlineCell {
+                            header: CellHeader::new(CellKind::StringInline, 0, 0, n as u32),
+                            hash: 0,
+                            byte_len: n as u32,
+                        });
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), cell.add(1).cast::<u8>(), n);
+                    }
+                    SmallValue::from_string(HeapPtr32::new(off))
+                }
+                b'n' if self.bytes[*pos..].starts_with(b"null") => {
+                    *pos += 4;
+                    SmallValue::NULL
+                }
+                _ => return None,
+            };
+            match *self.bytes.get(*pos)? {
+                b',' => continue,
+                b'}' => {
+                    *pos += 1;
+                    // SAFETY: the initial reservation includes all eight
+                    // slots. Every child has already been initialized.
+                    unsafe {
+                        let obj = vm.state.cage_base.add(object as usize).cast::<ObjectCell>();
+                        obj.write(ObjectCell {
+                            header: CellHeader::new(CellKind::Object, 0, 8, shape),
+                            proto: vm.roots.intrinsics.object_proto,
+                            overflow: HeapPtr32::NULL,
+                        });
+                        obj.add(1).cast::<[SmallValue; 8]>().write(fields);
+                    }
+                    return Some(HeapPtr32::new(object));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     #[inline(never)]
     fn parse_array(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.pos += 1; // '['
@@ -610,8 +708,24 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
         // GC-rooted during recursive parsing, then allocate ONE exact-sized array at `]`.
         let elem_base = vm.roots.handles.len();
         let mut all_numbers = true;
+        // @ref LLP 0007.012#2.2 — learn the first element normally.
+        // Stop retrying an unsupported layout after two consecutive misses.
+        let mut misses = 0;
         loop {
-            let val = match self.parse_value(vm) {
+            let val = if PRED > 1 && misses < 2 && vm.roots.handles.len() != elem_base
+                && self.bytes.get(self.pos) == Some(&b'{')
+            {
+                if let Some(record) = self.try_record(vm) {
+                    misses = 0;
+                    Ok(record)
+                } else {
+                    misses += 1;
+                    self.parse_value(vm)
+                }
+            } else {
+                self.parse_value(vm)
+            };
+            let val = match val {
                 Ok(v) => v,
                 Err(e) => {
                     vm.pop_roots(elem_base);

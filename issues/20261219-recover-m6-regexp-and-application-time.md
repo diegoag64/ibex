@@ -107,3 +107,13 @@ Across 432 M6 rotations the new build took 0.166% more process CPU on Prettier (
 The [NEON prefix filter](../bench/js-engines-m6.md#checking-two-regexp-prefix-bytes-on-arm64) reduced fixed RegExp CPU time by 7.92% (7.03 to 9.37%) across 30 paired rounds on D, E and F. The comparison used `d40c24c1` as its baseline. It leaves the earlier application costs open.
 
 Across 348 application pairs the new build took 0.25% more CPU on React server rendering (+0.01 to +0.65%) and 0.48% more on protocols (+0.07 to +1.01%). In 432 additional rounds we rotated two copies of each build. Both intervals crossed zero. Recheck these two applications with both orderings when changing the interpreter layout.
+
+## Splay after 23228d5a
+
+Recover the Splay CPU cost while retaining the [nested JSON reader](../bench/js-engines-m6.md#parsing-repeated-nested-json-records). The parent and new ARM64 JIT builds used Rust 1.99.1 with the same bytecode. Across 18 rounds on three M6 minis, fixed Splay used 1.30% more CPU (+0.47 to +4.81). Another 120 pairs on E and F put the increase at 0.27% (+0.02 to +0.57).
+
+In 300 further rotations on D, E and F the average of two launches of each executable per round showed +0.41% (+0.26 to +0.54). The two parent positions differed by −0.10% (−0.30 to +0.05), and the two new positions differed by −0.001% (−0.11 to +0.19). A diagnostic run recorded zero calls to the JSON byte parser during Splay. Check code placement before attributing the cost to the reader. The follow-up file stores the launch order and process CPU under `nestedRecordParsing.fixedControls`.
+
+## Interpreter protocol parsing after 23228d5a
+
+In interpreter-only builds the same update increased CPU for protocol parsing by 0.39% (+0.16 to +0.53) in 162 M6 pairs. In 432 four-way rotations on the same hosts, the change was +0.19% (+0.05 to +0.35). The parent labels differed by −0.23% (−0.49 to +0.07) and the new labels by +0.06% (−0.18 to +0.33). Preserve the drop in total CPU while recovering this cost. The diagnostic interpreter recorded no calls to the JSON byte parser. See `nestedRecordParsing.finalInterpreterControls` for the timings.
