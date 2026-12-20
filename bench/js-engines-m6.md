@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, incrementing small integers directly cut EarleyBoyer CPU time by **2.18%** on three M6 Minis. Protocol parsing and GraphQL slowed down in repeat tests, so we kept the existing code. See the [experiment and updated comparisons](#incrementing-small-integers-in-arm64-overflow-slots).
+
 On December 19 and 20, 2026, combining constructor checks reduced RayTrace CPU time by **1.00%** on the M6 Minis. The applications took 0.38% more CPU time and the cost repeated. We kept the existing checks. [Trials and engine comparisons](#forwarded-constructor-checks-on-raytrace-and-applications).
 
 On December 19, 2026, we kept the existing Map key scan. Continuing into a string comparison saved **1.61% of CPU time in MiniSearch**, but cost 0.42% on the Exact shop page and 0.31% on the position feed. Two revisions still slowed down GraphQL. [Results and controls](#comparing-string-prefixes-after-a-map-key-match-on-macos-arm64).
@@ -12498,3 +12500,105 @@ We built with Rust 1.99.1 and `cargo build --offline --locked --release -j 6 -p 
 The combined checks produced matching results and fuel on all 13 applications under the interpreter, default JIT, thresholds 2 through 128 in powers of two and separate runs disabling the forwarding cache or the initializer shortcut. A separate test replaced the initializer, changed `Function.prototype.apply`, added an own `apply`, changed the method prototype and installed a throwing getter. Both builds on D, F and 450b matched Bun and Node and used 4,467 fuel units in every tested mode, including GC stress.
 
 See `rayForwarding` in the [measurement file](results-js-engines-m6-jit-followup.json) for source and binary hashes, paired timings, run order, instruction counts, threshold checks and the engine comparisons.
+
+## Incrementing small integers in ARM64 overflow slots
+
+**Keep the existing runtime.** The ARM64 JIT experiment improved EarleyBoyer and React server rendering. Protocol parsing and GraphQL consistently used more CPU time, even when total CPU time across the 13 applications showed little change. [Exact on Android and iOS](jitless-arm-mobile.md#android-elapsed-time-and-memory-by-application) runs without the JIT.
+
+### What the JIT changed
+
+The x86-64 JIT can already add to a small integer in a property stored outside the object’s inline slots. On ARM64 we tried adding directly to the tagged 32-bit value. The compiler required the same receiver and slot at the load and store, and checked that skipped values had no later uses, including in deoptimization snapshots. It could retain a shared constant. Any failed check, including a signed overflow, ran the original operations before any write.
+
+The first version checked the whole layout again. The second required an adjacent shape check with an exact inline capacity and put the original operations in a separate section. The third encoded small additions and subtractions as immediates. The last experiment restricted the change to adding one.
+
+| ARM64 experiment | EarleyBoyer CPU | Total CPU for 13 apps | Repeat on 13 apps |
+|---|---:|---:|---:|
+| Full checks | −2.012% (−2.145 to −1.816) | +0.201% (+0.139 to +0.309) | — |
+| Use adjacent shape check | −2.361% (−2.819 to −2.092) | +0.072% (−0.045 to +0.207) | +0.086% (+0.017 to +0.136) |
+| Use immediate operands | −2.111% (−2.270 to −1.929) | +0.008% (−0.035 to +0.082) | +0.031% (−0.029 to +0.066) |
+| Increment only | −2.182% (−2.327 to −2.063) | +0.040% (−0.034 to +0.137) | +0.041% (−0.015 to +0.078) |
+
+Each change is relative to [Ibex `3bbd38b6`](https://github.com/expo/ibex/commit/3bbd38b608f1e01949227842dcefb27867ecf3d7). Negative changes mean less time. We measured fresh processes on identical bytecode, randomized the order separately for each input and reversed it in the following round. Entries show the median paired change with the central 95% of 4,000 bootstrap medians. Totals compare sums within each round.
+
+Across Minis D, E and F we ran 48, 48, 54 and 48 EarleyBoyer pairs in table order, with 192, 156, 192 and 198 application rounds. The repetitions used 176 rounds on E and F, then 100 and 90 on E. The increment reduced retired instructions on EarleyBoyer by 2.420%, 2.422% and 2.505% on D, E and F. Function 385’s hot code shrank from 5,568 to 5,408 bytes and its fallback code grew from 8,476 to 8,716 bytes. All eight fixed V8-v7 inputs together took 0.507% less CPU time on E (0.412 to 0.668% less, eight rounds).
+
+The immediate version raised CPU time on protocol parsing and the access log in both comparisons. The access log compiled zero functions. Setting `IBEX_JIT_NO_PACKED_OVERFLOW=1` on the same binary on E removed the EarleyBoyer improvement. Switching the optimization on saved 2.329% CPU on EarleyBoyer in 12 rounds and changed the five applications’ total CPU by −0.019% (−0.104 to +0.043) in 168 rounds. The difference between binaries cannot be attributed solely to the generated code.
+
+### Checking the increment in applications
+
+| Application | CPU, 198 pairs | CPU, 90 more pairs | CPU, two copies per build | Higher resolution in-app time |
+|---|---:|---:|---:|---:|
+| protocols-msgpack-xml-csv | +0.408% (+0.192 to +0.583) | +0.246% (+0.002 to +0.507) | +0.229% (+0.065 to +0.334) | +0.334% (+0.188 to +0.463) |
+| graphql-engine | +0.211% (+0.010 to +0.338) | +0.271% (+0.114 to +0.405) | +0.148% (+0.039 to +0.274) | — |
+| react-dom-ssr | −0.392% (−0.485 to −0.228) | −0.485% (−0.623 to −0.336) | −0.332% (−0.493 to −0.178) | −0.605% (−0.724 to −0.453) |
+| server-access-log | −0.097% (−0.499 to +0.178) | −0.059% (−0.362 to +0.206) | −0.194% (−0.469 to +0.051) | +0.037% (−0.146 to +0.239) |
+| server-position-feed | −0.152% (−0.291 to +0.247) | −0.054% (−0.285 to +0.038) | — | −0.036% (−0.206 to +0.123) |
+| prettier-format-js | +0.039% (−0.054 to +0.205) | +0.113% (−0.167 to +0.280) | — | +0.004% (−0.079 to +0.117) |
+
+Each Mini also ran 112 rounds on four applications with two copies of each build. We randomized the four paths per input and rotated each through every position. The CPU column compares the sums for the two copies of each build in each round. The final column uses a separate 152 pairs per Mini. We replaced the two millisecond clock reads in three standalone applications with `__ibex_now_ms`. The two servers already used it. The protocol parser’s compilation trace, including hot and fallback sizes, was identical for the original build and both final experiments.
+
+In a separate test on 450b, we varied the minimum span for four-entry traversal history in the x86-64 JIT. Each of 18 rounds ran the original binary and eight settings on fixed EarleyBoyer work. The best median CPU change was −0.063% (−0.437 to +0.261) at 1,536. Values below 1,024 were diagnostic only because the current prefetch code assumes at least 1,024 bytes. We kept the existing threshold.
+
+### Comparing the unchanged runtime with Bun and Node
+
+Each engine ran V8-v7 three times per machine, once in each position. The M6 columns show medians over D and F, the 450b columns over one Ryzen host. Higher scores are better. The overall score is separate from the eight individual comparisons.
+
+| V8-v7 | M6 Ibex | Bun 1.5.0 | Node 26.15.1 | 450b Ibex | Bun 1.5.0 | Node 26.15.1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 10135 | **74508.5** | 66387 | **46577** | 45338 | 37162 |
+| DeltaBlue | 13544.5 | 110787 | **167351.5** | **97967** | 69794 | 90707 |
+| Crypto | 32211.5 | **104409.5** | 68301 | **58253** | 53580 | 48121 |
+| RayTrace | 29591 | **232134.5** | 207567 | 76959 | **109518** | 103968 |
+| EarleyBoyer | 21600 | 131212.5 | **135704** | 56342 | **72764** | 70945 |
+| RegExp | **38107** | 33484.5 | 22741 | **19891** | 18438 | 10414 |
+| Splay | 33982 | **45923** | 37000.5 | **44326** | 25693 | 17651 |
+| NavierStokes | **78351** | 56985.5 | 66260.5 | **69234** | 42993 | 48282 |
+| Score | 27323.5 | **85256.5** | 74914.5 | **53833** | 47826 | 42599 |
+
+Ibex led both peers on 2 of eight individual scores on the M6 and 6 of eight on 450b. On the standard in-app timers it led on 1 and 2 of 13 applications. Whole-process timings gave 10 and 13 leads, respectively. Ties count as zero leads.
+
+One-minute load averages ranged from 8.0 to 13.4 on D and 6.0 to 7.3 on F. These machines are shared. Treat small leads as uncertain.
+
+The tables show milliseconds, lower is better. Each application uses the median of host medians. Per host and engine we took 48 samples per standalone application and 36 for the last three, with two warmups and eight timed iterations for each of those three.
+
+| M6 app, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 9 | **7** | 14.5 | **12.8762** | 19.0168 | 44.3025 |
+| react-dom-ssr | 22.5 | **16** | 21 | **29.3048** | 32.2095 | 54.5954 |
+| edge-api-hono | 4.5 | 4.5 | 4.5 | **7.8023** | 15.4072 | 31.9367 |
+| graphql-engine | 28.5 | **23.5** | 24.75 | **35.4753** | 43.7524 | 60.2516 |
+| search-etl-minisearch | 26.25 | **25** | 32.5 | **29.7572** | 37.0047 | 61.099 |
+| css-linter-postcss | 19.25 | **12** | 13.5 | **23.8484** | 27.481 | 47.9451 |
+| prettier-format-js | 75.5 | **45.75** | 46 | 85.1909 | **66.7167** | 84.5494 |
+| async-sse-pipeline | 4 | **3** | 4 | **7.4171** | 14.0444 | 30.8897 |
+| protocols-msgpack-xml-csv | 34.25 | **18.75** | 22.75 | 39.1409 | **31.8185** | 52.2093 |
+| spatial-delaunay-rbush | 17.25 | **10** | 13 | 19.8737 | **19.1171** | 35.5959 |
+| exact3-shop-page | 0.1905 | **0.1895** | 0.2865 | **5.3295** | 16.839 | 27.4275 |
+| server-access-log | **0.406** | 0.4245 | 0.6905 | **8.697** | 22.0485 | 35.3095 |
+| server-position-feed | 0.685 | **0.4905** | 0.871 | **12.078** | 24.106 | 38.825 |
+
+| 450b app, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 29 | **19.7771** | 35.8027 | 61.7635 |
+| react-dom-ssr | 43 | **32** | 40 | **54.6483** | 64.9538 | 81.9792 |
+| edge-api-hono | 11 | **10** | 14 | **18.0334** | 31.8606 | 45.2844 |
+| graphql-engine | **46** | 47 | 50 | **61.1244** | 85.5023 | 101.9188 |
+| search-etl-minisearch | 44 | **42** | 56 | **51.5167** | 67.4213 | 93.2473 |
+| css-linter-postcss | 30 | **22** | 32 | **38.511** | 47.4466 | 67.9322 |
+| prettier-format-js | 120 | 103 | **98.5** | **137.7075** | 150.4491 | 158.0911 |
+| async-sse-pipeline | 8 | **6** | 10 | **15.5731** | 28.3631 | 45.6547 |
+| protocols-msgpack-xml-csv | 54 | **40** | 57 | **63.7157** | 68.9226 | 96.059 |
+| spatial-delaunay-rbush | 26 | **22** | 34.5 | **33.4067** | 44.5695 | 67.1735 |
+| exact3-shop-page | 0.484 | **0.443** | 0.743 | **10.901** | 25.872 | 40.526 |
+| server-access-log | **1.029** | 1.186 | 1.985 | **18.336** | 35.152 | 59.888 |
+| server-position-feed | 1.415 | **0.99** | 1.709 | **22.861** | 33.053 | 54.455 |
+
+The ten standalone apps normally read a millisecond clock. We also used `__ibex_now_ms` and `performance.now` for their two timing reads. The repeat rotated Bun, Node and two identical copies of Ibex over 32 rounds per host. Counting the first Ibex copy in the comparison column and retaining the last three app timings gives 3 of 13 in-app leads on M6 and 2 of 13 on 450b.
+
+### Controls and reproduction
+
+We built with Rust 1.99.1 and `cargo build --offline --locked --release -j 6 -p ibex-cli -p ibex-compiler-cli --features jit --bin ibex3 --bin ibex3c`, then rebuilt the runner for each change. Paired comparisons used `--jit --print-fuel`, adding `--no-lockdown --max-heap-mb 512` for fixed V8-v7 work. All paired runs checked answers and fuel. The engine comparison rebuilt the standalone apps locally on each host. The JavaScript bundle hashes matched across architectures. The bytecode hashes differed between macOS and Linux. Both final ARM64 changes left the release executable on 450b byte-for-byte identical.
+
+Both final builds on D, F and 450b matched the interpreter on 13 applications at default settings, thresholds 2 through 128 in powers of two, and with either register forwarding or packed overflow updates disabled. A separate conversion, overflow, accessor and frozen-property probe matched Bun and Node and used 448 fuel units in every Ibex mode, including GC stress. A regression test on D compared results and fuel at five budgets. Both builds passed 228 SSA tests on D and 885 on 450b, with and without GC stress, plus the VM, C ABI parity and fuel checks.
+
+See `armOverflowUpdates` in the [measurements](results-js-engines-m6-jit-followup.json) for source and executable hashes, checks, samples, run order and counters. The engine tables above use `enginesComparison`. The separate `compactComparisons` run used the immediate version on D and F.

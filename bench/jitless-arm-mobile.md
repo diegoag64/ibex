@@ -31,6 +31,30 @@ We repeated the same groups and 13 bytecode inputs with a new seed on each devic
 
 Entries show the median change across rounds and a central 95% interval from 4,000 bootstrap resamples. Negative time changes favor the JIT. Each in-app comparison uses the geometric mean of application time ratios within a round. Elapsed and CPU times use the ratio of sums. Memory uses the ratio of mean process peaks. See `exactPinD35921cb` in the [per-launch data](results-android-jit-trial.json).
 
+### Android elapsed time and memory by application
+
+On both phones, only **MiniSearch, Delaunay/RBush and protocol parsing** had lower elapsed time with the JIT and a 95% interval below zero. PostCSS took longer with the JIT on both. On the Pixel 10a both React workloads also took longer, even though neither compiled a function. These application-level intervals are descriptive and have no correction for multiple comparisons.
+
+The table uses the same 36 paired rounds per phone at `d35921cb`. Each time cell shows the median percentage change in fresh-process elapsed time with the experimental JIT enabled and the 95% interval. Memory is the median paired change in peak RSS. The function count comes from the separate JIT probe. All changes are relative to the interpreter.
+
+| Application | Compiled functions | Pixel 5 time | Pixel 10a time | Pixel 5 memory | Pixel 10a memory |
+|---|---:|---:|---:|---:|---:|
+| exact3-shop-page | 0 | +16.1% (−4.3 to +86.9) | +0.1% (−6.8 to +1.8) | +7.4% | +6.8% |
+| react-tsx-native | 0 | +3.6% (−9.7 to +19.1) | +3.0% (+0.8 to +5.0) | +6.0% | +6.8% |
+| react-dom-ssr | 0 | +1.3% (−16.6 to +12.1) | +4.4% (+2.2 to +6.1) | +6.6% | +6.8% |
+| async-sse-pipeline | 0 | +10.3% (−9.7 to +31.1) | +0.9% (−14.1 to +2.7) | +4.0% | +3.1% |
+| css-linter-postcss | 5 | +15.4% (+2.3 to +27.7) | +5.5% (+4.7 to +8.0) | +9.4% | +8.6% |
+| edge-api-hono | 0 | −5.6% (−12.8 to +4.6) | −2.0% (−21.9 to +0.4) | +4.7% | +4.0% |
+| graphql-engine | 2 | +4.1% (−1.1 to +9.7) | +3.2% (−0.1 to +4.5) | +9.6% | +8.6% |
+| prettier-format-js | 17 | +3.3% (−1.4 to +8.5) | +3.2% (+0.9 to +4.4) | +7.0% | +6.5% |
+| protocols-msgpack-xml-csv | 10 | −8.4% (−15.0 to −4.9) | −4.9% (−5.5 to −3.0) | +8.5% | +8.1% |
+| search-etl-minisearch | 4 | −30.9% (−34.7 to −26.5) | −23.4% (−24.5 to −22.6) | +9.1% | +9.2% |
+| server-access-log | 0 | −1.9% (−11.9 to +29.1) | −1.1% (−3.4 to +1.5) | +3.5% | +3.3% |
+| server-position-feed | 1 | +0.8% (−22.9 to +24.3) | +1.7% (−1.2 to +2.7) | +7.2% | +5.2% |
+| spatial-delaunay-rbush | 25 | −23.7% (−34.2 to −13.3) | −27.7% (−28.7 to −19.7) | +15.7% | +15.5% |
+
+On December 20 we checked [Exact `bc0577a4`](https://github.com/expo/exact/commit/bc0577a409754a78848e5643734fe474ea613b6b) using the [locked dependency command](#android-interpreter-and-experimental-jit-on-december-18). Both lockfiles still pin `d35921cb`. After normalizing checkout paths, the two Android runtime trees and the iOS session tree matched the previous check at `ad735ef6` line for line. All three exclude JIT, Node-API, libuv and the compiler.
+
 ## Android at Exact’s Ibex pin on December 19
 
 **Keep the interpreter on Android.** On [Ibex `fc1c13a4`](https://github.com/expo/ibex/commit/fc1c13a4f6123d45f9f3cdc4b120db47ce20ca67), the Exact shop page, native React TSX and React server rendering again compiled zero functions. The experimental JIT increased CPU time and peak resident memory for these three workloads on both devices. Total elapsed time for the group increased on Pixel 10a. The Pixel 5 interval includes no change. MiniSearch and Delaunay/RBush account for the overall JIT gain.
