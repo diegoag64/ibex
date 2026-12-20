@@ -95,7 +95,7 @@ impl Arm64Emitter<'_> {
             if saved_method {
                 EMITTED.set(EMITTED.get() | 64);
             }
-            self.method(obj, atom, ic, miss, false);
+            self.method(obj, atom, ic, miss, None);
             self.store_gp(dst, 5);
             return;
         }
@@ -158,21 +158,34 @@ impl Arm64Emitter<'_> {
 
     // @ref LLP 0032.002#2.1 — only a live prototype data hit can skip the
     // helper. Both paths must check the actual closure before calling it.
-    pub(super) fn method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label, for_call: bool) {
+    pub(super) fn method(&mut self, obj: ValId, atom: u16, ic: u8, miss: Label, call_pc: Option<u32>) {
         let direct = self.method_pic(ic);
         let done = self.buf.new_label();
         if direct {
             let slow = self.buf.new_label();
             self.load_gp(6, obj);
+            #[cfg(target_os = "macos")]
+            let cached = self.lir.method_cache
+                .filter(|p| p.ic == ic && p.atom == atom && Some(p.pc) == call_pc);
+            #[cfg(target_os = "macos")]
+            if let Some(p) = cached {
+                p.probe(&mut Arm64Asm::new(&mut self.buf), slow, done);
+            }
             self.load_pic(4, ic);
             method_hit(&mut Arm64Asm::new(&mut self.buf), slow);
+            #[cfg(target_os = "macos")]
+            if cached.is_some() {
+                let mut a = Arm64Asm::new(&mut self.buf);
+                a.cbz_w(5, slow);
+                super::forward::roots::remember(&mut a);
+            }
             self.buf.set_section(Section::Far);
             self.buf.bind(slow);
         }
         self.probe_field(obj, atom, ic, miss);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.ldr_x(5, X_SP, 0);
-        if for_call {
+        if call_pc.is_some() {
             // @ref LLP 0032.002#2.3 — match method_hit after the helper.
             // A prototype hit already constructed an object and preserved X6.
             a.cmp_pointer_tag(5, X_SCR2, VAL_PTAG_OBJECT);

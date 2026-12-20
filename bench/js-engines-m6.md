@@ -14421,3 +14421,19 @@ The interpreter can resolve a relative array read through two guarded calls and 
 Both Minis retired about 6.9% fewer instructions in Prettier and 1.2–1.3% fewer in the shop. On E alone, protocols and React DOM took 0.74% and 0.58% more CPU. Neither increase held across hosts. F had much heavier background traffic. In a separate 114-triple comparison on E, adding layout reuse to the rest change cut long shop execution 1.80% (0.31 to 2.36%). The complete change against the parent remains inconclusive on that measure.
 
 JIT checks on D and 450b found no clear change to either suite total. The initial ten pairs on D suggested a 3.25% EarleyBoyer slowdown. In 44 more pairs the change was −1.76% (−4.21 to +1.55%) with nearly unchanged instruction counts. See `interpreterRowsAndIndices` in [the paired measurements](results-js-engines-m6-jit-followup.json) for inputs, launch order, individual times, counters and 95% bootstrap intervals.
+
+## Keeping loop methods in traced roots on macOS ARM64
+
+After a verified lookup, the JIT can keep a prototype and its method in two GC roots for the rest of the caller's activation. A forwarded call can do the same for each of four child shapes. Each reuse checks the receiver, shape, prototype identity and mutation epoch. The regression test changes both methods during a loop, installs an accessor and compares pauses at short fuel budgets.
+
+Minis D and E each ran 15 balanced triples of all fixed V8 workloads and 54 of all applications. The table shows median changes in process CPU with 95% bootstrap intervals. The machines were shared and E came under heavy build load during the V8 run.
+
+| Workload | Change from parent `0f8c80ff` | Change from fixed `4e00e064` |
+| --- | ---: | ---: |
+| Richards | −7.14% (−10.83 to −4.63%) | −21.73% (−23.83 to −19.55%) |
+| All eight fixed V8 workloads | −1.25% (−1.69 to −0.84%) | −14.88% (−15.64 to −14.10%) |
+| All 13 applications | −0.13% (−1.03 to +1.16%) | −0.48% (−1.39 to +0.25%) |
+
+For Richards, a separate 30 triples per Mini gave a smaller 4.48% reduction from the parent (3.11 to 5.58%). The reduction was 4.25% (2.54 to 5.72%) against the same executable with both caches disabled. Both machines retired 3.3% fewer instructions. On D the initial spatial test took 2.47% more CPU. That increase did not hold across hosts or in 114 more triples on D.
+
+On 450b the x86-64 ELF `.text` sections match exactly. Ten V8 pairs and 48 application pairs showed no clear change to either total, though DeltaBlue and PostCSS measured 0.95% and 0.63% higher respectively. The [paired measurements](results-js-engines-m6-jit-followup.json) under `armRootedMethods` include the individual timings, counters, controls and code hashes.

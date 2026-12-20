@@ -215,7 +215,7 @@ impl Arm64Emitter<'_> {
             && std::env::var_os("IBEX_JIT_NO_RESULT_GLOBAL").is_none()
         {
             let miss = self.exit_stub(deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
-            self.method(*obj, *atom, *ic, miss, false);
+            self.method(*obj, *atom, *ic, miss, None);
             self.guard_native(5, ibex_vm::builtin_ids::BuiltinId::MathSqrt as u32, miss);
             self.load_gp(0, *arg);
             let mut a = Arm64Asm::new(&mut self.buf);
@@ -635,7 +635,7 @@ impl Arm64Emitter<'_> {
                 post_pc,
                 deopt,
             } if args.len() <= 2 && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc => {
-                self.method(*obj, *atom, *ic, miss, true);
+                self.method(*obj, *atom, *ic, miss, Some(*bc_pc));
                 #[cfg(test)]
                 METHOD_ARITIES.set(METHOD_ARITIES.get() | (1 << args.len()));
                 (Some(*obj), args, *dst_bc_reg, *bc_pc, *post_pc, *deopt)

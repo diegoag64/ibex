@@ -2,6 +2,7 @@
 use super::*;
 pub(crate) mod transfer;
 mod returned;
+pub(crate) mod roots;
 use crate::arch::forward::{Branch, Fields, Source};
 use returned::Leaf;
 pub(crate) use returned::Relay;
@@ -29,6 +30,8 @@ pub(crate) struct Forward {
     out: u8,
     fields: Option<Fields>,
     leaves: Vec<Leaf>,
+    children: Vec<roots::Child>,
+    epoch: u32,
 }
 
 impl Forward {
@@ -142,6 +145,8 @@ impl Forward {
                 call,
                 post,
                 out,
+                children: Vec::new(),
+                epoch: vm.shapes.proto_mutation_epoch,
                 fields: None,
                 // Isolate each possible prototype method for selection.
                 // Emission rechecks the actual target and receiver layout.
@@ -282,22 +287,7 @@ impl Forward {
         a.movk_x(6, (VAL_PTAG_OBJECT >> 48) as u16, 48);
         a.ldr_x(12, X_VM, VM_OFF_FUNCS as u32);
         a.add_x_offset(13, 12, 2, self.id * SIZE_FUNC_EXEC_META as u32);
-        a.ldr_x(4, 13, FM_OFF_ICS as u32);
-        a.cbz_x(4, miss);
-        a.add_x_imm(4, 4, u32::from(self.site) * SIZE_PIC4 as u32);
-        super::fields::method_hit(a, miss);
-        a.cbz_w(5, miss);
-        a.add_x_uxtw(0, X_CAGE, 5);
-        a.ldrb_w(1, 0, 0);
-        a.cmp_w_imm(1, u32::from(CELL_CLOSURE));
-        a.b_cond(ArmCond::Ne, miss);
-        a.ldr_w(1, 0, CL_OFF_MOD_ID as u32);
-        a.cmp_w_const(1, 2, self.module);
-        a.b_cond(ArmCond::Ne, miss);
-        a.ldr_w(3, 0, 4);
-        a.ldr_w(2, X_VM, VM_OFF_NUM_FUNCS as u32);
-        a.cmp_w(3, 2);
-        a.b_cond(ArmCond::Cs, miss);
+        self.child_method(a, miss);
         // The alternate arm stages an object and its pending stores.
         // Leave those to the normal path. Only the literal arm can finish
         // inside the published wrapper with no further calls.
