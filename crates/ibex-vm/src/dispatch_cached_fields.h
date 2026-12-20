@@ -983,6 +983,12 @@ static uint8_t *writable_bytes(const VmState *vm, const uint8_t *cage, uint64_t 
  * from verified bytecode. The taken test enters the body. The forward
  * jump on its other arm bounds every read through the final backedge. */
 enum {
+    WRITE_EXIT = OP_LEN_JMP8 + OP_LEN_GET_BY_ID8 + OP_LEN_GET_BY_VAL +
+                 OP_LEN_CALL_THIS1 + OP_LEN_INC_DEC + OP_LEN_JMP8
+};
+uint32_t ibex_write_rows(VmState *, CallFrame *, const uint8_t *, uint32_t);
+
+enum {
     ROW_ENTER = OP_LEN_JLESS8 + OP_LEN_JMP8,
     ROW_TARGET = 2 * OP_LEN_ADD + OP_LEN_LOAD_ONE,
     ROW_COSTS = OP_LEN_GET_BY_VAL + OP_LEN_STRICT_NEQ + OP_LEN_ADD + OP_LEN_GET_BY_VAL +

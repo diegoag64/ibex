@@ -4,6 +4,8 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 ## Interpreter builds on December 20, 2026
 
+The [string writer change](js-engines-m6.md#string-writes-in-the-arm64-interpreter) passed release builds for ARM64 iOS and Android with Exact’s features. The dependency trees matched the preceding builds and excluded the JIT, compiler, Node-API and libuv. The React DOM and Exact shop results are macOS measurements. Neither device has been retimed with this change.
+
 The [Map key scan](js-engines-m6.md#scanning-map-keys-in-the-arm64-interpreter) passed both release VM library builds with Exact’s features listed below. The stripped Android CLI grew by 5,264 bytes to 3,582,312 bytes and retained 16 KiB alignment. We measured execution on the M6 Macs only.
 
 Both release VM libraries passed again with the [edit-distance loop](js-engines-m6.md#byte-backed-edit-distance-in-the-interpreter) and the same feature sets below. The stripped Android CLI grew by 6,208 bytes to 3,577,048 bytes. All load segments retained 16 KiB alignment. This measures the CLI separately from Exact. The MiniSearch timings are from macOS.

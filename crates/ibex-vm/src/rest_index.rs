@@ -1,4 +1,5 @@
-//! @ref LLP 0032.002#2.4 — prove a single rest argument reaches a relative array read.
+//! @ref LLP 0032.002#2.4 — prove relative array reads through a rest argument.
+//! Also classify simple captured string writes for the interpreter.
 //! No IC, heap address or function identity is needed for these local proofs.
 use ibex_bc::decode::{DecodedInst, DecodedOp::*};
 
@@ -8,6 +9,8 @@ const WRAPPER: u8 = 32;
 const SELECTOR: u8 = 33;
 #[cfg(not(feature = "jit"))]
 const RELATIVE: u8 = 34;
+#[cfg(not(feature = "jit"))]
+const APPEND_STRING: u8 = 35;
 
 #[cfg(not(feature = "jit"))]
 pub(crate) fn classify(f: &mut crate::abi::FuncExecMeta, code: &[u8], handlers: u16) {
@@ -20,6 +23,16 @@ pub(crate) fn classify(f: &mut crate::abi::FuncExecMeta, code: &[u8], handlers: 
         return;
     };
     match (op, f.num_params, f.num_ics) {
+        (Opcode::GetUpval, 1, 0)
+            if f.flags & !FLAGS == 0 && code.get(3) == Some(&(Opcode::LoadNull as u8)) =>
+        {
+            if let Ok(ins) = decode_all(code)
+                && let Some(slot) = string_update(&ins)
+            {
+                f.pad0 = APPEND_STRING;
+                f.pad1 = u32::from(slot);
+            }
+        }
         (Opcode::NewRestArray, 2, 2) if f.flags & !(FLAGS | ibex_bc::FUNC_FLAG_NEEDS_ARGC) == 0 => {
             if let Ok(ins) = decode_all(code)
                 && let Some(slot) = forward_path(&ins)
@@ -317,6 +330,136 @@ fn forwarding_rechecks_captures_builtins_and_fuel() {
         assert!(matches!(result, RunOutcome::Completed(_)));
         paused.push(vm.fuel_spent());
         assert_eq!(vm.get_global("answer").as_f64(), Some(8.0));
+        paused
+    };
+    for step in [1, 2, 3, 7, 23, u64::MAX] {
+        assert_eq!(
+            run(true, step, false),
+            run(false, step, false),
+            "step {step}"
+        );
+    }
+    assert_eq!(run(true, u64::MAX, true), run(false, u64::MAX, true));
+}
+
+// @ref LLP 0007.015#2.3 — replace a primitive string in one closed-over cell.
+#[cfg(not(feature = "jit"))]
+fn string_update(ins: &[DecodedInst]) -> Option<u8> {
+    let [get, null, test, load, add, store, yes, ret] = ins else {
+        return None;
+    };
+    let GetUpval { dst: cell, idx } = get.op else {
+        return None;
+    };
+    let LoadNull(n) = null.op else { return None };
+    let LoadCell {
+        dst: left,
+        cell: read,
+    } = load.op
+    else {
+        return None;
+    };
+    let Add { dst: joined, a, b } = add.op else {
+        return None;
+    };
+    let LoadTrue(value) = yes.op else { return None };
+    (cell != 0
+        && n != 0
+        && n != cell
+        && read == cell
+        && left != cell
+        && left != 0
+        && a == left
+        && b == 0
+        && joined != cell
+        && test.op
+            == (JStrictEq {
+                a: 0,
+                b: n,
+                target: yes.pc,
+            })
+        && store.op == (StoreCell { cell, val: joined })
+        && ret.op == Ret(value))
+    .then_some(idx)
+}
+
+#[cfg(all(test, not(feature = "jit")))]
+#[test]
+fn append_rechecks_captures_hooks_and_fuel() {
+    use crate::{RunOutcome, Vm, VmConfig};
+    let src = r#"
+        "use strict";
+        function sink() {
+            let text = "";
+            return {
+                write(s) { if (s !== null) text += s; return true; },
+                read() { return text; }
+            };
+        }
+        // Passing the cursor keeps the increment generic.
+        function send(out, a, i) {
+            for (; i < a.length - 1; ++i) out.write(a[i]);
+        }
+        let a = [], expected = "";
+        for (let j = 0; j < 160; ++j) {
+            a.push("abcdefghijklmno");
+            expected += "abcdefghijklmno";
+        }
+        a.push("omitted");
+        const out = sink(), other = sink();
+        send(out, a, 0);
+        if (out.read() !== expected) throw 1;
+        const copy = out.read();
+        send(out, ["A", "B", null, "C", "🚀", 4, "D", "end"], 0);
+        if (copy !== expected || out.read() !== expected + "ABC🚀4D") throw 2;
+        out.write = other.write;
+        let calls = 0;
+        Object.defineProperty(a, "37", {get() { ++calls; return "abcdefghijklmno"; }});
+        send(out, a, 0);
+        if (other.read() !== expected || calls !== 1) throw 3;
+        Object.defineProperty(out, "write", {get() { ++calls; return other.write; }});
+        send(out, ["1", "2", "3"], 0);
+        if (other.read() !== expected + "12" || calls !== 3) throw 4;
+        globalThis.answer = calls;
+ "#;
+    let code = ibex_compile::compile_source(
+        src,
+        &ibex_compile::CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let run = |enabled: bool, step: u64, stress: bool| {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: step,
+            ..Default::default()
+        })
+        .unwrap();
+        vm.load_module(code.clone()).unwrap();
+        vm.verify_all_modules().unwrap();
+        let funcs = &mut vm.modules[0].funcs;
+        assert!(funcs.iter().any(|f| f.pad0 == APPEND_STRING));
+        if !enabled {
+            for f in funcs.iter_mut() {
+                if f.pad0 == APPEND_STRING {
+                    f.pad0 = 0;
+                }
+            }
+        }
+        vm.heap.gc_stress = stress;
+        vm.state.gc_stress = u32::from(stress);
+        let mut paused = Vec::new();
+        let mut result = vm.run_loaded_module_stepped().unwrap();
+        while matches!(result, RunOutcome::OutOfFuel) {
+            paused.push(vm.fuel_spent());
+            assert!(paused.len() < 5000);
+            result = vm.resume_with_fuel(step).unwrap();
+        }
+        assert!(matches!(result, RunOutcome::Completed(_)));
+        paused.push(vm.fuel_spent());
+        assert_eq!(vm.get_global("answer").as_f64(), Some(3.0));
         paused
     };
     for step in [1, 2, 3, 7, 23, u64::MAX] {

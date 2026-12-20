@@ -917,10 +917,18 @@ int ibex_jit_compare_prefix(VmState *vm, uint64_t *regs, uint64_t args) {
     return 1;
 }
 
+#endif
+
+#if defined(IBEX_JIT) || defined(__aarch64__)
 /* @ref LLP 0032.003#2.3 — the caller guards the array, the closure and the
  * first argument. Only append inline strings, which cannot alias the tip.
  * No VM call, collector or fuel stop can observe the intermediate values. */
-uint32_t ibex_jit_append_strings(VmState *vm, uint8_t *cage, uint64_t acc,
+#ifdef IBEX_JIT
+uint32_t ibex_jit_append_strings(
+#else
+static uint32_t append_strings(
+#endif
+                                 VmState *vm, uint8_t *cage, uint64_t acc,
                                  const uint32_t *slots, uint64_t *out, uint32_t count) {
     const uint8_t *a = cage + (uint32_t)acc;
     uint32_t am, ext, handle, used, units, bytes;
@@ -1286,5 +1294,78 @@ uint32_t ibex_jit_record_compare(VmState *vm, CallFrame *fp, uint64_t layout, ui
     return ibex_aot_record_differences(vm, vm->cage_base, &ics[global], &ics[method], (uint16_t)extra,
         regs[a], &ics[left], regs[b], &ics[right], skip ? vm->mod_strings[skip - 1] : 0u,
         skip != 0, fused, &regs[acc], &vm->fuel_budget_left);
+}
+#endif
+
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+/* @ref LLP 0032.003#2.3 — the caller checked a taken JLess8 to the lookup. */
+uint32_t ibex_write_rows(VmState *vm, CallFrame *fp, const uint8_t *test, uint32_t budget) {
+    if (budget <= 2u || vm->gc_stress || fp + 1 >= vm->frames_end || fp->mod_id != vm->cur_module_id) return budget;
+    enum { APPEND_STRING = 35, /* rest_index.rs */
+           BACK = OP_LEN_GET_LENGTH + OP_LEN_ADD_I8_N + OP_LEN_JLESS8 +
+                  OP_LEN_JMP8 + OP_LEN_GET_BY_ID8 + OP_LEN_GET_BY_VAL +
+                  OP_LEN_CALL_THIS1 + OP_LEN_INC_DEC };
+    const uint8_t *get = test + OP_LEN_JLESS8 + OP_LEN_JMP8;
+    const uint8_t *item = get + OP_LEN_GET_BY_ID8;
+    if (*item != OP_GET_BY_VAL || item[3] != test[1]) return budget;
+    const uint8_t *call = item + OP_LEN_GET_BY_VAL;
+    if (*call != OP_CALL_THIS1 || call[2] != get[1] || call[3] != get[2] || call[4] != item[1]) return budget;
+    const uint8_t *inc = call + OP_LEN_CALL_THIS1;
+    if (*inc != OP_INC_DEC || inc[1] != test[1] || inc[2] != test[1] || inc[3] != 1) return budget;
+    const uint8_t *back = inc + OP_LEN_INC_DEC;
+    if (*back != OP_JMP8 || (int8_t)back[1] != -BACK) return budget;
+    const uint8_t *len = back - BACK;
+    if (*len != OP_GET_LENGTH || len[1] != test[2] || len[2] != item[2]) return budget;
+    const uint8_t *sub = len + OP_LEN_GET_LENGTH;
+    if (*sub != OP_ADD_I8_N || sub[1] != len[1] || sub[2] != len[1] || sub[3] != 255u) return budget;
+    uint8_t bound = test[2], array = len[2], index = test[1];
+    const uint8_t live[7] = {bound, array, index, call[1], call[2], call[3], call[4]};
+    uint64_t used = 0;
+    for (unsigned j = 0; j < 7; ++j) {
+        if (live[j] >= 64u || (used & (UINT64_C(1) << live[j]))) return budget;
+        used |= UINT64_C(1) << live[j];
+    }
+    uint8_t *cage = vm->cage_base;
+    uint64_t *regs = fp->regs;
+    uint64_t ary = regs[array], obj = regs[call[3]], method;
+    if ((ary & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)ary] != CELL_ARRAY ||
+        (obj & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)obj] != CELL_OBJECT ||
+        !inline_pic_get_obj(vm, cage, obj, vm->funcs[fp->fn_id].ics + get[4], &method) ||
+        (method & PTAG_MASK) != PTAG_OBJECT) return budget;
+    uint32_t length = rd_u32(cage + (uint32_t)ary + OFF_HDR_EXTRA);
+    double d = u64_to_f64(regs[index]);
+    if (length < 2 || !(d >= 0 && d < (double)(length - 1)) || (double)(uint32_t)d != d ||
+        regs[bound] != f64_to_u64((double)(length - 1))) return budget;
+    uint32_t i = (uint32_t)d;
+    const uint32_t *items = scan_value_slots(cage, ary, length);
+    if (!items || (items[i] & STAG_MASK) != STAG_STRING) return budget;
+    const uint8_t *cl = cage + (uint32_t)method;
+    if (*cl != CELL_CLOSURE || rd_u32(cl + OFF_CL_MOD_ID) != vm->cur_module_id) return budget;
+    uint32_t id = rd_u32(cl + OFF_HDR_EXTRA);
+    if (id >= vm->num_funcs) return budget;
+    const FuncExecMeta *f = &vm->funcs[id];
+    if (f->init_kind != APPEND_STRING || !f->code || f->aot_fn || (rd_u32(cl) >> 16) <= f->init_data ||
+        vm->reg_stack_end - regs < fp->num_regs + f->num_regs) return budget;
+    uint32_t cap = rd_u32(cl + OFF_CL_UPVALS + 4u * f->init_data);
+    if ((cap & STAG_MASK) != STAG_CELL) return budget;
+    uint32_t cell = cap & ~STAG_MASK;
+    if (!cell || cage[cell] != CELL_UPVAL_CELL) return budget;
+    uint32_t sv = rd_u32(cage + cell + OFF_UPVAL_VALUE);
+    if ((sv & STAG_MASK) != STAG_STRING) return budget;
+    /* The helper pays for all but the last call and backedge. A miss
+     * leaves the local budget intact. The exit jump bounds the body,
+     * and the verified backedge bounds the header before test. */
+    vm->fuel_budget_left = budget;
+    uint64_t result;
+    uint32_t n = append_strings(vm, cage, unpack_sv(cage, sv), items + i, &result, length - 1 - i);
+    if (!n) return budget;
+    sv = (uint32_t)result | STAG_STRING;
+    memcpy(cage + cell + OFF_UPVAL_VALUE, &sv, 4);
+    check_write_barrier(vm, cage, cell, sv);
+    regs[index] = f64_to_u64((double)(i + n));
+    regs[call[2]] = method;
+    regs[call[4]] = unpack_sv(cage, items[i + n - 1]);
+    regs[call[1]] = ETAG_TRUE;
+    return vm->fuel_budget_left - 2u;
 }
 #endif

@@ -525,6 +525,14 @@ L_add_after_one:
                         const uint8_t *next = distance_row(vm, cage, ics, regs, ip, &budget);
                         NEXT_AT(next);
                     }
+                    if (ip[ROW_ENTER] == OP_GET_BY_ID8 && ip[OP_LEN_JLESS8 + 1] == WRITE_EXIT) {
+                        uint32_t left = ibex_write_rows(vm, fp, ip, budget);
+                        if (left != budget) {
+                            budget = left;
+                            if (vm->status != DISPATCH_OK) { vm->fp = fp; return vm->status; }
+                            NEXT_AT(ip);
+                        }
+                    }
                     if (ip[ROW_ENTER] == OP_GET_BY_VAL && ip[ROW_ENTER + OP_LEN_GET_BY_VAL] == OP_LOAD_NULL) {
                         uint32_t left = ibex_skip_nullish_rows(cage, regs, ip, budget);
                         if (left != budget) {

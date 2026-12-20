@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [batching string writes in the interpreter](#string-writes-in-the-arm64-interpreter) reduced React DOM process CPU time by 7.30% across two M6s. The 13 applications together used 11.09% less CPU than at `4e00e064` without a JIT.
+
 On December 20, 2026, [inlining a conditional update and its nested call](#conditional-updates-on-macos-arm64) brought Richards CPU time down 10.40% from the fixed baseline. The application suite was flat against the preceding commit.
 
 On December 20, 2026, [scanning Map keys in the ARM64 interpreter](#scanning-map-keys-in-the-arm64-interpreter) reduced MiniSearch CPU by another 7.40%. Together with [byte-backed edit distance](#byte-backed-edit-distance-in-the-interpreter) and the earlier interpreter changes, MiniSearch used 34.04% less CPU than at `4e00e064`.
@@ -14451,3 +14453,13 @@ Two M6 Minis ran the same macOS JIT release against parent `95aa530f` and fixed 
 In a separate 24 triples per host, EarleyBoyer took 4.91% less CPU than the parent (3.70 to 5.69%) and 5.66% less than the same executable with pair construction disabled (5.08 to 7.27%). Retired instructions fell from 30.77 to 29.27 billion on both hosts. The intervals for the suite totals against the parent include zero. RegExp remains uncertain at +1.71% (−0.14 to +6.24%) against the fixed baseline.
 
 On 450b the x86-64 machine code sections matched byte for byte. Ten V8 pairs and 48 application pairs showed no clear change to either total. Splay and access-log timings rose by 0.39% and 1.73% respectively in that sample despite identical code.
+
+## String writes in the ARM64 interpreter
+
+The interpreter can now recognize a counted walk that calls a string writer on successive array elements. It verifies the current method, the captured string, the array and the remaining fuel. When several strings fit in the active buffer it creates one final header. A hole, conversion or replacement method can still take the ordinary path. Both [mobile library builds](jitless-arm-mobile.md#interpreter-builds-on-december-20-2026) passed with the same dependencies.
+
+We measured the release without JIT support. Each round ran `4e00e064`, the parent `b82ecbb8` and this change in rotating order on one M6. Across 72 rounds on E and 108 on F, React DOM retired about 403 million instructions per run, down from 454 million. The median paired CPU change was −7.30% (95% interval −7.87% to −6.65%) from the parent and −9.30% from the fixed baseline. A separate 60-round high-resolution test on F measured −8.13% in the application itself (−11.47% to −2.97%). Total process CPU across 13 apps changed by −0.79% (−1.10% to −0.30%) from the parent and −11.09% (−11.57% to −10.72%) from the baseline. Exact shop used 4.60% less process CPU than at baseline. Its change from the parent was inconclusive.
+
+On E the eight fixed workloads together changed by +1.83% (−0.66% to +4.50%) from the parent in 15 rounds. EarleyBoyer cost 1.65% more. A 30-round repeat on F measured +0.18% (+0.05% to +0.51%) from the parent and +0.12% (−0.05% to +0.28%) from baseline. We are [tracking the increase](../issues/20261219-recover-fixed-workload-time-after-streamlining.md). Crypto initially cost 4.53% more than the baseline. A 24-round repeat on E measured +0.13% (−0.73% to +4.38%), leaving that difference unresolved.
+
+The ARM64 and Linux x86-64 JIT releases retained identical machine code to their respective parents. An initial ten pairs on D showed +3.72% fixed CPU despite the identical code. Eighteen more rounds with a duplicate parent measured +0.06% (−0.09% to +0.24%). See `interpreterStringWriters` in the [raw results](results-js-engines-m6-jit-followup.json). Intervals resample complete launch rotations within each host.
