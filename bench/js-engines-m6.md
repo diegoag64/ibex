@@ -14405,3 +14405,19 @@ D and F each ran 15 balanced triples of fixed V8 work and 54 of applications. Ea
 In 24 additional DeltaBlue triples per Mini, CPU time fell 4.62% against the parent (0.49 to 5.51%). Both Minis retired 4.7% fewer instructions. Disabling the change in the same binary gave a noisier comparison, with the enabled path at −5.10% (−7.57 to +0.13%). Shared build activity affected timings. The clearest incremental gain is in DeltaBlue.
 
 On 450b the first integration slowed RegExp by 2.20% in a three-way repeat. The revised build preserves the parent’s entire x86-64 ELF `.text` section byte for byte. Across 30 triples RegExp measured −0.89% and the two-workload sum with RayTrace measured −0.17% (−0.64 to +0.38%). Treat the difference as run variation.
+
+## Forwarding rest calls and reusing JSON layouts in the ARM64 interpreter
+
+The interpreter can resolve a relative array read through two guarded calls and reuse a nested record layout within one JSON input. The builds for this comparison omit the JIT. Minis E and F ran identical release executables, each with 90 balanced triples of all 13 applications, 18 triples of the fixed V8 workload and 108 triples of the longer shop test. The results are for macOS. Both ARM64 mobile VM builds passed with no JIT, compiler, Node-API or libuv in the normal dependency trees.
+
+| Workload and metric | Change from parent `2465c1dd` | Change from fixed `4e00e064` |
+| --- | ---: | ---: |
+| Prettier process CPU | −5.73% (−6.36 to −4.83%) | −8.14% (−8.75 to −7.51%) |
+| Exact shop process CPU | −1.22% (−2.66 to −0.15%) | −5.63% (−6.92 to −4.36%) |
+| Exact shop execution, 128 iterations | −0.57% (−4.34 to +2.50%) | −10.27% (−13.79 to −8.03%) |
+| All 13 applications, process CPU | −1.38% (−1.61 to −1.08%) | −10.13% (−10.37 to −9.86%) |
+| All eight fixed V8 workloads, process CPU | +0.97% (−1.38 to +1.73%) | −0.77% (−2.71 to +0.88%) |
+
+Both Minis retired about 6.9% fewer instructions in Prettier and 1.2–1.3% fewer in the shop. On E alone, protocols and React DOM took 0.74% and 0.58% more CPU. Neither increase held across hosts. F had much heavier background traffic. In a separate 114-triple comparison on E, adding layout reuse to the rest change cut long shop execution 1.80% (0.31 to 2.36%). The complete change against the parent remains inconclusive on that measure.
+
+JIT checks on D and 450b found no clear change to either suite total. The initial ten pairs on D suggested a 3.25% EarleyBoyer slowdown. In 44 more pairs the change was −1.76% (−4.21 to +1.55%) with nearly unchanged instruction counts. See `interpreterRowsAndIndices` in [the paired measurements](results-js-engines-m6-jit-followup.json) for inputs, launch order, individual times, counters and 95% bootstrap intervals.

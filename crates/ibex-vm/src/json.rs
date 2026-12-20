@@ -236,6 +236,8 @@ fn parse_with_caches<const KEYS: usize, const PRED: usize>(
         key_cache: [(0, 0, 0); KEYS],
         trans_cache: [(0, 0, 0, 0); KEYS],
         key_pred: [KeyPred::EMPTY; PRED],
+        #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+        layout: Default::default(),
     };
     let val = p.parse_value(vm)?;
     p.skip_ws();
@@ -311,7 +313,13 @@ impl KeyPred {
     };
 }
 
+#[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+#[path = "json_record.rs"]
+mod json_record;
+
 struct Parser<'a, const KEYS: usize, const PRED: usize> {
+    #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+    layout: json_record::Layout,
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
@@ -599,6 +607,20 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
         let mut pos = self.pos;
         // SAFETY: next starts at the aligned nursery cursor. The exclusive
         // borrow prevents collection until we publish both cursors together.
+        #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+        let object = if let Some((end, top)) = unsafe { self.layout.replay(vm, self.bytes, pos) } {
+            let root = HeapPtr32::new(next);
+            pos = end;
+            next = top;
+            root
+        } else {
+            let mut row = json_record::Layout::default();
+            // SAFETY: a failed replay did not publish either cursor.
+            let root = unsafe { self.read_record(vm, &mut pos, &mut next, 4, (&mut row, 0))? };
+            self.layout.learn(row, self.pos, pos);
+            root
+        };
+        #[cfg(not(all(target_arch = "aarch64", not(feature = "jit"))))]
         let object = unsafe { self.read_record(vm, &mut pos, &mut next, 4)? };
         self.pos = pos;
         vm.heap.nursery_ptr = next;
@@ -611,10 +633,14 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
     #[cfg_attr(not(feature = "jit"), cold)]
     unsafe fn read_record(
         &self, vm: &mut Vm, pos: &mut usize, next: &mut u32, depth: u8,
+        #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+        record: (&mut json_record::Layout, usize),
     ) -> Option<HeapPtr32> {
         if depth == 0 {
             return None;
         }
+        #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+        let id = record.0.begin(record.1);
         let object = *next;
         *next = object.checked_add(ibex_heap::object_size(8) as u32)?;
         if *next > vm.state.nursery_end {
@@ -636,7 +662,13 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
             *field = match *self.bytes.get(*pos)? {
                 b'{' => {
                     // SAFETY: the parent cell is reserved and next is aligned.
-                    let child = unsafe { self.read_record(vm, pos, next, depth - 1)? };
+                    let child = unsafe {
+                        self.read_record(
+                            vm, pos, next, depth - 1,
+                            #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+                            (record.0, id * 8 + i),
+                        )?
+                    };
                     SmallValue::from_object(child)
                 }
                 b'"' => {
@@ -646,6 +678,8 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
                     if !ascii || !(2..=64).contains(&n) || *bytes.get(n)? != b'"' {
                         return None;
                     }
+                    #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+                    record.0.string(id * 8 + i, *pos + 1, n);
                     *pos += n + 2;
                     let off = *next;
                     *next = off.checked_add(ibex_heap::string_inline_size(n) as u32)?;
@@ -666,6 +700,8 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
                     SmallValue::from_string(HeapPtr32::new(off))
                 }
                 b'n' if self.bytes[*pos..].starts_with(b"null") => {
+                    #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+                    record.0.null(id, i);
                     *pos += 4;
                     SmallValue::NULL
                 }
@@ -686,6 +722,8 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
                         });
                         obj.add(1).cast::<[SmallValue; 8]>().write(fields);
                     }
+                    #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+                    record.0.finish(id, shape);
                     return Some(HeapPtr32::new(object));
                 }
                 _ => return None,

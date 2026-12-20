@@ -946,6 +946,21 @@
     OP_LABEL(OP_CALL_PROP2, call_prop2) { sh_u8 = ip[7]; goto L_call_prop2_body; }
     OP_LABEL(OP_CALL_PROP2_8, call_prop2_8) { sh_u8 = ip[6]; goto L_call_prop2_body; }
     OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) {
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+        /* @ref LLP 0032.002#2.4 — two forwarded calls need two ticks
+         * and one spare. An entry miss has not allocated the rest array. */
+        const FuncExecMeta *entry = vm->funcs + fp->fn_id;
+        if (entry->init_kind == REST_WRAPPER && entry->code == ip && !entry->aot_fn) {
+            extern int ibex_rest_index(VmState *, CallFrame *, uint64_t *, uint8_t, uint32_t);
+            uint64_t value;
+            if (ibex_rest_index(vm, fp, &value, (uint8_t)entry->init_data, budget)) {
+                const uint8_t *ret = ip + (entry->init_data >> 8);
+                budget -= 2u;
+                regs[ret[1]] = value;
+                NEXT_AT(ret);
+            }
+        }
+#endif
 #ifdef IBEX_JIT
         if (vm->funcs[fp->fn_id].init_kind == INIT_ARGUMENT_FOLD) {
             const FuncExecMeta *fold = &vm->funcs[fp->fn_id];

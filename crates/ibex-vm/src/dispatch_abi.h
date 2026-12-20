@@ -112,6 +112,11 @@ typedef struct {
     uint8_t init_kind, ctor_inline_cap;
     uint32_t init_data;
 } FuncExecMeta;
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+/* @ref LLP 0032.002#2.4 — match rest_index.rs. Only the wrapper
+ * carries a return PC above the low capture index. */
+enum { REST_WRAPPER = 32, REST_SELECTOR = 33, REST_RELATIVE = 34 };
+#endif
 
 typedef struct {
     const uint32_t *slots;

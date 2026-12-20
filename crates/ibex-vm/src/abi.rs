@@ -321,7 +321,8 @@ pub struct FuncExecMeta {
     /// one or two calls forwarding an object to a method (11),
     /// a parent call (12), return append (13), a unary test (14), a JIT
     /// writer specialized for a primitive first argument (15), or a verified
-    /// tail await executor (16).
+    /// tail await executor (16). On ARM64 without the JIT, 32–34 mark a
+    /// verified rest wrapper, selector or relative read (see rest_index).
     pub pad0: u8,
     /// Pre-sized inline slot capacity for constructor allocations (`0` = uncomputed, else even in `2..=32`).
     pub ctor_inline_cap: u8,

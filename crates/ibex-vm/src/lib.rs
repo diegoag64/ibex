@@ -64,6 +64,9 @@ pub mod json_stringify;
 pub mod lockdown;
 pub(crate) mod pic_cache;
 pub mod modules_rt;
+#[cfg(all(target_arch = "aarch64", any(not(feature = "jit"), target_os = "macos")))]
+#[doc(hidden)]
+pub mod rest_index;
 pub mod object;
 pub mod object_es2024;
 mod object_fast;

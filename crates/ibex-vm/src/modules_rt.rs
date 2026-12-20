@@ -497,10 +497,8 @@ impl Vm {
     /// Eagerly verify all functions across every currently loaded module (useful before
     /// capturing a module-warmed `RealmTemplate` so subsequent resets skip verification).
     pub fn verify_all_modules(&mut self) -> Result<(), VmError> {
-        let num_mods = self.modules.len();
-        for mid in 0..num_mods {
-            let nf = self.modules[mid].funcs.len();
-            for fn_id in 0..nf {
+        for mid in 0..self.modules.len() {
+            for fn_id in 0..self.modules[mid].funcs.len() {
                 self.ensure_verified_in(mid as u32, fn_id as u32)?;
             }
         }
@@ -557,6 +555,8 @@ impl Vm {
                 initializer::classify(&mut m.funcs[idx], code, self.heap.max_heap_bytes);
             }
         }
+        #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+        crate::rest_index::classify(&mut m.funcs[idx], code, m.func_metas[idx].exc_count);
         m.funcs[idx].code = ptr;
         m.verified[idx] = true;
         Ok(ptr)

@@ -675,6 +675,8 @@ mod tests {
             key_cache: [(0, 0, 0); 32],
             trans_cache: [(0, 0, 0, 0); 32],
             key_pred: [KeyPred::EMPTY; 64],
+            #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+            layout: Default::default(),
         };
         parser.parse_value(&mut vm).unwrap();
         parser.pos = 0;
