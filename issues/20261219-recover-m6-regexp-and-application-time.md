@@ -147,3 +147,9 @@ Keep the [PostCSS improvement](../bench/js-engines-m6.md#resuming-vector-loads-a
 Repeat the three-way comparison with the same bytecode on each mini. Rotate the parent, inline loop and separate helper every three launches per application. Check the position feed with the JIT, as well as native React, Hono, the shop and the access log without it. Measure on mobile separately before drawing conclusions about the phone builds.
 
 On D, rotating two copies of each JIT-enabled build confirmed GraphQL (+0.66%), async SSE (+0.33%) and the position feed (+0.17%) in 64 rounds. Increasing the shop to 128 timed calls per launch across all three minis measured +0.03% (−0.16 to +0.18%) with the JIT and +0.68% (+0.55 to +0.83%) in the interpreter-only build. Repeat that longer test when checking the shop.
+
+## Cursor continuation after 4e00e064
+
+Keep the [ARM64 Richards improvement](../bench/js-engines-m6.md#arm64-object-checks-after-method-calls) while recovering access-log and RegExp time. A targeted repeat with two copies of each build across the three M6 Macs took 0.23% more process CPU (+0.09 to +0.39%) and 0.27% more execution time (+0.15 to +0.44%) on the access log across 288 rotations. In 240 pairs with 128 timed calls per process, access-log execution rose 0.10% (+0.03 to +0.24%). Fixed RegExp used 0.27% more CPU (+0.01 to +0.48%) in 48 rotations. The same check was inconclusive on spatial and native React.
+
+Repeat against the fixed parent with fresh copies. Compare the separate header and traversal changes if the cost persists. Hono rose 0.69% in the copy check but the first pairs and high-resolution runs included zero. Track it in the full application suite.

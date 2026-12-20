@@ -333,32 +333,33 @@ impl<'a> Arm64Asm<'a> {
             self.b_cond(ArmCond::Ne, miss);
         }
         self.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
-        // @ref LLP 0032.001#2.3 — only an exact capacity makes every
-        // header bit outside the flags byte part of a single equality.
-        if let Some(cap) = exact {
-            if cap < u32::from(min) || cap > u32::from(u16::MAX) {
-                self.b(miss);
-                return;
-            }
-            let expected = (u64::from(shape) << 32) | (u64::from(cap) << 16) | u64::from(CELL_OBJECT);
-            self.ldr_x(X_SCR1, X_SCR2, 0);
-            self.mov_imm64(X_SCR3, expected);
-            self.eor_x(X_SCR1, X_SCR1, X_SCR3);
+        // @ref LLP 0032.001#2.3 — check kind and shape together. An
+        // exact layout includes the capacity in the same equality.
+        if exact.is_some_and(|cap| cap < u32::from(min) || cap > u32::from(u16::MAX)) {
+            self.b(miss);
+            return;
+        }
+        let expected = (u64::from(shape) << 32)
+            | (u64::from(exact.unwrap_or(0)) << 16)
+            | u64::from(CELL_OBJECT);
+        self.ldr_x(X_SCR1, X_SCR2, 0);
+        self.mov_imm64(X_SCR3, expected);
+        self.eor_x(X_SCR1, X_SCR1, X_SCR3);
+        if exact.is_some() {
             self.ins(0xF270_DC1F | (X_SCR1 << 5)); // TST Xn, #0xffffffffffff00ff
             self.b_cond(ArmCond::Ne, miss);
             return;
         }
-        self.ldrb_w(X_SCR1, X_SCR2, 0);
-        self.cmp_w_imm(X_SCR1, u32::from(CELL_OBJECT));
-        self.b_cond(ArmCond::Ne, miss);
-        if min != 0 {
-            self.ldrh_w(X_SCR1, X_SCR2, 2);
-            self.cmp_w_const(X_SCR1, X_SCR3, u32::from(min));
+        self.ins(0xF260_9C1F | (X_SCR1 << 5)); // TST Xn, #0xffffffff000000ff
+        if min == 0 {
+            self.b_cond(ArmCond::Ne, miss);
+        } else {
+            // XOR left the live capacity in bits 16..31. Flags below
+            // it cannot satisfy a larger bound. A mismatch clears C.
+            self.movz_x(X_SCR3, min, 16);
+            self.ccmp_w(X_SCR1, X_SCR3, 0, ArmCond::Eq);
             self.b_cond(ArmCond::Cc, miss);
         }
-        self.ldr_w(X_SCR1, X_SCR2, 4);
-        self.cmp_w_const(X_SCR1, X_SCR3, shape);
-        self.b_cond(ArmCond::Ne, miss);
     }
 
     pub fn cmp_w_imm(&mut self, rn: u32, imm12: u32) {

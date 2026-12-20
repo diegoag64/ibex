@@ -53,3 +53,7 @@ Recheck position-feed execution as well. The short run took 0.87% longer in 64 r
 ## Dense rows after 9d97417e
 
 Recover fixed RegExp CPU time in the [dense JSON rows build](../bench/js-engines-m6.md#reading-dense-json-rows). On 450b the increase was 1.80% across 36 rotations of two copies per build, 2.17% in 24 rotations on fresh files and 1.49% (+1.20 to +2.68%) in 24 rotations across logical CPUs 1, 3 and 5. Each pinned run used 356,668,085 fuel. In the same setup the longer position feed took 4.86% less execution time. Check code placement on the RegExp path using `denseRows.linux.pin` and `denseRows.componentsLinux` in the [measurements](../bench/results-js-engines-m6-jit-followup.json). Keeping only the array edit increased RegExp CPU by 2.49% in the separate three-build comparison.
+
+## Cursor continuation after 4e00e064
+
+Recheck [PostCSS and MiniSearch on 450b](../bench/js-engines-m6.md#arm64-object-checks-after-method-calls) after sharing the loop analysis. In 40 rotations of two copies per build, process CPU rose 1.00% (+0.48 to +1.67%) on PostCSS and 0.78% (+0.03 to +1.47%) on MiniSearch. Both intervals included zero in 60 single pairs, as did total CPU in both comparisons. Recheck with the next x86 changes before attributing these differences to the compiler.

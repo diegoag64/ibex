@@ -644,6 +644,8 @@ impl<'a> Arm64Emitter<'a> {
             let inst = self.hir.insts[iid.0 as usize].clone();
             if !inst.dead && Some(inst.val) != nullish {
                 self.emit_inst(&inst, &inst_ids[..at])?;
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if matches!(inst.op, HirOp::CallProp { .. } | HirOp::Call { .. }) { self.try_cursor(bi, at + 1, inst.val); }
             }
         }
         match self.hir.blocks[bi].term.clone() {

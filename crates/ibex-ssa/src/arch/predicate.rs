@@ -372,3 +372,135 @@ fn walk(
         cap,
     })
 }
+
+// @ref LLP 0032.003#2.2 — a rooted call result is both the stored
+// cursor and the sole argument of a nullish-test header.
+pub(super) struct Cursor {
+    pub(super) base: ValId,
+    pub(super) cursor: ValId,
+    pub(super) owner: ValId,
+    pub(super) shape: u32,
+    pub(super) min: u16,
+    pub(super) slot: u16,
+    pub(super) backedge: usize,
+}
+
+pub(super) fn cursor_after_call(
+    h: &HirFunction,
+    lir: &LirFunction,
+    bi: usize,
+    next: usize,
+    result: ValId,
+    counts: Option<Uses<'_>>,
+) -> Option<Cursor> {
+    use crate::lir::Loc;
+    let arm = &h.blocks[bi];
+
+    let Terminator::Jump {
+        target,
+        args,
+        is_backedge: false,
+    } = &arm.term
+    else {
+        return None;
+    };
+    if args.as_slice() != [result] {
+        return None;
+    }
+    let mut it = arm.insts[next..]
+        .iter()
+        .map(|id| &h.insts[id.0 as usize])
+        .filter(|i| !i.dead);
+    let first = it.next()?;
+    let GuardObjShape {
+        val: base,
+        shape_id,
+        min_inline_cap: cap,
+        ..
+    } = first.op
+    else {
+        return None;
+    };
+    let StoreObjSlot { obj, slot, val, .. } = it.next()?.op else {
+        return None;
+    };
+    if obj != first.val
+        || val != result
+        || slot >= cap
+        || it.next().is_some()
+        || !matches!(h.inst(base).op, LoadThis)
+        || h.overflow_caps.contains_key(&shape_id)
+    {
+        return None;
+    }
+    let head = &h.blocks[target.0 as usize];
+    let &[cursor] = head.params.as_slice() else {
+        return None;
+    };
+    let mut it = live(h, head);
+    let last = it.next()?;
+    let GuardObjShape {
+        val: owner,
+        shape_id: dst,
+        min_inline_cap: limit,
+        ..
+    } = last.op
+    else {
+        return None;
+    };
+    let test = it.next()?;
+    let Terminator::Branch {
+        cond,
+        else_bb,
+        else_args,
+        else_backedge: true,
+        ..
+    } = &head.term
+    else {
+        return None;
+    };
+    if base != owner
+        || shape_id != dst
+        || it.next().is_some()
+        || !matches!(test.op, TaggedIsNullish(v) if v == cursor)
+        || *cond != test.val
+        || else_args.as_slice() != [base]
+        || ![base, cursor, result]
+            .into_iter()
+            .all(|v| matches!(lir.val_loc[v.0 as usize], Loc::RootSlot(_)))
+        || !matches!(lir.val_loc[last.val.0 as usize], Loc::GpReg(_))
+        || std::env::var_os("IBEX_JIT_NO_CALL_CURSOR").is_some()
+    {
+        return None;
+    }
+
+    // The skipped store guard and nullish test must not be needed
+    // elsewhere, including in recovery maps. Count only on a match
+    // when the emitter does not already have these tables.
+    let (mut internal, edges);
+    let uses = if let Some(counts) = counts {
+        counts
+    } else {
+        (internal, edges) = h.value_use_counts();
+        for &(_, v) in h.deopts.iter().flat_map(|d| &d.reg_map) {
+            internal[v.0 as usize] += 1;
+        }
+        Uses {
+            internal: &internal,
+            edges: &edges,
+        }
+    };
+    let i = cond.0 as usize;
+    if !uses.private_uses(obj, 1) || uses.internal[i] != 0 || uses.edges[i] != 1 {
+        return None;
+    }
+    Some(Cursor {
+        base,
+        cursor,
+        owner: last.val,
+        shape: shape_id,
+        min: cap.max(limit),
+        slot,
+        backedge: else_bb.0 as usize,
+    })
+}

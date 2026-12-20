@@ -909,3 +909,45 @@ fn shared_slot_requires_a_matching_shape_and_the_entire_span() {
         }
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn shape_guard_checks_the_full_kind_shape_and_capacity() {
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    let shape = 0x8123_4567;
+    for (min, exact) in [(0, None), (6, None), (65535, None), (6, Some(7))] {
+        let mut buf = CodeBuf::new();
+        let mut a = Arm64Asm::new(&mut buf);
+        let miss = a.buf.new_label();
+        let done = a.buf.new_label();
+        let saved = exit::SavedPairs::new(&[], 0);
+        saved.enter(&mut a, 0);
+        a.mov_x(X_CAGE, 0);
+        a.mov_imm64(X_SCR0, VAL_PTAG_OBJECT | 8);
+        a.guard_shape(shape, min, exact, false, miss);
+        a.mov_x(0, X_SCR2);
+        a.b(done);
+        a.buf.bind(miss);
+        a.mov_x(0, X_ZR);
+        a.buf.bind(done);
+        saved.leave(&mut a, 0);
+        a.ret();
+        let code = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+        // SAFETY: this AAPCS64 stub only reads the eight bytes at cage + 8.
+        let probe: unsafe extern "C" fn(*const u64) -> usize = unsafe { core::mem::transmute(code) };
+        for cap in [0_u16, 5, 6, 7, 8, 65534, 65535] {
+            for flags in [0_u64, 255] {
+                let header = (u64::from(shape) << 32)
+                    | (u64::from(cap) << 16)
+                    | (flags << 8)
+                    | u64::from(CELL_OBJECT);
+                for diff in [0, 1, 128, 1 << 32, 1 << 63] {
+                    let cage = [0, header ^ diff];
+                    let hit = diff == 0 && cap >= min && exact.is_none_or(|n| n == u32::from(cap));
+                    let expected = if hit { cage.as_ptr() as usize + 8 } else { 0 };
+                    assert_eq!(unsafe { probe(cage.as_ptr()) }, expected);
+                }
+            }
+        }
+    }
+}

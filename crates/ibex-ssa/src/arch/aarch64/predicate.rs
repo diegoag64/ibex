@@ -52,6 +52,58 @@ fn integer(a: &mut Arm64Asm<'_>, dst: u32, base: u32, off: u32, slow: Label) {
 }
 
 impl Arm64Emitter<'_> {
+    // @ref LLP 0032.003#2.2 — no effects until the edge, including the tick, is certain.
+    pub(super) fn try_cursor(&mut self, bi: usize, next: usize, result: ValId) -> Option<()> {
+        use crate::arch::predicate::{Cursor, cursor_after_call};
+        let Cursor {
+            base,
+            cursor,
+            owner,
+            shape,
+            min,
+            slot,
+            backedge,
+        } = cursor_after_call(self.hir, self.lir, bi, next, result, None)?;
+
+        #[cfg(test)]
+        CURSOR_EMITTED.set(true);
+        // Reload the roots after the call. A changed owner, an old
+        // destination or a short grant must retry at the ordinary store.
+        let miss = self.buf.new_label();
+        self.load_gp(0, result);
+        self.load_gp(X_SCR0, base);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cmp_pointer_tag(0, 1, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, miss);
+        a.guard_shape(shape, min, None, false, miss);
+        a.ldr_w(1, X_VM, VM_OFF_NURSERY_START as u32);
+        a.sub_w(1, X_SCR0, 1);
+        a.ldr_w(2, X_VM, VM_OFF_NURSERY_SIZE as u32);
+        a.cmp_w(1, 2);
+        a.b_cond(ArmCond::Cs, miss);
+        a.ldr_w(1, X_SCR2, 0);
+        a.mov_imm64(
+            2,
+            u64::from(
+                C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | ibex_heap::FLAG_CELL_IS_PROTO,
+            ),
+        );
+        a.and_w(1, 1, 2);
+        a.cbnz_w(1, miss);
+        a.ldr_w(1, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        a.subs_w_imm(1, 1, 1);
+        a.b_cond(ArmCond::Ls, miss);
+        // All guards passed. Publish the store, tick and both live values.
+        a.str_w(0, X_SCR2, OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot));
+        a.str_w(1, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        self.store_gp(cursor, 0);
+        self.store_gp(owner, X_SCR0);
+        self.emit_edge_moves(backedge, &[base]);
+        Arm64Asm::new(&mut self.buf).b(self.bb_labels[backedge]);
+        self.buf.bind(miss);
+        Some(())
+    }
+
     pub(super) fn emit_predicate_walk(&mut self, bi: usize) -> Option<()> {
         let h = self.hir;
         let b = &h.blocks[bi];
@@ -203,6 +255,7 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
+    static CURSOR_EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -264,5 +317,47 @@ fn predicate_walk_replays_before_or_after_the_charge() {
     .all(|v| std::env::var_os(v).is_none())
     {
         assert!(EMITTED.get());
+    }
+}
+
+#[test]
+fn post_call_cursor_rechecks_the_owner_before_publishing() {
+    CURSOR_EMITTED.set(false);
+    let source = r#"
+        var mask=1, limit=4, calls=0, armed=false;
+        function Node(next,x){this.next=next;this.x=x;this.key=x;}
+        Node.prototype.skip=function(){return (this.x & mask)!=0 || this.x==limit;};
+        Node.prototype.advance=function(){
+            calls++;
+            if(armed){armed=false;CHANGE}
+            return this.next;
+        };
+        function Walk(head){this.head=head;this.item=null;this.last=null;}
+        Walk.prototype.run=function(){
+            this.item=this.head;
+            while(this.item!=null){
+                if(this.item.skip())this.item=this.item.next;
+                else {this.last=this.item.key;this.item=this.item.advance();}
+            }
+        };
+        var head=null;
+        for(var j=-4;j<=10;j++)head=new Node(head,j);
+        var list=new Walk(head);
+        for(var i=0;i<60;i++)list.run();
+        armed=true;
+        list.run();
+        print(calls,list.item,list.extra);
+    "#;
+    for change in [
+        "list.extra=42;",
+        "return undefined;",
+        "return {skip:function(){return false},advance:function(){calls++;return null}};",
+        "var saved=list.item; Object.defineProperty(list,'item',{get:function(){return saved},set:function(v){print('set');saved=v}});",
+    ] {
+        let code = source.replace("CHANGE", change);
+        super::super::region_tests::compare_pauses(&code, None, 4, 17, true);
+    }
+    if std::env::var_os("IBEX_JIT_NO_CALL_CURSOR").is_none() {
+        assert!(CURSOR_EMITTED.get());
     }
 }
