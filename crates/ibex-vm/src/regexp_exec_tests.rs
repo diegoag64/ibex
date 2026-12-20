@@ -137,6 +137,39 @@ fn indexed_trials_encode_only_exact_ends_and_charges() {
 
 #[cfg(all(test, feature = "jit"))]
 #[test]
+fn trial_replay_switch_leaves_normal_lookup_intact() {
+    use crate::{Vm, VmConfig};
+    use ibex_value::Value;
+    if std::env::var_os("IBEX_JIT_NO_TRIAL_COSTS").is_some() {
+        return;
+    }
+    let mut vm = Vm::new(VmConfig {
+        max_heap_bytes: TRIAL_MIN_HEAP,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    let ptr = vm.alloc_str("subject").unwrap();
+    let root = vm.push_root(Value::from_string(ptr));
+    vm.collect_minor().unwrap();
+    let ptr = vm.root_at(root).as_ptr().unwrap();
+    let mut s = ExecScratch::default();
+    for _ in 0..64 {
+        s.trial_cost(&vm.heap, 0, ptr, Trial::Exec, |_| Some(8));
+    }
+    let replay = std::env::var_os("IBEX_JIT_NO_TRIAL_REPLAY").is_none();
+    let check = |s: &mut ExecScratch| {
+        assert_eq!(s.cached_cost(&vm.heap, 0, ptr, Trial::Exec), replay.then_some(8));
+        assert_eq!(s.cached_cost(&vm.heap, 0, ptr, Trial::Replace), None);
+        assert_eq!(s.trial_cost(&vm.heap, 0, ptr, Trial::Exec, |_| None), Some(8));
+    };
+    check(&mut s);
+    s.costs.grow();
+    check(&mut s);
+    vm.pop_roots(root);
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
 fn unread_trial_growth_keeps_exact_keys_until_major_gc() {
     use crate::{Vm, VmConfig};
     use ibex_value::Value;

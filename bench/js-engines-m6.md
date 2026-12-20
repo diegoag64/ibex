@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [reading the RegExp replay switch at table allocation](#regexp-trial-replay-policy) cut fixed RegExp CPU time by 1.18% in 48 M6 confirmation pairs and 0.36% in 68 pairs on 450b. The isolated RegExp score on 450b remained close to Bun.
+
 On December 20, 2026, [inlining saved comparison methods on macOS ARM64](#saved-comparisons-on-macos-arm64) cut fixed DeltaBlue CPU time by 2.54% in 54 confirmation rounds across three M6 minis. Short Exact shop execution took 1.13% longer. The Linux x86-64 build retained the parent’s machine code.
 
 On December 20, 2026, [checking short JSON records as they are read](#checking-short-json-records-as-they-are-read) cut access-log execution time by 4.97% in longer M6 runs with JIT support, 3.49% on M6 without it and 5.73% on Ryzen 450b. Ibex finished ahead of both Bun and Node on the access log and the Exact shop page on all three comparison hosts.
@@ -13389,3 +13391,104 @@ The standard harness also ran the first ten applications 48 times per engine. Wh
 | Ryzen 450b | 4/8 | 3/13 | 4/13 | 13/13 |
 
 RegExp, Splay and NavierStokes beat both peers on each M6. DeltaBlue still trails on those two hosts. It won on 450b, where the parent already has this optimization. The shop and access log beat both peers on all three hosts, though the shop margin over Bun on 450b was only 0.003 ms. Smaller margins and varying load make individual wins sensitive to the run. The two M6 hosts had one-minute load averages of 4.6 to 7.5 on E and 1.3 to 2.0 on F at the starts of the timed V8-v7 processes.
+
+## RegExp trial replay policy
+
+Reading the switch when each table is allocated reduced CPU time for the fixed RegExp workload. In 48 confirmation pairs across three M6 minis the median reduction was **1.18%** (95% interval 0.86 to 1.58% less). On 450b the initial 68 pairs showed **0.36%** less CPU (0.22 to 0.53% less). The isolated timed score on 450b was up 0.96% against the parent. Its margin over Bun was too small to call a consistent lead.
+
+### What changed
+
+A diagnostic build sampled the program counter in the early charge lookup 37 times out of 762 on M6 D and 262 times out of 4,933 on 450b. Each probe previously checked a process-wide initialization guard before it could inspect the table. The JIT build now reads `IBEX_JIT_NO_TRIAL_REPLAY` with the locality setting at allocation. Growth and major collections retain both settings. After a template reset the next table reads them again. Disabling early replay still allows the ordinary matcher path to reuse a completed trial. See [LLP 0003](../llp/0003-es2024-runtime-regexp-and-snapshots.rfc.md).
+
+The new regression test covers early and ordinary lookup before and after growth. A separate script checked 46,101 values across exec, replacement and split, including positive starts, zero-width matches, Unicode, a replaced method and a throwing getter. The parent, this change, Bun and Node returned the same digest, −1280594413. Each Ibex build spent 2,247,727 fuel with the interpreter, JIT, replay disabled, both buckets hashed and all trial costs disabled.
+
+[Exact at b3cf8924](https://github.com/expo/exact/commit/b3cf89245a5b2d881f6c214d1f38784abde4325d) still pins Ibex `eb230598` in both lockfiles. The normal dependency trees for `exact-android`, `exact-android-session` and `exact-apple-session` with only `ibex-carrier` enabled exclude the JIT, Node-API, libuv and the compiler. This change has no effect on those builds. See the [Pixel measurements](jitless-arm-mobile.md#android-at-exacts-eb230598-pin).
+
+### Tests against the parent
+
+We built [d924fb9d](https://github.com/expo/ibex/commit/d924fb9d8332a1a4266afd6df724e90e6727f0ec) and the variants with Rust 1.99.1 and `cargo build --offline --locked --release -p ibex-cli --bin ibex3 --features jit`. For fixed work we used the same bytecode with `--jit --print-fuel`, adding `--no-lockdown --max-heap-mb 512` for V8-v7. Every launch had to reproduce the answer and fuel. Each block rotated a random initial launch order. Percentage changes are medians of paired ratios with individual 95% intervals from 4,000 bootstrap resamples of host and round pairs. Negative changes mean less time. The [data file](results-js-engines-m6-jit-followup.json) records the measurements under `trialReplayPolicy`. The new build is `flag`.
+
+In 144 four-way rotations across D, E and F, fixed RegExp used 1.29% less CPU with the new setting, 1.35% less with a separate first-slot probe and 1.44% less with a different slot comparison. The intervals overlapped. We kept the smallest change. In eight additional runs per host, median retired instructions fell 0.91% on D, 0.78% on E and 0.94% on F. The full fixed suite repeated the improvement on RegExp, with no clear change in the sum across all eight workloads.
+
+We also tried three early checks for an own property in an inline slot. The instruction range starting at the compact named property read accounted for 1,906 of 25,803 samples in nine M6 applications. A range can include code shared by several operations. In 32 pairs per host the three implementations raised total application CPU by 0.68% on D, 0.87% on E and 0.68% on F. The D variant raised it 1.58% on 450b. On D, using the optional ARM scalar minimum instruction and post-indexed byte accesses in the edit-distance loop saved 0.14% of MiniSearch CPU in 168 rotations. We left those changes out.
+
+### Application checks
+
+Across 180 M6 pairs with every application, total process CPU changed by −0.07% (−0.16 to +0.02%) and elapsed time by −0.12% (−0.22 to −0.01%). The corresponding 60 pairs on 450b showed −0.10% CPU (−0.31 to +0.24%) and −0.10% elapsed (−0.32 to +0.24%). Each round sums all 13 launches before computing the ratio.
+
+For the three shorter applications we compared the same builds over more launches, then increased the timed calls per launch from eight to 128. Both used two warm-ups. Values below are percentage changes in execution time within the application.
+
+| M6 workload | First 180 pairs | Another 480 pairs | 240 longer pairs |
+|---|---:|---:|---:|
+| Exact shop | −1.18 (−1.62 to −0.57) | −1.18 (−1.52 to −0.87) | −0.99 (−1.11 to −0.79) |
+| Access log | +0.13 (−0.33 to +0.43) | −0.08 (−0.27 to +0.13) | −0.22 (−0.36 to −0.15) |
+| Position feed | +0.49 (+0.16 to +0.72) | +0.08 (−0.13 to +0.28) | +0.23 (+0.03 to +0.35) |
+
+The position feed serializes objects and the shop compiled zero functions on D. These comparisons measure differences between executables. They do not establish that either application benefits from RegExp replay. In 124 more rotations on D the longer shop run took 0.87% less execution time with `--jit` and 0.54% less without it. The longer position feed took 0.08% more with the flag and showed no clear change without it. Both modes used the same JIT-capable binaries.
+
+### Repeats with two copies of each build
+
+For each workload we rotated two copies of each executable, verified by hash, then compared the sums within each round. Across 288 M6 application rounds PostCSS used 0.33% less CPU. The first 180 pairs had suggested a 0.54% CPU cost for protocol parsing. It fell to 0.13% (+0.03 to +0.22%). The short position feed took 0.26% longer in the application (+0.12 to +0.39%). The [open issue](../issues/20261219-recover-m6-regexp-and-application-time.md#trial-replay-after-d924fb9d) covers those costs and the two slower fixed workloads.
+
+| Fixed M6 workload, 72 rounds | CPU change | Elapsed change |
+|---|---:|---:|
+| RegExp | −1.14% (−1.29 to −1.00) | −1.14% (−1.31 to −0.96) |
+| RayTrace | +0.36% (+0.16 to +0.48) | +0.36% (+0.16 to +0.48) |
+| NavierStokes | +0.27% (+0.20 to +0.42) | +0.31% (+0.17 to +0.42) |
+
+On 450b the 16 rounds of fixed RegExp used 0.60% less CPU (0.32 to 1.00% less). The short shop run showed 5.00% higher execution time in 64 rounds, but the two copies of the new binary differed by 7.09%. Pinning 144 longer rounds to logical CPUs 1, 3 and 5 gave +0.37% with a 0.91% difference between the new copies. With four fresh copies of each build on each CPU, 72 more rounds gave −0.04% (−0.19 to +0.23%). We could not establish a Linux shop regression.
+
+### Further trials
+
+We tested whether to cache two other switches controlling unread results on each VM. In 168 more M6 pairs this reduced RegExp CPU by another 0.68% (0.52 to 0.79% less). We kept it separate because it changes VM construction and reset state. Forcing the caller check to inline on D raised RegExp CPU by 1.46%. Combining the two experiments on F gave no clear improvement.
+
+### RegExp in isolation
+
+For 12 additional rotations on each host we inserted `BenchmarkSuite.suites = [RegExp]` before the runner. Every engine used the same script. Scores are medians, with higher better. The last two columns use paired percentage changes in score. The full suite below uses the unmodified script.
+
+| Host | Parent | Ibex JIT | Bun | Node | Against parent | Against Bun |
+|---|---:|---:|---:|---:|---:|---:|
+| M6 E | 55,815.5 | 56,060 | 43,659.5 | 25,970 | +4.04% (−3.09 to +9.11) | +30.51% (+24.72 to +37.87) |
+| M6 F | 61,446 | 62,144 | 47,142 | 27,771 | +1.68% (+1.14 to +8.69) | +29.88% (+25.99 to +37.14) |
+| Ryzen 450b | 18,964 | 19,102.5 | 19,028 | 10,072 | +0.96% (+0.59 to +1.39) | +0.53% (0.00 to +1.71) |
+
+E was under heavier load than F in the full suite. One-minute load averages at process start ranged from 8.6 to 12.4 on E and 2.6 to 4.6 on F. Small leads can reverse on a repeat.
+
+### Per-workload comparison with Bun 1.5.0 and Node 26.15.1
+
+Each cell lists Ibex with the JIT, Bun and Node, in that order. Bold indicates that Ibex strictly beat both. The V8-v7 scores use three rotations per engine with higher scores better. Application execution times use milliseconds with lower times better. The first ten use 32 rounds with high-resolution clocks. The three smaller applications use the standard harness with 36 samples, two warm-ups and eight inner runs.
+
+| V8-v7 | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| Richards | 9828 / 81957 / 69407 | 12236 / 103703 / 89579 | 46044 / 46097 / 39086 |
+| DeltaBlue | 12033 / 129876 / 158987 | 15584 / 166095 / 220900 | **97650 / 69642 / 90119** |
+| Crypto | 30064 / 112977 / 77634 | 41936 / 168107 / 120191 | **58478 / 53591 / 47785** |
+| RayTrace | 27399 / 237462 / 197059 | 42433 / 334253 / 240570 | 76145 / 109148 / 104486 |
+| EarleyBoyer | 23031 / 126058 / 135062 | 32938 / 177893 / 205771 | 56381 / 72348 / 71072 |
+| RegExp | **46460 / 27238 / 20638** | **61674 / 49011 / 24952** | **19164 / 18584 / 10365** |
+| Splay | **56816 / 40620 / 32840** | **78981 / 73100 / 36463** | **43811 / 25827 / 43101** |
+| NavierStokes | **80797 / 59982 / 69154** | **121122 / 74497 / 78504** | **69234 / 42888 / 48182** |
+
+| Application | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| react-tsx-native | 6.756 / 5.939 / 11.890 | 6.499 / 4.574 / 8.970 | **12.831 / 13.003 / 29.407** |
+| react-dom-ssr | 17.331 / 11.474 / 16.471 | 15.319 / 9.891 / 12.835 | 42.703 / 30.990 / 37.851 |
+| edge-api-hono | **2.837 / 3.851 / 4.211** | **2.778 / 2.886 / 3.185** | 11.231 / 9.441 / 13.656 |
+| graphql-engine | 23.852 / 18.704 / 19.744 | 20.815 / 14.697 / 14.796 | **45.878 / 45.960 / 51.600** |
+| search-etl-minisearch | 20.684 / 19.735 / 27.026 | 17.751 / 15.480 / 20.689 | 45.081 / 43.230 / 56.577 |
+| css-linter-postcss | 15.256 / 8.222 / 9.252 | 13.230 / 7.249 / 7.645 | 30.421 / 22.181 / 31.968 |
+| prettier-format-js | 56.703 / 34.825 / 39.868 | 50.358 / 30.629 / 30.067 | 119.290 / 100.031 / 98.887 |
+| async-sse-pipeline | 2.765 / 2.395 / 2.920 | 2.622 / 1.948 / 2.617 | 7.976 / 5.848 / 9.123 |
+| protocols-msgpack-xml-csv | 28.940 / 15.437 / 19.074 | 25.395 / 13.644 / 15.950 | 53.982 / 40.091 / 54.112 |
+| spatial-delaunay-rbush | 16.857 / 11.214 / 13.888 | 14.892 / 9.179 / 11.308 | 26.662 / 21.618 / 34.760 |
+| exact3-shop-page | **0.163 / 0.199 / 0.319** | **0.156 / 0.187 / 0.304** | **0.435 / 0.441 / 0.739** |
+| server-access-log | **0.321 / 0.451 / 0.754** | **0.312 / 0.327 / 0.544** | **0.975 / 1.186 / 2.035** |
+| server-position-feed | **0.483 / 0.509 / 0.797** | 0.446 / 0.378 / 0.672 | 1.247 / 1.000 / 1.700 |
+
+The standard harness also ran the first ten applications 48 times per engine. Whole-process time includes startup. The counts exclude the V8-v7 composite. The data file includes source and executable hashes.
+
+| Host | V8-v7 | Standard execution | Higher-resolution execution | Whole process |
+|---|---:|---:|---:|---:|
+| M6 E | 3/8 | 5/13 | 4/13 | 11/13 |
+| M6 F | 3/8 | 2/13 | 3/13 | 10/13 |
+| Ryzen 450b | 5/8 | 3/13 | 4/13 | 13/13 |

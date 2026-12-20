@@ -100,6 +100,7 @@ struct TrialCosts {
     seen: u8,
     evictions: u8,
     scattered: bool,
+    skip_replay: bool,
     entries: Box<[[u64; 2]]>,
 }
 
@@ -181,6 +182,7 @@ impl TrialCosts {
             slots.resize(Self::BUCKETS, [0, 0]);
             self.entries = slots.into_boxed_slice();
             self.scattered = std::env::var_os("IBEX_JIT_NO_LOCAL_TRIAL").is_some();
+            self.skip_replay = std::env::var_os("IBEX_JIT_NO_TRIAL_REPLAY").is_some();
         }
     }
 
@@ -253,12 +255,8 @@ impl ExecScratch {
         text: ibex_value::HeapPtr32,
         mode: Trial,
     ) -> Option<usize> {
-        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_TRIAL_REPLAY").is_some()) {
-            return None;
-        }
         let c = &self.costs;
-        if c.epoch != heap.major_gcs || c.entries.is_empty() || program > u16::MAX as u32 {
+        if c.skip_replay || c.epoch != heap.major_gcs || c.entries.is_empty() || program > u16::MAX as u32 {
             return None;
         }
         let key = TrialCosts::key(program, text, mode);
