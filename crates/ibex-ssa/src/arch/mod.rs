@@ -28,6 +28,8 @@ pub(crate) mod code_units;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) mod leaf;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
+mod composition;
+#[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) mod append;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) mod key_filter;

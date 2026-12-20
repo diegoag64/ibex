@@ -146,6 +146,15 @@ fn compile_with_layout(
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let lir = {
         let mut lir = lir;
+        if let Some((vm, module)) = _live
+            && cfg.optimize && snap.live_realm && cfg.build.specialize_pic_shapes && !hir.has_exc_handlers
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+            && std::env::var_os("IBEX_JIT_NO_COMPOSITE").is_none()
+        {
+            // @ref LLP 0032.002#2.4 — recheck the evaluated callee even after
+            // unrelated properties have lost their shape specialization.
+            lir.compositions = arch::aarch64::call::composition::plans(vm, module, &hir);
+        }
         if let Some((vm, _)) = _live
             && cfg.optimize && cfg.build.specialize_pic_shapes
             && hir.insts.iter().any(|i| !i.dead && matches!(i.op, hir::HirOp::TaggedInstanceOf { .. }))

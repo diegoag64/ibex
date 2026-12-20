@@ -2,6 +2,8 @@
 use super::*;
 #[cfg(target_os = "macos")]
 pub(crate) mod mismatch;
+#[cfg(target_os = "macos")]
+pub(crate) mod composition;
 
 // @ref LLP 0032.002#2.2 — AOT_SITE_* in dispatch_abi.h reads these four fields.
 fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
@@ -242,6 +244,14 @@ impl Arm64Emitter<'_> {
         } else {
             self.alloc_deopt_stub(deopt)
         };
+        #[cfg(target_os = "macos")]
+        if let Some(done) = self.compose(inst) {
+            if !self.compact_call(inst, miss) {
+                Arm64Asm::new(&mut self.buf).b(miss);
+            }
+            self.buf.bind(done);
+            return;
+        }
         if !self.compact_call(inst, miss) {
             Arm64Asm::new(&mut self.buf).b(miss);
         }

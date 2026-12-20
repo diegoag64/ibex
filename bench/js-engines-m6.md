@@ -14357,3 +14357,19 @@ On December 20, each of D and F ran 54 application rounds and 15 fixed V8 rounds
 In 24 more EarleyBoyer triples per host, enabling the comparison in the same binary cut CPU by 9.38% (7.38 to 12.60%). D measured 7.94% and F 11.54%. Retired instructions fell from about 34.4 billion to 30.8 billion on each. Both hosts were shared, with a one-minute load average above 80 on D during the comparison.
 
 On 450b the x86-64 build changed. Its fixed V8 and application CPU intervals against the parent included zero. [GraphQL still measured higher in the repeat](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md#recursive-comparison-on-december-20). See `armRecursiveComparison` in the [raw data](results-js-engines-m6-jit-followup.json).
+
+## Composing record factories on macOS ARM64
+
+The ARM64 JIT can now [combine three arithmetic operations on records](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md#24-simplify-profitability-gates-build_cfgrs) and allocate only the final result. An unrelated property losing its shape guard used to rule out the whole caller. The new path checks the saved callee at the call site and rechecks the constructor, prototype, methods and native `apply` before doing any work.
+
+On December 20, each of D and F ran 15 balanced triples of fixed V8 work and 54 of applications. Each launch checked the same bytecode, answer and fuel. Values are median changes in process CPU with 95% bootstrap intervals over complete rotations within each host. Totals compare sums per round.
+
+| Workload | vs. parent `ab8fe66b` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| RayTrace | −8.69% (−11.97 to −6.29%) | −9.64% (−11.44 to −7.75%) |
+| All eight fixed V8 workloads | −2.17% (−2.90 to −0.80%) | −13.41% (−14.75 to −12.17%) |
+| All 13 applications | +0.29% (−0.24 to +0.61%) | −0.03% (−0.48 to +0.49%) |
+
+In 24 additional RayTrace triples per Mini, enabling composition in the same binary reduced CPU by 6.52% (6.04 to 10.01%). D measured −9.74% and F −6.18%, with F's interval crossing zero. Median instructions fell from 30.96 to 29.07 billion on D and from 30.85 to 28.98 billion on F. Both hosts also ran other builds. [Repeats on E](../issues/20261219-recover-m6-regexp-and-application-time.md#record-factories-on-december-20) put the individual slowdowns against the parent within measurement uncertainty.
+
+On 450b the existing x86-64 composition path saved 28.69% on RayTrace against the same executable with composition disabled. Against the parent, fixed V8 CPU changed by −0.15% and application CPU by −0.39%. An initial +0.77% on RegExp became +0.04% (−0.15 to +0.22%) in 60 repeats with two copies of each build. See `armRecordComposition` in the [raw data](results-js-engines-m6-jit-followup.json).

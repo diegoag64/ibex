@@ -219,3 +219,16 @@ In the [ARM64 interpreter comparison](../bench/js-engines-m6.md#batching-interpr
 The 111 short application repeats gave +0.37% (−0.19 to +0.89%) on Exact shop, −0.52% (−0.68 to −0.07%) on Hono and −0.28% (−0.74 to +0.25%) on access logs against the parent. The [extended Exact measurement](../bench/jitless-arm-mobile.md#arm64-interpreter-array-and-character-scans-on-december-20) also showed little incremental change.
 
 A separate 56-round RegExp run on E started at a one-minute load average of 11.83 and ended at 18.89. Each round averaged two copies of each build. CPU changed by −0.56% (−2.01 to +2.68%) against the parent. The large slowdown did not repeat, though this interval still allows a smaller regression.
+
+## Record factories on December 20
+
+In the [JIT comparison](../bench/js-engines-m6.md#composing-record-factories-on-macos-arm64) D and F measured PostCSS +1.38% against the parent. Relative to the fixed baseline they measured +2.87% for access logs, +3.13% for NavierStokes and +5.60% for RegExp. E repeated 117 application triples and 24 fixed triples with the same executables.
+
+| Process CPU on E | vs. parent `ab8fe66b` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| PostCSS | +0.10% (−0.09 to +0.36%) | +0.29% (+0.17 to +0.38%) |
+| Access logs | −0.02% (−0.22 to +0.10%) | +0.08% (−0.32 to +0.25%) |
+| NavierStokes | −0.24% (−0.40 to +0.04%) | +0.02% (−0.25 to +0.23%) |
+| RegExp | −0.10% (−0.42 to +0.18%) | +0.79% (+0.23 to +1.04%) |
+
+The PostCSS and RegExp gaps against the fixed baseline remain open. The combined time for the two applications also rose 0.18% (+0.005 to +0.31%) against the parent.
