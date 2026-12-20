@@ -22,4 +22,4 @@ On D and F, rerun the [macOS ARM64 JIT comparison](../bench/js-engines-m6.md#glo
 
 ## Linux x86-64 Crypto on December 20
 
-On 450b the [December 20 comparison](../bench/js-engines-m6.md#twelve-hours-of-ibex-performance-work-on-december-20-2026) measured +0.88% CPU (+0.43% to +1.75%) on fixed Crypto for `b82ecbb8` against `4e00e064` in 16 pairs. Repeat with duplicate builds and inspect shared dispatch changes alongside the 3.55% improvement in RegExp. The raw inputs and rotations are in `twelveHourReview.x86FixedWork` in the [data](../bench/results-js-engines-20261220.json).
+On 450b the [December 20 comparison](../bench/js-engines-20261220.md) measured +0.88% CPU (+0.43% to +1.75%) on fixed Crypto for `b82ecbb8` against `4e00e064` in 16 pairs. Repeat with duplicate builds and inspect shared dispatch changes alongside the 3.55% improvement in RegExp. The raw inputs and rotations are in `twelveHourReview.x86FixedWork` in the [data](../bench/results-js-engines-20261220.json).
