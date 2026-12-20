@@ -2,6 +2,10 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Exact at 3f34bf27
+
+[Exact updated both lockfiles](https://github.com/expo/exact/commit/f5af465403a588419edbc24fd94caeecae9633be) to [Ibex `3f34bf27`](https://github.com/expo/ibex/commit/3f34bf271f269bed55fb3bcfb6a7e9ec55186cf5). At [Exact `ddebe9cf`](https://github.com/expo/exact/commit/ddebe9cf638356db510d617293aa036adf70ffd3), we repeated the locked dependency check below. The Ibex packages and features matched the previous pin on both Android targets and the iOS session. All three still exclude the JIT, Node-API, libuv and the compiler. The Pixel timings below are for `eb230598`.
+
 ## Android at Exact’s eb230598 pin
 
 **Keep the interpreter on Android for Exact rendering.** In a repeat at the version Exact adopted, the experimental JIT compiled zero functions for the shop page, native React TSX and React server rendering. For these three applications the JIT increased mean peak resident memory by 6.4% on Pixel 5 and 6.8% on Pixel 10a. Elapsed time rose by 3.3% on Pixel 5. The Pixel 10a estimate was +3.1%, with an interval spanning zero.

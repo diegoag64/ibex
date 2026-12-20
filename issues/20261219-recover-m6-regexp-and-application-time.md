@@ -139,3 +139,11 @@ Compare release builds on D, E and F using the same bytecode and fuel checks as 
 ## Dense rows after 9d97417e
 
 Recover fixed RegExp CPU time while keeping the [position-feed gains](../bench/js-engines-m6.md#reading-dense-json-rows). The build with both JSON changes used 0.51% more CPU across 108 rotations of two files per build and 0.62% more (+0.29 to +1.03%) across 120 rotations with fresh files. On each Mac the median instruction count changed by less than 0.1%. Compare code layout and cycles in the four builds under `denseRows.components.impact` in the [data file](../bench/results-js-engines-m6-jit-followup.json). Neither edit alone reproduced the cost on ARM. Each run used 356,668,085 fuel. Recheck both platforms since removing the string change increased the cost on 450b.
+
+## Mixed captures after 5f524ce4
+
+Keep the [PostCSS improvement](../bench/js-engines-m6.md#resuming-vector-loads-after-mixed-closure-captures) and recover GraphQL and async SSE time. In 270 M6 rotations with Rust 1.99.1 release binaries against `5f524ce4`, the helper raised GraphQL execution time by 0.65% (+0.60 to +0.70%) and async SSE by 0.34% (+0.17 to +0.51%) with the JIT. With the JIT compiled out they rose by 0.39% (+0.33 to +0.47%) and 0.95% (+0.76 to +1.18%). The 13-application total fell 0.24% in each configuration. Async SSE had no later eligible groups in the trace.
+
+Repeat the three-way comparison with the same bytecode on each mini. Rotate the parent, inline loop and separate helper every three launches per application. Check the position feed with the JIT, as well as native React, Hono, the shop and the access log without it. Measure on mobile separately before drawing conclusions about the phone builds.
+
+On D, rotating two copies of each JIT-enabled build confirmed GraphQL (+0.66%), async SSE (+0.33%) and the position feed (+0.17%) in 64 rounds. Increasing the shop to 128 timed calls per launch across all three minis measured +0.03% (−0.16 to +0.18%) with the JIT and +0.68% (+0.55 to +0.83%) in the interpreter-only build. Repeat that longer test when checking the shop.

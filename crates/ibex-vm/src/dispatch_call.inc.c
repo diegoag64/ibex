@@ -216,7 +216,10 @@
                     _Static_assert((ETAG_SYMBOL | (UINT64_C(1) << 47)) == ETAG_HOST_CAP,
                                    "symbol and capability tags");
                     uint32x4_t ids = vceqq_u32(tags, vdupq_n_u32(STAG_SYM_OR_CAP));
-                    if (vminvq_u32(vorrq_u32(pointers, ids)) == 0u) break;
+                    if (vminvq_u32(vorrq_u32(pointers, ids)) == 0u) {
+                        ibex_expand_four(cage, src + (size_t)i * 4u, dst + i);
+                        continue;
+                    }
                     uint32x4_t cap = vshlq_n_u32(vandq_u32(values, vdupq_n_u32(8u)), 12);
                     uint32x4_t tag = vorrq_u32(vdupq_n_u32((uint32_t)(ETAG_SYMBOL >> 32)), cap);
                     high = vbslq_u32(ids, tag, high);

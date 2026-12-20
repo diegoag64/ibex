@@ -104,6 +104,31 @@ globalThis.__out = left + "/" + read() + "/" + next() + next();
 }
 
 #[test]
+fn mixed_capture_group_preserves_later_groups_and_tail() {
+    // @ref LLP 0001#3.1 — a scalar group can precede more vector groups.
+    let src = r#"
+"use strict";
+function make(a,b,c,d,e,f,g,h,i,j,k,l,m) {
+  return () => [a,b,c,d,e,f,g,h,i,j,k,l,++m];
+}
+const obj = {}, sym = Symbol();
+const args = ["label", false, -0, 3n, obj, -268435456, 268435455, -1,
+              sym, obj, sym, obj, 7];
+const read = make(...args);
+let hits = 0;
+for (let n = 1; n <= 3; n++) {
+  const row = read();
+  for (let i = 0; i < 12; i++) {
+    if (Object.is(row[i], args[i])) hits++;
+  }
+  if (row[12] === 7 + n) hits++;
+}
+globalThis.__out = hits;
+"#;
+    assert_all_modes(src, "39");
+}
+
+#[test]
 fn mixed_small_values_round_trip_through_slots_arrays_and_captures() {
     let src = r#"
 "use strict";

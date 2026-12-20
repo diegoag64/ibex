@@ -35,6 +35,16 @@
 #undef IBEX_INLINE_ITER_NEXT
 #define IBEX_INLINE_LEAF_GETTERS
 
+/* @ref LLP 0001#3.1 — keep mixed captures out of the vector loop.
+ * Decode only this group so the next four can use SIMD again. */
+static __attribute__((noinline)) void ibex_expand_four(const uint8_t *cage, const uint8_t *src, uint64_t *dst) {
+    for (unsigned j = 0; j < 4; ++j) {
+        uint32_t sv;
+        memcpy(&sv, src + j * 4u, 4);
+        dst[j] = unpack_sv(cage, sv);
+    }
+}
+
 #else
 #define ibex_dispatch_iter_next ibex_try_iter_next_raw
 #endif

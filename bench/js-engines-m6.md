@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [resuming vector loads after mixed closure captures](#resuming-vector-loads-after-mixed-closure-captures) reduced PostCSS execution time by 2.08% with the JIT and 2.02% with it compiled out on three M6 Macs. Across 13 applications the total fell 0.24% in each configuration. GraphQL and async SSE slowed in both.
+
 On December 20, 2026, [reusing checked fields across instance tests](#reusing-checked-fields-across-instance-tests) and combining ARM64 header checks reduced CPU time on fixed EarleyBoyer by 2.29% across three M6 Macs. Total CPU time across 13 applications was little changed. Both Bun and Node still scored higher on EarleyBoyer.
 
 On December 20, 2026, [reading dense JSON rows](#reading-dense-json-rows) cut position-feed execution time by 2.90% across three M6 Macs and 5.13% on 450b with the JIT. With JIT support excluded, the gains were 3.18% and 2.48% respectively. Fixed RegExp took more CPU on both architectures.
@@ -13852,3 +13854,106 @@ The standard harness also ran the first ten applications 48 times per engine. Wh
 | M6 E | 2/8 | 2/13 | 3/13 | 10/13 |
 | M6 F | 3/8 | 2/13 | 3/13 | 10/13 |
 | Ryzen 450b | 6/8 | 3/13 | 4/13 | 13/13 |
+
+## Resuming vector loads after mixed closure captures
+
+The ARM64 interpreter used to stop loading four captures at a time as soon as one group contained an unsupported combination. It now decodes just that group with the ordinary scalar decoder, then tries the next four together. The final one to three slots still use the existing tail code. On macOS this applies with the JIT enabled or disabled. The same code runs in JIT-less ARM64 builds for iOS and Android.
+
+A separate instrumented build on M6 E counted 190,937 groups of four in one PostCSS run. Of those, 37,235 mixed objects, strings and immediate values. After a miss, the old decoder passed over 111,705 more groups that could use SIMD. React server rendering had 42,128 such groups. In the async pipeline the count was zero.
+
+We compared release builds against [5f524ce4](https://github.com/expo/ibex/commit/5f524ce4289b143d0589a86352ca1823c3915a7c). The selected binary on D retired 1.51% fewer instructions in PostCSS. The final builds matched the selected trial byte for byte with the JIT enabled and compiled out. Building the same sources on Ryzen 450b produced a binary identical to the parent there.
+
+### Choosing where to decode a mixed group
+
+We rotated the parent, the inline loop and a separate helper 144 times on each of D, E and F. Each row below gives the median paired change in execution time and its individual 95% bootstrap interval across 432 rounds. Negative values favor the change. These comparisons replace only the two timer reads in each application. They keep the same work, answers and fuel checks.
+
+| Workload | Inline loop | Separate helper |
+|---|---:|---:|
+| PostCSS | −1.27% (−2.00 to −0.34) | −1.87% (−2.45 to −1.31) |
+| React server rendering | −0.62% (−1.14 to −0.04) | +0.43% (−0.24 to +0.99) |
+| Protocol processing | +0.10% (−0.50 to +0.74) | −0.04% (−0.47 to +0.69) |
+| Sum | −0.61% (−1.14 to −0.09) | −0.14% (−0.82 to +0.30) |
+
+The inline loop improved both applications with frequent eligible groups. The separate helper had a larger PostCSS gain. We also tried overlapping the last vector, using a pointer table in the scalar tail, keeping a short suffix scalar and suppressing loop unrolling. None improved the five-application total conclusively. Resuming the SSE2 loop on 450b increased that total by 1.62% (+1.44 to +1.94%) in 96 pairs. We left the x86 implementation alone.
+
+### Comparing all 13 applications
+
+We chose the separate helper after running all 13 applications with each of the three builds. For each configuration we ran 90 rotations per mini, 270 in total. With the JIT, the helper cut total execution time by 0.24% and the inline loop by 0.12%. With the JIT compiled out, the helper cut the total by 0.24%. The inline loop's change was within noise.
+
+The table compares the selected helper with the parent. The ten larger workloads use the same high-resolution timers as above. The other three use the normal two warm-ups and eight timed calls. For the total, we add the times in each round before taking ratios.
+
+| Execution time on M6 | JIT enabled | JIT compiled out |
+|---|---:|---:|
+| total | −0.24% (−0.27 to −0.21) | −0.24% (−0.27 to −0.18) |
+| react-tsx-native | −0.35% (−0.52 to −0.29) | +0.27% (+0.17 to +0.36) |
+| react-dom-ssr | +0.06% (−0.03 to +0.17) | −0.33% (−0.47 to −0.20) |
+| edge-api-hono | −0.49% (−0.70 to −0.32) | +0.40% (+0.16 to +0.56) |
+| graphql-engine | +0.65% (+0.60 to +0.70) | +0.39% (+0.33 to +0.47) |
+| search-etl-minisearch | −0.06% (−0.14 to +0.01) | −0.30% (−0.39 to −0.20) |
+| css-linter-postcss | −2.08% (−2.23 to −2.02) | −2.02% (−2.13 to −1.88) |
+| prettier-format-js | −0.33% (−0.38 to −0.26) | +0.02% (−0.10 to +0.11) |
+| async-sse-pipeline | +0.34% (+0.17 to +0.51) | +0.95% (+0.76 to +1.18) |
+| protocols-msgpack-xml-csv | 0.00% (−0.09 to +0.10) | +0.14% (−0.01 to +0.30) |
+| spatial-delaunay-rbush | −0.44% (−0.54 to −0.38) | −1.02% (−1.13 to −0.84) |
+| exact3-shop-page | −0.14% (−0.40 to +0.30) | +0.34% (+0.12 to +0.55) |
+| server-access-log | −0.17% (−0.32 to −0.03) | +0.72% (+0.54 to +0.88) |
+| server-position-feed | +0.26% (+0.10 to +0.39) | −0.50% (−0.64 to −0.34) |
+
+Across all 13 applications the change in total process CPU was −0.18% (−0.21 to −0.14%) with the JIT and −0.19% (−0.25 to −0.14%) without it. GraphQL and async SSE slowed in both configurations. The async workload had no groups where vector loading could resume. The timings measure complete binaries, including any code layout effects. We are [tracking the smaller regressions](../issues/20261219-recover-m6-regexp-and-application-time.md#mixed-captures-after-5f524ce4).
+
+### Repeats and controls
+
+On mini D we made two copies of each JIT-enabled executable. We verified each copy's hash, rotated all four and added the times for each pair of copies within a round. In 64 rounds the total application CPU time fell 0.20% (−0.26 to −0.16%). Execution time fell 2.12% for PostCSS and rose 0.66% for GraphQL, 0.33% for async SSE and 0.17% for the position feed.
+
+Across eight rounds of all eight fixed workloads, CPU changed by +0.02% (−1.07 to +0.11%). Splay rose 0.67% and RegExp fell 0.41%. In 144 more pairs on D, E and F, Splay changed by +0.12% (−0.04 to +0.35%) and RegExp by −0.39% (−0.50 to −0.31%).
+
+We increased the shop test from eight timed calls to 128 per process, keeping two warm-ups. In 288 four-way rounds on the three minis the change in execution time was +0.03% (−0.16 to +0.18%) with the JIT and +0.68% (+0.55 to +0.83%) with it compiled out. The process CPU changes were +0.04% (−0.14 to +0.13%) and +0.59% (+0.46 to +0.69%), respectively.
+
+The high-resolution runs against Bun and Node used the same application sources as the three-way tests. On the Macs a different relative source path changed the bytecode hashes. We recompiled the same source under both paths on E and F and reproduced each file byte for byte. All Ibex builds within a comparison used identical bytecode.
+
+### Correctness and scope
+
+The regression test uses a 13-slot closure. The first four include a string, a boolean, negative zero and a BigInt. The next groups contain objects with signed integer boundaries and symbols. The tail is a live cell. A separate 23-slot closure moved mixed values through the groups and tail. The disassembly confirmed a single grouped load for each closure. The 13,800 value checks agreed with Bun and Node, and Ibex spent 17,599 fuel units in every mode.
+
+The VM and SSA library suites, Clippy, ABI parity, fuel and memory tests, and mixed-value regression tests passed on M6 D and 450b. Both hosts passed 83 conformance cases, 107 active Test262 cases and five library suites in the interpreter and with a JIT threshold of four. The conformance cases also passed under GC stress. All changes to the interpreter are behind the existing ARM64 build condition. The 450b comparison uses the original executable bytes.
+
+These are desktop measurements. [Exact's mobile dependencies and Android measurements](jitless-arm-mobile.md) are separate. See `mixedCaptureGroups` in the [data file](results-js-engines-m6-jit-followup.json) for the application and V8-v7 results, hashes, fuel checks, controls and experimental variants.
+
+### Per-workload comparison with Bun 1.5.0 and Node 26.15.1
+
+Each cell lists Ibex with the JIT, Bun and Node, in that order. Bold indicates that Ibex strictly beat both. The V8-v7 scores use three rotations per engine with higher scores better. Application execution times use milliseconds with lower times better. The first ten use 32 rounds with high-resolution clocks. The three smaller applications use the standard harness with 36 samples, two warm-ups and eight inner runs.
+
+| V8-v7 | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| Richards | 15695 / 103844 / 89498 | 15953 / 104935 / 89427 | 45826 / 46373 / 37883 |
+| DeltaBlue | 17356 / 171775 / 232517 | 17574 / 171920 / 229879 | **96724 / 68194 / 91620** |
+| Crypto | 47618 / 166695 / 119061 | 47827 / 167665 / 119659 | **57096 / 52844 / 48022** |
+| RayTrace | 43881 / 345501 / 243974 | 43985 / 344613 / 244492 | 75405 / 109000 / 104708 |
+| EarleyBoyer | 33527 / 181014 / 212170 | 33614 / 182176 / 205743 | 55958 / 71613 / 73371 |
+| RegExp | **62494 / 49649 / 28696** | **62311 / 49963 / 28696** | **18311 / 18256 / 10424** |
+| Splay | **78509 / 71507 / 48618** | **79038 / 73920 / 48707** | **45659 / 26056 / 43964** |
+| NavierStokes | **121094 / 73681 / 85690** | **121540 / 74126 / 85690** | **69154 / 42993 / 48134** |
+
+| Application | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| react-tsx-native | 6.249 / 4.367 / 8.901 | 6.234 / 4.358 / 8.821 | **12.851 / 12.924 / 29.507** |
+| react-dom-ssr | 14.711 / 9.032 / 12.340 | 14.699 / 8.916 / 12.283 | 42.813 / 31.556 / 39.247 |
+| edge-api-hono | **2.710 / 2.839 / 3.186** | **2.719 / 2.895 / 3.174** | 11.276 / 9.429 / 13.627 |
+| graphql-engine | 20.172 / 13.727 / 14.358 | 20.150 / 13.654 / 14.279 | **45.952 / 47.283 / 51.109** |
+| search-etl-minisearch | 16.826 / 14.124 / 19.007 | 16.858 / 13.991 / 18.894 | 44.419 / 42.130 / 57.167 |
+| css-linter-postcss | 12.236 / 6.601 / 7.131 | 12.208 / 6.585 / 7.016 | 30.479 / 22.072 / 32.020 |
+| prettier-format-js | 47.269 / 28.200 / 28.257 | 47.225 / 27.762 / 28.178 | 119.443 / 101.634 / 98.543 |
+| async-sse-pipeline | 2.510 / 1.791 / 2.538 | 2.513 / 1.784 / 2.525 | 7.966 / 5.940 / 9.174 |
+| protocols-msgpack-xml-csv | 24.016 / 12.180 / 14.192 | 23.995 / 12.071 / 14.081 | 53.408 / 39.550 / 52.501 |
+| spatial-delaunay-rbush | 14.263 / 8.643 / 10.597 | 14.351 / 8.628 / 10.515 | 26.603 / 21.619 / 34.871 |
+| exact3-shop-page | **0.144 / 0.149 / 0.235** | **0.143 / 0.161 / 0.234** | **0.437 / 0.442 / 0.742** |
+| server-access-log | **0.307 / 0.327 / 0.546** | **0.308 / 0.325 / 0.544** | **0.978 / 1.185 / 1.964** |
+| server-position-feed | 0.416 / 0.369 / 0.605 | 0.415 / 0.367 / 0.601 | 1.213 / 0.998 / 1.690 |
+
+The standard harness also ran the first ten applications 48 times per engine. Whole-process time includes startup. The counts exclude the V8-v7 composite. The data file includes source and executable hashes.
+
+| Host | V8-v7 | Standard execution | Higher-resolution execution | Whole process |
+|---|---:|---:|---:|---:|
+| M6 E | 3/8 | 2/13 | 3/13 | 11/13 |
+| M6 F | 3/8 | 2/13 | 3/13 | 10/13 |
+| Ryzen 450b | 5/8 | 3/13 | 4/13 | 13/13 |
