@@ -316,19 +316,29 @@ fn load_inline_slot(a: &mut Arm64Asm<'_>, entries: &[(u32, u16)], miss: Label, l
     };
     let offset = OBJ_OFF_SLOTS as u32;
     let shared = entries.iter().all(|&(_, slot)| slot == first);
-    let found = a.buf.new_label();
-    for (i, &(shape, slot)) in entries.iter().enumerate() {
-        if !shared {
-            a.mov_imm64(X_SCR3, u64::from(slot));
+    if cfg!(target_os = "macos") && shared && entries.len() >= 2 {
+        // @ref LLP 0032.002#2.3 — a match preserves Z through the remaining shapes.
+        a.cmp_w_const(X_SCR2, X_TMP, entries[0].0);
+        for &(shape, _) in &entries[1..] {
+            a.mov_imm64(X_TMP, u64::from(shape));
+            a.ccmp_w(X_SCR2, X_TMP, 4, ArmCond::Ne);
         }
-        a.cmp_w_const(X_SCR2, X_TMP, shape);
-        if i + 1 == entries.len() {
-            a.b_cond(ArmCond::Ne, miss);
-        } else {
-            a.b_cond(ArmCond::Eq, found);
+        a.b_cond(ArmCond::Ne, miss);
+    } else {
+        let found = a.buf.new_label();
+        for (i, &(shape, slot)) in entries.iter().enumerate() {
+            if !shared {
+                a.mov_imm64(X_SCR3, u64::from(slot));
+            }
+            a.cmp_w_const(X_SCR2, X_TMP, shape);
+            if i + 1 == entries.len() {
+                a.b_cond(ArmCond::Ne, miss);
+            } else {
+                a.b_cond(ArmCond::Eq, found);
+            }
         }
+        a.buf.bind(found);
     }
-    a.buf.bind(found);
     if shared {
         let slot = u32::from(first);
         a.cmp_w_const(X_SCR1, X_TMP, slot + u32::from(last.unwrap_or(0)));
@@ -858,5 +868,44 @@ impl BitUpdate {
         a.sub_w_imm(fuel, fuel, 1);
         a.str_w(2, 0, offset);
         a.str_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn shared_slot_requires_a_matching_shape_and_the_entire_span() {
+    let entries = [(11, 1), (4099, 1), (5005, 1), (0x1234_5678, 1)];
+    let mut jit = crate::driver_jit::JitEngine::new(crate::CompileConfig::default());
+    for count in 1..=entries.len() {
+        let mut buf = CodeBuf::new();
+        let mut a = Arm64Asm::new(&mut buf);
+        let miss = a.buf.new_label();
+        let done = a.buf.new_label();
+        let saved = exit::SavedPairs::new(&[], 0);
+        saved.enter(&mut a, 0);
+        a.mov_x(X_CAGE, 0);
+        a.mov_imm64(X_SCR0, VAL_PTAG_OBJECT | 8);
+        load_inline_slot(&mut a, &entries[..count], miss, Some(2));
+        a.mov_imm64(0, 1);
+        a.b(done);
+        a.buf.bind(miss);
+        a.mov_x(0, X_ZR);
+        a.buf.bind(done);
+        saved.leave(&mut a, 0);
+        a.ret();
+        let code = jit.publish_code(&buf.finish().unwrap().0).unwrap();
+        // SAFETY: this AAPCS64 stub preserves pinned registers. It reads
+        // only the two header words at byte offset 8 of the synthetic cage.
+        let probe: unsafe extern "C" fn(*const u32) -> u64 =
+            unsafe { core::mem::transmute(code) };
+        let mut cage = [0u32; 32];
+        for shape in [11, 4099, 5005, 0x1234_5678, 0x5678, 12] {
+            cage[3] = shape;
+            for capacity in [3, 4] {
+                cage[2] = u32::from(CELL_OBJECT) | (capacity << 16);
+                let hit = entries[..count].contains(&(shape, 1)) && capacity >= 4;
+                assert_eq!(unsafe { probe(cage.as_ptr()) }, u64::from(hit));
+            }
+        }
     }
 }

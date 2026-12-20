@@ -87,3 +87,9 @@ On mini E, 42 additional pairs using the fixed inputs measured +0.718% (+0.609 t
 Recover the position feed and React server rendering while preserving the [shop page gain](../bench/js-engines-m6.md#joining-three-strings-on-macos-arm64). Across 262 paired rounds on minis D, E and F, process CPU changed by +0.774% (+0.418 to +0.968) on the position feed, +0.438% (+0.337 to +0.589) on React server rendering, +0.374% (+0.237 to +0.514) on PostCSS and +0.186% (+0.089 to +0.294) on MiniSearch. Shop execution improved 3.03%.
 
 On E, 72 extended pairs increased position feed execution by 0.594% (+0.326 to +0.834) and access log execution by 0.338% (+0.252 to +0.468). With 42 further pairs of fixed work, RayTrace used 0.252% more CPU (+0.092 to +0.456), while NavierStokes and RegExp used 0.502% and 0.337% less. Check changes to the interpreter’s addition handler against all three fixed inputs. Separate the cost of checking for a literal from changes in code layout.
+
+## Two-layout field checks after f6ba7aaf
+
+Recover access-log execution time while retaining the [fixed Splay gain](../bench/js-engines-m6.md#field-checks-and-splay-on-macos-arm64). Across 300 rounds of the full application set on D, E and F, access-log execution took 0.356% longer (+0.148 to +0.587). In 468 additional rounds with eight calls, the change was +0.110% (−0.033 to +0.245). Increasing the timed loop to 128 calls gave +0.366% (+0.181 to +0.644) in 216 rounds.
+
+Repeat the two-warm-up access-log benchmark with the parent, the new build and the new build with `IBEX_JIT_NO_ARM_PAIR_BARRIER=1`. Rotate all three orders within each group of three rounds. In the parent on E the short input compiled zero functions and the longer input compiled one. Check interpreter code placement alongside generated code. See `armPairedBarrier` in the [data file](../bench/results-js-engines-m6-jit-followup.json).
