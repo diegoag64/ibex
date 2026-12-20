@@ -16,8 +16,7 @@ pub(crate) struct Read {
     shape: u32,
     field: u16,
     kind: u8,
-    global: u32,
-    slot: u16,
+    global: Option<composition::Global>,
     owner: u32,
     value: u16,
     arms: [u16; 2],
@@ -293,14 +292,25 @@ impl Read {
             shape,
             field: own(0)?,
             kind: f.pad0,
-            global: 0,
-            slot: 0,
+            global: None,
             owner: 0,
             value: 0,
             arms: [0; 2],
         };
         if f.pad0 != Method::ARRAY_READ {
-            (out.global, out.slot) = slot(1)?;
+            let key = ops.iter().find_map(|op| match op.op {
+                DecodedOp::GetGlobalById { atom, ic: 1, .. } => {
+                    m.mod_str_atoms.get(atom as usize).copied()
+                }
+                _ => None,
+            })?;
+            let (global, _) = composition::Global::sample(vm, vm.state.global_obj, key)?;
+            if global.overflow.is_some()
+                && std::env::var_os("IBEX_JIT_NO_READER_OVERFLOW").is_some()
+            {
+                return None;
+            }
+            out.global = Some(global);
             (out.owner, out.value) = slot(2)?;
             if f.pad0 == Method::FIELD_CHOICE {
                 out.arms = [own(3)?, own(4)?];
@@ -348,11 +358,12 @@ impl Read {
             a.fmov_x_d(X_SCR2, D_SCR0);
         } else {
             a.ldr_w(1, X_VM, VM_OFF_GLOBAL_OBJ as u32);
-            a.cbz_w(1, slow);
-            a.add_x_uxtw(1, X_CAGE, 1);
-            object(a, 1, self.global, self.slot);
-            a.ldr_w(1, 1, field(self.slot));
-            check_obj(a, 1);
+            let global = self.global.expect("a field comparison needs a global");
+            #[cfg(test)]
+            if global.overflow.is_some() {
+                OVERFLOW.set(true);
+            }
+            global.load_object(a, 1, slow);
             a.add_x_uxtw(1, X_CAGE, 1);
             object(a, 1, self.owner, self.value);
             a.ldr_w(1, 1, field(self.value));
@@ -388,6 +399,7 @@ impl Read {
 
 #[cfg(test)]
 thread_local! {
+    static OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -450,5 +462,28 @@ fn guarded_readers_preserve_mutation_fallback_and_fuel() {
         && std::env::var_os("IBEX_JIT_NO_FIELD_CHOICE").is_none()
     {
         assert!(EMITTED.get());
+    }
+    // Move the same binding beyond the global object's inline storage.
+    let bundled = src.replace(
+        "var Config = {on: 1}, effects=0;",
+        r#"var effects=0;
+           for (var k=0; k<32; ++k) globalThis["pad"+k]=k;
+           globalThis.Config={on:1};"#,
+    );
+    OVERFLOW.set(false);
+    for step in [7, u64::MAX] {
+        assert_eq!(
+            run(&bundled, step, true),
+            run(&bundled, step, false),
+            "step {step}"
+        );
+    }
+    if enabled()
+        && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+        && std::env::var_os("IBEX_GC_STRESS").is_none()
+        && std::env::var_os("IBEX_JIT_NO_FIELD_CHOICE").is_none()
+        && std::env::var_os("IBEX_JIT_NO_READER_OVERFLOW").is_none()
+    {
+        assert!(OVERFLOW.get());
     }
 }

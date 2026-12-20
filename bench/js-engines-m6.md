@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [reading global bindings beyond inline storage](#global-bindings-in-compiled-arm64-readers) lowered CPU time by 4.92% for DeltaBlue with the whole V8-v7 suite loaded.
+
 On December 20, 2026, [batching string writes in the interpreter](#string-writes-in-the-arm64-interpreter) reduced React DOM process CPU time by 7.30% across two M6s. The 13 applications together used 11.09% less CPU than at `4e00e064` without a JIT.
 
 On December 20, 2026, [inlining a conditional update and its nested call](#conditional-updates-on-macos-arm64) brought Richards CPU time down 10.40% from the fixed baseline. The application suite was flat against the preceding commit.
@@ -14463,3 +14465,11 @@ We measured the release without JIT support. Each round ran `4e00e064`, the pare
 On E the eight fixed workloads together changed by +1.83% (−0.66% to +4.50%) from the parent in 15 rounds. EarleyBoyer cost 1.65% more. A 30-round repeat on F measured +0.18% (+0.05% to +0.51%) from the parent and +0.12% (−0.05% to +0.28%) from baseline. We are [tracking the increase](../issues/20261219-recover-fixed-workload-time-after-streamlining.md). Crypto initially cost 4.53% more than the baseline. A 24-round repeat on E measured +0.13% (−0.73% to +4.38%), leaving that difference unresolved.
 
 The ARM64 and Linux x86-64 JIT releases retained identical machine code to their respective parents. An initial ten pairs on D showed +3.72% fixed CPU despite the identical code. Eighteen more rounds with a duplicate parent measured +0.06% (−0.09% to +0.24%). See `interpreterStringWriters` in the [raw results](results-js-engines-m6-jit-followup.json). Intervals resample complete launch rotations within each host.
+
+## Global bindings in compiled ARM64 readers
+
+When the whole V8-v7 suite loads, one global binding used by DeltaBlue moves beyond the 64 inline slots. A method that compares fields could inline in the smaller test and fall back to an ordinary call in the full program. The macOS ARM64 JIT now uses the same checked slot access as compiled record constructors. The test moves the binding into the backing store and checks method and object replacement, a getter, mutation and low fuel. The generated code checks the current binding on each call.
+
+Two M6 Minis each ran 36 balanced triples with all suite definitions loaded and the final timed driver replaced by 432 DeltaBlue iterations. Every run used 56,321,879 fuel. Relative to the parent, process CPU changed by −4.92% (95% interval −5.08% to −4.76%) and instructions by −4.56%, from 6.51 to 6.21 billion. Relative to the same executable with `IBEX_JIT_NO_READER_OVERFLOW=1`, CPU changed by −4.48% (−4.59% to −4.36%). Restricting the suite list to DeltaBlue and keeping the upstream timer gave +6.20% in score (+5.83% to +6.34%) in 15 more triples per host against the parent. See `armReaderGlobalSlots` in the [data](results-js-engines-m6-jit-followup.json).
+
+In the original isolated fixed test the DeltaBlue change from the parent was inconclusive at −0.15% (−0.40% to +0.18%). For all eight fixed workloads together the change was +0.06% (−0.09% to +0.27%). For the 13 applications the change was −0.08% (−0.13% to −0.04%). Across 15 fixed triples and 54 application triples per machine, CPU fell 15.73% and 0.63% respectively against `4e00e064`. Small increases for RayTrace, EarleyBoyer and React DOM from the parent are [under investigation](../issues/20261219-recover-fixed-workload-time-after-streamlining.md). Intervals resample complete launch rotations within each host.

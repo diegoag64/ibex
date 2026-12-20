@@ -15,3 +15,7 @@ On the M6 Minis, also check MiniSearch elapsed time with the arithmetic getter c
 ## ARM64 interpreter string writes on December 20
 
 On the M6, check the EarleyBoyer cost after batching captured string writes. Compare the release without JIT support to `b82ecbb8` and `4e00e064` on identical bytecode without `--jit`. Fifteen rounds on E showed +1.65% from the parent. Thirty more on F measured +0.18% (+0.05% to +0.51%) from the parent. The difference from the fixed baseline on F included zero. Check dispatch placement and the cost of probing unrelated loops while keeping the React DOM gain. See [measurements and controls](../bench/js-engines-m6.md#string-writes-in-the-arm64-interpreter).
+
+## Global bindings in ARM64 readers on December 20
+
+On D and F, rerun the [macOS ARM64 JIT comparison](../bench/js-engines-m6.md#global-bindings-in-compiled-arm64-readers) with the overflow flag on and off. Against the parent, process CPU rose 0.19% for EarleyBoyer (+0.01% to +0.26%), 0.24% for RayTrace (+0.06% to +0.36%) and 0.35% for React DOM (+0.26% to +0.52%). RayTrace and EarleyBoyer remain substantially faster than at `4e00e064`. Against that fixed baseline React DOM was +0.15% (+0.01% to +0.28%) and NavierStokes was +0.16% (+0.05% to +0.22%). Repeat with duplicate binaries to distinguish placement and machine drift from reader selection.

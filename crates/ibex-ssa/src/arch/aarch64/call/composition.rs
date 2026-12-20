@@ -16,8 +16,8 @@ type Sample<'a> = crate::arch::composition::Sample<'a, Global>;
 type Composite = crate::arch::composition::Composite<Global>;
 
 #[derive(Clone, Copy, Debug)]
-struct Global {
-    overflow: Option<u16>,
+pub(super) struct Global {
+    pub(super) overflow: Option<u16>,
     shape: u32,
     slot: u16,
 }
@@ -59,7 +59,14 @@ fn header(vm: &Vm, p: ibex_value::HeapPtr32) -> Option<(u32, u16)> {
 // Slots are LDR W immediates, including the header before the payload.
 const SLOT_LIMIT: u32 = 4096 - OBJ_OFF_SLOTS as u32 / 4;
 impl Global {
-    fn sample(vm: &Vm, p: ibex_value::HeapPtr32, k: u32) -> Option<(Self, ibex_value::Value)> {
+    // @ref LLP 0032.003#2.1 — the global may have outgrown its inline slots.
+    pub(super) fn load_object(self, a: &mut Arm64Asm<'_>, r: u32, miss: Label) {
+        header_guard(a, r, self, miss);
+        field(a, r, r, self.slot, miss);
+        a.cbz_w(r, miss);
+    }
+
+    pub(super) fn sample(vm: &Vm, p: ibex_value::HeapPtr32, k: u32) -> Option<(Self, ibex_value::Value)> {
         let (shape, cap) = header(vm, p)?;
         let prop = vm.shapes.lookup(shape, k)?;
         if k == u32::MAX
