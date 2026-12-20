@@ -109,7 +109,7 @@ fn check_target(a: &mut Arm64Asm<'_>, id: u32, miss: Label) {
 // @ref LLP 0032.002#2.2 — fill [base + argc * 8, end) before publishing
 // the frame. For four to eight slots, the first and last groups cover
 // the window even when they overlap. Clobbers X0, X2 and end.
-fn fill_unused(a: &mut Arm64Asm<'_>, base: u32, count: u32, end: u32, argc: u32, paired: bool) {
+pub(super) fn fill_unused(a: &mut Arm64Asm<'_>, base: u32, count: u32, end: u32, argc: u32, paired: bool) {
     let filled = a.buf.new_label();
     a.mov_imm64(0, VAL_ETAG_UNDEFINED);
     if paired {
@@ -449,6 +449,10 @@ impl Arm64Emitter<'_> {
         a.str_w(FUEL, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
         a.add_x_imm(X_SCR1, X_SCR1, 1);
         a.str_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+        #[cfg(target_os = "macos")]
+        if let Some(p) = self.lir.delegate.as_ref().filter(|p| p.pc == pc && argc == 0) {
+            p.emit(&mut a, paired);
+        }
         a.mov_x(0, X_VM);
         a.mov_x(1, CHILD);
         a.add_x_imm(2, X_SP, 24);

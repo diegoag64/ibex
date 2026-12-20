@@ -1,0 +1,333 @@
+//! @ref LLP 0032.002#2.2 — prove the forwarding edge and any deferred
+//! updates once for both backends. No heap addresses survive selection.
+use crate::abi::*;
+use crate::snapshot::IcHint;
+use ibex_bc::decode::{DecodedInst, DecodedOp as Op};
+
+pub(super) struct Branch<'a> {
+    pub left: u8,
+    pub right: u8,
+    pub equal: bool,
+    pub constant: u64,
+    pub field: u8,
+    pub site: u8,
+    pub out: u8,
+    pub post: u32,
+    #[cfg(target_arch = "aarch64")]
+    pub call: u32,
+    this: u8,
+    arg: u8,
+    updates: &'a [DecodedInst],
+}
+
+impl<'a> Branch<'a> {
+    pub fn decode(code: &'a [DecodedInst]) -> Option<Self> {
+        // Follow just the taken edge of a numeric comparison. The other
+        // arm keeps the normal entry and can include arbitrary effects.
+        let [start, get, global, cmp, branch, ..] = code else {
+            return None;
+        };
+        let Op::LoadThis(this) = start.op else {
+            return None;
+        };
+        let Op::GetById {
+            obj,
+            dst: x,
+            ic: left,
+            ..
+        } = get.op
+        else {
+            return None;
+        };
+        let Op::GetGlobalById {
+            dst: y, ic: right, ..
+        } = global.op
+        else {
+            return None;
+        };
+        let (a, b, dst, eq) = match cmp.op {
+            Op::Eq { a, b, dst } => (a, b, dst, true),
+            Op::Neq { a, b, dst } => (a, b, dst, false),
+            _ => return None,
+        };
+        let (pc, equal) = match branch.op {
+            Op::JFalse { cond, target } if cond == dst => (target, !eq),
+            Op::JTrue { cond, target } if cond == dst => (target, eq),
+            _ => return None,
+        };
+        if obj != this
+            || [x, y, dst].contains(&this)
+            || x == y
+            || (x, y) != (a, b)
+            || pc <= branch.pc
+        {
+            return None;
+        }
+        let idx = code.iter().position(|d| d.pc == pc)?;
+        let [literal, load, call, ret, ..] = &code[idx..] else {
+            return None;
+        };
+        let (arg, constant) = match literal.op {
+            Op::LoadNull(r) => (r, VAL_ETAG_NULL),
+            Op::LoadUndef(r) => (r, VAL_ETAG_UNDEFINED),
+            Op::LoadTrue(r) => (r, VAL_ETAG_TRUE),
+            Op::LoadFalse(r) => (r, VAL_ETAG_FALSE),
+            Op::LoadZero(r) => (r, 0),
+            Op::LoadI8 { dst, imm } => (dst, f64::from(imm).to_bits()),
+            Op::LoadI32 { dst, imm } => (dst, f64::from(imm).to_bits()),
+            _ => return None,
+        };
+        let Op::GetById {
+            obj,
+            dst: child,
+            ic: field,
+            ..
+        } = load.op
+        else {
+            return None;
+        };
+        let Op::CallProp1 {
+            dst: out,
+            obj: base,
+            a0,
+            ic: site,
+            ..
+        } = call.op
+        else {
+            return None;
+        };
+        if obj != this
+            || [this, child].contains(&arg)
+            || child != base
+            || a0 != arg
+            || ret.op != Op::Ret(out)
+        {
+            return None;
+        }
+
+        Some(Self {
+            left,
+            right,
+            equal,
+            constant,
+            field,
+            site,
+            out,
+            post: ret.pc as u32,
+            #[cfg(target_arch = "aarch64")]
+            call: call.pc as u32,
+            this,
+            arg,
+            updates: &code[5..=idx + 1],
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Value {
+    Original(u16),
+    Projection,
+    Global(u16),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Source {
+    Projection,
+    Global { nullish: u16, other: u16 },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Fields {
+    pub argument: u16,
+    pub projection: (u32, u16),
+    pub limit: u16,
+    pub globals: u16,
+    pub stores: Vec<(u16, Source)>,
+}
+
+impl Branch<'_> {
+    // Follow both outcomes of a nullish test. A later write can
+    // replace the argument field but the call still needs its old value.
+    pub fn fields(
+        &self,
+        shape: u32,
+        target: u16,
+        layout: (u32, u16, Option<u16>),
+        lookup: impl Fn(u8) -> Option<IcHint>,
+    ) -> Option<Fields> {
+        let (this, argument, code) = (self.this, self.arg, self.updates);
+        use Value::*;
+        let (global, _, cap) = layout;
+        if global == shape {
+            return None;
+        }
+        let mut projection = None;
+        let mut limit = 0;
+        let mut globals = 0;
+        let mut walk = |nullish: bool| {
+            let mut regs = [None; 256];
+            let mut stores = Vec::new();
+            let mut index = 0;
+            // Only forward jumps within this region can reach the common
+            // child lookup (the final instruction). Untracked reads reject.
+            // Never allow this itself to be overwritten.
+            while index < code.len() - 1 {
+                let ins = &code[index];
+                let jump = |target| code.iter().position(|i| i.pc == target && target > ins.pc);
+                let mut field = |ic| {
+                    let IcHint::MonoOwnInline { shape_id, slot } = lookup(ic)? else {
+                        return None;
+                    };
+                    limit = limit.max(slot.checked_add(1)?);
+                    (shape == shape_id).then_some(slot)
+                };
+                match ins.op {
+                    Op::Jmp { target } => {
+                        index = jump(target)?;
+                        continue;
+                    }
+                    Op::JNullish { cond, target } | Op::JNotNullish { cond, target }
+                        if regs[cond as usize] == Some(Projection) =>
+                    {
+                        if matches!(ins.op, Op::JNullish { .. }) == nullish {
+                            index = jump(target)?;
+                            continue;
+                        }
+                    }
+                    Op::GetById { obj, dst, ic, .. } if dst != this => {
+                        let v = if obj == this {
+                            let slot = field(ic)?;
+                            // A read after a deferred write sees the new value.
+                            stores
+                                .iter()
+                                .rev()
+                                .find_map(|&(s, v)| (s == slot).then_some(v))
+                                .unwrap_or(Original(slot))
+                        } else {
+                            let Original(from) = regs[obj as usize]? else {
+                                return None;
+                            };
+                            let IcHint::MonoOwnInline { shape_id, slot } = lookup(ic)? else {
+                                return None;
+                            };
+                            // A single projection can be tested repeatedly.
+                            // A different shape rules out aliases with this.
+                            let key = (from, shape_id, slot);
+                            if shape == shape_id
+                                || slot == u16::MAX
+                                || projection.replace(key).is_some_and(|v| v != key)
+                            {
+                                return None;
+                            }
+                            Projection
+                        };
+                        regs[dst as usize] = Some(v);
+                    }
+                    Op::GetGlobalById { dst, ic, .. } if dst != this => {
+                        let slot = match lookup(ic)? {
+                            IcHint::MonoOwnInline { shape_id, slot }
+                                if shape_id == global && cap.is_none() =>
+                            {
+                                slot
+                            }
+                            IcHint::MonoOwnOverflow { shape_id, ov_slot }
+                                if shape_id == global && cap.is_some() =>
+                            {
+                                ov_slot
+                            }
+                            _ => return None,
+                        };
+                        globals = globals.max(slot.checked_add(1)?);
+                        regs[dst as usize] = Some(Global(slot));
+                    }
+                    Op::PutById { obj, val, ic, .. } if obj == this && stores.len() < 2 => {
+                        let s = field(ic)?;
+                        if s == target {
+                            return None;
+                        }
+                        stores.push((s, regs[val as usize]?));
+                    }
+                    _ => return None,
+                }
+                index += 1;
+            }
+            let Original(arg) = regs[argument as usize]? else {
+                return None;
+            };
+            Some((arg, stores))
+        };
+        let (arg, left) = walk(true)?;
+        let (other, right) = walk(false)?;
+        let (from, receiver, slot) = projection?;
+        if arg != from || arg != other || left.is_empty() || left.len() != right.len() {
+            return None;
+        }
+        let mut stores = vec![];
+        for ((slot, a), (b_slot, b)) in left.into_iter().zip(right) {
+            if slot != b_slot {
+                return None;
+            }
+            let source = match (a, b) {
+                (Projection, Projection) => Source::Projection,
+                (Global(nullish), Global(other)) => Source::Global { nullish, other },
+                _ => return None,
+            };
+            stores.push((slot, source));
+        }
+        Some(Fields {
+            argument: arg,
+            projection: (receiver, slot),
+            limit,
+            globals,
+            stores,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(super) const FORWARD_UPDATES: &str = r#"
+        var gate=2, paused=3, ready=2;
+        function Box(value) { this.value=value; }
+        function Session(sink) { this.mode=2; this.row=null; this.sink=sink; }
+        Session.prototype.a=1;Session.prototype.b=1;Session.prototype.c=1;Session.prototype.d=1;
+        Session.prototype.e=1;Session.prototype.f=1;Session.prototype.g=1;Session.prototype.h=1;
+        Session.prototype.send=function() {
+            var msg;
+            if (this.mode==gate) {
+                msg=this.row;
+                this.row=msg.value;
+                if (this.row!=null) this.mode=ready;
+                else this.mode=paused;
+            } else msg=null;
+            return this.sink.accept(msg);
+        };
+        function Sink(){this.count=0;}
+        Sink.prototype.accept=function(x){
+            for(let i=0;i<2;++i)this.count++;
+            return x==null?1:2;
+        };
+        function loop(s){
+            let n=0;
+            for(let i=0;i<8;i++)n+=s.send();
+            return n;
+        }
+        let sink=new Sink(),s=new Session(sink);
+        let single=new Box(null), pair=new Box(single);
+        for(let j=0;j<12;j++){
+            s.mode=gate; s.row=pair;
+            if(loop(s)!==10 || s.row!==null || s.mode!==3)throw j;
+        }
+        if(sink.count!==192) throw sink.count;
+
+        s.mode=2; s.row=new Box(undefined);
+        if(loop(s)!==9 || s.row!==undefined || s.mode!==3)throw 11;
+        s.mode=2; s.row=pair; ready=0.25;
+        if(loop(s)!==9 || s.row!==single || s.mode!==ready)throw 12;
+        s.mode=2; s.row=pair; ready=2;
+        let reads=0;
+        Object.defineProperty(pair,'value',{get(){++reads; return single;}});
+        if(loop(s)!==10 || reads!==1)throw 13;
+        s.mode=2; s.row=pair;
+        Sink.prototype.accept=function(x){if(x!==pair || s.row!==single)throw 14;throw x;};
+        try{loop(s);throw 15;}catch(e){if(e!==pair || reads!==2)throw 16;}
+    "#;

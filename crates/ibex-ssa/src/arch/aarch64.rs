@@ -39,6 +39,8 @@ mod bilinear;
 pub(crate) mod regexp;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod call;
+#[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+pub(crate) mod forward;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod indexed;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]

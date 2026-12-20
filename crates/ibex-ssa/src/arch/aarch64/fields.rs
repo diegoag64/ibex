@@ -371,7 +371,7 @@ thread_local! {
 
 // @ref LLP 0032.002#2.3 — X6 is the receiver, X4 its live Pic4.
 // Return the tagged callee in X5, leaving all allocated values intact.
-fn method_hit(a: &mut Arm64Asm<'_>, slow: Label) {
+pub(super) fn method_hit(a: &mut Arm64Asm<'_>, slow: Label) {
     const {
         assert!(SIZE_PIC4 == 4 * SIZE_PIC_ENTRY);
         assert!(OBJ_OFF_SLOTS == SVA_OFF_DATA && SV_TAG_OBJECT == 0);

@@ -255,7 +255,7 @@ pub(crate) struct Forward {
     // First root of the traced child pairs, reserved only after proving
     // the walk has checked this receiver field and overflow layout.
     pub(in crate::arch) walk_cache: Option<i32>,
-    fields: Option<Box<fields::Fields>>,
+    fields: Option<Box<crate::arch::forward::Fields>>,
     extra_inputs: bool,
     input_offset: Option<i32>,
     pub(in crate::arch) dispatch: Option<super::x86_64_update::predicate::Dispatch>,
@@ -269,7 +269,7 @@ pub(crate) fn select_forward(
     lir: &mut crate::lir::LirFunction,
     cfg: &CompileConfig,
 ) -> Option<Forward> {
-    use ibex_bc::decode::{DecodedOp as Op, decode_all, distinct_inline_caches};
+    use ibex_bc::decode::{decode_all, distinct_inline_caches};
     let p = lir.methods.iter().find(|p| p.cache.is_some())?;
     if !matches!(&hir.inst(p.result).op, HirOp::CallProp { args, .. } if args.is_empty())
         || std::env::var_os("IBEX_JIT_NO_FORWARD_CALL").is_some()
@@ -293,83 +293,8 @@ pub(crate) fn select_forward(
     if !distinct_inline_caches(bytes, &code) {
         return None;
     }
-    // Follow just the taken edge of a numeric comparison. The other
-    // arm keeps the normal entry and can include arbitrary effects.
-    let [start, get, global, cmp, branch, ..] = code.as_slice() else {
-        return None;
-    };
-    let Op::LoadThis(this) = start.op else {
-        return None;
-    };
-    let Op::GetById {
-        obj,
-        dst: x,
-        ic: left,
-        ..
-    } = get.op
-    else {
-        return None;
-    };
-    let Op::GetGlobalById {
-        dst: y, ic: right, ..
-    } = global.op
-    else {
-        return None;
-    };
-    let (a, b, dst, eq) = match cmp.op {
-        Op::Eq { a, b, dst } => (a, b, dst, true),
-        Op::Neq { a, b, dst } => (a, b, dst, false),
-        _ => return None,
-    };
-    let (pc, equal) = match branch.op {
-        Op::JFalse { cond, target } if cond == dst => (target, !eq),
-        Op::JTrue { cond, target } if cond == dst => (target, eq),
-        _ => return None,
-    };
-    if obj != this || [x, y, dst].contains(&this) || x == y || (x, y) != (a, b) || pc <= branch.pc {
-        return None;
-    }
-    let idx = code.iter().position(|d| d.pc == pc)?;
-    let [literal, load, call, ret, ..] = &code[idx..] else {
-        return None;
-    };
-    let (arg, constant) = match literal.op {
-        Op::LoadNull(r) => (r, VAL_ETAG_NULL),
-        Op::LoadUndef(r) => (r, VAL_ETAG_UNDEFINED),
-        Op::LoadTrue(r) => (r, VAL_ETAG_TRUE),
-        Op::LoadFalse(r) => (r, VAL_ETAG_FALSE),
-        Op::LoadZero(r) => (r, 0),
-        Op::LoadI8 { dst, imm } => (dst, f64::from(imm).to_bits()),
-        Op::LoadI32 { dst, imm } => (dst, f64::from(imm).to_bits()),
-        _ => return None,
-    };
-    let Op::GetById {
-        obj,
-        dst: child,
-        ic: field,
-        ..
-    } = load.op
-    else {
-        return None;
-    };
-    let Op::CallProp1 {
-        dst: out,
-        obj: base,
-        a0,
-        ic: site,
-        ..
-    } = call.op
-    else {
-        return None;
-    };
-    if obj != this
-        || [this, child].contains(&arg)
-        || child != base
-        || a0 != arg
-        || ret.op != Op::Ret(out)
-    {
-        return None;
-    }
+    let branch = crate::arch::forward::Branch::decode(&code)?;
+    let crate::arch::forward::Branch { left, right, field, site, equal, constant, out, post, .. } = branch;
     let pics = m.ics_storage.get(p.id as usize)?;
     let lookup = |ic: u8| {
         let pic = pics.get(ic as usize)?;
@@ -410,7 +335,7 @@ pub(crate) fn select_forward(
         equal,
         constant,
         out,
-        post: ret.pc as u32,
+        post,
         children,
         walk_cache: None,
         fields: None,
@@ -434,7 +359,7 @@ pub(crate) fn select_forward(
             Some(hint)
         };
         plan.fields =
-            fields::select(&plan, p.shape, &code[5..=idx + 1], this, arg, compatible).map(Box::new);
+            branch.fields(p.shape, plan.target, plan.global, compatible).map(Box::new);
     }
     if std::env::var_os("IBEX_JIT_NO_WALK_CALL").is_none()
         && let Some(end) = lir

@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [forwarding through an ARM64 method](#forwarding-through-an-arm64-method) cut fixed Richards CPU time by 9.30% across 60 M6 pairs. All three Macs retired about 7.8% fewer instructions. In the full V8-v7 suite, Ibex beat both Bun and Node on 3 of 8 tests on each of minis E and F and on 5 of 8 on Ryzen 450b. Richards still trails Bun on all three.
+
 On December 20, 2026, [reading the RegExp replay switch at table allocation](#regexp-trial-replay-policy) cut fixed RegExp CPU time by 1.18% in 48 M6 confirmation pairs and 0.36% in 68 pairs on 450b. The isolated RegExp score on 450b remained close to Bun.
 
 On December 20, 2026, [inlining saved comparison methods on macOS ARM64](#saved-comparisons-on-macos-arm64) cut fixed DeltaBlue CPU time by 2.54% in 54 confirmation rounds across three M6 minis. Short Exact shop execution took 1.13% longer. The Linux x86-64 build retained the parent’s machine code.
@@ -13492,3 +13494,102 @@ The standard harness also ran the first ten applications 48 times per engine. Wh
 | M6 E | 3/8 | 5/13 | 4/13 | 11/13 |
 | M6 F | 3/8 | 2/13 | 3/13 | 10/13 |
 | Ryzen 450b | 5/8 | 3/13 | 4/13 | 13/13 |
+
+## Forwarding through an ARM64 method
+
+A method can update its receiver and return the result of calling another method. On macOS ARM64, the JIT can now do that work and enter the second method directly. On fixed Richards work the change cut M6 process CPU time by **9.30%** (95% interval 7.98 to 11.89% less). Turning the optimization on in the same executable cut CPU time by **8.46%** (7.54 to 10.95% less). This still leaves a large gap to both Bun and Node on M6.
+
+### Which work matters
+
+Turning off direct entry into an installed function increased fixed Richards CPU time by 29% on mini E. On 450b, turning off the existing x86-64 optimization for calls through wrappers increased it by 492%. These experiments also disable other paths that depend on the setting.
+
+We tried three changes in parallel. Mini D bypassed a wrapper that passes a constant, saving 2.19% on Richards in ten pairs. Mini E predicted the register count and kept a variable-length fill for a mismatch, saving 0.54%. Mini F went back to the call helper on a mismatch. Its interval included both gains and losses. We kept working on the wrapper. In 90 further M6 rounds, forwarding a constant saved 2.26% and allowing checked updates saved 7.73%. Neither register count experiment is in the release build.
+
+Both backends now use the same bytecode checks for the two branches. On ARM64 the JIT keeps the original argument before a field overwrite and delays writes until the live child method, entry and stack space have been checked. A miss takes the normal wrapper entry. Both guest frames remain available when execution pauses. See [LLP 0032.002 §2.2](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md) and the [measurements](results-js-engines-m6-jit-followup.json) under `armForwarding`.
+
+### Reproducing the comparison
+
+We built [bd675987](https://github.com/expo/ibex/commit/bd67598728db87be25c64647a5efe4da36662755) and the changes with Rust 1.99.1 and `cargo build --offline --locked --release -p ibex-cli --bin ibex3 --features jit`. For fixed work we used `--jit --print-fuel --no-lockdown --max-heap-mb 512`. Each Richards run used 104,262,006 fuel. The application pairs used `--jit --print-fuel`. We checked input and executable hashes, answers and fuel, chose a random starting order for each workload and rotated it through every position. Intervals are individual 95% bootstrap intervals on median paired changes using 4,000 resamples. Host load varied during these runs.
+
+| M6 | Richards CPU, 20 rounds per host | Retired instructions | With updates disabled | All forwarding disabled |
+|---|---:|---:|---:|---:|
+| D | −7.84% | −7.81% | −2.66% | −0.01% |
+| E | −11.54% | −7.79% | −2.58% | +0.01% |
+| F | −9.30% | −7.79% | −2.65% | +0.01% |
+
+The last three columns use median instruction counts from eight runs of each variant on each Mac, alternating launch order. Set `IBEX_JIT_NO_FORWARD_FIELDS=1` to leave the update branch to the wrapper or `IBEX_JIT_NO_FORWARD_CALL=1` to disable forwarding entirely.
+
+### Running Richards alone
+
+For a separate check, we selected Richards alone in the unmodified V8-v7 timing loop. We rotated the parent, new build, Bun and Node through all four positions three times. The final column compares the two Ibex scores within each round. The full suite results below include all eight tests.
+
+| Host | Parent | New | Bun | Node | Paired score change |
+|---|---:|---:|---:|---:|---:|
+| M6 E | 10,257 | 10,723 | 78,993.5 | 64,728 | +6.09% (−1.93 to +16.36%) |
+| M6 F | 9,967.5 | 12,147.5 | 69,880.5 | 57,794.5 | +12.28% (+3.70 to +30.36%) |
+| Ryzen 450b | 46,178.5 | 46,353 | 45,776 | 37,882.5 | +0.46% (−0.38 to +1.37%) |
+
+The lead over Bun on 450b in isolation was inconclusive. The median paired advantage was 1.43% with an interval of −2.61% to +3.30%. Bun led in the full suite.
+
+### Application and regression checks
+
+The 180 paired M6 runs of all 13 applications showed **0.08% higher total process CPU time** (+0.01 to +0.17%). The first 24 pairs of fixed workloads used 1.96% less CPU overall (0.68 to 5.02% less). Richards accounted for most of that improvement.
+
+Protocol parsing and spatial indexing initially used 0.43% and 0.20% more CPU on M6. Across 216 further rounds with two launches of each build, the spatial difference was +0.39% (+0.02 to +0.87%). Disabling the optimization in the same binary made little difference. To check for differences between executable files, we rotated two fresh copies of each build on E and F. In 240 rounds the protocol change was +0.18% (−0.28 to +0.66%) and the spatial change was −0.08% (−0.68 to +0.51%). Neither cost was clear in the final repeat.
+
+With the number of timed calls per launch increased from eight to 128, the Exact shop took 0.15% longer on M6 (−0.61 to +0.96%) in 240 rounds. On the regular eight-call benchmark, 128 additional samples measured 0.148 ms and 0.147 ms on E and F. Bun took 0.172 and 0.174 ms. The interpreter alone took 0.146 and 0.145 ms.
+
+### Linux controls
+
+The x86-64 backend now uses the shared decoder with its existing lowering. On 450b the initial paired change in CPU time was +0.07% (−0.80 to +0.93%) across the fixed workloads and +0.28% (−0.001 to +0.48%) for the 13 applications. **RegExp was consistently slower** while still beating both peers. A 72-pair repeat took 1.28% more CPU. Two copies of each build gave +1.42% (+1.28 to +1.52%) in 68 rotations. We then pinned launches to logical CPUs 1, 3 and 5 in turn, using four new copies of each build per CPU. The 24 pinned rotations measured +1.27% (+1.18 to +1.39%). The [Linux performance issue](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md) tracks the difference between builds. We have no evidence that the benchmark uses the wrapper path.
+
+The Exact shop results on 450b varied between runs. In 36 standard samples Bun finished 0.001 ms ahead. Over 128 further samples, Ibex took 0.441 ms, Bun 0.445 ms and Node 0.746 ms. We retained the standard result in the scorecard. With 128 timed calls per launch, the initial 44 pairs suggested a 1.67% cost against the parent. The 72 pinned rotations gave +0.15% (−0.12 to +0.30%).
+
+Position-feed execution also regressed on 450b. The short run took 0.87% longer in 64 rotations using two copies per build. With 128 timed calls, the change was +1.12% in 44 pairs and +1.43% (+1.05 to +1.83%) in 24 pinned rotations. Access-log execution varied in both directions. Its pinned result was −0.56% (−2.19 to +1.01%).
+
+### Correctness and scope
+
+The shared regression case checks that the original argument reaches the child even when its source field is overwritten. It also checks undefined, a fractional global, a getter, replacement of a prototype method and a throw. On M6 we compared the interpreter with verified JIT execution at fuel steps 1, 2, 7, 17, 19, 23 and unlimited. Step 19 exhausted the available JIT root space. A separate script produced the same result with Bun, Node and both Ibex builds. All Ibex runs used 10,816 fuel, including GC stress and both switch settings.
+
+The JIT library tests passed on M6 D (234) and 450b (885). Both also passed 57 library tests with JIT support disabled, Clippy, VM and memory limit tests, and end-to-end comparisons with and without GC stress. With the interpreter and with a JIT threshold of four, each host passed 83 conformance tests, five real libraries and 107 Test262-core tests. The 83 conformance cases passed under GC stress in both modes.
+
+[Exact at 8450ed71](https://github.com/expo/exact/commit/8450ed714eae19764e8f19f2394ae9096ac2e8cb) pins `eb230598` in both lockfiles. The new ARM64 path requires the opt-in macOS JIT. Android and iOS continue to use the interpreter as in the [mobile comparison](jitless-arm-mobile.md#android-at-exacts-eb230598-pin).
+
+### Per-workload comparison with Bun 1.5.0 and Node 26.15.1
+
+Each cell lists Ibex with the JIT, Bun and Node, in that order. Bold indicates that Ibex strictly beat both. The V8-v7 scores use three rotations per engine with higher scores better. Application execution times use milliseconds with lower times better. The first ten use 32 rounds with high-resolution clocks. The three smaller applications use the standard harness with 36 samples, two warm-ups and eight inner runs.
+
+| V8-v7 | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| Richards | 12366 / 78123 / 67639 | 16006 / 104183 / 89748 | 46002 / 49705 / 41501 |
+| DeltaBlue | 14182 / 130590 / 176323 | 15379 / 171510 / 229786 | **92235 / 65754 / 88525** |
+| Crypto | 34941 / 100336 / 68797 | 48047 / 167781 / 120665 | **57343 / 53984 / 47940** |
+| RayTrace | 36185 / 288596 / 188845 | 43838 / 347055 / 251374 | 74443 / 110110 / 104338 |
+| EarleyBoyer | 27530 / 129444 / 159878 | 33176 / 179888 / 213322 | 56139 / 72226 / 73867 |
+| RegExp | **49963 / 40630 / 22297** | **63040 / 48556 / 28758** | **19021 / 17966 / 10354** |
+| Splay | **67686 / 48586 / 27226** | **79209 / 67401 / 48593** | **45619 / 25979 / 44030** |
+| NavierStokes | **111597 / 53572 / 64702** | **119046 / 75460 / 85838** | **69006 / 42993 / 48282** |
+
+| Application | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| react-tsx-native | 6.466 / 5.634 / 11.338 | 6.243 / 4.357 / 8.845 | 12.986 / 12.967 / 29.542 |
+| react-dom-ssr | 15.581 / 11.024 / 14.319 | 14.727 / 8.919 / 12.300 | 42.667 / 30.868 / 38.127 |
+| edge-api-hono | **2.843 / 3.838 / 4.113** | **2.726 / 2.842 / 3.177** | 11.290 / 9.496 / 13.554 |
+| graphql-engine | 23.020 / 19.332 / 19.102 | 20.028 / 13.585 / 14.338 | **46.093 / 46.542 / 50.553** |
+| search-etl-minisearch | 19.975 / 19.050 / 25.291 | 16.840 / 14.030 / 18.942 | 44.228 / 42.228 / 55.679 |
+| css-linter-postcss | 14.680 / 8.306 / 8.968 | 12.494 / 6.568 / 7.104 | 30.321 / 22.168 / 31.747 |
+| prettier-format-js | 52.635 / 34.075 / 35.002 | 47.266 / 27.786 / 28.195 | 119.240 / 102.429 / 98.319 |
+| async-sse-pipeline | 2.611 / 2.366 / 3.025 | 2.499 / 1.786 / 2.527 | 7.869 / 5.931 / 9.173 |
+| protocols-msgpack-xml-csv | 27.689 / 15.340 / 18.589 | 24.102 / 12.055 / 14.302 | 53.544 / 39.648 / 52.407 |
+| spatial-delaunay-rbush | 15.160 / 10.742 / 13.308 | 14.463 / 8.634 / 10.444 | 26.688 / 21.895 / 34.376 |
+| exact3-shop-page | **0.143 / 0.160 / 0.234** | **0.142 / 0.150 / 0.234** | 0.444 / 0.443 / 0.748 |
+| server-access-log | **0.312 / 0.324 / 0.551** | **0.308 / 0.325 / 0.531** | **0.979 / 1.179 / 1.974** |
+| server-position-feed | **0.435 / 0.465 / 0.704** | 0.430 / 0.369 / 0.603 | 1.266 / 0.996 / 1.702 |
+
+The standard harness also ran the first ten applications 48 times per engine. Whole-process time includes startup. The counts exclude the V8-v7 composite. The data file includes source and executable hashes.
+
+| Host | V8-v7 | Standard execution | Higher-resolution execution | Whole process |
+|---|---:|---:|---:|---:|
+| M6 E | 3/8 | 3/13 | 4/13 | 10/13 |
+| M6 F | 3/8 | 2/13 | 3/13 | 10/13 |
+| Ryzen 450b | 5/8 | 2/13 | 2/13 | 13/13 |

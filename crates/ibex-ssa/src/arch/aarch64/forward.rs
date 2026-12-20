@@ -1,0 +1,453 @@
+//! @ref LLP 0032.002#2.2 — keep both frames but enter the child directly.
+use super::*;
+use crate::arch::forward::{Branch, Fields, Source};
+
+// Single-instruction word loads and stores have a 12-bit scaled offset.
+const INLINE_SLOTS: u16 = (4096 - OBJ_OFF_SLOTS / 4) as u16;
+const OVERFLOW_SLOTS: u16 = (4096 - SVA_OFF_DATA / 4) as u16;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Forward {
+    pub(super) pc: u32,
+    module: u32,
+    id: u32,
+    shape: u32,
+    field: u16,
+    global: u32,
+    capacity: u16,
+    slot: u16,
+    equal: bool,
+    target: u16,
+    arg: u64,
+    site: u8,
+    call: u32,
+    post: u32,
+    out: u8,
+    fields: Option<Fields>,
+}
+
+impl Forward {
+    pub(crate) fn select(
+        vm: &ibex_vm::Vm,
+        module: u32,
+        hir: &HirFunction,
+        snap: &crate::snapshot::FeedbackSnapshot,
+    ) -> Option<Self> {
+        use crate::snapshot::{IcHint::*, classify_live_pic};
+        use ibex_bc::decode::{decode_all, distinct_inline_caches};
+        let m = vm.modules.get(module as usize)?;
+        let view = m.view();
+        hir.insts.iter().filter(|i| !i.dead).find_map(|i| {
+            let HirOp::CallProp {
+                args, ic, bc_pc, ..
+            } = &i.op
+            else {
+                return None;
+            };
+            if !args.is_empty() {
+                return None;
+            }
+            let ProtoJsMethod {
+                recv_shape_id: shape,
+                fn_id: id,
+                ..
+            } = *snap.ic_hints.get(ic)?
+            else {
+                return None;
+            };
+            let meta = view.function_meta(id)?;
+            if meta.num_params != 0
+                || meta.exc_count != 0
+                || meta.flags != 0
+                || meta.num_upvalues != 0
+                || meta.code_len > 128
+                || !m.jit_despec_pcs.get(id as usize)?.is_empty()
+                || !vm.shapes.is_valid_id(shape)
+                || vm.shapes.is_dict(shape)
+            {
+                return None;
+            }
+            let bytes = view.function_code(&meta)?;
+            let code = decode_all(bytes).ok()?;
+            if !distinct_inline_caches(bytes, &code) {
+                return None;
+            }
+            let branch = Branch::decode(&code)?;
+            let Branch {
+                left,
+                right,
+                equal,
+                constant: arg,
+                field,
+                site,
+                out,
+                call,
+                post,
+                ..
+            } = branch;
+            if !matches!(arg, VAL_ETAG_NULL | VAL_ETAG_UNDEFINED)
+                || usize::from(site) * SIZE_PIC4 >= 4096
+            {
+                return None;
+            }
+            id.checked_mul(SIZE_FUNC_EXEC_META as u32)?;
+            let pics = m.ics_storage.get(id as usize)?;
+            pics.get(site as usize)?;
+            let lookup = |ic: u8| {
+                classify_live_pic(
+                    vm,
+                    pics.get(ic as usize)?,
+                    vm.shapes.proto_epoch & 0x00ff_ffff,
+                    vm.state.proto_epoch,
+                )
+            };
+            let slot = |ic| match lookup(ic)? {
+                MonoOwnInline { shape_id, slot } if shape_id == shape && slot < INLINE_SLOTS => {
+                    Some(slot)
+                }
+                _ => None,
+            };
+            let MonoOwnOverflow {
+                shape_id: global,
+                ov_slot: offset,
+            } = lookup(right)?
+            else {
+                return None;
+            };
+            if offset >= OVERFLOW_SLOTS
+                || !vm.shapes.is_valid_id(global)
+                || vm.shapes.is_dict(global)
+            {
+                return None;
+            }
+            let capacity = u16::try_from(pics[right as usize].entries[0].aux_u32).ok()?;
+            let mut plan = Self {
+                pc: *bc_pc,
+                module,
+                id,
+                shape,
+                field: slot(left)?,
+                global,
+                capacity,
+                slot: offset,
+                equal,
+                target: slot(field)?,
+                arg,
+                site,
+                call,
+                post,
+                out,
+                fields: None,
+            };
+            if vm.shapes.all_own_props_writable(shape)
+                && !vm.shapes.is_immutable_proto(shape)
+                && !vm.shapes.is_frozen(shape)
+                && !vm.shapes.is_proto(shape)
+                && std::env::var_os("IBEX_JIT_NO_FORWARD_FIELDS").is_none()
+            {
+                let compatible = |ic: u8| {
+                    let hint = lookup(ic)?;
+                    if matches!(hint, MonoOwnOverflow { .. })
+                        && pics[ic as usize].entries[0].aux_u32 != u32::from(capacity)
+                    {
+                        return None;
+                    }
+                    Some(hint)
+                };
+                plan.fields = branch
+                    .fields(
+                        shape,
+                        plan.target,
+                        (global, offset, Some(capacity)),
+                        compatible,
+                    )
+                    .filter(|f| {
+                        f.limit <= INLINE_SLOTS
+                            && f.globals <= OVERFLOW_SLOTS
+                            && f.projection.1 < INLINE_SLOTS
+                    });
+            }
+            Some(plan)
+        })
+    }
+
+    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, paired: bool) {
+        // enter_installed has published the wrapper. W3 holds its id, X6
+        // its receiver, W9 the module, W10 the depth and W15 the fuel.
+        // Preserve X11 and X14 up to the last guard. A miss enters the wrapper.
+        let miss = a.buf.new_label();
+        a.cmp_w_const(3, 0, self.id);
+        a.b_cond(ArmCond::Ne, miss);
+        a.cmp_w_const(9, 0, self.module);
+        a.b_cond(ArmCond::Ne, miss);
+        a.cmp_w_imm(10, C_AOT_MAX_DEPTH);
+        a.b_cond(ArmCond::Cs, miss);
+        a.cmp_w_imm(15, 1);
+        a.b_cond(ArmCond::Ls, miss);
+        a.cmp_pointer_tag(6, 0, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, miss);
+        a.cbz_w(6, miss);
+        a.add_x_uxtw(0, X_CAGE, 6);
+        for (reg, shape) in [(0, self.shape), (1, self.global)] {
+            if reg == 1 {
+                a.ldr_w(1, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+                a.cbz_w(1, miss);
+                a.add_x(1, X_CAGE, 1);
+            }
+            a.ldrb_w(2, reg, 0);
+            a.cmp_w_imm(2, u32::from(CELL_OBJECT));
+            a.b_cond(ArmCond::Ne, miss);
+            a.ldr_w(2, reg, 4);
+            a.cmp_w_const(2, 3, shape);
+            a.b_cond(ArmCond::Ne, miss);
+            a.ldrh_w(2, reg, 2);
+            if reg == 1 {
+                a.cmp_w_const(2, 3, u32::from(self.capacity));
+                a.b_cond(ArmCond::Ne, miss);
+            } else {
+                a.cmp_w_const(2, 3, u32::from(self.field.max(self.target)));
+                a.b_cond(ArmCond::Ls, miss);
+            }
+        }
+        a.ldr_w(2, 0, OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.field));
+        a.and_w_low_three(3, 2);
+        a.cmp_w_imm(3, SV_TAG_SMI);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(1, 1, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(1, miss);
+        a.add_x(1, X_CAGE, 1);
+        a.ldr_w(3, 1, SVA_OFF_LEN as u32);
+        a.cmp_w_const(3, 4, u32::from(self.slot));
+        a.b_cond(ArmCond::Ls, miss);
+        a.ldr_w(3, 1, SVA_OFF_DATA as u32 + 4 * u32::from(self.slot));
+        a.and_w_low_three(4, 3);
+        a.cmp_w_imm(4, SV_TAG_SMI);
+        a.b_cond(ArmCond::Ne, miss);
+        a.cmp_w(2, 3);
+        let other = if self.equal { ArmCond::Ne } else { ArmCond::Eq };
+        if let Some(fields) = &self.fields {
+            let alternative = a.buf.new_label();
+            let checked = a.buf.new_label();
+            a.b_cond(other, alternative);
+            a.mov_imm64(2, self.arg);
+            a.str_x(2, X_SP, 0);
+            a.b(checked);
+            a.buf.bind(alternative);
+            fields.stage(a, miss);
+            a.buf.bind(checked);
+        } else {
+            a.b_cond(other, miss);
+        }
+        // X6 now becomes the child receiver. The wrapper's receiver
+        // and closure are safe in its initialized frame on every miss.
+        a.ldr_w(6, 0, OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.target));
+        a.cbz_w(6, miss);
+        a.and_w_low_three(1, 6);
+        a.cbnz_w(1, miss);
+        a.movk_x(6, (VAL_PTAG_OBJECT >> 48) as u16, 48);
+        a.ldr_x(12, X_VM, VM_OFF_FUNCS as u32);
+        a.add_x_offset(13, 12, 2, self.id * SIZE_FUNC_EXEC_META as u32);
+        a.ldr_x(4, 13, FM_OFF_ICS as u32);
+        a.cbz_x(4, miss);
+        a.add_x_imm(4, 4, u32::from(self.site) * SIZE_PIC4 as u32);
+        super::fields::method_hit(a, miss);
+        a.cbz_w(5, miss);
+        a.add_x_uxtw(0, X_CAGE, 5);
+        a.ldrb_w(1, 0, 0);
+        a.cmp_w_imm(1, u32::from(CELL_CLOSURE));
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(1, 0, CL_OFF_MOD_ID as u32);
+        a.cmp_w_const(1, 2, self.module);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(3, 0, 4);
+        a.ldr_w(2, X_VM, VM_OFF_NUM_FUNCS as u32);
+        a.cmp_w(3, 2);
+        a.b_cond(ArmCond::Cs, miss);
+        // The wrapper just checked this table and no call intervened.
+        a.ldr_x(1, X_VM, VM_OFF_JIT_FNS as u32);
+        a.ldr_x_scaled(10, 1, 3);
+        a.cbz_x(10, miss);
+        a.add_x_lsl(8, 3, 3, 1);
+        a.add_x_lsl(8, 12, 8, 4);
+        a.ldr_x(1, 8, FM_OFF_CODE as u32);
+        a.cbz_x(1, miss);
+        a.ldr_x(1, 8, FM_OFF_AOT_FN as u32);
+        a.cbnz_x(1, miss);
+        a.ldrh_w(1, 8, FM_OFF_FLAGS as u32);
+        a.cbnz_w(1, miss);
+        a.ldrh_w(8, 8, FM_OFF_NUM_REGS as u32);
+        a.cbz_w(8, miss);
+        a.add_x_imm(12, 14, SIZE_CALL_FRAME as u32);
+        a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+        a.cmp_x(12, 1);
+        a.b_cond(ArmCond::Cs, miss);
+        a.ldr_x(7, 14, FP_OFF_REGS as u32);
+        a.ldrh_w(1, 14, FP_OFF_NUM_REGS as u32);
+        a.add_x_lsl(9, 7, 1, 3);
+        a.add_x_lsl(4, 9, 8, 3);
+        a.ldr_x(2, X_VM, VM_OFF_REG_STACK_END as u32);
+        a.cmp_x(4, 2);
+        a.b_cond(ArmCond::Hi, miss);
+        // Nothing below can miss. Publish the call with the original
+        // argument, even when a pending store replaces its source.
+        if let Some(fields) = &self.fields {
+            fields.commit(a);
+        } else {
+            a.mov_imm64(1, self.arg);
+        }
+        a.str_x(1, 9, 0);
+        super::call::fill_unused(a, 9, 8, 4, 1, paired);
+        a.ldp_x(0, 1, 13);
+        a.add_x_imm(2, 0, self.post);
+        a.stp_x(2, 7, 12, FP_OFF_SAVED_IP as u32);
+        a.stp_x(1, 9, 12, FP_OFF_SAVED_ICS as u32);
+        a.stp_x(5, 6, 12, FP_OFF_CLOSURE as u32);
+        a.add_x_lsl(3, 3, 8, 32);
+        a.movk_x(3, u16::from(self.out), 48);
+        a.str_x(3, 12, FP_OFF_FN_ID as u32);
+        a.mov_imm64(2, 1);
+        a.mov_imm64(1, u64::from(self.module));
+        a.stp_w(2, 1, 12, FP_OFF_ARGC as u32);
+        a.add_x_imm(0, 0, self.call);
+        a.str_x(0, X_VM, VM_OFF_CUR_IP as u32);
+        a.str_x(12, X_VM, VM_OFF_FP as u32);
+        a.sub_w_imm(15, 15, 1);
+        a.str_w(15, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        // Share the caller's native return path. On a pause both guest
+        // frames survive and the child resumes at the wrapper's return.
+        a.mov_x(11, 10);
+        a.mov_x(14, 12);
+        a.buf.bind(miss);
+    }
+}
+
+impl Fields {
+    fn stage(&self, a: &mut Arm64Asm<'_>, miss: Label) {
+        #[cfg(test)]
+        EMITTED.set(true);
+        // The zero-argument caller reserved 32 bytes. Keep the original
+        // argument and two pending stores in the first 16, below the
+        // result at SP+24. No call or collection until commit or fallback.
+        // X0 is the wrapper object, X1 is the checked global backing array.
+        a.ldrh_w(2, 0, 2);
+        a.cmp_w_const(2, 3, u32::from(self.limit));
+        a.b_cond(ArmCond::Cc, miss);
+        a.ldr_w(2, 0, 0);
+        a.mov_imm64(
+            3,
+            u64::from(
+                C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | ibex_heap::FLAG_CELL_IS_PROTO,
+            ),
+        );
+        a.and_w(2, 2, 3);
+        a.cbnz_w(2, miss);
+        if self.globals > 0 {
+            a.ldr_w(2, 1, SVA_OFF_LEN as u32);
+            a.cmp_w_const(2, 3, u32::from(self.globals));
+            a.b_cond(ArmCond::Cc, miss);
+        }
+        let (shape, slot) = self.projection;
+        a.ldr_w(2, 0, OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.argument));
+        a.cbz_w(2, miss);
+        a.and_w_low_three(3, 2);
+        a.cbnz_w(3, miss);
+        a.movk_x(2, (VAL_PTAG_OBJECT >> 48) as u16, 48);
+        a.str_x(2, X_SP, 0);
+        a.add_x_uxtw(2, X_CAGE, 2);
+        a.ldrb_w(3, 2, 0);
+        a.cmp_w_imm(3, u32::from(CELL_OBJECT));
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(3, 2, 4);
+        a.cmp_w_const(3, 4, shape);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldrh_w(3, 2, 2);
+        a.cmp_w_const(3, 4, u32::from(slot));
+        a.b_cond(ArmCond::Ls, miss);
+        a.ldr_w(2, 2, OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot));
+        a.cmp_w_imm(2, SV_EMPTY_BITS);
+        a.b_cond(ArmCond::Eq, miss);
+        // A possible old-to-young reference needs the normal barrier.
+        if self
+            .stores
+            .iter()
+            .any(|s| matches!(s.1, Source::Projection))
+        {
+            let safe = a.buf.new_label();
+            a.ldr_w(3, X_VM, VM_OFF_NURSERY_START as u32);
+            a.ldr_w(4, X_VM, VM_OFF_NURSERY_SIZE as u32);
+            a.sub_w(5, 6, 3);
+            a.cmp_w(5, 4);
+            a.b_cond(ArmCond::Cc, safe);
+            a.sub_w(5, 2, 3);
+            a.cmp_w(5, 4);
+            a.b_cond(ArmCond::Cc, miss);
+            a.buf.bind(safe);
+        }
+        for (i, &(_, source)) in self.stores.iter().enumerate() {
+            let val = match source {
+                Source::Projection => 2,
+                Source::Global { nullish, other } => {
+                    let off = |k| SVA_OFF_DATA as u32 + 4 * u32::from(k);
+                    a.ldr_w(3, 1, off(other));
+                    if nullish != other {
+                        a.ldr_w(4, 1, off(nullish));
+                        for v in [SV_UNDEFINED_BITS, ibex_value::SmallValue::NULL.0] {
+                            a.cmp_w_const(2, 5, v);
+                            a.csel_w(3, 4, 3, ArmCond::Eq);
+                        }
+                    }
+                    a.and_w_low_three(4, 3);
+                    a.cmp_w_imm(4, SV_TAG_SMI);
+                    a.b_cond(ArmCond::Ne, miss);
+                    3
+                }
+            };
+            a.str_w(val, X_SP, 8 + 4 * i as u32);
+        }
+    }
+
+    fn commit(&self, a: &mut Arm64Asm<'_>) {
+        let skip = a.buf.new_label();
+        a.ldr_x(1, X_SP, 0);
+        a.cmp_pointer_tag(1, 0, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, skip);
+        a.ldr_w(0, 14, FP_OFF_THIS_VAL as u32);
+        a.add_x(0, X_CAGE, 0);
+        for (i, (dst, _)) in self.stores.iter().enumerate() {
+            a.ldr_w(2, X_SP, 8 + 4 * i as u32);
+            a.str_w(2, 0, OBJ_OFF_SLOTS as u32 + 4 * u32::from(*dst));
+        }
+        a.buf.bind(skip);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn forwarded_updates_resume_at_the_wrapper_return() {
+    use super::packed::tests::run;
+    // Force overflow storage for the globals used in both arms.
+    let mut src: String = (0..70).map(|i| format!("var a{i}={i};")).collect();
+    src.push_str(crate::arch::forward::FORWARD_UPDATES);
+    EMITTED.set(false);
+    for step in [1, 2, 7, 17, 19, 23, u64::MAX] {
+        assert_eq!(run(&src, step, false), run(&src, step, true), "step {step}");
+    }
+    if super::fields::enabled()
+        && [
+            "IBEX_JIT_NO_FORWARD_FIELDS",
+            "IBEX_JIT_NO_FORWARD_CALL",
+            "IBEX_JIT_NO_ARM_ENTRY",
+            "IBEX_JIT_NO_ARM_CALL",
+            "IBEX_JIT_NO_ARM_METHOD_PIC",
+            "IBEX_GC_STRESS",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none())
+    {
+        assert!(EMITTED.get());
+    }
+}

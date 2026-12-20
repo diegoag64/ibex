@@ -164,6 +164,13 @@ fn compile_with_layout(
         {
             lir.bit_update = arch::aarch64::fields::BitUpdate::select(vm, module, view, &hir, snap);
         }
+        if let Some((vm, module)) = _live
+            && cfg.optimize && snap.live_realm && cfg.build.specialize_pic_shapes && cfg.build.despec_pcs.is_empty()
+            && !hir.has_exc_handlers && !snap.ic_hints.is_empty()
+            && std::env::var_os("IBEX_JIT_NO_FORWARD_CALL").is_none()
+        {
+            lir.delegate = arch::aarch64::forward::Forward::select(vm, module, &hir, snap).map(Box::new);
+        }
         lir
     };
     #[cfg(all(unix, target_arch = "x86_64"))]

@@ -43,3 +43,9 @@ Use the release build and flags above with the bytecode identified by the hashes
 ## Controlling for executable copies on 450b
 
 When rechecking the costs above, rotate at least two separate files for each build. The [Linux control for saved comparisons](../bench/js-engines-m6.md#linux-control) found a 10.29% difference in access-log execution between byte-identical copies at equal name lengths. In 112 rotations, hard links to the same file differed by less than 0.1% in the median. Differences between copies also appeared on GraphQL, MiniSearch and Prettier. These controls cover a later build. They leave the previous comparisons open. See `savedComparisons.processControls` in the [data file](../bench/results-js-engines-m6-jit-followup.json).
+
+## Shared wrapper decoder after bd675987
+
+Preserve the [M6 Richards gain](../bench/js-engines-m6.md#forwarding-through-an-arm64-method) and recover fixed RegExp CPU time on 450b. Against `bd675987` the release JIT used 1.28% more CPU in 72 pairs, 1.42% more across 68 rotations of two copies per build and 1.27% more (+1.18 to +1.39%) in 24 rotations on logical CPUs 1, 3 and 5. The last run used four fresh copies of each build per CPU and 356,668,085 fuel per process. Use the same input and launch order recorded under `armForwarding.linux.pin` in the [measurements](../bench/results-js-engines-m6-jit-followup.json). Check code placement and the cost of trial lookup separately. Only the decoder changed on x86-64.
+
+Recheck position-feed execution as well. The short run took 0.87% longer in 64 rotations of two copies per build. With 128 timed calls the change was +1.12% in 44 pairs and +1.43% (+1.05 to +1.83%) in 24 pinned rotations with four copies per build. Compare `armForwarding.linux.pinServers` with `armForwarding.linux.pin`. The latter showed no clear change on the shop page.
