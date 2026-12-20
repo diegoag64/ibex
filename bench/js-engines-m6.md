@@ -1,5 +1,8 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [writing similar JSON records together](#writing-arrays-of-similar-records) cut position-feed execution time by 13.01% on the M6 minis and 12.82% on Ryzen 450b. On M6 builds without the JIT the gain was 11.46%. The feed still trails Bun on both architectures.
+
+
 On December 20, 2026, [keeping recompiled code after scattered guard misses](#recompiled-functions-with-several-failing-guards) raised the M6 Splay score by 53% in a same-binary comparison. Across six full V8-v7 runs on mini E the median scores were **79,645 for Ibex**, 72,839 for Bun and 48,740 for Node. Node won two of those runs and was faster when Splay ran on its own.
 
 
@@ -12959,3 +12962,77 @@ The standard harness also ran the first ten applications 48 times per engine. Wh
 |---|---:|---:|---:|---:|
 | M6 E | 3/8 | 2/13 | 3/13 | 9/13 |
 | Ryzen 450b | 6/8 | 2/13 | 3/13 | 13/13 |
+
+## Writing arrays of similar records
+
+**The compact JSON writer saved 13.01% of execution time on the M6 position feed and 12.82% on 450b.** Both results include building the records, serialization and consumption of the result. Ibex finished ahead of Node and behind Bun on this workload. The change applies to the interpreter and JIT builds. The [mobile dependency check](jitless-arm-mobile.md#exact-at-37fe55ef) covers an earlier revision.
+
+A sampling run on M6 D attributed 1,005 of 4,013 samples to the plain container writer. The first experiment, handling a packed double child at its parent, had opposite effects on the two machines. Reusing the field sequence and key bytes across similar records saved about 10% in longer runs. Keeping the sequence and a padded copy of the encoded keys on the stack improved that result. The final implementation also keeps completed rows on a mismatch. See [LLP 0007.011](../llp/0007.011-wave9-json-snapshot-promise-nursery.rfc.md#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs) for the value, shape and callback checks.
+
+We built the [parent](https://github.com/expo/ibex/commit/121e7c51723e1a3ddfc5d9ff9eac293081d9212a) and change with Rust 1.99.1, using `cargo build --offline --locked --release -p ibex-cli --bin ibex3 --features jit`. For the two interpreter-only executables we replaced `--features jit` with `--no-default-features`. The latter pair excluded the JIT, compiler and Node runtime. The stripped M6 CLI grew from 3,334,832 to 3,351,360 bytes. The parent compiler supplied the same bytecode to both builds on each machine.
+
+### Paired runs
+
+Each pair ran fresh processes in randomized order, reversed for the next pair of that workload. We checked answers and fuel on every launch. The table gives median percentage changes and central 95% intervals from 4,000 bootstrap resamples of paired ratios. Negative values mean less time. The total is the sum of process CPU for all 13 applications within a round. The position feed used two warm-ups and eight timed calls per process. M6 combines D, E and F.
+
+| Build | Rounds | Total CPU | Position feed CPU | Position feed execution |
+|---|---:|---:|---:|---:|
+| M6 JIT | 212 | −0.31% (−0.37 to −0.24) | −9.71% (−9.93 to −9.46) | −13.01% (−13.13 to −12.87) |
+| M6 interpreter only | 144 | −0.25% (−0.31 to −0.21) | −8.95% (−9.16 to −8.69) | −11.46% (−11.57 to −11.19) |
+| Ryzen 450b JIT | 64 | −0.58% (−0.87 to −0.28) | −9.30% (−11.20 to −7.49) | −12.82% (−13.22 to −12.22) |
+
+At 128 timed calls the position feed used 12.62% less CPU on M6 with JIT support (224 pairs), 11.12% less on the interpreter-only build (288 pairs) and 13.15% less on 450b (64 pairs). The longer M6 run timed this application alone. The 450b run also included the other twelve applications, with 128 calls for the shop and access log. On M6 F, six pairs of instruction counts showed 12.25% fewer instructions for the normal position feed.
+
+The ordinary VM and GC stress tests cover late mismatches, getters, custom serialization, holes and cycles. A separate differential run compared compact output with the general writer using an identity replacer on 124 inputs, including long keys, mixed records, shared children, unusual numbers and Unicode. Ibex with and without JIT execution, the parent, Node and Bun all produced a combined length of 1,245,007 UTF-16 code units and the same digest, 394344950. The three Ibex runs each charged 1,272,235 fuel.
+
+### Costs to track
+
+In the JIT builds, CPU totals across the eight fixed workloads changed by +0.06% (−0.15 to +0.55) over 18 M6 pairs and +0.36% (−0.59 to +0.97) over six 450b pairs. The initial +0.64% M6 DeltaBlue result shrank to +0.14% (−0.15 to +0.45) in 90 additional pairs. RayTrace used 1.11% less CPU in the repeat.
+
+On the interpreter-only M6 builds we repeated four applications with two copies of each build. Each group of four rounds placed every copy in every position. Across 384 rotations, position-feed CPU fell 9.12%, Prettier took 0.15% more CPU, and native React changed by +0.02% (−0.13 to +0.13). In a second set of 432 rotations, position-feed CPU fell 9.16%. Prettier and the shop page took 0.17% and 0.28% more CPU. The initial Hono increase was inconclusive in the repeat (+0.16%, −0.01 to +0.34). See the [M6 follow-up](../issues/20261219-recover-m6-regexp-and-application-time.md#compact-json-records-after-121e7c51).
+
+Moving sampling to cold code or keeping row emission out of line left the stripped M6 file size unchanged. Marking sampling cold reduced the position-feed gain on E to 3.17% of CPU. The separate row function saved 8.94% there and cost 2.77% on native React on D. We kept the original interpreter configuration.
+
+In the full 450b suite, Bun led Ibex by 180 points on Richards. In a separate comparison we selected Richards alone, rotated all four engines through every position in each four-round block and ran 12 rounds. The median scores were 47,580 for Bun, 46,459.5 for the Ibex parent, 45,847 for the new build and 37,819 for Node. Relative to the parent, Ibex changed by −0.78% (−1.66 to +0.33). We kept the original full-suite result.
+
+On 450b the new executable used 3.51% more CPU on fixed RegExp in 32 rotations. Access-log execution rose 1.33% in 112 longer pairs. A build keeping the row emitter separate on Linux reduced the RegExp cost to +0.84% in a final 24-round comparison. Its normal access-log execution time rose 4.43% and it saved 10.91% on the position feed, against +1.47% and −12.80% with the inline emitter in those application runs. We kept the inline emitter. See the [Linux follow-up](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md#compact-json-records-after-121e7c51). These measurements include changes to executable layout and cannot establish the cause of differences on unrelated workloads.
+
+The [data under `compactRecordArrays`](results-js-engines-m6-jit-followup.json) include 19,024 launches in the paired runs, 13,056 launches comparing duplicate copies of each interpreter-only executable, the pilot summaries, counters, input hashes, executable hashes and cross-engine results. In the paired runs `base` denotes the parent and `checked` the build with the new writer. The `noapps`, `nolong` and `norepeat` comparisons use `plainprev` and `plainnew`, respectively.
+
+### Per-workload comparison with Bun 1.5.0 and Node 26.15.1
+
+Each cell lists Ibex with the JIT, Bun and Node, in that order. Bold indicates that Ibex strictly beat both. The V8-v7 scores use three rotations per engine with higher scores better. Application execution times use milliseconds with lower times better. The first ten use 32 rounds with high-resolution clocks. The three smaller applications use the standard harness with 36 samples, two warm-ups and eight inner runs.
+
+| V8-v7 | M6 E | Ryzen 450b |
+|---|---:|---:|
+| Richards | 14770 / 103576 / 89964 | 45826 / 46006 / 35909 |
+| DeltaBlue | 17039 / 170684 / 223042 | **98701 / 65893 / 91018** |
+| Crypto | 48277 / 168139 / 121020 | **57743 / 53754 / 48095** |
+| RayTrace | 44133 / 343503 / 241014 | 76441 / 110480 / 104708 |
+| EarleyBoyer | 33303 / 180739 / 213066 | 55785 / 72651 / 71852 |
+| RegExp | **54696 / 49740 / 28576** | **18892 / 18220 / 10515** |
+| Splay | **79274 / 72650 / 48813** | **45700 / 25643 / 17398** |
+| NavierStokes | **121836 / 75981 / 85986** | **68937 / 42993 / 48230** |
+
+| Application | M6 E | Ryzen 450b |
+|---|---:|---:|
+| react-tsx-native | 6.231 / 4.351 / 8.850 | **12.898 / 12.957 / 29.783** |
+| react-dom-ssr | 14.753 / 8.855 / 12.222 | 42.702 / 30.788 / 38.053 |
+| edge-api-hono | **2.724 / 2.875 / 3.172** | 11.284 / 9.445 / 13.556 |
+| graphql-engine | 20.042 / 13.598 / 14.387 | **45.915 / 46.229 / 50.372** |
+| search-etl-minisearch | 16.785 / 14.044 / 18.903 | 44.159 / 42.217 / 57.284 |
+| css-linter-postcss | 12.473 / 6.535 / 7.078 | 30.353 / 21.826 / 31.667 |
+| prettier-format-js | 47.232 / 27.835 / 28.133 | 119.433 / 101.703 / 99.351 |
+| async-sse-pipeline | 2.509 / 1.787 / 2.524 | 7.984 / 5.918 / 9.197 |
+| protocols-msgpack-xml-csv | 24.047 / 11.965 / 14.467 | 53.310 / 40.109 / 53.188 |
+| spatial-delaunay-rbush | 14.336 / 8.624 / 10.474 | 26.717 / 22.033 / 34.400 |
+| exact3-shop-page | **0.148 / 0.149 / 0.232** | 0.462 / 0.439 / 0.741 |
+| server-access-log | **0.323 / 0.325 / 0.537** | **1.028 / 1.187 / 1.975** |
+| server-position-feed | 0.428 / 0.364 / 0.604 | 1.244 / 0.991 / 1.738 |
+
+The standard harness also ran the first ten applications 48 times per engine. Whole-process time includes startup. The counts exclude the V8-v7 composite.
+
+| Host | V8-v7 | Standard execution | Higher-resolution execution | Whole process |
+|---|---:|---:|---:|---:|
+| M6 E | 3/8 | 2/13 | 3/13 | 9/13 |
+| Ryzen 450b | 5/8 | 1/13 | 3/13 | 13/13 |

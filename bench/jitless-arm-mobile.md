@@ -2,6 +2,12 @@
 
 The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter fast paths previously measured on macOS. They check numeric tags directly, expand four compatible closure captures together, dispatch consecutive moves, and inline the existing iterator and verified leaf getter paths. At optimization level 3, unprofiled Clang builds request separate dispatch tails with a 32-instruction duplication limit. The optional ARM JSCVT instruction still depends on the target feature.
 
+## Exact at 37fe55ef
+
+On December 20, both lockfiles at [Exact `25496ac5`](https://github.com/expo/exact/commit/25496ac50bf61fb0b6b98cad5e64c57573d72134) pinned [Ibex `37fe55ef`](https://github.com/expo/ibex/commit/37fe55ef9223bd7ad395bdeebd6e2ccb8c1ae133). We checked the normal dependencies of `exact-android` and `exact-android-session` for `aarch64-linux-android` and `exact-apple-session` for `aarch64-apple-ios` with `cargo tree --locked --no-default-features --features ibex-carrier -e normal -f "{p} [{f}]"`. All three include the VM with SIMD, host time zones and web APIs. They exclude JIT support, Node-API, libuv and the compiler.
+
+The phone measurements below used the previous pin. The [compact JSON record writer](js-engines-m6.md#writing-arrays-of-similar-records) came after both pins. Its interpreter-only measurements used macOS ARM64.
+
 ## Android after Exact updated to d35921cb
 
 **Keep the interpreter on Android.** [Exact #6996](https://github.com/expo/exact/pull/6996) updated both lockfiles to [Ibex `d35921cb`](https://github.com/expo/ibex/commit/d35921cbd35b9859e72d8d1b95127e56ab347948). At [Exact `b21de897`](https://github.com/expo/exact/commit/b21de897fa4a3a6a748cbbe089b194b3d4c100f6), the locked runtime trees for both Android packages and the iOS session still include SIMD, host time zones and web APIs. They exclude JIT support, Node-API, libuv and the compiler.

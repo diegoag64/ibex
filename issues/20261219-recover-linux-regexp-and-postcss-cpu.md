@@ -27,3 +27,9 @@ Across 144 RegExp rotations on Linux, the smaller numeric pair lookup used **0.8
 Over 576 rotations, PostCSS used −0.134% CPU relative to `838638dd` (−0.299% to +0.086%). The position feed took 1.246% less time inside the app, and serializing 4,096 distinct pairs took 9.270% less time in 36 isolated rounds. Preserve both gains when investigating the remaining RegExp difference. See the [measurements](../bench/js-engines-m6.md#copying-cached-json-text-after-a-key-match) and `deferredNumericPairText.linux.controlled` in the data.
 
 Across 288 rotations of the full application suite, CPU changes for Hono, protocol parsing and React server rendering all had intervals that included zero relative to `3eeb5733`. Against `838638dd` the increases were +0.374%, +0.319% and +0.429% respectively. Recheck these three alongside RegExp. The older comparison includes two changes to the pair lookup.
+
+## Compact JSON records after 121e7c51
+
+Recover Linux x86-64 RegExp and access-log time while retaining the [position-feed gain](../bench/js-engines-m6.md#writing-arrays-of-similar-records). Compared with `121e7c51`, fixed RegExp CPU rose 3.40% in the first six pairs, 3.51% (+3.06 to +3.86) in 32 rotations with two earlier versions of the record writer and 3.42% (+2.87 to +3.81) in 24 rotations with a separate row function. The latter variant reduced the RegExp cost to +0.84% but increased access-log execution time by 4.43% and saved less on the position feed.
+
+On the access log, execution time rose 1.26% (+0.95 to +1.51) over 64 normal pairs and 1.33% (+1.22 to +1.49) over 112 additional pairs with 128 timed calls per process. Repeat with the build and flags above, using `--jit --print-fuel` for the applications. Compare complete binaries and confirm which functions run before assigning the cause.

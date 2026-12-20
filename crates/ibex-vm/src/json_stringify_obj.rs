@@ -84,7 +84,16 @@ fn write_plain_container(
                 out.push(b']');
                 return true;
             }
-            for i in 0..header.extra as usize {
+            // @ref LLP 0007.011#2.1 — allow four object levels and a numeric array.
+            let mut first = 0;
+            if header.extra >= 32 && depth + 5 < walk.parents.len() {
+                let start = out.len();
+                match write_rows(vm, ptr, header.extra as usize, ctx, out) {
+                    Some(written) => first = written,
+                    None => out.truncate(start),
+                }
+            }
+            for i in first..header.extra as usize {
                 let Some(v) = crate::array::array_get_dense(vm, ptr, i) else {
                     return false; // A hole may read an inherited index.
                 };
@@ -156,6 +165,242 @@ fn write_plain_container(
         _ => return false,
     }
     true
+}
+
+// @ref LLP 0007.011#2.1 — a finite sequence of plain fields for repeated records.
+// Only Equal and Child have no prefix. Their punctuation and any constant
+// strings join the next variable field's prefix or the closing suffix.
+#[derive(Clone, Copy)]
+enum Field {
+    Equal(SmallValue),
+    Child(u32),
+    String,
+    Number,
+    Doubles,
+}
+
+#[derive(Clone, Copy)]
+struct Step {
+    field: Field,
+    slot: u32,
+    depth: u8,
+    prefix: u8,
+}
+
+struct Rows {
+    fields: [Step; 24],
+    count: usize,
+    prefix_start: usize,
+}
+
+impl Rows {
+    fn push(&mut self, field: Field, depth: u8, slot: u32, prefix: usize) -> Option<()> {
+        if prefix > 64 {
+            return None;
+        }
+        *self.fields.get_mut(self.count)? = Step { field, depth, slot, prefix: prefix as u8 };
+        self.count += 1;
+        self.prefix_start += prefix;
+        Some(())
+    }
+
+    // Follow two sample rows to find shared string identities. A field in
+    // either row is read only after checking its owner's shape and prototype.
+    fn record(
+        &mut self,
+        vm: &Vm,
+        ctx: &mut FastStringifyCtx,
+        text: &mut Vec<u8>,
+        a: HeapPtr32,
+        b: HeapPtr32,
+        depth: u8,
+    ) -> Option<()> {
+        if depth == 4 {
+            return None;
+        }
+        let PlainContainer::Object(CachedShape::Ready { start, count, all_ascii_keys, .. }) =
+            plain_container(vm, a, ctx)?
+        else {
+            return None;
+        };
+        let shape = row_header(vm, a).extra;
+        check_row(vm, b, shape)?;
+        ctx.all_ascii &= all_ascii_keys;
+        text.push(b'{');
+        for i in 0..usize::from(count) {
+            let key = ctx.entries[start as usize + i];
+            if key.prefix_len > 64 {
+                return None;
+            }
+            key.write_prefix(&ctx.key_bytes, text, i == 0);
+            let slot = key.slot;
+            let x = read_data_slot(vm, a, slot);
+            let y = read_data_slot(vm, b, slot);
+            let field = match x.tag() {
+                STAG_STRING if x == y => {
+                    let p = x.as_ptr()?;
+                    let (raw, wide, _, _) = unsafe { string_parts(&vm.heap, p) };
+                    if wide || !short_plain_ascii(raw) {
+                        return None;
+                    }
+                    text.push(b'"');
+                    text.extend_from_slice(raw);
+                    text.push(b'"');
+                    self.push(Field::Equal(x), depth, slot, 0)?;
+                    continue;
+                }
+                STAG_STRING => Field::String,
+                STAG_OBJECT => {
+                    let child = x.as_ptr()?;
+                    let header = row_header(vm, child);
+                    match header.kind()? {
+                        CellKind::Array if !ctx.arr_proto_has_to_json => {
+                            text.push(b'[');
+                            Field::Doubles
+                        }
+                        CellKind::Object if y.tag() == STAG_OBJECT => {
+                            self.push(Field::Child(header.extra), depth, slot, 0)?;
+                            self.record(vm, ctx, text, child, y.as_ptr()?, depth + 1)?;
+                            continue;
+                        }
+                        _ => return None,
+                    }
+                }
+                STAG_SMI | STAG_BOXED_DOUBLE => Field::Number,
+                _ => return None,
+            };
+            self.push(field, depth, slot, text.len() - self.prefix_start)?;
+            if matches!(field, Field::Doubles) {
+                text.push(b']');
+            }
+        }
+        text.push(b'}');
+        Some(())
+    }
+}
+
+#[inline(always)]
+fn row_header(vm: &Vm, ptr: HeapPtr32) -> CellHeader {
+    // SAFETY: every input is a live object reference in this shared walk.
+    unsafe { *vm.heap.ptr_to_raw(ptr).cast::<CellHeader>() }
+}
+
+// The first row passed plain_container. During this read-only walk the
+// same ordinary shape and prototype imply the same keys and toJSON proof.
+#[inline(always)]
+fn check_row(vm: &Vm, ptr: HeapPtr32, shape: u32) -> Option<()> {
+    let header = row_header(vm, ptr);
+    if header.extra != shape || header.kind() != Some(CellKind::Object)
+        || unsafe { (*vm.heap.ptr_to_raw(ptr).cast::<ObjectCell>()).proto } != vm.roots.intrinsics.object_proto
+    {
+        return None;
+    }
+    Some(())
+}
+
+#[inline(never)]
+fn write_rows(
+    vm: &Vm, ptr: HeapPtr32, len: usize, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>,
+) -> Option<usize> {
+    let row = |i| {
+        let v = crate::array::array_get_dense(vm, ptr, i)?;
+        if v.is_object() { v.as_ptr() } else { None }
+    };
+    let a = row(0)?;
+    let b = row(1)?;
+    let shape = row_header(vm, a).extra;
+    let start = out.len();
+    let mut rows = Rows {
+        fields: [Step { field: Field::Number, depth: 0, slot: 0, prefix: 0 }; 24],
+        count: 0,
+        prefix_start: start,
+    };
+    // Use the private output as scratch while collecting the key spellings.
+    // The caller rolls back to start if the sample does not fit.
+    rows.record(vm, ctx, out, a, b, 0)?;
+    let mut template = [0u8; 512 + 64];
+    let size = out.len() - start;
+    if size > 512 {
+        return None;
+    }
+    template[..size].copy_from_slice(&out[start..]);
+    out.truncate(start);
+    let suffix = &template[rows.prefix_start - start..size];
+    for i in 0..len {
+        let Some(root) = row(i) else { return Some(i) };
+        let mark = out.len();
+        if i != 0 {
+            out.push(b',');
+        }
+        if rows.write(vm, ctx, out, root, shape, &template).is_none() {
+            // Resume the ordinary walk before this row's comma. Earlier
+            // rows are complete and no quoted-field offsets refer to this row.
+            out.truncate(mark);
+            return Some(i);
+        }
+        out.extend_from_slice(suffix);
+    }
+    Some(len)
+}
+
+impl Rows {
+    // Every object edge must lead to a fully checked, finite subtree.
+    // Only primitives and dense doubles can terminate it, so a cycle must
+    // fail a check and return to the ordinary ancestor test.
+    #[inline(always)]
+    fn write(
+        &self, vm: &Vm, ctx: &mut FastStringifyCtx, out: &mut Vec<u8>,
+        root: HeapPtr32, shape: u32, mut text: &[u8],
+    ) -> Option<()> {
+        let mut objects = [HeapPtr32::NULL; 4];
+        check_row(vm, root, shape)?;
+        objects[0] = root;
+        for step in &self.fields[..self.count] {
+            let depth = usize::from(step.depth);
+            let sv = read_data_slot(vm, objects[depth], step.slot);
+            if step.prefix != 0 {
+                let n = usize::from(step.prefix);
+                // Each prefix is at most 64 bytes. The initialized tail
+                // covers the extra bytes of the final fixed-width copy.
+                let end = out.len() + n;
+                if n <= 16 {
+                    out.extend_from_slice(&text[..16]);
+                } else if n <= 32 {
+                    out.extend_from_slice(&text[..32]);
+                } else {
+                    out.extend_from_slice(&text[..64]);
+                }
+                out.truncate(end);
+                text = &text[n..];
+            }
+            match step.field {
+                Field::Equal(x) if sv == x => {}
+                Field::String if sv.tag() == STAG_STRING => {
+                    write_string_fast(vm, sv.as_ptr()?, out, &mut ctx.all_ascii)
+                }
+                Field::Number if sv.tag() == STAG_SMI => write_i64(out, i64::from(sv.as_smi()?)),
+                Field::Number if sv.tag() == STAG_BOXED_DOUBLE => {
+                    write_number_fast(out, vm.unpack_small_value(sv).as_f64_unchecked())
+                }
+                Field::Child(s) if sv.tag() == STAG_OBJECT => {
+                    let child = sv.as_ptr()?;
+                    check_row(vm, child, s)?;
+                    objects[depth + 1] = child;
+                }
+                Field::Doubles if sv.tag() == STAG_OBJECT => {
+                    let p = sv.as_ptr()?;
+                    let Some(PlainContainer::Array(header)) = plain_container(vm, p, ctx) else {
+                        return None;
+                    };
+                    if !write_packed_doubles(vm, p, header, out, Some(ctx)) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
 }
 
 // @ref LLP 0007.011#2.1 — repeated pairs can share their decimal spellings
@@ -905,4 +1150,64 @@ fn numeric_pairs_compare_both_words_and_reuse_only_complete_spellings() {
             assert_eq!(ctx.pair_misses, 0);
         }
     }
+}
+
+#[test]
+fn record_array_checks_each_row_and_resumes_before_a_mismatch() {
+    let source = r#"
+        const rows = [];
+        for (let i = 0; i < 40; ++i) {
+            rows.push({k:"a", name:"n" + i, nested:{s:"b", a:[1.25, 2.5]}, z:i});
+        }
+        globalThis.full = rows;
+        const changed = rows.slice();
+        changed[37] = {k:"c", name:"other", nested:rows[0].nested, z:3};
+        globalThis.changed = changed;
+    "#;
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    vm.run_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+    let atom = vm.roots.atoms.intern("toJSON");
+    let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
+    let mut expected = (0..40).map(|i| format!(
+        r#"{{"k":"a","name":"n{i}","nested":{{"s":"b","a":[1.25,2.5]}},"z":{i}}}"#
+    )).collect::<Vec<_>>();
+    for (name, count) in [("full", 40), ("changed", 37)] {
+        let rows = vm.get_global(name);
+        let mut out = vec![b'['];
+        assert_eq!(write_rows(&vm, rows.as_ptr().unwrap(), 40, &mut ctx, &mut out), Some(count));
+        assert_eq!(out, format!("[{}", expected[..count].join(",")).as_bytes());
+        if name == "changed" {
+            expected[37] = r#"{"k":"c","name":"other","nested":{"s":"b","a":[1.25,2.5]},"z":3}"#.into();
+        }
+        out.clear();
+        assert!(write_plain(&vm, rows, &mut out, &mut ctx));
+        assert_eq!(out, format!("[{}]", expected.join(",")).as_bytes());
+    }
+}
+
+#[test]
+fn late_record_hooks_holes_and_cycles_return_to_the_rooted_writer() {
+    let source = r#"
+        function make() {
+            const rows = [];
+            for (let i = 0; i < 36; ++i) rows.push({v:{x:i}});
+            return rows;
+        }
+        let calls = 0;
+        const hooked = make();
+        hooked[32].v = {get x() { calls++; hooked[33].v.x = 8; return 7; }};
+        hooked[34].v = {toJSON(key) { calls++; return key; }};
+        delete hooked[35];
+        globalThis.encoded = JSON.stringify(hooked);
+        globalThis.calls = calls;
+        const cyclic = make();
+        cyclic[34].v = cyclic;
+        try { JSON.stringify(cyclic); } catch (e) { globalThis.cycle = e instanceof TypeError; }
+    "#;
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    vm.run_module(ibex_compile::compile_source(source, &Default::default()).unwrap()).unwrap();
+    let value = vm.get_global("encoded");
+    assert!(vm.format_value(value).ends_with(r#",{"v":{"x":7}},{"v":{"x":8}},{"v":"v"},null]"#));
+    assert_eq!(vm.get_global("calls").as_f64(), Some(2.0));
+    assert_eq!(vm.get_global("cycle").as_bool(), Some(true));
 }
