@@ -1258,6 +1258,8 @@ pub fn builtin_regexp_ctor_slow(
 // Keep an unsuccessful trial small, including when a pathological match
 // must raise a RangeError on the rooted path.
 pub(crate) const TRIAL_STEPS: usize = 4096;
+// A flat scan can examine 32 units per matcher step.
+pub(crate) const TRIAL_BYTES: usize = 32 * TRIAL_STEPS;
 
 // @ref LLP 0003#2 — no safepoints or visible writes until the result fits.
 pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) -> Option<Value> {
@@ -1267,6 +1269,8 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     if *SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_LEAF_EXEC").is_some())
         || !input.is_string()
         || !crate::regexp_js::is_regexp(vm, this)
+        || vm.preempt_check.is_some()
+        || vm.state.fuel_remaining_u64 != u64::MAX
         || vm.available_fuel() != u64::MAX
         || !vm.can_nursery_bump()
         || vm.deadline.is_some()
@@ -1310,10 +1314,10 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     }
     let ptr = input.as_ptr()?;
     let (bytes, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
-    if wide || bytes.len() > TRIAL_STEPS {
+    if bytes.len() > TRIAL_BYTES || (discard && (wide || bytes.len() > TRIAL_STEPS)) {
         return None;
     }
-    let input = RegExpInput::Latin1(bytes);
+    let input = if wide { RegExpInput::Utf16(bytes) } else { RegExpInput::Latin1(bytes) };
     let scratch = vm.regexp_scratch.get_or_insert_default();
     let unread = if discard {
         if !update {
@@ -1334,7 +1338,7 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
             None => (Value::NULL, 0, cost),
         }
     };
-    // The match end is bounded by the 4096-byte trial input.
+    // The match end is bounded by the trial input.
     let end = SmallValue::from_smi(i32::try_from(end).ok()?)?;
     if vm.charge_runtime_fuel(cost as u64).is_err() {
         return Some(Value::UNDEFINED);
@@ -1348,7 +1352,8 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     Some(value)
 }
 
-/// Single-bump nursery fast path for Latin-1 non-`d`, non-named-group RegExp match arrays.
+/// @ref LLP 0003#2 — reserve the array and captures together. Capture bounds
+/// count UTF-16 units. Hash short wide strings as in alloc_utf16_raw_bytes.
 pub(crate) fn try_build_match_array_nursery(
     vm: &mut Vm,
     str_ptr: ibex_value::HeapPtr32,
@@ -1364,9 +1369,8 @@ pub(crate) fn try_build_match_array_nursery(
         let (raw, tb, l, _) = crate::string::string_parts(&vm.heap, str_ptr);
         (raw.as_ptr(), tb, l as usize)
     };
-    if is_two_byte {
-        return None;
-    }
+    let width = 1 + usize::from(is_two_byte);
+    let string_flags = if is_two_byte { ibex_heap::FLAG_TWO_BYTE } else { 0 };
     let n = m.captures.len();
     let cap = n.max(4);
     let sva_sz = ibex_heap::sv_array_size(cap as u32);
@@ -1381,7 +1385,7 @@ pub(crate) fn try_build_match_array_nursery(
             if ulen == 0 || (s == 0 && e == str_len) {
                 continue;
             }
-            if ulen == 1 {
+            if !is_two_byte && ulen == 1 {
                 let ch = unsafe { *src_ptr_raw.add(s) };
                 if ch < 128 && !vm.roots.ascii_chars[ch as usize].is_null() {
                     continue;
@@ -1390,10 +1394,10 @@ pub(crate) fn try_build_match_array_nursery(
             if ulen > 4096 {
                 return None;
             }
-            str_bytes += ibex_heap::string_inline_size(ulen);
+            str_bytes = str_bytes.checked_add(ibex_heap::string_inline_size(ulen * width))?;
         }
     }
-    let total = sva_sz + arr_sz + props_sz + str_bytes;
+    let total = (sva_sz + arr_sz + props_sz).checked_add(str_bytes)?;
     let base_off = vm.state.nursery_ptr;
     let next = base_off.checked_add(u32::try_from(total).ok()?)?;
     if !vm.can_nursery_bump() || next > vm.state.nursery_end {
@@ -1424,7 +1428,7 @@ pub(crate) fn try_build_match_array_nursery(
                         SmallValue::from_string(vm.roots.empty_str)
                     } else if s == 0 && e == str_len {
                         SmallValue::from_string(str_ptr)
-                    } else if ulen == 1 && {
+                    } else if !is_two_byte && ulen == 1 && {
                         let ch = *src_ptr_raw.add(s);
                         ch < 128 && !vm.roots.ascii_chars[ch as usize].is_null()
                     } {
@@ -1434,15 +1438,17 @@ pub(crate) fn try_build_match_array_nursery(
                         let sp = HeapPtr32::new_unchecked(cur_str_off);
                         let sraw = cage.add(cur_str_off as usize);
                         let sc = sraw as *mut StringInlineCell;
-                        (*sc).header = CellHeader::new(CellKind::StringInline, 0, 0, ulen as u32);
-                        (*sc).hash = 0;
-                        (*sc).byte_len = ulen as u32;
-                        core::ptr::copy_nonoverlapping(
-                            src_ptr_raw.add(s),
-                            sraw.add(core::mem::size_of::<StringInlineCell>()),
-                            ulen,
-                        );
-                        cur_str_off += ibex_heap::string_inline_size(ulen) as u32;
+                        let len = ulen * width;
+                        let src = src_ptr_raw.add(s * width);
+                        (*sc).header = CellHeader::new(CellKind::StringInline, string_flags, 0, ulen as u32);
+                        (*sc).hash = if is_two_byte && len <= 256 {
+                            crate::string::fnv1a_bytes(core::slice::from_raw_parts(src, len))
+                        } else {
+                            0
+                        };
+                        (*sc).byte_len = len as u32;
+                        core::ptr::copy_nonoverlapping(src, sraw.add(core::mem::size_of::<StringInlineCell>()), len);
+                        cur_str_off += ibex_heap::string_inline_size(len) as u32;
                         SmallValue::from_string(sp)
                     }
                 }

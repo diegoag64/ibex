@@ -1401,3 +1401,52 @@ fn bounded_regexp_split_returns_whole_results_or_declines_before_allocation() {
         assert!(scan(pattern, flags, b"x,;z").is_empty(), "{pattern}");
     }
 }
+
+#[test]
+fn read_trials_preserve_wide_captures_last_index_and_overrides() {
+    use crate::{Vm, VmConfig};
+    let bytes = ibex_compile::compile_source(
+        r#"
+        const s = "a界", rx = /^(a)(?=.+$)(.+)$/, sticky = /(.)(.)/y;
+        function match(r, t) { return t.match(r); }
+        function test(r, t) { return r.test(t); }
+        let sum = 0;
+        for (let i = 0; i < 60; ++i) {
+            const a = match(rx, s);
+            if (a[1] !== "a" || a[2] !== "界" || a.index !== 0 || a.input !== s) throw "capture";
+            a[2] = "mutated";
+            if (!test(rx, s) || !test(sticky, s) || sticky.lastIndex !== 2) throw "hit";
+            if (test(sticky, s) || sticky.lastIndex !== 0) throw "miss";
+            ++sum;
+        }
+        rx.exec = () => { ++sum; return null; };
+        if (test(rx, s) || match(rx, s) !== null) throw "override";
+        globalThis.result = sum;
+        "#,
+        &Default::default(),
+    ).unwrap();
+    let run = |fuel_budget, poll| {
+        let mut vm = Vm::new(VmConfig { lockdown: false, fuel_budget, ..Default::default() }).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        if poll {
+            vm.set_preempt_check(Some(Box::new(|| false)));
+        }
+        thread_local! { static HITS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+        HITS.set(0);
+        vm.regexp_trial.as_mut().unwrap().read = |vm, rx, text, test| {
+            let result = crate::regexp_trial::read(vm, rx, text, test);
+            if result.is_some() {
+                HITS.set(HITS.get() | (1 << u8::from(test)));
+            }
+            result
+        };
+        vm.run_module(bytes.clone()).unwrap();
+        assert_eq!(vm.get_global("result").as_f64(), Some(62.0));
+        assert_eq!(HITS.get(), if fuel_budget == u64::MAX && !poll { 3 } else { 0 });
+        vm.fuel_spent()
+    };
+    let regular = run(100_000, false);
+    assert_eq!(regular, run(u64::MAX, true));
+    assert_eq!(regular, run(u64::MAX, false));
+}

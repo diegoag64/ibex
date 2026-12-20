@@ -32,6 +32,150 @@ pub(crate) fn match_room(vm: &Vm, program: u32, text: Value) -> Option<()> {
     (room <= vm.state.nursery_end.saturating_sub(vm.state.nursery_ptr) as usize).then_some(())
 }
 
+// @ref LLP 0003#2 — the ordinary RegExp prototype must still supply exec
+// and Symbol.match. Decline before looking up any observable property.
+pub(crate) fn read(vm: &mut Vm, rx: Value, text: Value, test: bool) -> Option<Value> {
+    if !text.is_string() || !rx.is_object() || vm.preempt_check.is_some() {
+        return None;
+    }
+    eligible(vm)?;
+    if !crate::regexp_es2024::is_plain_fast_regexp_replace(vm, rx) {
+        return None;
+    }
+    let cell = vm.heap.ptr_to_raw(rx.as_ptr()?).cast::<ibex_heap::RegExpCell>();
+    // SAFETY: the guard established a writable RegExp. No guest call or GC intervenes.
+    let (id, flags, last) = unsafe {
+        ((*cell).header.extra, (*cell).flags, (*cell).last_index.as_smi()?)
+    };
+    if !test {
+        if flags & FLAG_G != 0 {
+            return None;
+        }
+        return crate::regexp_es2024::try_exec(vm, rx, text, false);
+    }
+    let update = flags & (FLAG_G | FLAG_Y) != 0;
+    let start = if update { last.max(0) as usize } else { 0 };
+    let (raw, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, text.as_ptr()?) };
+    if raw.len() > crate::regexp_es2024::TRIAL_BYTES {
+        return None;
+    }
+    let input = if wide { RegExpInput::Utf16(raw) } else { RegExpInput::Latin1(raw) };
+    let program = vm.regexps.get(id)?;
+    let scratch = vm.regexp_scratch.get_or_insert_default();
+    let (result, cost) = program.short_test(input, start, TRIAL_STEPS, scratch);
+    let end = result.ok()?;
+    let next = SmallValue::from_smi(i32::try_from(end.unwrap_or(0)).ok()?)?;
+    vm.state.fuel_spent = vm.state.fuel_spent.saturating_add(cost as u64);
+    if update {
+        // SAFETY: a small integer cannot introduce a heap edge.
+        unsafe { (*cell).last_index = next };
+    }
+    Some(Value::from_bool(end.is_some()))
+}
+
+// @ref LLP 0003#7 — no callback or match string is exposed while the
+// replacement can be derived from captured data and spans of the subject.
+#[cfg(not(feature = "jit"))]
+pub(crate) fn projected_replace(
+    vm: &mut Vm,
+    subject: Value,
+    rx: Value,
+    callback: Value,
+) -> Option<Value> {
+    if !callback.is_object()
+        || !rx.is_object()
+        || !subject.is_string()
+        || vm.preempt_check.is_some()
+        || vm.nested_rust_depth >= crate::vm::MAX_NATIVE_REENTRIES
+        || vm.state.status != crate::abi::DISPATCH_OK
+    {
+        return None;
+    }
+    eligible(vm)?;
+    if !crate::regexp_es2024::is_plain_fast_regexp_replace(vm, rx) {
+        return None;
+    }
+    let cell = vm
+        .heap
+        .ptr_to_raw(rx.as_ptr()?)
+        .cast::<ibex_heap::RegExpCell>();
+    // SAFETY: writable RegExp with original prototype and match methods.
+    let (id, flags) = unsafe { ((*cell).header.extra, (*cell).flags) };
+    let global = flags & FLAG_G != 0;
+    if flags & FLAG_Y != 0 {
+        return None;
+    }
+    vm.sync_heap_from_state();
+    let program = vm.regexps.get(id)?;
+    if program.num_captures > 6 {
+        return None;
+    }
+    // SAFETY: subject is a string. Its storage remains pinned until allocation.
+    let (text, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, subject.as_ptr()?) };
+    if wide || text.len() > 512 {
+        return None;
+    }
+    let projection = crate::getter_fast::projectable(vm, callback, program.num_captures + 2)?;
+    // Only the complete fast matcher has this fixed charge. Named groups,
+    // sticky cursors and ordinary backtracking remain on the rooted path.
+    let flat = program.fast_matcher.try_exec_all_latin1(
+        RegExpInput::Latin1(text),
+        global,
+        flags,
+        program.num_captures,
+    )?;
+    if flat.len() > 64 || flat.num_captures != program.num_captures {
+        return None;
+    }
+    let cost = text.len().max(1);
+    let mut out = [0u8; 512];
+    let mut used = 0;
+    let mut end = 0;
+    for i in 0..flat.len() {
+        let (s, e) = flat.match_span(i);
+        let value = projection.read(vm, subject, text, &flat, i)?;
+        if !value.is_string() {
+            return None;
+        }
+        // SAFETY: the previous guard established an immutable string.
+        let (repl, two, _, _) = unsafe { crate::string::string_parts(&vm.heap, value.as_ptr()?) };
+        if two || repl.len() > out.len() {
+            return None;
+        }
+        let prefix = text.get(end..s)?;
+        out.get_mut(used..used + prefix.len())?
+            .copy_from_slice(prefix);
+        used += prefix.len();
+        out.get_mut(used..used + repl.len())?.copy_from_slice(repl);
+        used += repl.len();
+        end = e;
+    }
+    let tail = text.get(end..)?;
+    out.get_mut(used..used + tail.len())?.copy_from_slice(tail);
+    used += tail.len();
+    let zero = SmallValue::from_smi(0)?;
+    let result = if flat.is_empty() {
+        subject
+    } else if used == 0 {
+        (!vm.roots.empty_str.is_null()).then(|| Value::from_string(vm.roots.empty_str))?
+    } else {
+        let bytes = ibex_heap::string_inline_size(used) as u32;
+        if used > ibex_heap::LARGE_PAYLOAD_THRESHOLD.saturating_sub(32)
+            || vm.state.nursery_ptr.checked_add(bytes)? > vm.state.nursery_end
+        {
+            return None;
+        }
+        Value::from_string(vm.alloc_ascii_fast(&out[..used]).ok()?)
+    };
+    if global {
+        // SAFETY: all remaining effects are infallible. No guest code or GC
+        // intervened since checking writability. A small integer is immediate.
+        unsafe { (*cell).last_index = zero };
+    }
+    vm.state.fuel_spent = vm.state.fuel_spent.saturating_add(cost as u64);
+    Some(result)
+}
+
 pub(crate) fn eligible(vm: &Vm) -> Option<()> {
     let hooks = vm.regexp_trial?.hooks;
     if !core::ptr::eq(vm.subsystems.regexp?, hooks)

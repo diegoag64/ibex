@@ -249,6 +249,16 @@ unsafe fn call_native(
             let discard = input.is_string()
                 && unsafe { unused_result(vm, dispatch, BuiltinId::RegExpExec) };
             (trial.exec)(vm, Value(this_raw), input, discard)
+        } else if (header.extra == BuiltinId::RegExpTest as u32
+            || header.extra == BuiltinId::StringMatch as u32)
+            && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).bound_cap } == 0
+            && let Some(trial) = vm.regexp_trial
+        {
+            if header.extra == BuiltinId::RegExpTest as u32 {
+                (trial.read)(vm, Value(this_raw), input, true)
+            } else {
+                (trial.read)(vm, input, Value(this_raw), false)
+            }
         } else if header.extra == BuiltinId::JsonParse as u32
             && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).bound_cap } == 0
             && let Some((hooks, trial)) = vm.json_trial
@@ -265,6 +275,25 @@ unsafe fn call_native(
             }
             return value.raw();
         }
+    }
+    // @ref LLP 0003#7 — project only an unbound intrinsic with a primitive
+    // subject. On any miss keep the original call, arguments and cursor.
+    #[cfg(not(feature = "jit"))]
+    if argc == 2
+        && !args_ptr.is_null()
+        && Value(this_raw).is_string()
+        && Value(unsafe { *args_ptr.add(1) }).is_object()
+        && crate::collections::collections_builtins::is_intrinsic_native(
+            vm, Value(callee_raw), BuiltinId::StringReplace,
+        )
+        && let Some(trial) = vm.regexp_trial
+        && let Some(out) = (trial.project)(
+            vm, Value(this_raw), Value(unsafe { *args_ptr }), Value(unsafe { *args_ptr.add(1) }),
+        )
+    {
+        vm.slow_stats.record_native_call(BuiltinId::StringReplace as u32);
+        if vm.sync_atom_aux_bytes().is_err() { return Value::UNDEFINED.raw(); }
+        return out.raw();
     }
     // @ref LLP 0003#2 — only the interpreter publishes a proven-unused
     // destination. A declined trial must run the complete rooted call.

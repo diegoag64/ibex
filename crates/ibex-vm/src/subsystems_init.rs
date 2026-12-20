@@ -269,6 +269,9 @@ fn init_regexp_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
     vm.regexp_trial = Some(crate::subsystems::RegExpTrial {
         hooks: &REGEXP_HOOKS,
         exec: crate::regexp_es2024::try_exec,
+        read: crate::regexp_trial::read,
+        #[cfg(not(feature = "jit"))]
+        project: crate::regexp_trial::projected_replace,
         replace: crate::regexp_trial::discard_replace,
         split: crate::regexp_trial::discard_split,
         scan: crate::regexp_dfa::split_into_offsets,

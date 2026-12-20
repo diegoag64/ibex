@@ -259,6 +259,9 @@ pub(crate) type SplitOffsets = [core::mem::MaybeUninit<u32>; 64];
 pub(crate) struct RegExpTrial {
     pub(crate) hooks: &'static RegExpHooks,
     pub(crate) exec: fn(&mut Vm, Value, Value, bool) -> Option<Value>,
+    pub(crate) read: fn(&mut Vm, Value, Value, bool) -> Option<Value>,
+    #[cfg(not(feature = "jit"))]
+    pub(crate) project: fn(&mut Vm, Value, Value, Value) -> Option<Value>,
     pub(crate) replace: fn(&mut Vm, Value, Value, Value) -> Option<()>,
     pub(crate) split: fn(&mut Vm, Value, Value) -> Option<()>,
     pub(crate) scan: fn(&crate::regexp::CompiledRegExp, &[u8], &mut SplitOffsets, &mut SplitOffsets) -> u32,

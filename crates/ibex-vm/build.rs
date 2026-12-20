@@ -80,6 +80,8 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(ibex_direct_dispatch)");
     println!("cargo:rerun-if-changed=src/dispatch.c");
     println!("cargo:rerun-if-changed=src/dispatch_arm64_map.h");
+    println!("cargo:rerun-if-changed=src/dispatch_storage.h");
+    println!("cargo:rerun-if-changed=src/dispatch_storage.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_arm64_templates.h");
     println!("cargo:rerun-if-changed=src/dispatch_loop.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_native.c");

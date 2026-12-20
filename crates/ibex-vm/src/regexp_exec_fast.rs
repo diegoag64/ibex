@@ -129,10 +129,15 @@ impl CompiledRegExp {
     pub(crate) fn short_test(
         self: &Arc<Self>, input: RegExpInput<'_>, start: usize, budget: usize, scratch: &mut ExecScratch,
     ) -> (Result<Option<usize>, RegExpError>, usize) {
-        const TEST: u8 = 3;
+        // @ref LLP 0003#2 — test and exec each have two distinct budgets.
+        let mode = match budget {
+            MAX_BACKTRACK_STEPS => 3,
+            crate::regexp_es2024::TRIAL_STEPS => 4,
+            _ => 0,
+        };
         if let RegExpInput::Latin1(text) = input
-            && start == 0 && budget == MAX_BACKTRACK_STEPS && text.len() <= SHORT_LIMIT
-            && let Some((i, hit)) = scratch.short.slot(self, text, TEST)
+            && start == 0 && mode != 0 && text.len() <= SHORT_LIMIT
+            && let Some((i, hit)) = scratch.short.slot(self, text, mode)
         {
             if hit {
                 let e = &scratch.short.entries[i];
@@ -140,7 +145,7 @@ impl CompiledRegExp {
             }
             let (result, cost) = self.test_at_budgeted_with_scratch(input, start, budget, scratch);
             if let Ok(end) = result {
-                scratch.short.entries[i].record(self, text, TEST, cost, end);
+                scratch.short.entries[i].record(self, text, mode, cost, end);
             }
             return (result, cost);
         }

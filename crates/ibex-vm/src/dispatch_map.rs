@@ -262,6 +262,76 @@ mod active_tests {
             globalThis.answer = sum;
         "#,
         );
+        assert_same_execution(bytes, 602.0);
+    }
+
+    #[test]
+    fn indexed_reads_and_literal_writes_recheck_live_storage() {
+        let bytes = compile(
+            r#"
+            function read(o, k) { return o[k]; }
+            function text(o, k) { return o[k]; }
+            function make(a, b, c) { return {a, fixed: 3, b, c, alias: a}; }
+            const arr = [{x: 1}, {x: 2}], names = ["p", "q"], keep = [];
+            let sum = 0, hits = 0;
+            for (let i = 0; i < 12; ++i) {
+                const obj = read(arr, i & 1);
+                const r = make(obj, text(names, i & 1), i + 0.25);
+                if (r.a !== obj || r.alias !== obj || r.b !== names[i & 1]) throw i;
+                keep.push(r);
+                sum += r.fixed + r.a.x;
+            }
+            delete arr[0];
+            if (read(arr, 0) !== undefined) throw "hole";
+            Object.defineProperty(arr, 0, {get() { ++hits; return {x: 5}; }});
+            sum += read(arr, 0).x;
+            names[0] = 17;
+            if (text(names, 0) !== 17) throw "changed element";
+            const token = Symbol();
+            const r = make(-0, token, 7n);
+            if (!Object.is(r.a, -0) || r.b !== token || r.c !== 7n) throw "changed fields";
+            for (let i = 0; i < keep.length; ++i) {
+                if (keep[i].c !== i + 0.25 || keep[i].a !== keep[i].alias) throw i;
+            }
+            globalThis.answer = sum + hits;
+        "#,
+        );
+        assert_same_execution(bytes, 60.0);
+    }
+
+    #[test]
+    fn indexed_views_recheck_conversion_bounds_and_detachment() {
+        let source = r#"
+            function read(view, k) { return view[k]; }
+            function write(view, k, value) { view[k] = value; }
+            const buffer = new ArrayBuffer(64);
+            const view = new VIEW(buffer, 8, 4);
+            let sum = 0, hits = 0;
+            for (let i = 0; i < 12; ++i) {
+                write(view, i & 3, i);
+                sum += read(view, i & 3);
+            }
+            if (read(view, -0) !== 8 || read(view, 4) !== undefined) throw "index";
+            write(view, 3, {valueOf() { ++hits; return 17; }});
+            if (read(view, 3) !== 17) throw "conversion";
+            const moved = buffer.transfer();
+            if (read(view, 0) !== undefined) throw "stale read";
+            write(view, 0, 23);
+            if (new VIEW(moved, 8, 4)[0] !== 8) throw "stale write";
+            globalThis.answer = sum + hits;
+        "#;
+        for kind in [
+            "Uint8Array",
+            "Uint16Array",
+            "Int32Array",
+            "Uint32Array",
+            "Float64Array",
+        ] {
+            assert_same_execution(compile(&source.replace("VIEW", kind)), 67.0);
+        }
+    }
+
+    fn assert_same_execution(bytes: Vec<u8>, expected: f64) {
         for stress in [false, true] {
             for slice in [1, 7, u64::MAX] {
                 let run = |ordinary: bool| {
@@ -286,9 +356,11 @@ mod active_tests {
                         outcome = vm.resume_with_fuel(slice).unwrap();
                     }
                     assert!(matches!(outcome, RunOutcome::Completed(_)));
-                    assert_eq!(vm.get_global("answer").as_f64(), Some(602.0));
+                    assert_eq!(vm.get_global("answer").as_f64(), Some(expected));
                     if ordinary {
                         assert_eq!(vm.dispatch_map_bytes, 0);
+                    } else {
+                        assert!(vm.dispatch_map_bytes > 0);
                     }
                     (pauses, vm.fuel_spent())
                 };

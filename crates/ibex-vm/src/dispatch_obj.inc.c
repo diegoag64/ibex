@@ -1,3 +1,4 @@
+#include "dispatch_storage.inc.c"
 /*
  * Dispatch handler slice: objects, shapes, arrays, PICs, properties.
  * Included inside `ibex_dispatch_enter` in `dispatch.c` (single computed-goto TU).
@@ -34,7 +35,18 @@
     }
 
     OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER, new_object_buf) { sh_u32 = rd_u16(ip + 2); goto L_new_object_buf_body; }
-    OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER8, new_object_buf8) { sh_u32 = ip[2]; goto L_new_object_buf_body; }
+    OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER8, new_object_buf8) {
+#ifdef IBEX_DIRECT_DISPATCH
+        const ObjTmplEntry *t = &vm->obj_tmpls[ip[2]];
+        if (t->ready) {
+            uintptr_t *row = dispatch_words(jt, ip);
+            row[0] = (uintptr_t)(select_pack(ip, row, t) ? &&L_fill_record : &&L_literal_general);
+        }
+    }
+    L_literal_general: {
+#endif
+        sh_u32 = ip[2]; goto L_new_object_buf_body;
+    }
 
     OP_LABEL(OP_GET_BY_ID, get_by_id) { FIELD_HEADER(OP_LEN_GET_BY_ID); goto L_get_by_id_body; }
 #ifdef IBEX_DIRECT_DISPATCH
@@ -167,6 +179,25 @@
     OP_LABEL(OP_PUT_BY_IDX16, put_by_idx16) { sh_u32 = rd_u16(ip + 3); sh_next = ip + OP_LEN_PUT_BY_IDX16; goto L_put_by_idx_body; }
 
     OP_LABEL(OP_GET_BY_VAL, get_by_val) {
+#ifdef IBEX_DIRECT_DISPATCH
+        dispatch_words(jt, ip)[1] = 0;
+    }
+    L_storage_get_train: {
+        uintptr_t *row = dispatch_words(jt, ip);
+        void *chosen = &&L_storage_get_cold;
+        switch (range_role(regs[ip[2]], regs[ip[3]], cage)) {
+        case RANGE_VALUE + STAG_OBJECT: chosen = &&L_storage_get_OBJECT; break;
+        case RANGE_VALUE + STAG_STRING: chosen = &&L_storage_get_STRING; break;
+        case RANGE_TYPED + 0: chosen = &&L_storage_get_T0; break;
+        case RANGE_TYPED + 4: chosen = &&L_storage_get_T4; break;
+        case RANGE_TYPED + 5: chosen = &&L_storage_get_T5; break;
+        case RANGE_TYPED + 6: chosen = &&L_storage_get_T6; break;
+        case RANGE_TYPED + 8: chosen = &&L_storage_get_T8; break;
+        }
+        *row = (uintptr_t)chosen;
+    }
+    L_storage_get_cold: {
+#endif
         uint8_t dst = ip[1], obj_r = ip[2], key_r = ip[3];
         uint64_t ov = regs[obj_r], kv = regs[key_r];
         /* IEEE-754 bits < 0x41e0000000000000 <=> finite +0.0 <= kd < 2^31 (excludes NaN, -0, neg, >=2^31, all tags).
@@ -339,6 +370,23 @@
     }
 
     OP_LABEL(OP_PUT_BY_VAL, put_by_val) {
+#ifdef IBEX_DIRECT_DISPATCH
+        dispatch_words(jt, ip)[1] = 0;
+    }
+    L_storage_set_train: {
+        uintptr_t *row = dispatch_words(jt, ip);
+        void *chosen = &&L_storage_set_cold;
+        switch (range_role(regs[ip[1]], regs[ip[2]], cage)) {
+        case RANGE_TYPED + 0: chosen = &&L_storage_set_T0; break;
+        case RANGE_TYPED + 4: chosen = &&L_storage_set_T4; break;
+        case RANGE_TYPED + 5: chosen = &&L_storage_set_T5; break;
+        case RANGE_TYPED + 6: chosen = &&L_storage_set_T6; break;
+        case RANGE_TYPED + 8: chosen = &&L_storage_set_T8; break;
+        }
+        *row = (uintptr_t)chosen;
+    }
+    L_storage_set_cold: {
+#endif
         uint8_t obj_r = ip[1], key_r = ip[2], val_r = ip[3];
         uint64_t ov = regs[obj_r], kv = regs[key_r], vv = regs[val_r];
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < UINT64_C(0x41e0000000000000)), 1)) {

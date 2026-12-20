@@ -59,6 +59,190 @@ fn read_closure_upval(vm: &Vm, cl_ptr: HeapPtr32, cl_hdr: CellHeader, uv_idx: u8
     Some(vm.unpack_small_value(sv))
 }
 
+// @ref LLP 0001#8 — preserve the native reentry limit and register bounds
+// of enter_closure_inner before substituting a non-observable read.
+#[cfg(not(feature = "jit"))]
+pub(crate) struct Projection<'a> {
+    ptr: HeapPtr32,
+    header: CellHeader,
+    code: &'a [u8],
+}
+#[cfg(not(feature = "jit"))]
+pub(crate) fn projectable(vm: &Vm, closure: Value, argc: usize) -> Option<Projection<'_>> {
+    if !closure.is_object() {
+        return None;
+    }
+    let ptr = closure.as_ptr()?;
+    let raw = vm.heap.ptr_to_raw(ptr);
+    // SAFETY: only access the closure payload after checking the common header.
+    let hdr = unsafe { *raw.cast::<CellHeader>() };
+    if hdr.kind() != Some(CellKind::Closure)
+        || unsafe { (*raw.cast::<ClosureCell>()).module_id } != vm.active_module
+    {
+        return None;
+    }
+    let id = hdr.extra as usize;
+    let module = vm.modules.get(vm.active_module as usize)?;
+    let meta = module.func_metas.get(id)?;
+    let func = module.funcs.get(id)?;
+    let needed = usize::from(func.num_regs).max(argc);
+    let prev = vm.roots.active_frames;
+    if meta.code_len > 36
+        || meta.flags & NON_SIMPLE_GETTER_FLAGS != 0
+        || func.code.is_null()
+        || func.aot_fn.is_some()
+        || !*module.verified.get(id)?
+        || needed > 12
+        || prev == 0
+        || prev + 1 >= vm.roots.frames.len()
+    {
+        return None;
+    }
+    let frame = &vm.roots.frames[prev - 1];
+    let distance = (frame.regs as usize).checked_sub(vm.roots.reg_stack.as_ptr() as usize)?;
+    let base = distance / core::mem::size_of::<Value>() + usize::from(frame.num_regs);
+    if base + needed > vm.roots.reg_stack.len() {
+        return None;
+    }
+    // SAFETY: verified closure code is valid for the lifetime of the module.
+    let code = unsafe { core::slice::from_raw_parts(func.code, meta.code_len as usize) };
+    Some(Projection {
+        ptr,
+        header: hdr,
+        code,
+    })
+}
+
+// @ref LLP 0003#7 — use the same verified bytecode and current captures.
+// Argument spans are valid as property keys only, never as fabricated Values.
+#[cfg(not(feature = "jit"))]
+impl Projection<'_> {
+    pub(crate) fn read(
+        &self,
+        vm: &Vm,
+        subject: Value,
+        text: &[u8],
+        flat: &crate::regexp_exec::FlatMatches,
+        index: usize,
+    ) -> Option<Value> {
+        let mut ops = self.code;
+        #[derive(Copy, Clone)]
+        enum Operand {
+            Real(Value),
+            Span(usize),
+        }
+        impl Operand {
+            fn value(self) -> Option<Value> {
+                if let Self::Real(v) = self {
+                    Some(v)
+                } else {
+                    None
+                }
+            }
+        }
+        use Operand::{Real, Span};
+        let module = vm.modules.get(vm.active_module as usize)?;
+        let mut bank = [Real(Value::UNDEFINED); 12];
+        for (j, v) in bank.get_mut(..flat.num_captures)?.iter_mut().enumerate() {
+            if flat.capture(index, j).is_some() {
+                *v = Span(j);
+            }
+        }
+        *bank.get_mut(flat.num_captures)? = Real(Value::from_f64(flat.match_span(index).0 as f64));
+        *bank.get_mut(flat.num_captures + 1)? = Real(subject);
+        let mut touched = false;
+        while let [op, dst, rest @ ..] = ops {
+            let dst = usize::from(*dst);
+            let (v, n) = match Opcode::from_u8(*op)? {
+                Opcode::Ret if rest.is_empty() && touched => return bank.get(dst)?.value(),
+                Opcode::Mov => (*bank.get(*rest.first()? as usize)?, 1),
+                Opcode::GetUpval => (
+                    Real(read_closure_upval(
+                        vm,
+                        self.ptr,
+                        self.header,
+                        *rest.first()?,
+                    )?),
+                    1,
+                ),
+                Opcode::LoadCell => {
+                    let cell = bank.get(*rest.first()? as usize)?.value()?;
+                    if !cell.is_cell() {
+                        return None;
+                    }
+                    let p = vm.heap.ptr_to_raw(cell.as_ptr()?);
+                    // SAFETY: a tagged heap cell has a common header.
+                    if unsafe { (*p.cast::<CellHeader>()).kind() } != Some(CellKind::UpvalCell) {
+                        return None;
+                    }
+                    // SAFETY: the kind check above established a captured lexical cell.
+                    let slot = unsafe { (*p.cast::<UpvalCell>()).value };
+                    if slot == SmallValue::EMPTY {
+                        return None;
+                    }
+                    (Real(vm.unpack_small_value(slot)), 1)
+                }
+                Opcode::GetById8 | Opcode::GetByVal => {
+                    let receiver = bank.get(*rest.first()? as usize)?.value()?;
+                    if !receiver.is_object() {
+                        return None;
+                    }
+                    let obj = receiver.as_ptr()?;
+                    // SAFETY: receiver is a tagged object.
+                    let hdr = unsafe { *vm.heap.ptr_to_raw(obj).cast::<CellHeader>() };
+                    if hdr.kind() != Some(CellKind::Object) {
+                        return None;
+                    }
+                    let (atom, n) = if *op == Opcode::GetById8 as u8 {
+                        (*module.mod_str_atoms.get(*rest.get(1)? as usize)?, 3)
+                    } else {
+                        let key = *bank.get(*rest.get(1)? as usize)?;
+                        let s = match key {
+                            Span(j) => {
+                                let (start, end) = flat.capture(index, j)?;
+                                text.get(start..end)?
+                            }
+                            Real(v) if v.is_string() => {
+                                // SAFETY: v is a string and reads cannot move it.
+                                let (raw, wide, _, _) =
+                                    unsafe { string_parts(&vm.heap, v.as_ptr()?) };
+                                if wide {
+                                    return None;
+                                }
+                                raw
+                            }
+                            _ => return None,
+                        };
+                        if s.len() > 32
+                            || s.first().is_some_and(u8::is_ascii_digit)
+                            || !s.is_ascii()
+                        {
+                            return None;
+                        }
+                        (vm.roots.atoms.lookup(core::str::from_utf8(s).ok()?)?, 2)
+                    };
+                    if atom == u32::MAX || vm.roots.atoms.is_hidden_atom(atom) {
+                        return None;
+                    }
+                    let desc = vm.shapes.lookup(hdr.extra, atom)?;
+                    if desc.attrs & PROP_ACCESSOR != 0 {
+                        return None;
+                    }
+                    touched = true;
+                    (Real(read_own_slot(vm, obj, desc.slot)), n)
+                }
+                _ => return None,
+            };
+            if matches!(v, Real(x) if x.is_empty()) {
+                return None;
+            }
+            *bank.get_mut(dst)? = v;
+            ops = rest.get(n..)?;
+        }
+        None
+    }
+}
+
 #[inline]
 fn try_bound_access_prop(
     vm: &mut Vm,
@@ -618,5 +802,51 @@ mod tests {
         let getter = crate::object::array_get(&vm, arr_ptr, 0);
         vm.roots.atoms.oom = true;
         assert!(try_invoke_getter_fast(&mut vm, getter).is_none());
+    }
+
+    #[cfg(not(feature = "jit"))]
+    #[test]
+    fn projected_replacement_rechecks_captures_and_falls_back_before_effects() {
+        let source = r#"
+            function lookup(map) { return key => map[key]; }
+            const table = { a:"x", b:"y" };
+            const key = lookup(table), re = /[ab]/g;
+            for (let i = 0; i < 30; ++i) {
+                table.a = i % 2 ? "x" : "z";
+                re.lastIndex = 8;
+                if ("a+b".replace(re, key) !== table.a + "+y" || re.lastIndex !== 0) throw "epoch";
+            }
+            let hits = 0;
+            Object.defineProperty(table, "b", { get() {
+                if (re.lastIndex !== 0) throw "cursor";
+                ++hits;
+                table.a = "q";
+                return "r";
+            }});
+            if ("aba".replace(re, key) !== "xrq" || hits !== 1) throw "replay";
+            globalThis.result = hits;
+        "#;
+        let bytes = ibex_compile::compile_source(source, &Default::default()).unwrap();
+        let run = |fuel_budget, stress| {
+            let mut vm = Vm::new(VmConfig { lockdown: false, fuel_budget, ..Default::default() }).unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            thread_local! { static HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+            HITS.set(0);
+            vm.regexp_trial.as_mut().unwrap().project = |vm, text, rx, callback| {
+                let result = crate::regexp_trial::projected_replace(vm, text, rx, callback);
+                if result.is_some() {
+                    HITS.set(HITS.get() + 1);
+                }
+                result
+            };
+            vm.run_module(bytes.clone()).unwrap();
+            assert_eq!(vm.get_global("result").as_f64(), Some(1.0));
+            assert_eq!(HITS.get() > 0, fuel_budget == u64::MAX && !stress);
+            vm.fuel_spent()
+        };
+        let fuel = run(100_000, false);
+        assert_eq!(fuel, run(u64::MAX, true));
+        assert_eq!(fuel, run(u64::MAX, false));
     }
 }
