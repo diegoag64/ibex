@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 19 and 20, 2026, combining constructor checks reduced RayTrace CPU time by **1.00%** on the M6 Minis. The applications took 0.38% more CPU time and the cost repeated. We kept the existing checks. [Trials and engine comparisons](#forwarded-constructor-checks-on-raytrace-and-applications).
+
 On December 19, 2026, we kept the existing Map key scan. Continuing into a string comparison saved **1.61% of CPU time in MiniSearch**, but cost 0.42% on the Exact shop page and 0.31% on the position feed. Two revisions still slowed down GraphQL. [Results and controls](#comparing-string-prefixes-after-a-map-key-match-on-macos-arm64).
 
 On December 19, 2026, the ARM64 JIT used **1.94% less CPU for EarleyBoyer** and retired 2.13% fewer instructions. Total CPU time across the 13 applications showed no clear change. Against Bun 1.5.0 and Node 26.15.1, Ibex led on 2/8 V8-v7 scores, 2/13 in-app times and 10/13 whole-process times on M6 and 6/8 V8-v7 scores, 2/13 in-app times and 13/13 whole-process times on 450b. [Results and controls](#shorter-global-object-reads-on-arm64).
@@ -12397,3 +12399,102 @@ A second comparison changed only the two timing reads in the ten standalone apps
 We built with Rust 1.99.1 and `cargo build --offline --release --locked -p ibex-cli -p ibex-compiler-cli --bin ibex3 --bin ibex3c --features jit -j 4`. We used the control compiler throughout, `--jit --print-fuel` for the paired comparisons and additional `--no-lockdown --max-heap-mb 512` for fixed V8-v7 work. All three Macs used the same executable hashes. The [measurement file](results-js-engines-m6-jit-followup.json) under `mapKeyPrefix` includes the source and binary hashes, raw timings, orders, seeds, instruction counts, threshold results and comparison tables. Its `release` label denotes the original candidate built in release mode.
 
 All 13 applications matched the reference answers and fuel on all three Macs under the interpreter, default JIT, thresholds 2 through 128 in powers of two and separate runs disabling the key filter or prefix scan. The focused case covered partial matches, non-ASCII input, a replaced method and a throwing getter. Both Ibex builds agreed with Bun and Node and spent 20,979 fuel in the interpreter, default JIT, low-threshold and GC stress runs. The compiler, VM, parity and fuel tests and Clippy passed on D and 450b. Each also passed the 107 core Test262 cases, 83 conformance cases and five library cases.
+
+## Forwarded constructor checks on RayTrace and applications
+
+**Keep the existing constructor checks.** Three variants saved CPU time on RayTrace, but each increased the total across 13 applications twice. These were experiments with JIT-enabled builds of [`e9830682`](https://github.com/expo/ibex/commit/e98306822edd5c4bdf130b8d6eb555da0c9cae64). [Exact's mobile builds](jitless-arm-mobile.md#android-after-exact-updated-to-d35921cb) use the interpreter.
+
+### What changed on ARM64
+
+On Mini D, three helpers for forwarded constructors accounted for 16,181 of 64,560 RayTrace samples. The profile attributed 9.72% to `ibex_init_triple`, 9.26% to `ibex_init_factory` and 6.09% to `init_nested`. All three can use a cached path through the initializer and its `apply` method. Even on a cache hit, either method may have changed.
+
+The first candidate combined mismatches in the module, epoch, receiver shape and initializer keys. It then read both live properties and checked them together with the method prototype and absence of own properties. It also marked fallback as unlikely. The second version combined just the live checks. The third compared the two adjacent pairs of cache keys as 64-bit values and kept the existing live checks.
+
+| Median paired CPU change on M6 | RayTrace | Total for 13 apps | Total for 13 apps, repeat |
+|---|---:|---:|---:|
+| Combined checks | −1.00% (−1.12 to −0.58) | +0.38% (+0.24 to +0.46) | +0.37% (+0.33 to +0.49) |
+| Live properties only | −1.09% (−2.06 to −0.54) | +0.27% (+0.18 to +0.34) | +0.31% (+0.27 to +0.36) |
+| Paired cache keys only | −0.35% (−0.77 to −0.04) | +0.40% (+0.28 to +0.48) | +0.36% (+0.28 to +0.44) |
+
+Each round launched a new process per input and build. We randomized the order for each workload and reversed it in the next round. The percentages compare CPU time on the same bytecode. Application totals use the ratio of sums within a round. Intervals are the central 95% of 4,000 bootstrap medians. Negative changes mean less CPU time.
+
+After the first 42 RayTrace pairs, we ran another 78 on D, E and F for the table. The medians on those three machines were +0.55%, −1.09% and −0.46%. Retired instructions fell 0.73%, 0.76% and 0.77%, respectively. An additional 24 pairs on E and F gave −1.17% (−1.40 to −0.52). The eight fixed V8-v7 inputs together changed by −0.30% (−1.40 to +0.03) across 18 rounds.
+
+The combined checks cost 0.71% on PostCSS, 0.72% on Prettier and 0.63% on React server rendering across 156 rounds. The corresponding costs in 88 more rounds on E and F were 0.77%, 0.76% and 0.37%. Each narrower variant had 54 RayTrace pairs and 108 application rounds on D, E and F, then 48 application rounds on E. Neither eliminated the Prettier cost.
+
+The Ryzen 5 3600 on 450b showed no clear improvement from the combined checks. CPU time changed by +0.32% (−0.16 to +0.66) in 52 application rounds and +0.47% (−2.27 to +2.13) over six fixed-work rounds.
+
+### Other RayTrace trials
+
+| Change | Platform | Pairs | CPU change |
+|---|---|---:|---:|
+| Pack the constructor site and register metadata | M6 | 38 | +0.07% (−0.31 to +0.62) |
+| Handle a nested receiver and its zero-filled child together | M6 | 38 | +0.41% (+0.02 to +0.76) |
+| Unroll three links in a global lookup | M6 | 38 | +0.01% (−0.44 to +0.33) |
+| Reserve four inline slots for a three-field factory result | M6 | 42 | +0.10% (−0.29 to +0.55) |
+| Reserve four inline slots for a three-field factory result | 450b | 36 | +0.03% (−0.23 to +1.24) |
+| Divide two independent components with DIVPD | 450b | 32 | +0.17% (−0.84 to +0.91) |
+
+### Comparing e9830682 with Bun and Node
+
+We used the original release executable on each architecture for this comparison. For the ten standalone applications, the harness rebuilt bytecode on each host. All JavaScript bundle hashes matched the paired trial sources. The bytecode hashes matched between D and F and differed from those on 450b and the separate fixed inputs. We report the two experiments separately. Each engine ran V8-v7 three times per machine, once in each position. The M6 columns show medians over D and F, the 450b columns over one Ryzen host. Higher scores are better. The overall score is separate from the eight individual comparisons.
+
+| V8-v7 | M6 Ibex | Bun 1.5.0 | Node 26.15.1 | 450b Ibex | Bun 1.5.0 | Node 26.15.1 |
+|---|---:|---:|---:|---:|---:|---:|
+| Richards | 13118.5 | **89088** | 70803 | 46337 | **46659** | 38048 |
+| DeltaBlue | 13865 | 132325.5 | **204648.5** | **96651** | 70528 | 93226 |
+| Crypto | 38875 | **137803** | 89974 | **58365** | 53408 | 48131 |
+| RayTrace | 31603 | **275017** | 201795 | 77107 | **108926** | 104634 |
+| EarleyBoyer | 25476.5 | 152536.5 | **171353** | 56197 | **72494** | 72161 |
+| RegExp | 43478.5 | **43481.5** | 23399.5 | **19891** | 18274 | 10504 |
+| Splay | 37139.5 | **58208.5** | 39773 | **45195** | 25686 | 17531 |
+| NavierStokes | **85657.5** | 62328 | 74645.5 | **68858** | 42993 | 48230 |
+| Score | 32010.5 | **100812.5** | 86710 | **53784** | 47691 | 42633 |
+
+Ibex led both peers on 1 of eight individual scores on the M6 and 5 of eight on 450b. On the standard in-app timers it led on 2 and 2 of 13 applications. Whole-process timings gave 10 and 13 leads, respectively. Ties count as zero leads.
+
+The M6 RegExp medians differed by three points. Ibex trailed Bun on D (45,003 versus 49,326) and led on F (38,626 versus 31,884). The one-minute load averages during the V8-v7 runs ranged from 3.8 to 6.9 on D and 4.8 to 7.2 on F. These are shared machines. Treat small leads as uncertain.
+
+The tables show milliseconds, lower is better. Each application uses the median of host medians. Per host and engine we took 48 samples per standalone application and 36 for the last three, with two warmups and eight timed iterations for each of those three.
+
+| M6 app, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 9 | **7** | 14 | **12.6883** | 19.2929 | 43.1235 |
+| react-dom-ssr | 18.5 | **12.5** | 16.5 | **23.7225** | 27.3097 | 45.3471 |
+| edge-api-hono | 3.5 | 3.5 | 4.5 | **6.3678** | 12.9273 | 27.3283 |
+| graphql-engine | 27.25 | 21 | 21 | **33.3816** | 39.2325 | 53.6447 |
+| search-etl-minisearch | 28.5 | **27.5** | 34.5 | **32.3022** | 40.7346 | 66.9182 |
+| css-linter-postcss | 22 | **12.5** | 14 | **26.8291** | 27.3229 | 48.317 |
+| prettier-format-js | 72.25 | 42.5 | 42.5 | 82.0432 | **63.4156** | 79.5061 |
+| async-sse-pipeline | 3.75 | **2.5** | 3.75 | **6.883** | 12.6537 | 29.3261 |
+| protocols-msgpack-xml-csv | 29 | **15** | 17.75 | 33.2275 | **25.9297** | 43.0344 |
+| spatial-delaunay-rbush | 14.75 | **9** | 11 | 16.8193 | **16.7955** | 31.0354 |
+| exact3-shop-page | **0.1545** | 0.164 | 0.236 | **4.394** | 13.804 | 23.2405 |
+| server-access-log | **0.3315** | 0.342 | 0.566 | **7.05** | 17.235 | 29.233 |
+| server-position-feed | 0.58 | **0.409** | 0.722 | **9.4505** | 17.7175 | 31.682 |
+
+| 450b app, ms | Ibex in app | Bun | Node | Ibex whole process | Bun | Node |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.8141** | 36.135 | 62.022 |
+| react-dom-ssr | 43 | **31** | 40 | **54.5191** | 64.9211 | 82.3406 |
+| edge-api-hono | 11 | **9** | 13 | **18.3655** | 31.941 | 44.6813 |
+| graphql-engine | **46** | 48 | 51 | **60.488** | 86.5562 | 102.2064 |
+| search-etl-minisearch | 44 | **42** | 56 | **51.2367** | 67.5858 | 94.486 |
+| css-linter-postcss | 30 | **22** | 31 | **38.3551** | 47.7263 | 67.9107 |
+| prettier-format-js | 119 | 102.5 | **97.5** | **137.2881** | 149.2103 | 156.4126 |
+| async-sse-pipeline | 8 | **6** | 9 | **15.4818** | 28.2584 | 44.587 |
+| protocols-msgpack-xml-csv | 53 | **39** | 58 | **63.3081** | 68.1611 | 96.4298 |
+| spatial-delaunay-rbush | 27 | **22** | 33.5 | **33.3219** | 43.9363 | 66.8302 |
+| exact3-shop-page | 0.45 | **0.441** | 0.741 | **9.667** | 26.386 | 39.863 |
+| server-access-log | **1.021** | 1.187 | 1.975 | **18.372** | 35.023 | 60.047 |
+| server-position-feed | 1.426 | **0.993** | 1.728 | **22.837** | 33.243 | 54.723 |
+
+The ten standalone apps normally read a millisecond clock. We also used `__ibex_now_ms` and `performance.now` for their two timing reads. The repeat rotated Bun, Node and two identical copies of Ibex over 32 rounds per host. Counting the Ibex copy labelled `finish` and retaining the last three app timings gives 3 of 13 in-app leads on M6 and 3 of 13 on 450b.
+
+### Controls and reproduction
+
+We built with Rust 1.99.1 and `cargo build --offline --locked --release -j 6 -p ibex-cli -p ibex-compiler-cli --features jit --bin ibex3 --bin ibex3c`, then rebuilt the runner for each change. Paired comparisons used `--jit --print-fuel`, adding `--no-lockdown --max-heap-mb 512` for fixed V8-v7 work. The Minis used identical binaries. Every paired run checked its answer and fuel.
+
+The combined checks produced matching results and fuel on all 13 applications under the interpreter, default JIT, thresholds 2 through 128 in powers of two and separate runs disabling the forwarding cache or the initializer shortcut. A separate test replaced the initializer, changed `Function.prototype.apply`, added an own `apply`, changed the method prototype and installed a throwing getter. Both builds on D, F and 450b matched Bun and Node and used 4,467 fuel units in every tested mode, including GC stress.
+
+See `rayForwarding` in the [measurement file](results-js-engines-m6-jit-followup.json) for source and binary hashes, paired timings, run order, instruction counts, threshold checks and the engine comparisons.

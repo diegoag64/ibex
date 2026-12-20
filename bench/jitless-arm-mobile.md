@@ -8,6 +8,10 @@ The ordinary ARM64 Android and iOS builds at `48d021bc` enable the interpreter f
 
 The shop page, native React TSX and React server rendering each compiled zero functions on both phones. Enabling the JIT increased mean peak resident memory for those three workloads by about 7% on both phones, with no clear benefit in elapsed time. Across all 13 applications the JIT saved time, driven by MiniSearch and Delaunay/RBush. Removing those two left no clear elapsed-time difference on either phone.
 
+On the **Exact shop page alone**, the median process peak rose from 9,562 to 10,264 KiB on Pixel 5 and from 10,256 to 10,930 KiB on Pixel 10a. The median paired increases were 7.4% (6.9 to 7.7) and 6.8% (6.2 to 7.3). Elapsed time changed by +16.1% (−4.3 to +86.9) and +0.1% (−6.8 to +1.8). The Pixel 5 run in particular leaves considerable uncertainty about latency.
+
+We repeated the [locked dependency check](#android-interpreter-and-experimental-jit-on-december-18) at [Exact `af85d555`](https://github.com/expo/exact/commit/af85d5556f6c4d68771b6974403001cd9237c93a). Both lockfiles still pin `d35921cb`, and the three mobile targets retain the same VM features and exclusions. These figures use the same 36 paired rounds per phone.
+
 | Experimental JIT relative to the interpreter | Pixel 5 | Pixel 10a |
 |---|---:|---:|
 | Exact shop and React, total elapsed time | +1.5% (−9.2 to +10.4) | +1.7% (−1.9 to +4.9) |
