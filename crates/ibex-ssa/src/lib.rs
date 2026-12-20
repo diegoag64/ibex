@@ -178,6 +178,9 @@ fn compile_with_layout(
             if std::env::var_os("IBEX_JIT_NO_ARM_RELAY").is_none() && std::env::var_os("IBEX_JIT_NO_ARM_BIT_UPDATE").is_none() {
                 lir.relay = arch::aarch64::forward::Relay::select(vm, module, &hir, snap).map(Box::new);
             }
+            if std::env::var_os("IBEX_JIT_NO_ARM_MISMATCH").is_none() {
+                lir.mismatch = arch::aarch64::call::mismatch::Mismatch::select(vm, module, &hir, snap).map(Box::new);
+            }
             lir.delegate = arch::aarch64::forward::Forward::select(vm, module, &hir, snap).map(Box::new);
             lir.transfer = arch::aarch64::forward::transfer::Transfer::select(vm, module, &hir).map(Box::new);
         }

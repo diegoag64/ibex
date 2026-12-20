@@ -14341,3 +14341,19 @@ The interpreter can skip runs of nullish array entries and count or copy consecu
 The initial comparison ran 69 application rounds and six fixed V8 rounds on each of E and F. E repeated 72 and six. CPU reductions across the three application runs were 2.31%, 2.26% and 2.02%. The intervals use complete rotations within each run. Shared builds made the V8 results especially variable.
 
 In 52 separate four-way rounds on F the array scan alone reduced GraphQL CPU by 5.02%. The ASCII path alone reduced protocol CPU by 8.10%. With both enabled the median instruction counts fell from 587 to 561 million and from 906 to 812 million, respectively. All answers and fuel totals matched. JIT builds on the Mac and on Linux x86-64 remained byte-identical to their parent. See `interpreterArrayScans` in the [raw data](results-js-engines-m6-jit-followup.json).
+
+## Rejecting a recursive comparison on macOS ARM64
+
+The caller now checks whether a comparison of the first children of two records must fail. A hit saves two guest entries and charges their fuel. The [eligibility checks](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md#24-simplify-profitability-gates-build_cfgrs) include both live bindings, ordinary type tests and the records' own data slots.
+
+On December 20, each of D and F ran 54 application rounds and 15 fixed V8 rounds in balanced triples. Each launch used the same bytecode and checked the answer and fuel. Values show process CPU change with 95% bootstrap intervals over complete rotations within each host. Totals compare the sum of times in a round.
+
+| Workload | vs. parent `9bfe6306` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| EarleyBoyer | −9.24% (−10.80 to −6.53%) | −10.92% (−13.94 to −9.17%) |
+| All eight fixed V8 workloads | −1.94% (−3.03 to −0.95%) | −11.76% (−13.00 to −10.37%) |
+| All 13 applications | −0.07% (−0.72 to +0.49%) | −0.98% (−1.32 to −0.64%) |
+
+In 24 more EarleyBoyer triples per host, enabling the comparison in the same binary cut CPU by 9.38% (7.38 to 12.60%). D measured 7.94% and F 11.54%. Retired instructions fell from about 34.4 billion to 30.8 billion on each. Both hosts were shared, with a one-minute load average above 80 on D during the comparison.
+
+On 450b the x86-64 build changed. Its fixed V8 and application CPU intervals against the parent included zero. [GraphQL still measured higher in the repeat](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md#recursive-comparison-on-december-20). See `armRecursiveComparison` in the [raw data](results-js-engines-m6-jit-followup.json).

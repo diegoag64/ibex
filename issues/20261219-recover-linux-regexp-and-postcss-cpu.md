@@ -75,3 +75,9 @@ Across the first 120 application rounds in two runs the total was +0.49% (+0.33 
 ## Returning an updated field on December 20
 
 In the [450b check](../bench/js-engines-m6.md#returning-an-updated-field-on-macos-arm64) against `f634cf44`, Exact shop and Prettier initially measured +3.18% and +0.21%. In 160 more rounds averaging two copies per binary they measured −0.05% (−1.40 to +1.10%) and −0.09% (−0.18 to +0.01%). React TSX, up 1.18% on the initial comparison against fixed `4e00e064`, measured −0.02% (−0.85 to +1.11%) against the parent in the repeat. PostCSS, Prettier and Richards remain above the fixed baseline on the initial run by 0.73%, 0.80% and 0.64%.
+
+## Recursive comparison on December 20
+
+The [ARM64 comparison change](../bench/js-engines-m6.md#rejecting-a-recursive-comparison-on-macos-arm64) changed the x86-64 binary despite the target guards. On 450b the first 54 application rounds measured +0.38% (−0.05 to +0.59%) against `9bfe6306` and +0.69% (+0.38 to +0.92%) against fixed `4e00e064`. Async SSE, GraphQL, Prettier, protocol parsing and React DOM SSR were above the fixed baseline. Against the parent, GraphQL was +1.16%, Prettier +0.35% and spatial indexing +0.35%.
+
+In 68 further rounds of two copies per binary, GraphQL still measured +0.46% (+0.08 to +0.92%) against the parent. Async SSE, Prettier and spatial indexing did not exclude zero. RegExp, initially +0.89%, measured −0.16% (−0.30 to −0.10%) in 48 separate rounds. Keep the GraphQL regression open. These timings do not identify its cause.
