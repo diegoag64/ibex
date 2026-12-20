@@ -5,6 +5,148 @@ use crate::regexp::{
     RegExpInput, RegExpMatch, is_digit, is_line_term, is_space, is_word, units_eq,
 };
 use crate::regexp_exec::{ExecScratch, FlatMatches, UNSET, charge_steps};
+use std::sync::{Arc, Weak};
+
+// @ref LLP 0003#2 — cache only positions and cost. The caller still
+// handles lastIndex, charges the matcher and builds fresh JS objects.
+#[derive(Default)]
+pub(crate) struct ShortMatches {
+    probes: u8,
+    entries: Vec<ShortEntry>,
+}
+
+#[derive(Default)]
+struct ShortEntry {
+    program: Weak<CompiledRegExp>,
+    text: [u8; SHORT_LIMIT],
+    captures: [[u8; 2]; 12],
+    steps: u32,
+    length: u8,
+    count: u8,
+    start: u8,
+    end: u8,
+    mode: u8,
+}
+
+const MISSING: u8 = u8::MAX;
+const SHORT_SLOTS: usize = 128;
+const SHORT_LIMIT: usize = 32;
+const _: () = assert!(MAX_BACKTRACK_STEPS <= u32::MAX as usize && SHORT_LIMIT < MISSING as usize);
+
+impl ShortMatches {
+    fn slot(&mut self, program: &Arc<CompiledRegExp>, text: &[u8], mode: u8) -> Option<(usize, bool)> {
+        if self.entries.is_empty() {
+            // Small jobs need no table. Allocation failure is an ordinary miss.
+            if self.probes < 32 {
+                self.probes += 1;
+                return None;
+            }
+            self.entries.try_reserve_exact(SHORT_SLOTS).ok()?;
+            self.entries.resize_with(SHORT_SLOTS, ShortEntry::default);
+        }
+        let ptr = Arc::as_ptr(program);
+        let mut hash = (ptr as usize >> 4) as u32;
+        if let (Some(head), Some(tail)) = (text.first_chunk(), text.last_chunk()) {
+            hash ^= u32::from_le_bytes(*head) ^ u32::from_le_bytes(*tail).rotate_left(13);
+        } else {
+            for &b in text {
+                hash = hash.wrapping_mul(31) ^ u32::from(b);
+            }
+        }
+        let mixed = (hash ^ text.len() as u32).wrapping_mul(0x9e37_79b9);
+        let i = (mixed >> (32 - SHORT_SLOTS.ilog2())) as usize;
+        let e = &self.entries[i];
+        // The weak reference prevents address reuse. Check the complete
+        // subject even when two keys selected the same slot.
+        let hit = e.program.as_ptr() == ptr && e.mode == mode && e.length as usize == text.len()
+            && &e.text[..text.len()] == text;
+        Some((i, hit))
+    }
+}
+
+impl ShortEntry {
+    fn record(
+        &mut self, program: &Arc<CompiledRegExp>, text: &[u8], mode: u8, cost: usize, end: Option<usize>,
+    ) {
+        if self.program.as_ptr() != Arc::as_ptr(program) {
+            self.program = Arc::downgrade(program);
+        }
+        self.text[..text.len()].copy_from_slice(text);
+        self.length = text.len() as u8;
+        self.mode = mode;
+        self.steps = cost as u32;
+        self.end = end.map_or(MISSING, |e| e as u8);
+    }
+
+    fn result(&self) -> Option<RegExpMatch> {
+        (self.end != MISSING).then(|| RegExpMatch {
+            start: self.start as usize,
+            end: self.end as usize,
+            captures: CaptureSlots::from_iter_exact(self.captures[..self.count as usize].iter()
+                .map(|&[s, e]| (s != MISSING).then_some((s as usize, e as usize)))),
+        })
+    }
+}
+
+impl CompiledRegExp {
+    // Only Latin-1 at offset zero and the two exact step ceilings qualify.
+    // All offsets fit in one byte, including the end of an empty match.
+    pub(crate) fn short_exec(
+        self: &Arc<Self>, input: RegExpInput<'_>, start: usize, budget: usize, scratch: &mut ExecScratch,
+    ) -> (Result<Option<RegExpMatch>, RegExpError>, usize) {
+        let mode = match budget {
+            MAX_BACKTRACK_STEPS => 1,
+            crate::regexp_es2024::TRIAL_STEPS => 2,
+            _ => 0,
+        };
+        if let RegExpInput::Latin1(text) = input
+            && mode != 0 && text.len() <= SHORT_LIMIT && start == 0
+            && let Some((i, hit)) = scratch.short.slot(self, text, mode)
+        {
+            if hit {
+                let e = &scratch.short.entries[i];
+                return (Ok(e.result()), e.steps as usize);
+            }
+            let (result, cost) = self.exec_at_budgeted_with_scratch(input, start, budget, scratch);
+            let e = &mut scratch.short.entries[i];
+            if let Ok(opt) = &result
+                && opt.as_ref().is_none_or(|m| m.captures.len() <= e.captures.len())
+            {
+                e.record(self, text, mode, cost, opt.as_ref().map(|m| m.end));
+                if let Some(m) = opt {
+                    e.start = m.start as u8;
+                    e.count = m.captures.len() as u8;
+                    for (pair, cap) in e.captures.iter_mut().zip(m.captures.iter()) {
+                        *pair = cap.map_or([MISSING, 0], |(s, e)| [s as u8, e as u8]);
+                    }
+                }
+            }
+            return (result, cost);
+        }
+        self.exec_at_budgeted_with_scratch(input, start, budget, scratch)
+    }
+
+    pub(crate) fn short_test(
+        self: &Arc<Self>, input: RegExpInput<'_>, start: usize, budget: usize, scratch: &mut ExecScratch,
+    ) -> (Result<Option<usize>, RegExpError>, usize) {
+        const TEST: u8 = 3;
+        if let RegExpInput::Latin1(text) = input
+            && start == 0 && budget == MAX_BACKTRACK_STEPS && text.len() <= SHORT_LIMIT
+            && let Some((i, hit)) = scratch.short.slot(self, text, TEST)
+        {
+            if hit {
+                let e = &scratch.short.entries[i];
+                return (Ok((e.end != MISSING).then_some(e.end as usize)), e.steps as usize);
+            }
+            let (result, cost) = self.test_at_budgeted_with_scratch(input, start, budget, scratch);
+            if let Ok(end) = result {
+                scratch.short.entries[i].record(self, text, TEST, cost, end);
+            }
+            return (result, cost);
+        }
+        self.test_at_budgeted_with_scratch(input, start, budget, scratch)
+    }
+}
 
 #[inline(always)]
 pub(crate) fn read_u16_le(bytes: &[u8], unit_idx: usize) -> u16 {
@@ -1229,4 +1371,45 @@ fn delimited_literals_match_scalar_failures_and_restore_the_group() {
             }
         }
     }
+}
+#[test]
+fn short_matches_keep_every_capture_and_step_and_never_alias() {
+    use crate::regexp::compile_regexp;
+    use crate::regexp_es2024::TRIAL_STEPS;
+    let re = Arc::new(compile_regexp(r"abcd(x)?(y)?(e(fgh))", 0).unwrap());
+    let alt = Arc::new(compile_regexp(r"^(abc)(d)zefgh$", 0).unwrap());
+    let many = Arc::new(compile_regexp(r"()()()()()()()()()()()()()", 0).unwrap());
+    let mut scratch = ExecScratch::new(0, 0);
+    let mut reference = ExecScratch::new(0, 0);
+    let latin = RegExpInput::Latin1(b"abcdxefgh");
+    for _ in 0..35 {
+        let _ = re.short_exec(latin, 0, MAX_BACKTRACK_STEPS, &mut scratch);
+    }
+    assert_eq!(Arc::weak_count(&re), 1);
+    // Equal length with the same head and tail deliberately maps to one slot.
+    let wide: Vec<_> = "abcdyefgh".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for p in [&re, &alt, &many] {
+        for input in [
+            latin, RegExpInput::Latin1(b"abcdyefgh"), RegExpInput::Latin1(b"abcdzefgh"),
+            latin, RegExpInput::Latin1(b""), RegExpInput::Latin1(&[b'a'; 33]),
+            RegExpInput::Utf16(&wide),
+        ] {
+            for start in 0..=1 {
+                for grant in [MAX_BACKTRACK_STEPS, 0, 1, 4, TRIAL_STEPS, MAX_BACKTRACK_STEPS] {
+                    let expected = p.exec_at_budgeted(input, start, grant);
+                    for _ in 0..2 {
+                        let got = p.short_exec(input, start, grant, &mut scratch);
+                        assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+                    }
+                    let expected = p.test_at_budgeted_with_scratch(input, start, grant, &mut reference);
+                    for _ in 0..2 {
+                        let got = p.short_test(input, start, grant, &mut scratch);
+                        assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+                    }
+                }
+            }
+        }
+    }
+    scratch.reset_for_reuse();
+    assert_eq!(Arc::weak_count(&re) + Arc::weak_count(&alt) + Arc::weak_count(&many), 0);
 }

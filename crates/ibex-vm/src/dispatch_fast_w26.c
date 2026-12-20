@@ -1250,6 +1250,6 @@ uint32_t ibex_jit_record_compare(VmState *vm, CallFrame *fp, uint64_t layout, ui
     uint64_t skip = extra >> 16;
     return ibex_aot_record_differences(vm, vm->cage_base, &ics[global], &ics[method], (uint16_t)extra,
         regs[a], &ics[left], regs[b], &ics[right], skip ? vm->mod_strings[skip - 1] : 0u,
-        skip != 0, fused, &regs[acc], &vm->fuel_budget_left);
+        skip != 0, fused, &regs[acc], &vm->fuel_budget_left, NULL);
 }
 #endif

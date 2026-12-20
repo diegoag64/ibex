@@ -20,6 +20,7 @@
 #endif
 #include "dispatch_direct.h"
 #include "dispatch_fast_inline.h"
+#include "dispatch_string_unit.h"
 #include "dispatch_ctor_inline.h"
 #include "ibex_isa_gen.h"
 #ifdef IBEX_LASER_ARITH_DISPATCH
@@ -27,24 +28,13 @@
 #endif
 
 #include "dispatch_mega.h"
-
+#include "dispatch_numeric.h"
 #if defined(IBEX_ARM64_INTERP_FAST_PATHS)
 /* @ref LLP 0024.001#2.4 — use the same iterator step as the callable helper. */
 #define IBEX_INLINE_ITER_NEXT
 #include "dispatch_iter_next.inc.c"
 #undef IBEX_INLINE_ITER_NEXT
 #define IBEX_INLINE_LEAF_GETTERS
-
-/* @ref LLP 0001#3.1 — keep mixed captures out of the vector loop.
- * Decode only this group so the next four can use SIMD again. */
-static __attribute__((noinline)) void ibex_expand_four(const uint8_t *cage, const uint8_t *src, uint64_t *dst) {
-    for (unsigned j = 0; j < 4; ++j) {
-        uint32_t sv;
-        memcpy(&sv, src + j * 4u, 4);
-        dst[j] = unpack_sv(cage, sv);
-    }
-}
-
 #else
 #define ibex_dispatch_iter_next ibex_try_iter_next_raw
 #endif
@@ -98,6 +88,8 @@ static __attribute__((noinline)) int ibex_try_getter_entry(
 }
 
 #include "dispatch_cached_fields.h"
+#include "dispatch_numeric_range.h"
+#include "dispatch_integer.h"
 
 static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     const VmState *vm,
@@ -371,40 +363,11 @@ IBEX_ALWAYS_INLINE FuncExecMeta *ctor_target(
     return fm;
 }
 
-#ifdef IBEX_JIT
-IBEX_ALWAYS_INLINE uint8_t *ctor_allocate(VmState *vm, uint8_t *cage, uint32_t inst_sh, uint32_t proto_v) {
-    uint32_t off = vm->nursery_ptr;
-    vm->nursery_ptr = off + 64u;
-    uint8_t *inst = cage + off;
-    uint64_t iw0 = (uint64_t)(CELL_OBJECT | (12u << 16)) | ((uint64_t)inst_sh << 32);
-    uint64_t iw1 = ((uint64_t)(uint32_t)proto_v) << 32;
-    uint64_t emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
-    memcpy(inst, &iw0, 8);
-    memcpy(inst + 8, &iw1, 8);
-    for (size_t i = 16; i < 64; i += 8) memcpy(inst + i, &emp2, 8);
-    return inst;
-}
-
-/* @ref LLP 0007.019#2.2 — a recent object append on this child
- * shape predicts only the backing kind. Preserve the full reservation
- * for the child and Array() before publishing either. */
-IBEX_ALWAYS_INLINE int init_list_child(
-    VmState *vm, uint8_t *cage, uint32_t saved, uint32_t shape, uint32_t proto
-) {
-    if (vm->nursery_end - saved < 136u || !shape) return 0;
-    uint8_t *nested = ctor_allocate(vm, cage, shape, proto);
-    uint32_t store = saved + 64u, array = store + 32u;
-    const uint32_t backing[] = { CELL_SV_ARRAY, 4, 0, 0, SV_EMPTY, SV_EMPTY, SV_EMPTY, SV_EMPTY };
-    const uint32_t list[] = { CELL_ARRAY | (1u << 16), 0, vm->array_proto, store, 0, vm->empty_shape_id };
-    memcpy(cage + store, backing, sizeof backing);
-    memcpy(cage + array, list, sizeof list);
-    memcpy(nested + OFF_OBJ_SLOTS, &array, 4);
-    vm->nursery_ptr = array + 24u;
-    return 1;
-}
-
+#if defined(IBEX_JIT) || defined(IBEX_FAST_NUMERIC_STEPS)
 #include "dispatch_initializer.h"
+#endif
 
+#ifdef IBEX_JIT
 /* @ref LLP 0032.003#2.3 — the first two probes stay inline. */
 static __attribute__((noinline)) struct JitLoop *next_loop(
     VmState *vm, uint16_t key, const uint8_t *base, const uint8_t *ip
@@ -489,6 +452,14 @@ static __attribute__((noinline)) int ibex_try_construct_fast(
                 ? init_updates(vm, cage, ics, regs, ret_ip, dst, vm->funcs + fp->fn_id) : ret_ip;
             return 1 + (int)ticks;
         }
+    }
+#elif defined(IBEX_FAST_NUMERIC_STEPS)
+    uint32_t ticks = init_interpreted(vm, cage, fm, inst, inst_sh, nxt, regs + base + 2, argc,
+        (size_t)(vm->reg_stack_end - new_regs) - fregs, (uint32_t)(args_budget >> 8));
+    if (ticks) {
+        regs[dst] = PTAG_OBJECT | (uint64_t)off;
+        *out_code = ret_ip;
+        return 1 + (int)ticks;
     }
 #endif
     for (uint32_t _i = 0; _i < (uint32_t)argc; _i++) new_regs[_i] = regs[base + 2 + _i];
@@ -914,8 +885,6 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 #define IBEX_JIT_MAYBE_CALL(fn_id_, nxt_, code_)
 #endif
 
-/* inline_prim_to_f64 is defined in dispatch_fast_inline.h (shared with ibex-aot). */
-
 #ifdef IBEX_LASER_ARITH_DISPATCH
 #define NUM_BINOP(op_id_, expr_) \
     do { \
@@ -962,6 +931,10 @@ static __attribute__((noinline)) int ibex_try_call_prop_mega_get(
 #define NUM_BINOP(op_id_, expr_) \
     do { \
         uint64_t _a = regs[ip[2]], _b = regs[ip[3]]; \
+        if (IBEX_ORDERED_ARITH && (op_id_) >= 1u && (op_id_) <= 3u) { \
+            double da = u64_to_f64(_a), db = u64_to_f64(_b); \
+            if (store_ordered(regs + ip[1], (expr_))) NEXT_AT(ip + 4); \
+        } \
         if (__builtin_expect((_a < FIRST_TAG_BITS) & (_b < FIRST_TAG_BITS), 1)) { \
             double da = u64_to_f64(_a), db = u64_to_f64(_b); \
             regs[ip[1]] = f64_to_u64(expr_); \
@@ -1017,6 +990,9 @@ extern int ibex_try_iter_next_closure_fast(VmState *vm, uint8_t *cage, CallFrame
 extern int ibex_begin_proxy_call(VmState *vm, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v, const uint64_t *call_args, uint32_t call_argc, CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_res);
 extern int ibex_try_coll_foreach_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint32_t nbid, uint64_t col_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res);
 
+#include "dispatch_arm64_values.h"
+#include "dispatch_arm64_calls.h"
+
 /* @ref LLP 0001#3.4 — stabilize handler placement as JIT helpers change size. */
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
 #if defined(IBEX_JIT) && defined(__linux__)
@@ -1040,16 +1016,17 @@ int32_t ibex_dispatch_enter(
     uint64_t *frame_regs;
     const uint8_t *frame_code;
 #endif
-    uint32_t slow_fn_id = 0u;
+    uint32_t slow_fn_id = 0u, slow_argc = 0u;
     uint64_t slow_callee = ETAG_UNDEFINED, slow_this = ETAG_UNDEFINED;
     uint64_t slow_abuf[3];
     const uint64_t *slow_args = NULL;
-    uint32_t slow_argc = 0u;
-    const uint8_t *slow_ret_ip = NULL;
+    const uint8_t *slow_ret_ip = NULL, *slow_aot_code = NULL;
     uint8_t slow_dst = 0u;
     IbexAotFn slow_aot_fn = NULL;
     CallFrame *slow_aot_nxt = NULL;
-    const uint8_t *slow_aot_code = NULL;
+#ifdef IBEX_FAST_NUMERIC_STEPS
+    DispatchCache cache = {0};
+#endif
     uint32_t sh_u32 = 0u;
     uint8_t sh_u8 = 0u;
     int32_t sh_rel = 0;
@@ -1262,6 +1239,13 @@ L_call_native_slow: {
         uint64_t nhdr; memcpy(&nhdr, nf, 8);
         if (__builtin_expect(((uint32_t)nhdr & 0xffu) == CELL_NATIVE_FN, 1)) {
             uint32_t nbid = (uint32_t)(nhdr >> 32);
+#ifdef IBEX_FAST_NUMERIC_STEPS
+            /* @ref LLP 0007.016#2.5 — leave distinct string and BigInt
+             * cells to the normal value comparison. */
+            if (nbid == BID_OBJECT_IS && slow_argc == 2u &&
+                inline_try_object_is(slow_args[0], slow_args[1], regs + slow_dst))
+                NEXT_AT(slow_ret_ip);
+#endif
             switch (nbid) {
             case BID_FUNCTION_CALL:
             case BID_FUNCTION_APPLY:
@@ -1397,6 +1381,15 @@ L_call_native_slow: {
             /* @ref LLP 0007.019#2.5 — direct native builtin selection */
             case BID_OBJECT_KEYS:
             case BID_ARRAY_PUSH: {
+#ifdef IBEX_FAST_NUMERIC_STEPS
+                const FuncExecMeta *fm = vm->funcs + fp->fn_id;
+                if (nbid == BID_OBJECT_KEYS && slow_argc == 1u &&
+                    fm->init_kind == 45u && !rd_u32(nf + OFF_NF_BOUND_CAP)) {
+                    uint32_t left = budget;
+                    const uint8_t *end = compare_records(vm, cage, fm, ics, slow_ret_ip, regs, slow_args, &left);
+                    if (end) { budget = left; NEXT_AT(end); }
+                }
+#endif
                 uint64_t leaf;
                 int hit = nbid == BID_OBJECT_KEYS
                     ? ibex_try_call_builtin_extra(vm, cage, nbid, slow_args, slow_argc, &leaf)

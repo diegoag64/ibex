@@ -107,6 +107,26 @@ fn mask_has(mask: &[u64; 2], b: u8) -> bool {
 }
 
 impl FastMatcher {
+    // This covers only non-sticky one-byte scans that cannot decline mid-match.
+    pub(crate) fn fixed_flat_cost(&self) -> bool {
+        match self {
+            Self::SingleClass {
+                non_ascii_bail: false,
+                ..
+            }
+            | Self::ClassRun {
+                non_ascii_bail: false,
+                ..
+            } => true,
+            Self::Literal {
+                bytes,
+                anchored_start: false,
+                anchored_end: false,
+            } => !bytes.is_empty(),
+            _ => false,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn is_cap1_whole_match(&self) -> bool {
         matches!(self, Self::StickyAlt2Lit { has_cap1: true, .. })

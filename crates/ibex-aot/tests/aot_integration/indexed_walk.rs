@@ -27,7 +27,7 @@ fn indexed_buffer_walk_preserves_side_exits_calls_and_fuel() {
 fn nullish_slots_preserve_callbacks_holes_and_backedge_fuel() {
     let source = include_str!("../fixtures/nullish_walk.js");
     let ibc = compile_js(source);
-    let site = " = ibex_aot_nullish_slots(cage,";
+    let site = " = ibex_nullish_slots(cage,";
     assert_eq!(
         ibex_aot::emit_c_module(&ibc).unwrap().matches(site).count(),
         1

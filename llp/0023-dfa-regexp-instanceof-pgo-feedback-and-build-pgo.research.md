@@ -72,9 +72,11 @@ Implemented a zero-JIT offline profile-guided AOT feedback pipeline:
 ## 5. Build-Time PGO Upgrades and Rejected Experiments
 
 ### 5.1 Kept Build-Time PGO Upgrades (`bench/pgo-train.mjs`, `scripts/build-pgo.sh`)
+- The final build includes `ibex-aot-rt`, so Cargo enables `ibex-vm/ssa-abi` on the shared interpreter. Enable it explicitly for both interpreter training passes and the Linux interpreter BOLT build. Differences in control flow otherwise cause LLVM to discard profiles for affected functions. This feature preserves the shared ABI without enabling the JIT.
 - Added `--real-apps` / `--real-apps-dir <dir>` training support to `bench/pgo-train.mjs` and auto-detection in `scripts/build-pgo.sh` (controlled by `IBEX_PGO_REAL_APPS` / `IBEX_PGO_REAL_APPS_DIR`, Bash 3.2 `set -u` safe when empty).
 - Added Rust LLVM PGO inliner tuning flags in `scripts/build-pgo.sh` step 3:
   `-Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0`.
+- On Apple Silicon macOS, keep these thresholds and disable LLVM's additional inliner cost-benefit analysis in the final Rust PGO pass. With the same 42 training runs the stripped CLI shrank from 4.23 MB to 3.53 MB. Ten paired rounds on M1 Max put the change in CPU throughput at 1.008× (95% interval 0.998–1.014) across 27 apps and libraries and 1.003× (0.999–1.006) on eight local Exact and React replays. Keep other hosts on their existing settings.
 
 On Linux x86-64, `scripts/build-pgo.sh --bolt file.ibc ...` also produces `target/pgo-release/ibex3-bolt`. It adds the supplied bytecode to the canonical C and Rust training workloads, then runs that bytecode through an instrumented copy of the profile-guided interpreter to train LLVM BOLT. The optimized interpreter retains its ELF sections and symbols. Stripping the rewritten executable with LLVM 18 caused it to exit on every 450b validation fixture. Each supplied input must run successfully on the final binary before it is installed. `LLVM_BOLT` and `MERGE_FDATA` select the installed tools. The [450b report](../bench/js-engines-linux-450b.md) records the held-out application results.
 

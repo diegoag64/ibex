@@ -340,6 +340,96 @@ pub fn builtin_regexp_lit_test(vm: &mut Vm, args: &[Value]) -> Result<Value, Val
     }
 }
 
+// @ref LLP 0007.020#2.2 — a fresh spread result can copy the storage
+// of a dense array whose only extra property is its read-only length.
+fn copy_array_values(vm: &mut Vm, dst: Value, src: Value) -> bool {
+    if !src.is_object()
+        || dst == src
+        || !vm.can_nursery_bump()
+        || vm.state.gc_stress != 0
+        || vm.profiler.is_some()
+        || vm.deadline.is_some()
+        || vm.interrupt_handle.is_some()
+    {
+        return false;
+    }
+    let from = src.as_ptr().unwrap();
+    let to = dst.as_ptr().unwrap();
+    // SAFETY: dst and src are objects. Check the cell kinds before
+    // inspecting array fields. No allocation or JS runs during the probe.
+    let (dh, sh) = unsafe {
+        (
+            *vm.heap.ptr_to_raw(to).cast::<CellHeader>(),
+            *vm.heap.ptr_to_raw(from).cast::<CellHeader>(),
+        )
+    };
+    let len = sh.extra;
+    if dh.kind() != Some(CellKind::Array)
+        || dh.extra != 0
+        || dh.meta & (FLAG_FROZEN | ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS) != 0
+        || sh.kind() != Some(CellKind::Array)
+        || !matches!(sh.aux(), 1 | 2)
+        || !(1..=1024).contains(&len)
+    {
+        return false;
+    }
+    // SAFETY: the source is a SmallValue-backed ArrayCell.
+    let array = unsafe { &*vm.heap.ptr_to_raw(from).cast::<ArrayCell>() };
+    let storage = array.storage;
+    if storage.is_null() || array.proto != vm.roots.intrinsics.array_proto
+        || !crate::array_generic::only_array_length(vm, array.props)
+        // The destination must have the same default prototype, with
+        // unmodified iterator methods and no own properties.
+        || builtin_is_fast_array(vm, &[dst]) != Value::TRUE
+    {
+        return false;
+    }
+    let size = ibex_heap::sv_array_size(len) as u32;
+    let start = vm.state.nursery_ptr;
+    let Some(end) = start
+        .checked_add(size)
+        .filter(|&p| p <= vm.state.nursery_end)
+    else {
+        return false;
+    };
+    // SAFETY: copy only initialized elements to fresh, disjoint storage.
+    // No collecting call occurs between reading and publishing the slots.
+    unsafe {
+        let old = vm.heap.ptr_to_raw(storage).cast::<SmallValueArrayCell>();
+        if len > (*old).len || len > (*old).header.extra {
+            return false;
+        }
+        let slots = core::slice::from_raw_parts(old.add(1).cast::<SmallValue>(), len as usize);
+        if slots.contains(&SmallValue::EMPTY) {
+            return false;
+        }
+        // As in alloc_array, reserve before initialization. ptr_to_raw
+        // requires an already initialized, unpoisoned cell.
+        vm.state.nursery_ptr = end;
+        vm.heap.nursery_ptr = end;
+        let new = HeapPtr32::new(start);
+        let data = vm
+            .state
+            .cage_base
+            .add(start as usize)
+            .cast::<SmallValueArrayCell>();
+        (*data).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, len);
+        (*data).len = len;
+        (*data).pad = 0;
+        core::ptr::copy_nonoverlapping(slots.as_ptr(), data.add(1).cast(), slots.len());
+        let target = vm.heap.ptr_to_raw(to).cast::<ArrayCell>();
+        (*target).header = CellHeader::new(
+            CellKind::Array,
+            dh.flags(),
+            ElementsKind::PackedValues as u16,
+            len,
+        );
+        (*target).storage = new;
+        vm.heap.write_barrier_ptr(to, new);
+    }
+    true
+}
+
 /// `BuiltinId::ArrayAppendIterable(dst_arr, iterable)`: append all elements of `iterable`
 /// into `dst_arr` with zero-allocation fast paths for standard `Array` and built-in iterators
 /// (`Map.values/keys`, `Set.values`, `Array.values`), falling back to full ES262 iteration.
@@ -348,6 +438,9 @@ pub fn builtin_array_append_iterable(vm: &mut Vm, args: &[Value]) -> Result<Valu
     let src = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     if !dst.is_object() {
         return Err(vm.make_type_error("ArrayAppendIterable target is not an array"));
+    }
+    if copy_array_values(vm, dst, src) {
+        return Ok(Value::UNDEFINED);
     }
     let saved = vm.push_root(dst);
     vm.push_root(src);

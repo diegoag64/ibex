@@ -5,11 +5,17 @@
 mod compact;
 pub mod decode;
 pub mod disasm;
+pub mod edit_distance;
 pub mod format;
+pub mod interval_search;
+pub mod liveness;
 pub mod manifest;
+pub mod nullish_walk;
 pub mod opcode;
 mod pack;
 mod pack_meta;
+pub mod record_copy;
+pub mod record_diff;
 pub mod spec;
 pub mod verify;
 pub mod verify_core;

@@ -51,6 +51,35 @@ pub(super) fn bytes_eq_short(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
+// @ref LLP 0007.012#2.2 — for short keys compare exactly the first n
+// bytes of a little-endian word. Never read past either slice at end of input.
+#[inline(always)]
+pub(super) fn predicted_key_matches(input: &[u8], key: &[u8], n: usize) -> bool {
+    if (1..=8).contains(&n)
+        && let (Some(a), Some(b)) = (input.first_chunk(), key.first_chunk())
+    {
+        let diff = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
+        return diff << ((8 - n) * 8) == 0;
+    }
+    if n > input.len() || n > key.len() {
+        return false;
+    }
+    if (9..=16).contains(&n) {
+        // @ref LLP 0007.012#2.2 — the first and last words cover the
+        // key and colon without examining the following value.
+        let words = |bytes: &[u8]| {
+            (
+                u64::from_ne_bytes(bytes[..8].try_into().unwrap()),
+                u64::from_ne_bytes(bytes[n - 8..n].try_into().unwrap()),
+            )
+        };
+        let a = words(input);
+        let b = words(key);
+        return (a.0 == b.0) & (a.1 == b.1);
+    }
+    bytes_eq_short(&input[..n], &key[..n])
+}
+
 const RECORD_SLOTS: u16 = 8;
 
 #[derive(Clone, Copy)]
@@ -309,15 +338,16 @@ pub(super) fn alloc_ascii_nursery_json(vm: &mut Vm, slice: &[u8]) -> Result<Heap
                 (*cell).byte_len = len as u32;
                 let dst = raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>());
                 let src = slice.as_ptr();
-                if len <= 32 {
-                    let mut i = 0usize;
-                    while i + 8 <= len {
-                        core::ptr::write_unaligned(
-                            dst.add(i) as *mut u64,
-                            core::ptr::read_unaligned(src.add(i) as *const u64),
-                        );
-                        i += 8;
-                    }
+                // @ref LLP 0007.012#2.2 — each copy stays in bounds. The
+                // two writes may cover the same bytes of the fresh cell.
+                if (17..=32).contains(&len) {
+                    core::ptr::copy_nonoverlapping(src, dst, 16);
+                    core::ptr::copy_nonoverlapping(src.add(len - 16), dst.add(len - 16), 16);
+                } else if (8..=16).contains(&len) {
+                    core::ptr::copy_nonoverlapping(src, dst, 8);
+                    core::ptr::copy_nonoverlapping(src.add(len - 8), dst.add(len - 8), 8);
+                } else if len < 8 {
+                    let mut i = 0;
                     if i + 4 <= len {
                         core::ptr::write_unaligned(
                             dst.add(i) as *mut u32,
@@ -402,6 +432,35 @@ pub(super) fn store_inline_slot_deferred(
         vm.heap.write_barrier_sv(cur_obj, sv);
     }
     Ok(())
+}
+
+// @ref LLP 0008#1.2 — fill only the inline-packable prefix of a new
+// PackedValues array. A collection can move the array or its storage as
+// soon as the next number needs boxing. Publish both lengths before returning.
+#[inline]
+pub(super) fn pack_nursery_prefix(vm: &mut Vm, arr: HeapPtr32, base: usize) -> usize {
+    // SAFETY: alloc_array created both cells for these rooted values. This
+    // loop cannot allocate. New nursery storage needs no write barrier.
+    unsafe {
+        let array = vm.heap.ptr_to_raw(arr).cast::<ArrayCell>();
+        let storage = (*array).storage;
+        if !vm.heap.is_nursery(storage) {
+            return 0;
+        }
+        let data = vm.heap.ptr_to_raw(storage).cast::<SmallValueArrayCell>();
+        let slots = data.add(1).cast::<SmallValue>();
+        let mut count = 0;
+        for &value in &vm.roots.handles[base..] {
+            let Ok(sv) = SmallValue::try_pack_inline(value) else {
+                break;
+            };
+            slots.add(count).write(sv);
+            count += 1;
+        }
+        (*data).len = count as u32;
+        (*array).header.extra = count as u32;
+        count
+    }
 }
 
 /// Single-pass SIMD scan finding the first JSON special byte (`< 0x20`, `"`, `\`)
@@ -837,11 +896,47 @@ mod tests {
             "1e10",
             "-2.5e-7",
             "1.7976931348623157e308",
+            "12345678901234567890123456789012345678901234567890",
+            "-0.00000000000000000000000009",
+            "-0.00000000000000000000000000",
+            "4.9406564584124654e-324",
         ];
         for s in cases {
             let parsed = json_parse(&mut vm, s).unwrap().as_f64().unwrap();
             let expected = s.parse::<f64>().unwrap();
             assert_eq!(parsed.to_bits(), expected.to_bits(), "mismatch for {s}");
+        }
+    }
+
+    #[test]
+    fn predicted_keys_match_through_the_colon_only() {
+        let key = b"\"different_key_name\":";
+        for n in 1..=key.len() {
+            for len in 0..=key.len() {
+                for diff in 0..=key.len() {
+                    let mut input = *key;
+                    if diff < key.len() {
+                        input[diff] ^= 1;
+                    }
+                    assert_eq!(
+                        predicted_key_matches(&input[..len], key, n),
+                        len >= n && diff >= n,
+                        "n={n}, len={len}, diff={diff}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_nursery_strings_preserve_every_byte_at_word_boundaries() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        for len in 0..=34 {
+            let text = &"0123456789abcdefghijklmnopqrstuvwxyz"[..len];
+            let json = format!(r#"["{text}","z","{text}"]"#);
+            let parsed = json_parse(&mut vm, &json).unwrap();
+            let out = json_stringify(&mut vm, parsed).unwrap();
+            assert_eq!(vm.format_value(out), json);
         }
     }
 

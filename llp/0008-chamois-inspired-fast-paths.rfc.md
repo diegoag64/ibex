@@ -68,6 +68,7 @@ Split `crates/ibex-vm/src/json.rs` (currently 1,400 lines) cleanly at its natura
    - Fix UTF-8 key soundness: return `SyntaxError` on invalid UTF-8 keys instead of `.unwrap_or("")`.
 6. **Exact-capacity GC-rooted `parse_array` (`json.rs`):**
    - Stage parsed elements in `vm.handles` (bounded by `max_heap_bytes`), allocate exact-capacity `PackedDoubles` or `SmallValueArray` storage in one shot, and publish `sva.len` and `ac.header.extra` after every packed slot so GC stress during `pack_small_value` always traces all initialized prefix elements.
+   - For newly allocated nursery storage, pack a prefix of inline values from the rooted elements without allocating. Publish both lengths together before any boxing. An old-generation backing store still uses a write barrier per element. After the first value requiring a box, reload the array through its root and publish each slot separately.
 7. **Out-of-line `StringInline` parse stack buffer (`builtins.rs`):**
    - For `StringInline` 1-byte ASCII inputs (`<= 4 KiB`), copy bytes into an out-of-line `#[inline(never)]` `MaybeUninit<[u8; 4096]>` helper (`parse_inline_ascii_json`) instead of heap-allocating a fresh `String` on every `JSON.parse` call.
 

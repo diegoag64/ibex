@@ -283,20 +283,29 @@ impl CharClass {
     }
 
     #[inline]
+    fn ascii_member(&self, b: u8) -> bool {
+        ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0
+    }
+
+    #[inline]
     pub(crate) fn matches_mode(&self, u: u16, icase: bool, unicode: bool) -> bool {
-        let mut hit = if u < 128 {
-            let b = u as u8;
-            ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0
-        } else {
+        // @ref LLP 0003#2 — keep the common bitmap probe inside the matcher.
+        if u < 128 {
+            let hit = self.ascii_member(u as u8);
+            if hit || (self.specials == 0 && self.unicode_props.is_empty()) {
+                return hit != self.negated;
+            }
+        }
+        self.matches_extended(u, icase, unicode)
+    }
+
+    #[inline(never)]
+    fn matches_extended(&self, u: u16, icase: bool, unicode: bool) -> bool {
+        let mut hit = u >= 128 && {
             let direct = self.matches_non_ascii_mode(u, icase, unicode);
             if !direct && unicode && icase {
                 let fu = crate::regexp_canon::canonicalize_cp(u as u32, true);
-                if fu < 128 {
-                    let b = fu as u8;
-                    ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0
-                } else {
-                    false
-                }
+                fu < 128 && self.ascii_member(fu as u8)
             } else {
                 direct
             }

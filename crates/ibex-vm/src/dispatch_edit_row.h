@@ -4,7 +4,7 @@
 static inline uint32_t ibex_aot_edit_row(
     VmState *vm, uint8_t *cage, const Pic4 *global, const Pic4 *method,
     uint64_t matrix, uint64_t query, uint64_t letter, uint64_t column, uint64_t limit,
-    uint64_t previous, uint64_t current, uint64_t *minimum, uint32_t budget
+    uint64_t previous, uint64_t current, uint64_t *minimum, uint32_t budget, int replay_last
 ) {
     if (vm->gc_stress || budget < 2u ||
         column >= FIRST_TAG_BITS || limit >= FIRST_TAG_BITS || previous >= FIRST_TAG_BITS ||
@@ -50,11 +50,24 @@ static inline uint32_t ibex_aot_edit_row(
     if (above >= length || row >= length || end >= length - above || end >= length - row) return 0;
 
     uint32_t count = end - first;
-    if (count >= budget) count = budget - 1u;
-    if (count > 256u) count = 256u;
+    if (count > budget) count = budget;
+    if (replay_last) {
+        // Reserve an allocation-free column for the interpreter. It fills
+        // the scratch registers before any poll or exception is possible.
+        if (count > 256u) count = 256u;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint8_t c = query_data[first + i];
+            if (c >= 128u || !vm->ascii_chars[c]) { count = i; break; }
+        }
+        if (count <= 1u) return 0;
+        --count;
+    } else {
+        if (count == budget) --count;
+        if (count > 256u) count = 256u;
+    }
     /* An embedder can back the strings and the matrix with overlapping memory. */
     uintptr_t writes = (uintptr_t)(data + row + first + 1u), reads = (uintptr_t)(query_data + first);
-    if ((writes < reads ? reads - writes : writes - reads) < count ||
+    if ((writes < reads ? reads - writes : writes - reads) < count + replay_last ||
         ((uintptr_t)letter_data >= writes && (uintptr_t)letter_data - writes < count)) return 0;
 
     unsigned ch = *letter_data;

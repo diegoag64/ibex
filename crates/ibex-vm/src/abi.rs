@@ -305,8 +305,9 @@ pub struct FuncExecMeta {
     pub code: *const u8,
     /// Pointer to this function's mutable `Pic4` side table.
     pub ics: *mut Pic4,
-    /// Pointer to this function's f64 constant pool (module-wide).
-    pub consts: *const f64,
+    /// Verified register indices or the low 64 bits of a predicate mask.
+    /// The active module supplies its constant pool through VmState::consts.
+    pub loop_operands: [u8; size_of::<usize>()],
     /// Optional ahead-of-time compiled native entry point (`None` = interpreted `.ibc`).
     pub aot_fn: Option<IbexAotFn>,
     pub num_regs: u16,
@@ -321,11 +322,16 @@ pub struct FuncExecMeta {
     /// one or two calls forwarding an object to a method (11),
     /// a parent call (12), return append (13), a unary test (14), a JIT
     /// writer specialized for a primitive first argument (15), or a verified
-    /// tail await executor (16).
+    /// tail await executor (16). Without the JIT, ARM64 uses 27..=32
+    /// for read-only methods, 33..=35 for verified loops, 36..=42 for
+    /// small callbacks, 43..=44 for integer or first-code-unit tests,
+    /// 45 for comparing enumerable records and 46 for a bounded indexed sum.
     pub pad0: u8,
     /// Pre-sized inline slot capacity for constructor allocations (`0` = uncomputed, else even in `2..=32`).
     pub ctor_inline_cap: u8,
-    /// Two lookup atoms, a zero-default mask, one nibble per nested argument,
+    /// Tags 43 and 44 store bits 64..96 of the predicate mask here.
+    /// Tag 46 stores two sentinels, an addend register and a bound register.
+    /// Other tags store two lookup atoms, a zero-default mask, one nibble per nested argument,
     /// a return or resume PC, or four bytes for the update PC, field count,
     /// arithmetic flags and optional factory lookup depth. Bit 16 selects
     /// a second record, bit 17 groups three factory results, and bit 18
@@ -336,6 +342,8 @@ pub struct FuncExecMeta {
     /// Tail await executors store the fulfillment callback function index.
     /// Mixed constructors encode one nibble per field.
     /// Direct constructors use bit 31 for four-slot allocation of pairs.
+    /// Edit rows store the header PC and two byte-sized property cache sites.
+    /// A record comparison stores the first return PC, remaining span and counter register.
     pub pad1: u32,
 }
 
@@ -344,7 +352,7 @@ impl Default for FuncExecMeta {
         Self {
             code: core::ptr::null(),
             ics: core::ptr::null_mut(),
-            consts: core::ptr::null(),
+            loop_operands: [0; size_of::<usize>()],
             aot_fn: None,
             num_regs: 0,
             num_params: 0,

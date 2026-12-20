@@ -266,7 +266,13 @@ pub static DATE_HOOKS: DateHooks = DateHooks {
 // ---------------------------------------------------------------------------
 
 fn init_regexp_subsys(vm: &mut Vm) -> Result<(), OutOfMemory> {
-    vm.regexp_trial = Some((&REGEXP_HOOKS, crate::regexp_es2024::try_exec));
+    vm.regexp_trial = Some(crate::subsystems::RegExpTrial {
+        hooks: &REGEXP_HOOKS,
+        exec: crate::regexp_es2024::try_exec,
+        replace: crate::regexp_trial::discard_replace,
+        split: crate::regexp_trial::discard_split,
+        scan: crate::regexp_dfa::split_into_offsets,
+    });
     let op = vm.roots.intrinsics.object_proto;
     vm.roots.intrinsics.regexp_proto = alloc_object_with_proto(vm, op, 8)?;
     def_method(vm, vm.roots.intrinsics.regexp_proto, "exec", BuiltinId::RegExpExec)?;

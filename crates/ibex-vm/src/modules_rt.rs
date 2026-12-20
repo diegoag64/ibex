@@ -5,12 +5,14 @@
 //! (sequentially, after snapshot restore, or via opt-in `eval`/`Function`) never
 //! overwrites or aliases existing closures' function or constant tables.
 
-#[cfg(feature = "jit")]
 mod await_executor;
 mod collect;
+mod constructor;
 #[cfg(feature = "jit")]
 mod initializer;
-#[cfg(feature = "jit")]
+#[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+mod interpreter;
 mod unread;
 
 use crate::abi::{ArrTmplEntry, FuncExecMeta, ObjTmplEntry, Pic4};
@@ -188,8 +190,7 @@ pub struct LoadedModule {
     /// `(fn_id, osr_pc, Option<IbexAotFn>)` where `None` means permanently retired (declined or deopted once!).
     #[cfg(feature = "jit")]
     pub jit_osr_fns: Vec<(u32, u32, Option<crate::abi::IbexAotFn>)>,
-    #[cfg(feature = "jit")]
-    pub(crate) jit_reads: Option<Box<unread::ReadCache>>,
+    pub(crate) native_reads: Option<Box<unread::ReadCache>>,
     #[cfg(feature = "jit")]
     pub(crate) batch_sample: crate::jit_rt::BatchSample,
 }
@@ -357,25 +358,18 @@ impl Vm {
     /// Build fresh per-VM `FuncExecMeta` and empty lazy-PIC storage for a module's functions.
     pub(crate) fn build_func_exec_metas(
         func_metas: &[FunctionMeta],
-        consts_ptr: *const f64,
     ) -> (Box<[FuncExecMeta]>, Vec<Box<[Pic4]>>) {
         let nf = func_metas.len();
         let mut funcs = Vec::with_capacity(nf);
         let mut ics_storage = Vec::with_capacity(nf);
         for meta in func_metas {
             funcs.push(FuncExecMeta {
-                code: core::ptr::null(),
-                ics: core::ptr::null_mut(),
-                consts: consts_ptr,
-                aot_fn: None,
                 num_regs: meta.num_regs,
                 num_params: meta.num_params,
                 num_upvalues: meta.num_upvalues,
                 num_ics: meta.num_ics,
                 flags: meta.flags,
-                pad0: 0,
-                ctor_inline_cap: 0,
-                pad1: 0,
+                ..FuncExecMeta::default()
             });
             ics_storage.push(Box::default());
         }
@@ -446,7 +440,7 @@ impl Vm {
             consts.push(view.const_f64(i as u16).unwrap_or(f64::NAN));
         }
         let consts: Arc<[f64]> = Arc::from(consts.into_boxed_slice());
-        let (funcs, ics_storage) = Self::build_func_exec_metas(&func_metas, consts.as_ptr());
+        let (funcs, ics_storage) = Self::build_func_exec_metas(&func_metas);
         let func_metas: Arc<[FunctionMeta]> = Arc::from(func_metas.into_boxed_slice());
         let empty_doubles: Arc<[f64]> = Arc::from([]);
         let header = view.header;
@@ -481,8 +475,7 @@ impl Vm {
                 jit_param_poly2: vec![Vec::new(); nf].into_boxed_slice(),
                 #[cfg(feature = "jit")]
                 jit_osr_fns: Vec::new(),
-                #[cfg(feature = "jit")]
-                jit_reads: None,
+                native_reads: None,
                 #[cfg(feature = "jit")]
                 batch_sample: Default::default(),
                 #[cfg(feature = "jit")]
@@ -530,12 +523,12 @@ impl Vm {
             header: m.header,
         };
         // @ref LLP 0007.012#2.3 — reuse the complete child proof in this
-        // module only. First entry still installs caches and classifies code.
-        #[cfg(feature = "jit")]
-        let checked = self.jit_compile_hook.is_some() && m.verify_cache.verified_child(fn_id)
-            && std::env::var_os("IBEX_JIT_NO_CHILD_VERIFY").is_none();
-        #[cfg(not(feature = "jit"))]
+        // module only. First entry still installs caches and publishes code.
         let checked = m.verify_cache.verified_child(fn_id);
+        #[cfg(feature = "jit")]
+        let checked = checked
+            && (self.jit_compile_hook.is_none()
+                || std::env::var_os("IBEX_JIT_NO_CHILD_VERIFY").is_none());
         if !m.preverified && !checked {
             verify_function_cached(&view, fn_id, &mut m.verify_cache)
                 .map_err(|e| VmError::Verify(e.to_string()))?;
@@ -549,14 +542,19 @@ impl Vm {
             m.funcs[idx].ics = ics.as_mut_ptr();
             m.ics_storage[idx] = ics;
         }
+        let classify = m.func_metas[idx].exc_count == 0;
         #[cfg(feature = "jit")]
-        if self.jit_compile_hook.is_some() && m.func_metas[idx].exc_count == 0 {
-            if m.funcs[idx].num_ics == 0 {
-                await_executor::classify(&mut m.funcs[idx], code);
-            } else {
-                initializer::classify(&mut m.funcs[idx], code, self.heap.max_heap_bytes);
-            }
+        let classify = classify && self.jit_compile_hook.is_some();
+        if classify && m.funcs[idx].num_ics == 0 {
+            await_executor::classify(&mut m.funcs[idx], code);
         }
+        #[cfg(feature = "jit")]
+        if classify && m.funcs[idx].num_ics != 0 {
+            initializer::classify(&mut m.funcs[idx], code, self.heap.max_heap_bytes);
+        }
+        #[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+        interpreter::classify(&mut m.funcs[idx], code, &view, classify, fn_id);
         m.funcs[idx].code = ptr;
         m.verified[idx] = true;
         Ok(ptr)

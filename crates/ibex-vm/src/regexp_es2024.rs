@@ -147,30 +147,18 @@ pub(crate) fn is_plain_fast_regexp_replace(vm: &mut Vm, rx: Value) -> bool {
     refresh_regexp_proto_clean_epoch(vm)
 }
 
-/// Fast-path check: true when `rx` is a native `RegExpCell` with unmodified `prototype`, `flags`,
-/// `exec`, and no auxiliary own properties overriding them.
+// @ref LLP 0003#2 — check descriptors before any observable access to
+// Symbol.match, flags or exec. Getters belong to the ordinary algorithm.
 #[inline]
 fn is_plain_fast_regexp(vm: &mut Vm, rx: Value) -> bool {
     if !crate::regexp_js::is_regexp(vm, rx) {
         return false;
     }
-    let ptr = rx.as_ptr().unwrap();
-    let (proto, props, frozen) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(ptr) as *const RegExpCell);
-        (c.proto, c.props, c.header.is_frozen_cell())
-    };
-    if frozen || proto != vm.roots.intrinsics.regexp_proto || !props.is_null() {
-        return false;
-    }
-    let rp = Value::from_object(proto);
-    let a_exec = vm.roots.atoms.intern("exec");
-    let exec_fn = get_prop_by_atom(vm, rp, a_exec);
-    if !exec_fn.is_object() {
-        return false;
-    }
-    let ep = exec_fn.as_ptr().unwrap();
-    let eh = unsafe { *(vm.heap.ptr_to_raw(ep) as *const CellHeader) };
-    eh.kind() == Some(CellKind::NativeFn) && eh.extra == BuiltinId::RegExpExec as u32
+    let cell = unsafe { &*(vm.heap.ptr_to_raw(rx.as_ptr().unwrap()) as *const RegExpCell) };
+    !cell.header.is_frozen_cell()
+        && cell.proto == vm.roots.intrinsics.regexp_proto
+        && cell.props.is_null()
+        && refresh_regexp_proto_clean_epoch(vm)
 }
 
 /// ES2024 §22.2.6.8 `RegExp.prototype[Symbol.match](string)`.
@@ -961,7 +949,6 @@ pub fn builtin_regexp_string_iter_next(vm: &mut Vm, this_val: Value) -> Result<V
 pub fn builtin_string_match(vm: &mut Vm, this_val: Value, arg: Value) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "match")?;
     if this_val.is_string() && is_plain_fast_regexp(vm, arg) {
-        let _ = refresh_regexp_proto_clean_epoch(vm);
         return crate::regexp_js::string_match_regexp(vm, this_val, arg);
     }
     let mut scope = vm.root_scope();
@@ -1129,19 +1116,27 @@ pub fn builtin_string_split(
         }
     }
     let t = scope.get(h_this);
-    let su = value_to_utf16_units(scope.vm(), t)?;
-    let lim_v = scope.get(h_lim);
-    let limit: usize = if lim_v.is_undefined() {
-        u32::MAX as usize
+    let (su, limit, separator) = if scope.get(h_lim).as_f64() == Some(1.0)
+        && let Some(first) =
+            crate::string_es2024::first_split_field(scope.vm_ref(), t, scope.get(h_sep))
+    {
+        (first, 1, None)
     } else {
-        (to_int32(to_number(scope.vm(), lim_v)?) as u32) as usize
-    };
-    let sep_v = scope.get(h_sep);
-    let sep_is_undef = sep_v.is_undefined();
-    let sep_u = if sep_is_undef {
-        Vec::new()
-    } else {
-        value_to_utf16_units(scope.vm(), sep_v)?
+        // Coercions may call guest code. Preserve receiver, limit, separator order.
+        let su = value_to_utf16_units(scope.vm(), t)?;
+        let lim_v = scope.get(h_lim);
+        let limit = if lim_v.is_undefined() {
+            u32::MAX as usize
+        } else {
+            to_int32(to_number(scope.vm(), lim_v)?) as u32 as usize
+        };
+        let sep_v = scope.get(h_sep);
+        let separator = if sep_v.is_undefined() {
+            None
+        } else {
+            Some(value_to_utf16_units(scope.vm(), sep_v)?)
+        };
+        (su, limit, separator)
     };
     let out = alloc_array(scope.vm(), 4, ElementsKind::PackedValues)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -1149,13 +1144,13 @@ pub fn builtin_string_split(
     if limit == 0 {
         return Ok(scope.get(h_out));
     }
-    if sep_is_undef {
+    let Some(sep_u) = separator else {
         let sp = alloc_utf16_units(scope.vm(), &su)?;
         let o = scope.get_ptr(h_out);
         array_push(scope.vm(), o, Value::from_string(sp))
             .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         return Ok(scope.get(h_out));
-    }
+    };
     if sep_u.is_empty() {
         for &u in su.iter().take(limit) {
             let sp = alloc_utf16_units(scope.vm(), &[u])?;
@@ -1287,7 +1282,9 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     }
     let last = re.last_index.as_smi()?;
     let start = if update { last.max(0) as usize } else { 0 };
-    #[cfg(feature = "jit")]
+    if discard {
+        crate::regexp_trial::match_room(vm, re.header.extra, input)?;
+    }
     // @ref LLP 0003#2 — an exact-start hit proves the immutable input
     // and program passed the leaf checks. The program ID includes the flags.
     if discard
@@ -1318,7 +1315,6 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     }
     let input = RegExpInput::Latin1(bytes);
     let scratch = vm.regexp_scratch.get_or_insert_default();
-    #[cfg(feature = "jit")]
     let unread = if discard {
         if !update {
             let cost = scratch.discarded_exec_cost(&vm.heap, re.header.extra, compiled, ptr, input)?;
@@ -1329,12 +1325,10 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     } else {
         None
     };
-    #[cfg(not(feature = "jit"))]
-    let unread = { let _ = discard; None };
     let (value, end, cost) = if let Some((end, cost)) = unread {
         (Value::UNDEFINED, end, cost)
     } else {
-        let (res, cost) = compiled.exec_at_budgeted_with_scratch(input, start, TRIAL_STEPS, scratch);
+        let (res, cost) = compiled.short_exec(input, start, TRIAL_STEPS, scratch);
         match res.ok()? {
             Some(m) => (try_build_match_array_nursery(vm, ptr, &m)?, m.end, cost),
             None => (Value::NULL, 0, cost),

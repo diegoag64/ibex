@@ -1362,14 +1362,15 @@ int ibex_try_replace_ascii_suffix(VmState *vm, uint8_t *cage, const RegExpFastEn
 {
     uint8_t delimiter = (uint8_t)fe->aux;
     uint32_t min_len = fe->aux >> 8;
-    /* A match starts at the literal delimiter. Bound the backwards class
-     * scan at its first occurrence, as in the Rust DelimitedSuffix matcher. */
-    const uint8_t *first = len ? memchr(bytes, delimiter, len) : NULL;
-    if (first == NULL) {
-        *out = source;
-        return 1;
+    /* @ref LLP 0007.020#2.6 — if the class excludes the delimiter,
+     * the backward walk stops at the only possible match. */
+    uint32_t first_offset = 0;
+    uint64_t dm = delimiter < 64u ? fe->mask_lo : fe->mask_hi;
+    if ((dm >> (delimiter & 63u)) & 1u) {
+        const uint8_t *first = len ? memchr(bytes, delimiter, len) : NULL;
+        if (!first) { *out = source; return 1; }
+        first_offset = (uint32_t)(first - bytes);
     }
-    uint32_t first_offset = (uint32_t)(first - bytes);
     uint32_t start = len;
     for (uint32_t i = len; i > first_offset; i--) {
         uint8_t ch = bytes[i - 1];

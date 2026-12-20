@@ -398,3 +398,78 @@ fn ascii_rows_preserve_partial_copies_method_changes_and_fuel_pauses() {
         assert_eq!(run(source, step), run(&scalar, step), "step {step}");
     }
 }
+
+// @ref LLP 0001#8 — overlapping views, overflow after a write and an out-of-bounds read.
+#[test]
+fn integer_loop_preserves_partial_writes_and_fuel() {
+    let src = r#"
+        function fold(a, dst, length, x, y) {
+          let v = 0, last = false;
+          for (let i = 0; i + 1 < length; ++i) {
+            const left = a[i], right = a[i+1];
+            const k = left ^ right, h = (k << 9) ^ (right >> 5);
+            a[i] = left + 1;
+            x = x + y;
+            let m = ((h | k) & 32767) - (x >> 7);
+            m = m + (i << 18) + 98303;
+            dst[i] = (m ^ v) + (x & 255);
+            const t = dst[i] ^ ((v >>> 3) | (k << 11));
+            v = (t + (m & 63)) | 0;
+            last = t <= x;
+          }
+          return [x, v, last];
+        }
+        let a = new Uint8Array(36), d = new Uint8Array(a.buffer, 1);
+        let r = fold(a, d, 35, 7, -3);
+        let t = fold(a, d, 35, 9007199254740986, 1);
+        let e = fold(a, d, 39, 10, -2);
+        let hits = 0;
+        let z = fold(a, d, 8, -0, { valueOf() { ++hits; return 1; } });
+        if (r.join() !== "-95,303076,false" || t.join() !== "9007199254740992,166697,true"
+            || e.join() !== "-66,6000,false" || z.join() !== "7,491535,false"
+            || a[6] !== 61 || a[33] !== 32) throw 1;
+        globalThis.answer = hits;
+    "#;
+    let code = ibex_compile::compile_source(src, &ibex_compile::CompileOptions::classic_script())
+        .unwrap();
+    let mut total = None;
+    for stress in [false, true] {
+        for step in [1, 3, 17, 64, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                lockdown: false,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            while matches!(result, RunOutcome::OutOfFuel) {
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(7.0));
+            assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
+        }
+    }
+}
+
+// @ref LLP 0001#3.1 — a compact fraction in a capture group is not a singleton.
+#[test]
+fn mixed_captures_preserve_exact_fractions_on_resume() {
+    let src = r#"
+        function capture(a, b, c, d, e, f, g) {
+            return function read() {
+                return a.x === 1 && b === 0.5 && c === undefined && d === false &&
+                       e === 1/268435456 && f === 268435455/268435456 && g === -4;
+            };
+        }
+        let read = capture({x:1}, 0.5, undefined, false, 1/268435456, 268435455/268435456, -4);
+        for (let i = 0; i < 7; i++) if (!read()) throw Error("bad capture");
+        print("correct");
+    "#;
+    for step in [1, 3, 64, 10_000] {
+        let (out, _) = run(src, step);
+        assert_eq!(out.trim(), "correct");
+    }
+}

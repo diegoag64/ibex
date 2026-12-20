@@ -48,6 +48,30 @@ pub(crate) fn split_latin1_byte(vm: &mut Vm, subject: Value, separator: Value) -
     })())
 }
 
+/// @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — a one-field split
+/// only needs the prefix. Both inputs are primitive strings. Return None for the
+/// separate empty-separator algorithm (including "" split into zero fields).
+pub(crate) fn first_split_field(vm: &Vm, subject: Value, separator: Value) -> Option<Vec<u16>> {
+    if !subject.is_string() || !separator.is_string() {
+        return None;
+    }
+    let s = subject.as_ptr()?;
+    let sep = separator.as_ptr()?;
+    // SAFETY: both strings are live. No VM allocation or guest call occurs
+    // before the prefix has been copied into owned storage.
+    let (_, _, sep_len, _) = unsafe { crate::string::string_parts(&vm.heap, sep) };
+    if sep_len == 0 {
+        return None;
+    }
+    let (raw, wide, len, _) = unsafe { crate::string::string_parts(&vm.heap, s) };
+    let end =
+        unsafe { crate::string::heap_string_index_of(&vm.heap, s, sep, 0) }.unwrap_or(len as usize);
+    let mut units = Vec::with_capacity(end);
+    let bytes = if wide { 2 * end } else { end };
+    append_raw_units(&mut units, &raw[..bytes], wide);
+    Some(units)
+}
+
 /// Exact ES2024 `WhiteSpace | LineTerminator` predicate (differs from Rust `char::is_whitespace`,
 /// e.g. U+FEFF BOM IS JS whitespace while U+0085 NEL is NOT).
 #[inline]
@@ -194,6 +218,16 @@ pub fn alloc_utf16_units(vm: &mut Vm, units: &[u16]) -> Result<ibex_value::HeapP
         return vm.get_empty_str().map_err(|_| vm.make_range_error("oom"));
     }
     if units.iter().all(|&u| u <= 0xFF) {
+        // @ref LLP 0007.020#2.6 — narrow short results directly into the nursery.
+        if units.len() <= 128 {
+            let mut bytes = [0u8; 128];
+            for (byte, &unit) in bytes.iter_mut().zip(units) {
+                *byte = unit as u8;
+            }
+            return vm
+                .alloc_ascii_fast(&bytes[..units.len()])
+                .map_err(|_| vm.make_range_error("oom"));
+        }
         let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
         return vm
             .alloc_ascii_owned(bytes)
@@ -233,15 +267,31 @@ pub(crate) fn append_utf16_units(vm: &mut Vm, v: Value, out: &mut Vec<u16>) -> R
     if prim.is_string() {
         let ptr = prim.as_ptr().unwrap();
         let (raw, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
-        if wide {
-            out.extend(raw.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes));
-        } else {
-            out.extend(raw.iter().map(|&byte| u16::from(byte)));
-        }
+        append_raw_units(out, raw, wide);
     } else {
         out.extend(to_string_val(vm, prim)?.encode_utf16());
     }
     Ok(())
+}
+
+/// @ref LLP 0003#7 — preserve all UTF-16 units, including unpaired surrogates.
+pub(crate) fn append_raw_units(out: &mut Vec<u16>, raw: &[u8], wide: bool) {
+    if !wide {
+        out.extend(raw.iter().map(|&byte| u16::from(byte)));
+    } else if cfg!(target_endian = "little")
+        // SAFETY: all bit patterns are valid u16s. Only use a whole, aligned view.
+        && let ([], units, []) = unsafe { raw.align_to::<u16>() }
+    {
+        out.extend_from_slice(units);
+    } else {
+        out.extend(
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes),
+        );
+    }
 }
 
 /// @ref LLP 0003#7 — preserve isolated surrogates between runs of Unicode case mapping.

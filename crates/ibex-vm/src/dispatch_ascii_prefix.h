@@ -4,7 +4,7 @@
 static inline uint32_t ibex_aot_ascii_prefix(
     VmState *vm, uint8_t *cage, const Pic4 *pic, uint64_t string,
     uint64_t index, uint64_t limit, uint64_t cursor, uint64_t output,
-    uint32_t budget, int copy
+    uint32_t budget, int copy, int replay_last
 ) {
     if ((string & PTAG_MASK) != PTAG_STRING || index >= FIRST_TAG_BITS ||
         limit >= FIRST_TAG_BITS || cursor >= FIRST_TAG_BITS || budget < 2u) return 0;
@@ -37,6 +37,8 @@ static inline uint32_t ibex_aot_ascii_prefix(
         count += 8u;
     }
     while (count < available && src[count] < 128u) ++count;
+    /* The interpreter replays one iteration to restore live temporaries. */
+    if (replay_last && count) --count;
     if (!copy || count == 0) return count;
 
     if ((output & PTAG_MASK) != PTAG_OBJECT) return 0;

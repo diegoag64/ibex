@@ -4,6 +4,7 @@
  */
 
 #include "dispatch_abi.h"
+#include "dispatch_decimal.h"
 #include "dispatch_fast_inline.h"
 
 extern int ibex_try_call_coll_obj_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
@@ -416,58 +417,63 @@ IBEX_ALWAYS_INLINE void copy_short_le64(uint8_t *d, const uint8_t *s, uint32_t n
     }
 }
 
-#ifdef IBEX_DIRECT_METHOD_CALLS
-/* @ref LLP 0024.002#2.1 — two additions with a dead intermediate. */
-int ibex_add_literal_tail(VmState *vm, uint8_t *cage, uint64_t a, uint64_t b, uint32_t tail,
-                          uint64_t *result) {
-    if (!tail || vm->gc_stress || (a & PTAG_MASK) != PTAG_STRING ||
-        (b & PTAG_MASK) != PTAG_STRING || vm->cage_size < 16u) return 0;
-    uint32_t offsets[3] = { (uint32_t)a, (uint32_t)b, tail }, sizes[3], total = 0;
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
+/* @ref LLP 0024.002#2.1 — the immediately following addition
+ * overwrites the intermediate. Prove space for both results before
+ * reusing an immutable result or filling one unpublished cell. */
+int ibex_join_three(
+    VmState *vm, uint8_t *cage, uint64_t left, uint64_t right, uint32_t literal, uint64_t *out
+) {
+    if (vm->gc_stress || (left & PTAG_MASK) != PTAG_STRING || (right & PTAG_MASK) != PTAG_STRING)
+        return 0;
+    uint32_t off[3] = {(uint32_t)left, (uint32_t)right, literal}, len[3];
+    if (vm->cage_size < 16u) return 0;
     uint32_t limit = vm->cage_size - 16u;
-    for (unsigned i = 0; i < 3u; ++i) {
-        uint32_t offset = offsets[i], bytes;
-        if (offset > limit) return 0;
-        uint64_t header;
-        memcpy(&header, cage + offset, 8);
-        memcpy(&bytes, cage + offset + 12, 4);
-        uint32_t n = (uint32_t)(header >> 32);
-        if (((uint32_t)header & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE ||
-            !n || n > 64u - total || n > bytes || n > limit - offset) return 0;
-        sizes[i] = n;
-        total += n;
+    if (off[0] > limit || off[1] > limit || off[2] > limit) return 0;
+    uint64_t sum = 0;
+    unsigned invalid = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint8_t *s = cage + off[i];
+        uint64_t h;
+        memcpy(&h, s, 8);
+        uint32_t n = (uint32_t)(h >> 32);
+        invalid |= (h & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE;
+        invalid |= (n == 0) | (n != rd_u32(s + OFF_STR_INLINE_BYTE_LEN)) | (n > limit - off[i]);
+        sum += n;
+        len[i] = n;
     }
-    uint32_t offset = vm->nursery_ptr, size = (16u + total + 7u) & ~7u;
-    /* Preserve the ordinary fallback if either allocation might collect. */
-    uint32_t first = (16u + sizes[0] + sizes[1] + 7u) & ~7u;
-    if (offset > vm->nursery_end || size + first > vm->nursery_end - offset) return 0;
-#ifndef IBEX_JIT
-    /* @ref LLP 0024.002#2.1 — the two keys describe one triple.
-     * Ordinary pairs contain only aligned string offsets. */
-    if (offsets[1] & 1u) return 0;
-    uint64_t pair = ((uint64_t)offsets[0] << 32) | offsets[1] | 1u;
-    uint64_t suffix = ((uint64_t)tail << 32) | 1u;
-    if (vm->concat_keys[0] == pair && vm->concat_keys[1] == suffix) {
+    if (invalid || sum > 64u) return 0;
+    uint32_t total = (uint32_t)sum;
+    uint32_t result = vm->nursery_ptr;
+    uint32_t size = (total + 23u) & ~7u;
+    uint32_t temp = (len[0] + len[1] + 23u) & ~7u;
+    if ((uint64_t)result + size + temp > vm->nursery_end) return 0;
+    /* @ref LLP 0024.002#2.1 — store the literal in an impossible pair key.
+     * No valid header can start at UINT32_MAX. The second entry
+     * stores both operand offsets and an impossible pair result. */
+    uint64_t tag = ((uint64_t)literal << 32) | UINT32_MAX;
+    uint64_t pair = ((uint64_t)off[0] << 32) | off[1];
+    if (vm->concat_keys[0] == tag && vm->concat_keys[1] == pair) {
         uint32_t hit = vm->concat_results[0];
-        if (hit >= vm->nursery_start && (uint64_t)hit + size <= offset) {
-            *result = PTAG_STRING | hit;
+        if (hit >= vm->nursery_start && (uint64_t)hit + size <= result) {
+            *out = PTAG_STRING | hit;
             return 1;
         }
     }
-#endif
-    vm->nursery_ptr += size;
-    uint8_t *dst = cage + offset;
-    uint64_t high = (uint64_t)total << 32, header = high | CELL_STRING_INLINE;
-    memcpy(dst, &header, 8);
-    memcpy(dst + 8, &high, 8);
-    copy_short_le64(dst + 16, cage + offsets[0] + 16, sizes[0]);
-    copy_short_le64(dst + 16 + sizes[0], cage + offsets[1] + 16, sizes[1]);
-    copy_short_le64(dst + 16 + sizes[0] + sizes[1], cage + tail + 16, sizes[2]);
-#ifndef IBEX_JIT
-    vm->concat_keys[0] = pair;
-    vm->concat_keys[1] = suffix;
-    vm->concat_results[0] = offset;
-#endif
-    *result = PTAG_STRING | offset;
+    uint64_t h[2] = {CELL_STRING_INLINE | ((uint64_t)total << 32), (uint64_t)total << 32};
+    uint8_t *dst = cage + result;
+    memcpy(dst, h, 16);
+    dst += 16;
+    for (unsigned i = 0; i < 3; ++i) {
+        copy_short_le64(dst, cage + off[i] + 16, len[i]);
+        dst += len[i];
+    }
+    vm->nursery_ptr = result + size;
+    vm->concat_keys[0] = tag;
+    vm->concat_keys[1] = pair;
+    vm->concat_results[0] = result;
+    vm->concat_results[1] = UINT32_MAX;
+    *out = PTAG_STRING | result;
     return 1;
 }
 #endif
@@ -538,14 +544,6 @@ IBEX_ALWAYS_INLINE int inline_latin1_concat_le64(
     *out_val = PTAG_STRING | (uint64_t)off;
     return 1;
 }
-
-/* @ref LLP 0024.002#2.1 — write two decimal places at a time, including
- * the leading zero of every non-leading pair. */
-static const char decimal_pairs[] =
-    "00010203040506070809101112131415161718192021222324"
-    "25262728293031323334353637383940414243444546474849"
-    "50515253545556575859606162636465666768697071727374"
-    "75767778798081828384858687888990919293949596979899";
 
 /* Shared out-of-line C fast path for OP_ADD string concatenation (1B/2B str+str and str+i32/i32+str). */
 int ibex_try_add_str_fast(

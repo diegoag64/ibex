@@ -105,9 +105,7 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
             const uint64_t *ap = reg_args ? (argc ? ab : NULL) : args;
             uint32_t nbid = (uint32_t)(cw0 >> 32);
             if (reg_args) {
-                if (nbid == BID_MATH_FLOOR && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(floor(u64_to_f64(a0))); return DISPATCH_OK; }
-                if (nbid == BID_MATH_TRUNC && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(trunc(u64_to_f64(a0))); return DISPATCH_OK; }
-                if (nbid == BID_MATH_ABS && argc == 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(fabs(u64_to_f64(a0))); return DISPATCH_OK; }
+                if (argc >= 1u && inline_unary_math(nbid, a0, out_ret)) return DISPATCH_OK;
                 if (nbid == BID_MATH_IMUL && argc >= 2u && a0 < FIRST_TAG_BITS && a1 < FIRST_TAG_BITS) {
                     *out_ret = f64_to_u64((double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(a0)) * (uint32_t)js_to_i32(u64_to_f64(a1))));
                     return DISPATCH_OK;
@@ -117,7 +115,6 @@ IBEX_ALWAYS_INLINE int32_t aot_compact_call_finish(
                     *out_ret = f64_to_u64((double)(u == 0u ? 32u : (uint32_t)__builtin_clz(u)));
                     return DISPATCH_OK;
                 }
-                if (nbid == BID_MATH_SQRT && argc >= 1u && a0 < FIRST_TAG_BITS) { *out_ret = f64_to_u64(sqrt(u64_to_f64(a0))); return DISPATCH_OK; }
             }
             /* @ref LLP 0031.007#charge — JIT property calls reach this native
              * entry after a data read. A getter exits before running it. */

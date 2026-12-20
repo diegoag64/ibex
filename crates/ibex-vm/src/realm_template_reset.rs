@@ -316,7 +316,6 @@ impl Vm {
             for tm in &tmpl.modules {
                 let nf = tm.func_metas.len();
                 let base_ptr = tm.bytes.as_ptr();
-                let consts_ptr = tm.consts.as_ptr();
                 let mut funcs = Vec::with_capacity(nf);
                 let mut ics_storage = Vec::with_capacity(nf);
                 let mut verified = Vec::with_capacity(nf);
@@ -336,7 +335,7 @@ impl Vm {
                     funcs.push(FuncExecMeta {
                         code,
                         ics: ics_ptr,
-                        consts: consts_ptr,
+                        loop_operands: [0; size_of::<usize>()],
                         aot_fn: tm.aot_fns[i],
                         num_regs: meta.num_regs,
                         num_params: meta.num_params,
@@ -427,8 +426,7 @@ impl Vm {
                     jit_param_poly2: vec![Vec::new(); nf].into_boxed_slice(),
                     #[cfg(feature = "jit")]
                     jit_osr_fns: Vec::new(),
-                    #[cfg(feature = "jit")]
-                    jit_reads: None,
+                    native_reads: None,
                     #[cfg(feature = "jit")]
                     batch_sample: Default::default(),
                     #[cfg(feature = "jit")]

@@ -1,4 +1,53 @@
-/* Cached own data reads in the interpreter dispatch unit. */
+/* Cached own data operations in the interpreter dispatch unit. */
+
+#include "dispatch_decimal.h"
+
+#ifdef IBEX_ARM64_INTERP_FAST_PATHS
+/* @ref LLP 0001#3.1 — keep mixed captures out of the vector loop.
+ * Decode only this group so the next four can use SIMD again. */
+static __attribute__((noinline)) void ibex_expand_four(const uint8_t *cage, const uint8_t *src, uint64_t *dst) {
+    for (unsigned j = 0; j < 4; ++j) {
+        uint32_t sv;
+        memcpy(&sv, src + j * 4u, 4);
+        dst[j] = unpack_sv(cage, sv);
+    }
+}
+#endif
+
+#if defined(IBEX_JIT) || defined(IBEX_FAST_NUMERIC_STEPS)
+/* @ref LLP 0007.019#2.2 — return the first matching own data
+ * value in packed form, or zero on a miss. The shape fixes the logical
+ * slot. The live capacity fixes its location. */
+IBEX_ALWAYS_INLINE uint32_t packed_own_value(const uint8_t *cage, uint32_t owner, const Pic4 *ic) {
+    const PicEntry *e = ic->entries;
+    uint64_t hdr;
+    const uint8_t *obj = cage + owner;
+    memcpy(&hdr, obj, 8);
+    if ((uint8_t)hdr != CELL_OBJECT || (uint32_t)(hdr >> 32) != e->shape_id) return 0;
+    uint32_t cap = (uint16_t)(hdr >> 16), slot = e->slot;
+    uint8_t kind = (uint8_t)e->kind_epoch;
+    if (kind == PIC_OWN_OVERFLOW) slot += e->aux_u32;
+    else if (kind != PIC_OWN_INLINE) return 0;
+    if (slot < cap) {
+        memcpy(&owner, obj + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
+    } else {
+        uint32_t offset, len;
+        memcpy(&offset, obj + OFF_OBJ_OVERFLOW, 4);
+        if (!offset) return 0;
+        memcpy(&len, cage + offset + OFF_SVA_LEN, 4);
+        if (slot - cap >= len) return 0;
+        memcpy(&owner, cage + offset + OFF_SVA_SLOTS + (size_t)(slot - cap) * 4u, 4);
+    }
+    return owner;
+}
+
+IBEX_ALWAYS_INLINE uint32_t init_object_slot(const uint8_t *cage, uint32_t owner, const Pic4 *ic) {
+    owner = packed_own_value(cage, owner, ic);
+    return (owner & STAG_MASK) == STAG_OBJECT ? owner : 0;
+}
+#endif
+
+#include "dispatch_index_path.h"
 
 IBEX_ALWAYS_INLINE uint8_t *own_inline_slot(uint8_t *obj, const Pic4 *pic) {
     uint64_t hdr;
@@ -114,17 +163,47 @@ static __attribute__((unused, noinline)) int try_unary_predicate(
 }
 #endif
 
-/* @ref LLP 0001#3.4 — a chain of own object reads starting at a global.
+/* @ref LLP 0007.018#2.3 — call the live String or Number function
+ * only on a primitive string. There is no coercion or user code. */
+IBEX_ALWAYS_INLINE int string_conversion(
+    VmState *vm, const uint8_t *cage, uint64_t callee, uint64_t arg, uint64_t *out
+) {
+    if ((callee & PTAG_MASK) != PTAG_OBJECT || (arg & PTAG_MASK) != PTAG_STRING) return 0;
+    uint64_t header;
+    memcpy(&header, cage + (uint32_t)callee, 8);
+    if ((uint8_t)header != CELL_NATIVE_FN ||
+        rd_u32(cage + (uint32_t)callee + OFF_NF_BOUND_CAP)) return 0;
+    uint32_t bid = (uint32_t)(header >> 32);
+    if (bid == BID_NUMBER_CTOR) return try_short_decimal(vm, arg, out);
+    if (bid != BID_STRING_CTOR) return 0;
+    *out = arg;
+    return 1;
+}
+
+/* @ref LLP 0001#3.4 — own data reads of a global or its argument.
  * Keep intermediate receivers in registers for any later call or miss.
  * A closure's own slots belong to its separate properties object. */
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if (defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)) || \
+    (defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
 IBEX_ALWAYS_INLINE
 #else
 static __attribute__((noinline))
 #endif
 const uint8_t *global_chain(
-    uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint32_t off, uint8_t dst
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint32_t off, uint8_t dst
 ) {
+#ifdef IBEX_FAST_NUMERIC_STEPS
+    // The global may be the callee while the first read follows
+    // a separate argument. Read its register after publishing dst.
+    if (ip[2] != dst) {
+        dst = ip[2];
+        uint64_t receiver = regs[dst];
+        if ((receiver & PTAG_MASK) != PTAG_OBJECT) return ip;
+        off = (uint32_t)receiver;
+    }
+#else
+    (void)vm;
+#endif
     while (*ip == OP_GET_BY_ID8 && ip[2] == dst) {
         uint8_t *obj = cage + off;
         if (*obj == CELL_CLOSURE) {
@@ -136,6 +215,18 @@ const uint8_t *global_chain(
         uint8_t *slot = own_inline_slot(obj, ics + ip[4]);
         if (!slot) break;
         memcpy(&off, slot, 4);
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        if ((off & STAG_MASK) == STAG_STRING) {
+            uint64_t str = PTAG_STRING | (off & ~STAG_MASK);
+            dst = ip[1];
+            regs[dst] = str;
+            ip += OP_LEN_GET_BY_ID8;
+            if (*ip == OP_CALL1 && ip[3] == dst &&
+                string_conversion(vm, cage, regs[ip[2]], str, regs + ip[1]))
+                ip += OP_LEN_CALL1;
+            break;
+        }
+#endif
         if ((off & STAG_MASK) != STAG_OBJECT) break;
         dst = ip[1];
         regs[dst] = PTAG_OBJECT | off;
@@ -145,12 +236,12 @@ const uint8_t *global_chain(
 }
 
 IBEX_ALWAYS_INLINE const uint8_t *global_result(
-    uint8_t *cage, const Pic4 *ics, uint64_t *regs,
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs,
     const uint8_t *next, uint32_t sv, uint8_t dst
 ) {
-    if ((sv & STAG_MASK) == STAG_OBJECT && *next == OP_GET_BY_ID8 && next[2] == dst) {
+    if ((sv & STAG_MASK) == STAG_OBJECT && *next == OP_GET_BY_ID8) {
         regs[dst] = PTAG_OBJECT | sv;
-        return global_chain(cage, ics, regs, next, sv, dst);
+        return global_chain(vm, cage, ics, regs, next, sv, dst);
     }
     regs[dst] = unpack_sv(cage, sv);
     return next;
@@ -276,6 +367,423 @@ IBEX_ALWAYS_INLINE int append_object(
     uint64_t ignored;
     return ibex_try_array_push_fast(vm, cage, PTAG_OBJECT | array, &arg, 1, &ignored);
 }
+#endif
+
+/* @ref LLP 0001#3.4 — a one-byte Latin-1 code unit has the same
+ * unsigned order as its UTF-16 value. Other layouts keep the usual path. */
+IBEX_ALWAYS_INLINE int compare_single_units(
+    const VmState *vm, const uint8_t *cage, uint64_t a, uint64_t b, int *order
+) {
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
+    if ((a & PTAG_MASK) != PTAG_STRING || (b & PTAG_MASK) != PTAG_STRING ||
+        (uint64_t)(uint32_t)a + OFF_STR_INLINE_DATA >= vm->cage_size ||
+        (uint64_t)(uint32_t)b + OFF_STR_INLINE_DATA >= vm->cage_size) return 0;
+    const uint8_t *left = cage + (uint32_t)a, *right = cage + (uint32_t)b;
+    uint64_t l, r;
+    memcpy(&l, left, 8);
+    memcpy(&r, right, 8);
+    const uint64_t mask = UINT64_C(0xffffffff000000ff) | FLAG_TWO_BYTE;
+    const uint64_t unit = (UINT64_C(1) << 32) | CELL_STRING_INLINE;
+    if ((l & mask) != unit || (r & mask) != unit ||
+        rd_u32(left + OFF_STR_INLINE_BYTE_LEN) != 1 ||
+        rd_u32(right + OFF_STR_INLINE_BYTE_LEN) != 1) return 0;
+    *order = (int)left[OFF_STR_INLINE_DATA] - (int)right[OFF_STR_INLINE_DATA];
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+#ifdef IBEX_ARM64_INTERP_FAST_PATHS
+/* @ref LLP 0007.019#2.2 — the comparison and the chosen arm have
+ * independent cache orders, but share the same live receiver header. */
+IBEX_ALWAYS_INLINE uint8_t *choice_slot(uint8_t *obj, uint64_t header, const Pic4 *pic) {
+    uint32_t shape = (uint32_t)(header >> 32);
+    const PicEntry *e = pic->entries;
+    if (e->shape_id != shape) {
+        if (e[1].shape_id == shape) e += 1;
+        else if (e[2].shape_id == shape) e += 2;
+        else if (e[3].shape_id == shape) e += 3;
+        else return NULL;
+    }
+    if ((e->kind_epoch & 0xffu) != PIC_OWN_INLINE || e->slot >= ((uint32_t)header >> 16)) return NULL;
+    return obj + OFF_OBJ_SLOTS + e->slot * 4u;
+}
+
+/* @ref LLP 0007.019#2.2 — logical and initialized lengths must
+ * both cover the index before reading a packed or holey array. */
+IBEX_ALWAYS_INLINE int read_array_field(
+    uint8_t *cage, uint32_t off, int indexed, uint64_t arg, uint64_t *out
+) {
+    uint8_t *arr = cage + off;
+    uint64_t hdr;
+    memcpy(&hdr, arr, 8);
+    if ((uint8_t)hdr != CELL_ARRAY) return 0;
+    uint32_t len = (uint32_t)(hdr >> 32);
+    if (!indexed) {
+        *out = f64_to_u64((double)len);
+        return 1;
+    }
+    uint32_t i, store, initialized;
+    if (arg >= UINT64_C(0x41e0000000000000) || !decode_nonnegative_index(u64_to_f64(arg), &i) ||
+        i >= len || ((uint32_t)hdr & FLAG_ARRAY_HAS_INDEX_PROPS)) return 0;
+    memcpy(&store, arr + 12, 4);
+    if (!store) return 0;
+    const uint8_t *data = cage + store;
+    memcpy(&initialized, data + OFF_SVA_LEN, 4);
+    if (i >= initialized) return 0;
+    uint16_t kind = (uint16_t)(hdr >> 16);
+    if (kind == 0) {
+        double value;
+        memcpy(&value, data + OFF_SVA_SLOTS + (size_t)i * 8, 8);
+        *out = f64_to_u64(value);
+    } else {
+        if (kind > 2) return 0;
+        uint32_t sv;
+        memcpy(&sv, data + OFF_SVA_SLOTS + (size_t)i * 4, 4);
+        if (sv == SV_EMPTY) return 0;
+        *out = unpack_sv(cage, sv);
+    }
+    return 1;
+}
+
+#ifndef IBEX_JIT
+#ifdef IBEX_FAST_NUMERIC_STEPS
+/* @ref LLP 0024.002#2.2 — consecutive fields share a temporary.
+ * Cache the bytecode pattern alone. All source slots are checked again. */
+typedef struct {
+    const uint8_t *start, *end;
+    uint8_t count, dst, saved;
+} LiteralFields;
+
+static __attribute__((noinline)) int read_fields(const uint8_t *get, uint8_t dst, LiteralFields *run) {
+    uint8_t tmp = get[1], src = get[2], first = get[4];
+    if (src == dst || tmp == dst || tmp == src) return 0;
+    const uint8_t *p = get;
+    uint8_t saved = tmp;
+    unsigned n = 0;
+    while (n < 16 && *p == OP_GET_BY_ID8 && p[1] == tmp && p[2] == src && p[4] == first + n) {
+        const uint8_t *q = p + OP_LEN_GET_BY_ID8;
+        const uint8_t *put = q;
+        int move = *q == OP_MOV && q[2] == tmp && q[1] != src && q[1] != dst;
+        if (move) put += OP_LEN_MOV;
+        if (*put != OP_PUT_OWN_BY_SLOT || put[1] != dst || put[2] != n || put[3] != tmp) break;
+        p = put + OP_LEN_PUT_OWN_BY_SLOT;
+        ++n;
+        if (move) { saved = q[1]; break; }
+    }
+    if (n < 4) return 0;
+    *run = (LiteralFields){get, p, (uint8_t)n, dst, saved};
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE const uint8_t *copy_fields(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *get,
+    uint8_t dst, uint8_t *literal, uint16_t capacity, LiteralFields *run
+) {
+    if ((get != run->start || run->dst != dst) && !read_fields(get, dst, run)) return NULL;
+    uint64_t v = regs[get[2]];
+    if ((v & PTAG_MASK) != PTAG_OBJECT) return NULL;
+    uint32_t n = run->count;
+    const uint8_t *obj = cage + (uint32_t)v;
+    uint32_t meta = rd_u32(obj), shape = rd_u32(obj + OFF_HDR_EXTRA);
+    if ((uint8_t)meta != CELL_OBJECT || (meta >> 16) < n || capacity < n ||
+        (uint64_t)vm->nursery_ptr + n * 16u > vm->nursery_end) return NULL;
+    const Pic4 *pic = ics + get[4];
+    const uint32_t *values = (const uint32_t *)(obj + OFF_OBJ_SLOTS);
+    for (uint32_t i = 0; i < n; ++i) {
+        const PicEntry *e = pic[i].entries;
+        if (e->shape_id != shape || e->slot != i || (uint8_t)e->kind_epoch != PIC_OWN_INLINE ||
+            values[i] == SV_EMPTY) return NULL;
+    }
+    /* @ref LLP 0031.020#revised-ownership-boundary — retire private numbers. */
+    vm->record_box_floor = 0;
+    memcpy(literal + OFF_OBJ_SLOTS, values, n * sizeof(*values));
+    uint64_t last = unpack_sv(cage, values[n - 1]);
+    regs[get[1]] = last;
+    regs[run->saved] = last;
+    return run->end;
+}
+#endif
+
+/* @ref LLP 0024.002#2.2 — consume only adjacent own reads into a
+ * fresh literal. A miss resumes at the read, a failed pack at the store.
+ * No allocation here can move either object or run guest code. */
+IBEX_ALWAYS_INLINE const uint8_t *copy_literal_fields(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs,
+    const uint8_t *get, uint8_t dst, uint8_t *literal, uint16_t capacity
+) {
+    uint8_t src = get[2];
+    uint64_t value = regs[src];
+    if ((value & PTAG_MASK) != PTAG_OBJECT || src == dst) return get;
+    uint8_t *obj = cage + (uint32_t)value;
+    uint64_t header;
+    memcpy(&header, obj, 8);
+    if ((uint8_t)header != CELL_OBJECT) return get;
+    do {
+        const uint8_t *put = get + OP_LEN_GET_BY_ID8;
+        uint8_t tmp = get[1];
+        if (*put != OP_PUT_OWN_BY_SLOT || put[1] != dst || put[3] != tmp ||
+            tmp == dst || put[2] >= capacity) break;
+        const uint8_t *slot = choice_slot(obj, header, ics + get[4]);
+        if (!slot) break;
+        uint32_t sv = rd_u32(slot);
+        if (sv == SV_EMPTY) break;
+        regs[tmp] = unpack_sv(cage, sv);
+        // All other valid slots round-trip unchanged. Numeric boxes
+        // need independent storage even when both fields start equal.
+        if ((sv & STAG_MASK) == STAG_BOXED_DOUBLE && !try_pack_sv_fast(vm, cage, regs[tmp], &sv))
+            return put;
+        memcpy(literal + OFF_OBJ_SLOTS + 4u * put[2], &sv, 4);
+        get = put + OP_LEN_PUT_OWN_BY_SLOT;
+        if (tmp == src) break;
+    } while (*get == OP_GET_BY_ID8 && get[2] == src);
+    return get;
+}
+
+/* Keep both groups of tags in sync with modules_rt/interpreter.rs. */
+enum {
+    ARG_LENGTH = 36, ARG_ELEMENT, ARG_FIELD, ARG_NONNULL_FIELD,
+    RETURN_FALSE, RETURN_TRUE, RETURN_UNDEFINED, NUMBER_TEST, FIRST_UNIT_TEST,
+    GUARDED_RETURN = 47, UNUSED_ARGUMENT = 48
+};
+
+/* @ref LLP 0007.019#2.2 — only the first cached data read can
+ * prove the second read of the very same property can be omitted.
+ * Function.prototype is callable even if its cell is an ordinary object. */
+IBEX_ALWAYS_INLINE int read_projected_own(
+    const VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint32_t off, uint64_t *out
+) {
+    uint8_t *obj = cage + off;
+    uint64_t hdr;
+    memcpy(&hdr, obj, sizeof(hdr));
+    if ((uint8_t)hdr != CELL_OBJECT || off == vm->function_proto) return 0;
+    uint8_t *slot = choice_slot(obj, hdr, f->ics);
+    if (!slot) return 0;
+    uint32_t sv = rd_u32(slot);
+    if (sv == SV_EMPTY ||
+        (f->init_kind == ARG_NONNULL_FIELD && (sv == SV_UNDEFINED || sv == SV_NULL))) return 0;
+    *out = unpack_sv(cage, sv);
+    return 1;
+}
+
+/* @ref LLP 0007.019#2.2 — the table depends only on the verified body.
+ * Read the current method from the epoch-checked prototype cache. */
+static __attribute__((noinline)) int try_integer_test(
+    const VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint64_t val, uint64_t *out
+) {
+    if (f->init_kind == FIRST_UNIT_TEST) {
+        uint64_t fn;
+        if ((val & PTAG_MASK) != PTAG_STRING ||
+            !inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, f->ics, &fn) ||
+            (fn & PTAG_MASK) != PTAG_OBJECT ||
+            cage[(uint32_t)fn] != CELL_NATIVE_FN ||
+            rd_u32(cage + (uint32_t)fn + 4) != BID_STRING_CHAR_CODE_AT ||
+            !inline_string_unit(vm, cage, val, BID_STRING_CHAR_CODE_AT, 0, &val)) return 0;
+    }
+    if (val >= FIRST_TAG_BITS) return 0;
+    double n = u64_to_f64(val);
+    if (!(n >= 32.0 && n < 128.0) || (double)(uint32_t)n != n) return 0;
+    uint32_t i = (uint32_t)n - 32u;
+    uint32_t bit = i < 64u ? f->loop_operands[i >> 3] >> (i & 7u)
+                           : f->init_data >> (i - 64u);
+    *out = ETAG_BOOL | (bit & 1u);
+    return 1;
+}
+
+/* @ref LLP 0001#8 — a local cell initialized only to undefined
+ * cannot escape through a direct return of undefined. Require space
+ * for all the original allocations so none could have triggered GC. */
+IBEX_ALWAYS_INLINE int guarded_return(
+    const VmState *vm, const FuncExecMeta *f, uint64_t arg, uint64_t *out
+) {
+    if (vm->gc_stress || arg != (ETAG_BOOL | (f->init_data & 1u))) return 0;
+    uint32_t cells = f->init_data >> 1;
+    if ((uint64_t)vm->nursery_ptr + 16u * cells > vm->nursery_end) return 0;
+    *out = ETAG_UNDEFINED;
+    return 1;
+}
+
+#ifdef IBEX_FAST_NUMERIC_STEPS
+/* @ref LLP 0032.004#2.2 — a position is only a hint. Confirm the
+ * actual live key at this position in the current map entries. */
+IBEX_ALWAYS_INLINE int map_get_at_index(
+    VmState *vm, uint8_t *cage, const uint8_t *next, uint64_t *regs, uint64_t index
+) {
+    uint64_t key = regs[next[4]], receiver = regs[next[3]];
+    if ((key & PTAG_MASK) != PTAG_STRING || (receiver & PTAG_MASK) != PTAG_OBJECT ||
+        !plain_native(cage, regs[next[2]], BID_MAP_GET)) return 0;
+    uint32_t i;
+    if (!scan_index(index, &i)) return 0;
+    if ((uint64_t)(uint32_t)receiver + OFF_COLL_PAD + 4u > vm->cage_size) return 0;
+    const uint8_t *map = cage + (uint32_t)receiver;
+    if ((rd_u32(map) & 0xffff00ffu) != CELL_MAP || !rd_u32(map + OFF_HDR_EXTRA)) return 0;
+    uint32_t epoch = rd_u32(map + OFF_COLL_PAD), data = rd_u32(map + OFF_COLL_ENTRIES);
+    if (!data || (epoch && epoch != vm->obj_hash_epoch)) return 0;
+    if ((uint64_t)data + OFF_SVA_SLOTS + 8u * ((uint64_t)i + 1u) > vm->cage_size) return 0;
+    const uint8_t *table = cage + data;
+    uint32_t len = rd_u32(table + OFF_SVA_LEN);
+    if (len > rd_u32(table + OFF_HDR_EXTRA) || 2u * i + 1u >= len) return 0;
+    const uint8_t *e = table + OFF_SVA_SLOTS + (size_t)i * 8u;
+    if (rd_u32(e) != ((uint32_t)key | STAG_STRING)) return 0;
+    uint32_t sv = rd_u32(e + 4);
+    if (sv == SV_EMPTY) return 0;
+    regs[next[1]] = unpack_sv(cage, sv);
+    return 1;
+}
+
+/* @ref LLP 0007.019#2.2 — for a verified Call2, resolve the
+ * current callee and check both stack bounds before skipping entry. */
+IBEX_ALWAYS_INLINE const FuncExecMeta *projected_call2(
+    const VmState *vm, const uint8_t *cage, const uint8_t *call,
+    const uint64_t *regs, const CallFrame *fp
+) {
+    uint64_t callee = regs[call[2]];
+    if ((callee & PTAG_MASK) != PTAG_OBJECT) return NULL;
+    const uint8_t *cl = cage + (uint32_t)callee;
+    if (*cl != CELL_CLOSURE || rd_u32(cl + OFF_CL_MOD_ID) != vm->cur_module_id) return NULL;
+    uint32_t id = rd_u32(cl + OFF_HDR_EXTRA);
+    if (id >= vm->num_funcs) return NULL;
+    const FuncExecMeta *f = vm->funcs + id;
+    if (!f->code || f->aot_fn || (f->flags & FUNC_FLAG_CLASS_CTOR) || fp + 1 >= vm->frames_end ||
+        (size_t)(vm->reg_stack_end - (regs + fp->num_regs)) < (f->num_regs < 2u ? 2u : f->num_regs))
+        return NULL;
+    return f;
+}
+
+IBEX_ALWAYS_INLINE int select_field(
+    const VmState *vm, uint8_t *cage, const uint8_t *call, uint64_t *regs, const CallFrame *fp
+) {
+    const FuncExecMeta *f = projected_call2(vm, cage, call, regs, fp);
+    if (!f || (f->init_kind != ARG_FIELD && f->init_kind != ARG_NONNULL_FIELD) ||
+        f->num_params != 2u) return 0;
+    uint64_t receiver = regs[call[3]];
+    return (receiver & PTAG_MASK) == PTAG_OBJECT &&
+           read_projected_own(vm, cage, f, (uint32_t)receiver, regs + call[1]);
+}
+
+/* @ref LLP 0001#8 — the addition produces a dead argument.
+ * Keep every conversion that could execute user code. Recheck
+ * the closure, frame capacity and boolean on every visit. */
+IBEX_ALWAYS_INLINE int unused_argument(
+    const VmState *vm, const uint8_t *cage, const uint8_t *ip, const CallFrame *fp,
+    uint64_t *regs, uint64_t a, uint64_t b
+) {
+    if (fp->fn_id >= vm->num_funcs || fp->mod_id != vm->cur_module_id || fp->argc > ip[1]) return 0;
+    const FuncExecMeta *caller = vm->funcs + fp->fn_id;
+    if (caller->init_kind != UNUSED_ARGUMENT || !caller->code || caller->aot_fn ||
+        ip != caller->code + caller->init_data) return 0;
+    uint32_t index;
+    if ((a & PTAG_MASK) != PTAG_STRING || !scan_index(b, &index)) return 0;
+    // 256 bytes of text, ten digits and a header fit in 288 bytes.
+    // The eight possible local cells need at most another 128.
+    const uint8_t *str = cage + (uint32_t)a;
+    if ((rd_u32(str) & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE ||
+        rd_u32(str + OFF_HDR_EXTRA) > 256u || (uint64_t)vm->nursery_ptr + 416u > vm->nursery_end)
+        return 0;
+    const uint8_t *call = ip + OP_LEN_ADD;
+    const FuncExecMeta *f = projected_call2(vm, cage, call, regs, fp);
+    if (!f || f->init_kind != GUARDED_RETURN) return 0;
+    if (!guarded_return(vm, f, regs[call[3]], regs + call[1])) return 0;
+    regs[ip[1]] = ETAG_UNDEFINED;
+    return 1;
+}
+#else
+#define select_field(vm, cage, call, regs, fp) 0
+#define map_get_at_index(vm, cage, next, regs, index) 0
+#endif
+
+IBEX_ALWAYS_INLINE int try_projection(
+    VmState *vm, uint8_t *cage, const FuncExecMeta *f,
+    uint32_t argc, uint64_t obj, uint64_t key, uint64_t *out
+) {
+    if (f->aot_fn) return 0;
+    uint32_t kind = f->init_kind;
+    if (kind == GUARDED_RETURN) return argc && guarded_return(vm, f, obj, out);
+    if (f->num_params != argc) return 0;
+    if (kind >= NUMBER_TEST) return try_integer_test(vm, cage, f, obj, out);
+    if (kind >= RETURN_FALSE) {
+        *out = kind == RETURN_UNDEFINED ? ETAG_UNDEFINED : ETAG_BOOL | (uint64_t)(kind == RETURN_TRUE);
+        return 1;
+    }
+    if ((obj & PTAG_MASK) != PTAG_OBJECT) return 0;
+    if (kind <= ARG_ELEMENT) {
+        return read_array_field(cage, (uint32_t)obj, kind == ARG_ELEMENT, key, out);
+    }
+    return read_projected_own(vm, cage, f, (uint32_t)obj, out);
+}
+
+enum {
+    READ_FIELD = 27, READ_LENGTH, READ_ELEMENT, READ_EQUAL_CHOICE,
+    READ_UNEQUAL_CHOICE, FIELD_MASK
+};
+
+/* @ref LLP 0007.019#2.2 — enter only after closure verification and
+ * stack checks. Resolve every live data slot before publishing a result.
+ * No accessor, conversion, or callback may run during a probe. */
+IBEX_ALWAYS_INLINE int field_method(
+    const VmState *vm, uint8_t *cage, const FuncExecMeta *f, uint64_t callee, uint64_t receiver,
+    uint32_t argc, uint64_t arg, uint64_t *out
+) {
+    if (f->aot_fn || f->num_params != argc || (receiver & PTAG_MASK) != PTAG_OBJECT) return 0;
+    uint8_t *obj = cage + (uint32_t)receiver;
+    uint64_t header;
+    memcpy(&header, obj, 8);
+    if ((uint8_t)header != CELL_OBJECT) return 0;
+    uint8_t *slot = choice_slot(obj, header, f->ics);
+    if (!slot) return 0;
+    uint32_t sv = rd_u32(slot);
+    if (sv == SV_EMPTY) return 0;
+    uint8_t kind = f->init_kind;
+    if (kind == READ_FIELD) {
+        *out = unpack_sv(cage, sv);
+        return 1;
+    }
+    if (kind == READ_LENGTH || kind == READ_ELEMENT) {
+        if ((sv & STAG_MASK) != STAG_OBJECT) return 0;
+        return read_array_field(cage, sv, kind == READ_ELEMENT, arg, out);
+    }
+    if ((sv & STAG_MASK) != STAG_SMI) return 0;
+    const uint8_t *captures = cage + (uint32_t)callee + OFF_CL_UPVALS;
+    if (kind == FIELD_MASK) {
+        // @ref LLP 0001#8 — the caller reserves a tick before a flag change.
+        enum { GLOBAL_MASK = 1, AND_BITS = 2, OR_BITS = 4 };
+        uint32_t plan = f->init_data;
+        uint32_t mask = plan & GLOBAL_MASK
+            ? packed_own_value(cage, vm->global_obj, f->ics + 1)
+            : rd_u32(captures + (plan ? 0 : 4));
+        if ((mask & STAG_MASK) != STAG_SMI) return 0;
+        if (plan >= AND_BITS) {
+            // Check the writable property cache as well as the read cache.
+            const Pic4 *put = f->ics + 1 + (plan & GLOBAL_MASK);
+            if ((header & FLAG_FROZEN) || (uint32_t)receiver == vm->function_proto ||
+                choice_slot(obj, header, put) != slot) return 0;
+            // AND and OR of two packed integers preserve their common
+            // low tag and signed range. No heap pointer can be produced.
+            uint32_t value = (plan & OR_BITS) ? sv | mask : sv & mask;
+            memcpy(slot, &value, sizeof(value));
+            *out = ETAG_UNDEFINED;
+            return 1;
+        }
+        if (sv & mask & ~STAG_MASK) { *out = ETAG_TRUE; return 1; }
+        uint32_t tag = plan ? packed_own_value(cage, vm->global_obj, f->ics + 3) : rd_u32(captures);
+        if ((tag & STAG_MASK) != STAG_SMI) return 0;
+        *out = ETAG_BOOL | (uint64_t)(sv == tag);
+        return 1;
+    }
+
+    if (kind != READ_EQUAL_CHOICE && kind != READ_UNEQUAL_CHOICE) return 0;
+    uint32_t tag = rd_u32(captures);
+    if ((tag & STAG_MASK) != STAG_SMI) return 0;
+    int take_first = (sv == tag) == (kind == READ_EQUAL_CHOICE);
+    uint8_t *arm = choice_slot(obj, header, f->ics + (take_first ? 1 : 2));
+    if (!arm) return 0;
+    sv = rd_u32(arm);
+    if (sv == SV_EMPTY) return 0;
+    *out = unpack_sv(cage, sv);
+    return 1;
+}
+#endif
 #endif
 
 #if defined(IBEX_JIT) && ((defined(__x86_64__) && defined(__linux__)) || \
@@ -584,21 +1092,6 @@ IBEX_ALWAYS_INLINE uint32_t field_object(uint8_t *cage, uint32_t receiver, const
     return (sv & STAG_MASK) == STAG_OBJECT ? sv : 0;
 }
 
-/* @ref LLP 0007.019#2.2 — the comparison and the chosen arm have
- * independent cache orders, but share the same live receiver header. */
-IBEX_ALWAYS_INLINE uint8_t *choice_slot(uint8_t *obj, uint64_t header, const Pic4 *pic) {
-    uint32_t shape = (uint32_t)(header >> 32);
-    const PicEntry *e = pic->entries;
-    if (e->shape_id != shape) {
-        if (e[1].shape_id == shape) e += 1;
-        else if (e[2].shape_id == shape) e += 2;
-        else if (e[3].shape_id == shape) e += 3;
-        else return NULL;
-    }
-    if ((e->kind_epoch & 0xffu) != PIC_OWN_INLINE || e->slot >= ((uint32_t)header >> 16)) return NULL;
-    return obj + OFF_OBJ_SLOTS + e->slot * 4u;
-}
-
 /* @ref LLP 0007.019#2.2 — the only equality here is between two
  * small integers. Any other input could require a coercion or a call. */
 IBEX_ALWAYS_INLINE int try_field_comparison(
@@ -776,456 +1269,102 @@ __attribute__((noinline)) uint32_t ibex_try_field_read(
         }
         ticks = 2;
     }
-    uint8_t *arr = cage + off;
-    uint64_t hdr;
-    memcpy(&hdr, arr, 8);
-    if ((uint8_t)hdr != CELL_ARRAY) return 0;
-    uint32_t len = (uint32_t)(hdr >> 32);
-    if (argc == 0) {
-        *out = f64_to_u64((double)len);
-        return ticks;
-    }
-    uint32_t i, store, initialized;
-    if (arg >= UINT64_C(0x41e0000000000000) || !decode_nonnegative_index(u64_to_f64(arg), &i) ||
-        i >= len || ((uint32_t)hdr & FLAG_ARRAY_HAS_INDEX_PROPS)) return 0;
-    memcpy(&store, arr + 12, 4);
-    if (!store) return 0;
-    const uint8_t *data = cage + store;
-    memcpy(&initialized, data + OFF_SVA_LEN, 4);
-    if (i >= initialized) return 0;
-    uint16_t kind = (uint16_t)(hdr >> 16);
-    if (kind == 0) {
-        double value;
-        memcpy(&value, data + OFF_SVA_SLOTS + (size_t)i * 8, 8);
-        *out = f64_to_u64(value);
-    } else {
-        if (kind > 2) return 0;
-        uint32_t sv;
-        memcpy(&sv, data + OFF_SVA_SLOTS + (size_t)i * 4, 4);
-        if (sv == SV_EMPTY) return 0;
-        *out = unpack_sv(cage, sv);
-    }
-    return ticks;
+    return read_array_field(cage, off, argc != 0, arg, out) ? ticks : 0;
 }
 #endif
 
-#if defined(__aarch64__) && !defined(IBEX_JIT)
-/* @ref LLP 0032.003#2.2 — no assumptions about sortedness or the
- * relationship between adjacent values. A hole must take the JS path. */
-IBEX_ALWAYS_INLINE int interval_value(const uint8_t *base, uint32_t kind, uint32_t i, double *out) {
-    if (!kind) {
-        memcpy(out, base + (size_t)i * 8, 8);
-        return 1;
+#ifdef IBEX_FAST_NUMERIC_STEPS
+/* @ref LLP 0001#3.4 — cache only the bytecode positions and literal
+ * bytes. A collection may relocate any materialized string. */
+enum { INLINE_CASES = 32 };
+typedef struct {
+    const uint8_t *entry, *miss;
+    uint16_t positions[INLINE_CASES];
+    uint8_t units[INLINE_CASES], last;
+} LiteralRun;
+
+IBEX_ALWAYS_INLINE int case_byte(const VmState *vm, const uint8_t *cage, uint32_t sp) {
+    if ((uint64_t)sp + OFF_STR_INLINE_DATA >= vm->cage_size) return -1;
+    uint64_t h;
+    memcpy(&h, cage + sp, 8);
+    /* Lengths other than one and zero bytes cannot match a nonzero key. */
+    if ((h >> 32) != 1) return 0;
+    if ((h & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE ||
+            rd_u32(cage + sp + OFF_STR_INLINE_BYTE_LEN) != 1) return -1;
+    return cage[sp + OFF_STR_INLINE_DATA];
+}
+
+static __attribute__((noinline)) int read_literal_run(
+    const VmState *vm, const uint8_t *cage, const uint8_t *ip, LiteralRun *run
+) {
+    const uint8_t *p = ip;
+    uint8_t dst = ip[1], src = ip[OP_LEN_LOAD_STR8 + 1];
+    uint32_t n = 0;
+    do {
+        const uint8_t *b = p + OP_LEN_LOAD_STR8;
+        int small = *b == OP_JSTRICT_EQ8 || *b == OP_JSTRICT_NEQ8;
+        if (p[1] != dst || (!small && *b != OP_JSTRICT_EQ && *b != OP_JSTRICT_NEQ) ||
+                b[1] != src || b[2] != dst || p - ip > UINT16_MAX) break;
+        int32_t rel = small ? (int8_t)b[3] : rd_i16(b + 3);
+        if (rel <= 0) break;
+        uint32_t sp = vm->mod_strings[p[2]];
+        if (!sp) break;
+        int unit = case_byte(vm, cage, sp);
+        if (unit < 0) break;
+        run->units[n] = (uint8_t)unit;
+        run->positions[n++] = (uint16_t)(p - ip);
+        p = b + ((*b == OP_JSTRICT_NEQ || *b == OP_JSTRICT_NEQ8) ? rel : (int32_t)OP_LENGTHS[*b]);
+    } while (n < INLINE_CASES && *p == OP_LOAD_STR8);
+    if (n < 4) {
+        run->entry = NULL;
+        return 0;
     }
-    uint32_t sv;
-    memcpy(&sv, base + (size_t)i * 4, 4);
-    if ((sv & STAG_MASK) != STAG_SMI) return 0;
-    *out = (double)((int32_t)sv >> 3);
+    memset(run->units + n, 0, INLINE_CASES - n);
+    run->entry = ip;
+    run->miss = p;
+    run->last = (uint8_t)(n - 1);
     return 1;
 }
 
-enum {
-    INTERVAL_SHIFT = OP_LEN_SUB,
-    INTERVAL_MID = INTERVAL_SHIFT + OP_LEN_SHR_I8,
-    INTERVAL_FIRST = INTERVAL_MID + OP_LEN_ADD,
-    INTERVAL_LESS = INTERVAL_FIRST + OP_LEN_GET_BY_VAL,
-    INTERVAL_ELSE = INTERVAL_LESS + OP_LEN_JLESS8,
-    INTERVAL_LOWER = INTERVAL_ELSE + OP_LEN_JMP8,
-    INTERVAL_RETEST = INTERVAL_LOWER + OP_LEN_ADD_I8_N,
-    INTERVAL_ONE = INTERVAL_RETEST + OP_LEN_JMP8,
-    INTERVAL_NEXT = INTERVAL_ONE + OP_LEN_LOAD_ONE,
-    INTERVAL_SECOND = INTERVAL_NEXT + OP_LEN_ADD,
-    INTERVAL_GE = INTERVAL_SECOND + OP_LEN_GET_BY_VAL,
-    INTERVAL_BRANCH = INTERVAL_GE + OP_LEN_GE,
-    INTERVAL_STEP = INTERVAL_BRANCH + OP_LEN_JFALSE8,
-    INTERVAL_HIGHER = INTERVAL_STEP + OP_LEN_LOAD_ONE,
-    INTERVAL_AGAIN = INTERVAL_HIGHER + OP_LEN_ADD,
-    INTERVAL_FOUND = INTERVAL_AGAIN + OP_LEN_JMP8,
-    INTERVAL_BREAK = INTERVAL_FOUND + OP_LEN_MOV,
-    INTERVAL_LEN = INTERVAL_BREAK + OP_LEN_JMP8,
-    INTERVAL_EXIT = INTERVAL_LEN + OP_LEN_JLESS8,
-};
-
-/* @ref LLP 0001#3.4 — a verified backward JLess8 has already charged
- * its first taken edge. Keep its scalar fallthrough and all live registers,
- * including temporaries, for a later guard failure or a budget refill. */
-static __attribute__((noinline)) const uint8_t *search_interval(
-    const uint8_t *cage, uint64_t *regs, const uint8_t *body, const uint8_t *test, uint32_t *budget
+static __attribute__((noinline)) const uint8_t *follow_literal_run(
+    const VmState *vm, const uint8_t *cage, uint64_t *regs, const uint8_t *ip, LiteralRun *run
 ) {
-    /* Match low + ((high - low) >> 1), then compare a key against
-     * table[mid] and, only on the second arm, table[mid + 1]. */
-    if (test - body != INTERVAL_LEN || *test != OP_JLESS8) return body;
-    uint8_t lo = test[1], hi = test[2], val = body[1], mid = body[INTERVAL_MID + 1];
-    uint8_t array = body[INTERVAL_FIRST + 2], key = body[INTERVAL_LESS + 1], one = body[INTERVAL_ONE + 1];
-    uint8_t upper = body[INTERVAL_NEXT + 1], check = body[INTERVAL_GE + 1];
-    if (body[0] != OP_SUB || body[2] != hi || body[3] != lo ||
-        body[INTERVAL_SHIFT] != OP_SHR_I8 || body[INTERVAL_SHIFT + 1] != val ||
-        body[INTERVAL_SHIFT + 2] != val || body[INTERVAL_SHIFT + 3] != 1 ||
-        body[INTERVAL_MID] != OP_ADD || body[INTERVAL_MID + 2] != lo || body[INTERVAL_MID + 3] != val ||
-        body[INTERVAL_FIRST] != OP_GET_BY_VAL || body[INTERVAL_FIRST + 1] != val || body[INTERVAL_FIRST + 3] != mid ||
-        body[INTERVAL_LESS] != OP_JLESS8 || body[INTERVAL_LESS + 2] != val || body[INTERVAL_LESS + 3] != INTERVAL_LOWER - INTERVAL_LESS ||
-        body[INTERVAL_ELSE] != OP_JMP8 || body[INTERVAL_ELSE + 1] != INTERVAL_ONE - INTERVAL_ELSE ||
-        body[INTERVAL_LOWER] != OP_ADD_I8_N || body[INTERVAL_LOWER + 1] != hi ||
-        body[INTERVAL_LOWER + 2] != mid || (int8_t)body[INTERVAL_LOWER + 3] != -1 ||
-        body[INTERVAL_RETEST] != OP_JMP8 || body[INTERVAL_RETEST + 1] != INTERVAL_LEN - INTERVAL_RETEST ||
-        body[INTERVAL_ONE] != OP_LOAD_ONE || body[INTERVAL_NEXT] != OP_ADD ||
-        body[INTERVAL_NEXT + 2] != mid || body[INTERVAL_NEXT + 3] != one ||
-        body[INTERVAL_SECOND] != OP_GET_BY_VAL || body[INTERVAL_SECOND + 1] != val ||
-        body[INTERVAL_SECOND + 2] != array || body[INTERVAL_SECOND + 3] != upper ||
-        body[INTERVAL_GE] != OP_GE || body[INTERVAL_GE + 2] != key || body[INTERVAL_GE + 3] != val ||
-        body[INTERVAL_BRANCH] != OP_JFALSE8 || body[INTERVAL_BRANCH + 1] != check ||
-        body[INTERVAL_BRANCH + 2] != INTERVAL_FOUND - INTERVAL_BRANCH ||
-        body[INTERVAL_STEP] != OP_LOAD_ONE || body[INTERVAL_STEP + 1] != val ||
-        body[INTERVAL_HIGHER] != OP_ADD || body[INTERVAL_HIGHER + 1] != lo ||
-        body[INTERVAL_HIGHER + 2] != mid || body[INTERVAL_HIGHER + 3] != val ||
-        body[INTERVAL_AGAIN] != OP_JMP8 || body[INTERVAL_AGAIN + 1] != INTERVAL_LEN - INTERVAL_AGAIN ||
-        body[INTERVAL_FOUND] != OP_MOV || body[INTERVAL_FOUND + 1] != lo || body[INTERVAL_FOUND + 2] != mid ||
-        body[INTERVAL_BREAK] != OP_JMP8 || body[INTERVAL_BREAK + 1] != INTERVAL_EXIT - INTERVAL_BREAK) return body;
-
-    /* Only the aliases matched above are valid. A small mask keeps the
-     * check bounded, with higher register numbers taking normal dispatch. */
-    uint64_t seen = 0;
-    const uint8_t used[] = {lo, hi, val, mid, array, key, one, upper, check};
-    for (size_t i = 0; i < sizeof used; ++i) {
-        if (used[i] >= 64 || (seen & (UINT64_C(1) << used[i]))) return body;
-        seen |= UINT64_C(1) << used[i];
-    }
-    uint64_t a = regs[array];
-    if ((a & PTAG_MASK) != PTAG_OBJECT || regs[key] >= FIRST_TAG_BITS ||
-        regs[lo] >= UINT64_C(0x41e0000000000000) || regs[hi] >= UINT64_C(0x41e0000000000000)) return body;
-    uint32_t l, h;
-    if (!decode_nonnegative_index(u64_to_f64(regs[lo]), &l) ||
-        !decode_nonnegative_index(u64_to_f64(regs[hi]), &h) || l >= h) return body;
-    const uint8_t *arr = cage + (uint32_t)a;
-    uint64_t hdr;
-    memcpy(&hdr, arr, 8);
-    uint32_t kind = (uint32_t)hdr >> 16, off, count;
-    if (((uint32_t)hdr & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
-        kind > 2 || h >= (hdr >> 32)) return body;
-    memcpy(&off, arr + OFF_ARR_STORAGE, 4);
-    if (!off) return body;
-    memcpy(&count, cage + off + OFF_SVA_LEN, 4);
-    if (h >= count) return body;
-    const uint8_t *base = cage + off + OFF_SVA_SLOTS;
-    double target = u64_to_f64(regs[key]);
-    for (;;) {
-        /* l <= m < h < 2^31. The signed shift and both additions are exact.
-         * No register writes until every read on this path succeeds. */
-        uint32_t m = l + ((h - l) >> 1);
-        double value;
-        if (!interval_value(base, kind, m, &value)) return body;
-        if (target < value) {
-            regs[mid] = f64_to_u64((double)m);
-            regs[val] = f64_to_u64(value);
-            regs[hi] = f64_to_u64((double)m - 1.0);
-            if (m <= l + 1u) return test + OP_LEN_JLESS8;
-            h = m - 1;
-        } else {
-            if (!interval_value(base, kind, m + 1, &value)) return body;
-            regs[mid] = f64_to_u64((double)m);
-            regs[one] = f64_to_u64(1.0);
-            regs[upper] = f64_to_u64((double)(m + 1));
-            if (!(target >= value)) {
-                regs[val] = f64_to_u64(value);
-                regs[check] = ETAG_FALSE;
-                regs[lo] = regs[mid];
-                return test + OP_LEN_JLESS8;
-            }
-            regs[check] = ETAG_TRUE;
-            regs[val] = f64_to_u64(1.0);
-            l = m + 1;
-            regs[lo] = regs[upper];
-            if (l >= h) return test + OP_LEN_JLESS8;
+    uint32_t src = ip[OP_LEN_LOAD_STR8 + 1];
+    if (src == ip[1]) return ip;
+    uint64_t lhs = regs[src];
+    if ((lhs & PTAG_MASK) != PTAG_STRING) return ip;
+    int unit = case_byte(vm, cage, (uint32_t)lhs);
+    if (unit <= 0 || (run->entry != ip && !read_literal_run(vm, cage, ip, run))) return ip;
+    uint8x16_t key = vdupq_n_u8((uint8_t)unit);
+    unsigned which = run->last;
+    const uint8_t *next = run->miss;
+    for (unsigned i = 0; i < INLINE_CASES; i += 16) {
+        uint8x16_t match = vceqq_u8(key, vld1q_u8(run->units + i));
+        uint64_t packed = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(match), 4)), 0);
+        if (packed) {
+            which = i + (unsigned)__builtin_ctzll(packed) / 4;
+            const uint8_t *b = ip + run->positions[which] + OP_LEN_LOAD_STR8;
+            next = b + (*b == OP_JSTRICT_EQ8 ? b[3] :
+                        *b == OP_JSTRICT_EQ ? (int32_t)rd_i16(b + 3) : (int32_t)OP_LENGTHS[*b]);
+            break;
         }
-        if (*budget <= 1u) return test;
-        --*budget;
     }
+    // Restore the first matching load or the last load on a miss.
+    // Read the current module root after any intervening collection.
+    uint32_t sp = vm->mod_strings[ip[run->positions[which] + 2]];
+    if (!sp) return ip;
+    regs[ip[1]] = PTAG_STRING | sp;
+    return next;
 }
+
+/* No cache survives the current dispatch entry. */
+typedef struct {
+    LiteralRun cases;
+    LiteralFields fields;
+    IndexRoutes searches;
+#ifdef IBEX_FAST_NUMERIC_STEPS
+    uintptr_t skipped_loops[8];
+    uint8_t retry_count[8];
 #endif
-
-#if defined(__aarch64__) && !defined(IBEX_JIT)
-static const uint8_t *one_byte_text(const VmState *vm, const uint8_t *cage, uint64_t value,
-                                    uint32_t min, uint32_t max) {
-    if ((value & PTAG_MASK) != PTAG_STRING) return NULL;
-    const uint8_t *cell = cage + (uint32_t)value, *data;
-    uint32_t meta, n, bytes;
-    memcpy(&meta, cell, 4);
-    if ((meta & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE ||
-        !str_raw_view(vm, cage, cell, meta, &data, &n, &bytes) || n < min || n > max) return NULL;
-    return data;
-}
-
-static uint8_t *writable_bytes(const VmState *vm, const uint8_t *cage, uint64_t value,
-                                uint32_t last) {
-    if ((value & PTAG_MASK) != PTAG_OBJECT) return NULL;
-    const uint8_t *ta = cage + (uint32_t)value;
-    uint64_t hdr;
-    memcpy(&hdr, ta, 8);
-    if (((uint32_t)hdr & (0xffff00ffu | FLAG_FROZEN | FLAG_TA_AUTO_LEN)) != CELL_TYPED_ARRAY ||
-        last >= (hdr >> 32)) return NULL;
-    uint32_t length, offset, owner, handle;
-    memcpy(&length, ta + OFF_TA_BYTE_LEN, 4);
-    memcpy(&offset, ta + OFF_TA_BYTE_OFFSET, 4);
-    memcpy(&owner, ta + OFF_TA_BUFFER, 4);
-    memcpy(&handle, ta + OFF_TA_EPT, 4);
-    if (!owner || !handle || last >= length) return NULL;
-    uint32_t meta, current, bytes;
-    uint8_t *p;
-    memcpy(&meta, cage + owner, 4);
-    memcpy(&current, cage + owner + OFF_AB_EPT, 4);
-    if ((meta & (0xffu | FLAG_AB_SHARED | FLAG_AB_RESIZABLE)) != CELL_ARRAY_BUFFER ||
-        handle != current || !ept_resolve_buffer_rw(vm, handle, &p, &bytes) ||
-        offset > bytes || last >= bytes - offset) return NULL;
-    return p + offset;
-}
-
-/* @ref LLP 0032.003#2.2 — serve a byte-backed edit-distance recurrence
- * from verified bytecode. The taken test enters the body. The forward
- * jump on its other arm bounds every read through the final backedge. */
-enum {
-    ROW_ENTER = OP_LEN_JLESS8 + OP_LEN_JMP8,
-    ROW_TARGET = 2 * OP_LEN_ADD + OP_LEN_LOAD_ONE,
-    ROW_COSTS = OP_LEN_GET_BY_VAL + OP_LEN_STRICT_NEQ + OP_LEN_ADD + OP_LEN_GET_BY_VAL +
-                OP_LEN_LOAD_ZERO + OP_LEN_SUB + OP_LEN_ADD +
-                OP_LEN_ADD + OP_LEN_LOAD_ONE + OP_LEN_ADD + OP_LEN_GET_BY_VAL + OP_LEN_LOAD_ONE + OP_LEN_ADD +
-                OP_LEN_ADD + OP_LEN_GET_BY_VAL + OP_LEN_ADD,
-    ROW_MIN = OP_LEN_GET_GLOBAL_BY_ID8 + OP_LEN_GET_BY_ID8 + 3 * OP_LEN_MOV + OP_LEN_CALL + OP_LEN_PUT_BY_VAL,
-    ROW_EXIT = OP_LEN_JMP8 + ROW_COSTS + ROW_TARGET + ROW_MIN + ROW_ENTER + OP_LEN_MOV + OP_LEN_INC_DEC + OP_LEN_JMP8
-};
-
-static __attribute__((noinline)) const uint8_t *distance_row(
-    const VmState *vm, const uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *head, uint32_t *budget
-) {
-    const uint8_t *body = head + ROW_ENTER;
-    /* Both assignment orders occur. A chained assignment evaluates the
-     * store index before the minimum. A separate store computes it after. */
-    const uint8_t *tail = body + ROW_COSTS;
-    int chained = *tail == OP_ADD;
-    const uint8_t *min = chained ? tail + ROW_TARGET : tail;
-    const uint8_t *test = tail + ROW_TARGET + ROW_MIN;
-    const uint8_t *skip = test + OP_LEN_JLESS8;
-    const uint8_t *save = skip + OP_LEN_JMP8;
-    const uint8_t *inc = save + OP_LEN_MOV;
-    const uint8_t *back = inc + OP_LEN_INC_DEC;
-    uint8_t index = head[1], end = head[2], best_reg = test[2], out = test[1];
-    if (*back != OP_JMP8 || (int8_t)back[1] != head - back ||
-        *inc != OP_INC_DEC || inc[1] != index || inc[2] != index || inc[3] != 1 ||
-        *test != OP_JLESS8 || test[3] != ROW_ENTER ||
-        *skip != OP_JMP8 || skip[1] != inc - skip ||
-        *save != OP_MOV || save[1] != best_reg || save[2] != out) return body;
-
-    const uint8_t *method = min + OP_LEN_GET_GLOBAL_BY_ID8;
-    const uint8_t *args = method + OP_LEN_GET_BY_ID8;
-    const uint8_t *call = args + 3 * OP_LEN_MOV;
-    const uint8_t *store = test - OP_LEN_PUT_BY_VAL;
-    uint8_t base = call[2], owner = min[1], view = store[1], target = store[2];
-    if (*min != OP_GET_GLOBAL_BY_ID8 || *method != OP_GET_BY_ID8 || method[2] != owner ||
-        method[1] != base || owner != base + 1 || *call != OP_CALL || call[1] != out || call[3] != 3 ||
-        *store != OP_PUT_BY_VAL || store[3] != out) return body;
-    uint8_t costs[3];
-    for (unsigned i = 0; i < 3; ++i) {
-        const uint8_t *move = args + i * OP_LEN_MOV;
-        if (*move != OP_MOV || move[1] != base + 2 + i) return body;
-        costs[i] = move[2];
-    }
-
-    /* Prove the three inputs to the minimum and the destination index. */
-    const uint8_t *p = body;
-    uint8_t text = p[2], delta = chained ? target : owner;
-    uint8_t sum = chained ? base : base + 2, one = chained ? owner : base + 3;
-    if (*p != OP_GET_BY_VAL || p[1] != delta || p[3] != index) return body;
-    p += OP_LEN_GET_BY_VAL;
-    uint8_t different = p[1], key = p[2];
-    if (*p != OP_STRICT_NEQ || p[3] != delta) return body;
-    p += OP_LEN_STRICT_NEQ;
-    uint8_t prev = p[2], temp = p[OP_LEN_ADD + 1];
-#define ROW_BINARY(op, dst, a, b) do { \
-    if (*p != OP_##op || p[1] != (dst) || p[2] != (a) || p[3] != (b)) return body; \
-    p += OP_LEN_##op; \
-} while (0)
-#define ROW_LITERAL(op, dst) do { \
-    if (*p != OP_##op || p[1] != (dst)) return body; \
-    p += OP_LEN_##op; \
-} while (0)
-    ROW_BINARY(ADD, sum, prev, index);
-    ROW_BINARY(GET_BY_VAL, temp, view, sum);
-    ROW_LITERAL(LOAD_ZERO, one);
-    ROW_BINARY(SUB, delta, different, one);
-    ROW_BINARY(ADD, costs[0], temp, delta);
-    ROW_BINARY(ADD, sum, prev, index);
-    ROW_LITERAL(LOAD_ONE, one);
-    ROW_BINARY(ADD, sum, sum, one);
-    ROW_BINARY(GET_BY_VAL, temp, view, sum);
-    ROW_LITERAL(LOAD_ONE, delta);
-    ROW_BINARY(ADD, costs[1], temp, delta);
-    uint8_t curr = p[2];
-    ROW_BINARY(ADD, sum, curr, index);
-    ROW_BINARY(GET_BY_VAL, temp, view, sum);
-    ROW_BINARY(ADD, costs[2], temp, delta);
-    if (p != tail || (!chained && (temp != base || target != sum))) return body;
-    p = chained ? tail : call + OP_LEN_CALL;
-    ROW_BINARY(ADD, target, curr, index);
-    uint8_t step = chained ? base : one;
-    ROW_LITERAL(LOAD_ONE, step);
-    ROW_BINARY(ADD, target, target, step);
-#undef ROW_LITERAL
-#undef ROW_BINARY
-    if (p != (chained ? min : store)) return body;
-
-    uint64_t seen = 0;
-    const uint8_t used[] = {
-        index, end, prev, curr, best_reg, text, key, view, different, costs[0], costs[1], costs[2],
-        out, base, owner, base + 2, base + 3, base + 4, target, temp
-    };
-    /* In the separate-store form target and temp reuse the first argument
-     * and callee registers. All other roles must remain distinct. */
-    size_t count = chained ? sizeof used : sizeof used - 2;
-    for (size_t j = 0; j < count; ++j) {
-        if (used[j] >= 64 || (seen & (UINT64_C(1) << used[j]))) return body;
-        seen |= UINT64_C(1) << used[j];
-    }
-    uint32_t inputs[5];
-    for (size_t j = 0; j < 5; ++j) {
-        uint64_t x = regs[used[j]];
-        if (x >= UINT64_C(0x41e0000000000000) ||
-            !decode_nonnegative_index(u64_to_f64(x), &inputs[j])) return body;
-    }
-    uint32_t start = inputs[0], limit = inputs[1], upper = inputs[2], lower = inputs[3], best = inputs[4];
-    uint32_t last = (upper > lower ? upper : lower) + limit;
-    if (start >= limit || last > 0x7fffffffu || *budget <= 1u || vm->gc_stress) return body;
-
-    /* Only own data reads can be hoisted. A replacement, accessor or
-     * bound function still executes at the original call site. */
-    uint64_t math, callee, native;
-    if (!inline_pic_get_own_props(cage, vm->global_obj, ics + min[3], &math) ||
-        (math & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)math] != CELL_OBJECT ||
-        !inline_pic_get_own_props(cage, (uint32_t)math, ics + method[4], &callee) ||
-        (callee & PTAG_MASK) != PTAG_OBJECT) return body;
-    memcpy(&native, cage + (uint32_t)callee, 8);
-    if ((uint8_t)native != CELL_NATIVE_FN || (native >> 32) != BID_MATH_MIN) return body;
-    uint32_t bound;
-    memcpy(&bound, cage + (uint32_t)callee + OFF_NF_BOUND_CAP, 4);
-    if (bound) return body;
-    const uint8_t *s = one_byte_text(vm, cage, regs[text], limit, 0x7fffffffu);
-    const uint8_t *k = one_byte_text(vm, cage, regs[key], 1, 1);
-    uint8_t *bytes = writable_bytes(vm, cage, regs[view], last);
-    if (!s || !k || !bytes) return body;
-
-    /* Read both upper cells before storing, including overlapping rows.
-     * The next insertion uses the truncated byte, the best cost doesn't. */
-    uint32_t i = start, replace = 0, remove = 0, insert = 0, result = 0, mismatch = 0;
-    uint32_t stop = limit - start < *budget ? limit : start + *budget - 1u;
-    uint8_t carry = bytes[lower + start];
-    do {
-        if (s[i] >= 128 || !vm->ascii_chars[s[i]]) break;
-        mismatch = s[i] != *k;
-        replace = bytes[upper + i] + mismatch;
-        remove = bytes[upper + i + 1] + 1u;
-        insert = carry + 1u;
-        result = replace < remove ? replace : remove;
-        if (insert < result) result = insert;
-        carry = (uint8_t)result;
-        bytes[lower + i + 1] = carry;
-        if (result < best) best = result;
-    } while (++i < stop);
-    if (i == start) return body;
-    /* Publish the last cell, including scratch registers. A character
-     * miss or imminent refill resumes before the next character read. */
-    *budget -= i - start;
-    regs[different] = ETAG_BOOL | mismatch;
-    if (chained) regs[temp] = f64_to_u64((double)(insert - 1));
-    regs[base] = callee;
-    regs[owner] = math;
-    regs[base + 2] = regs[costs[0]] = f64_to_u64((double)replace);
-    regs[base + 3] = regs[costs[1]] = f64_to_u64((double)remove);
-    regs[base + 4] = regs[costs[2]] = f64_to_u64((double)insert);
-    regs[out] = f64_to_u64((double)result);
-    regs[target] = f64_to_u64((double)(lower + i));
-    if (!chained) regs[one] = f64_to_u64(1.0);
-    regs[best_reg] = f64_to_u64((double)best);
-    regs[index] = f64_to_u64((double)i);
-    return i == limit ? back + OP_LEN_JMP8 : body;
-}
-
-/* @ref LLP 0001#3.4 — a taken negative JLess bounds all reads in the
- * longer copy arm. Its first tick is already paid. */
-enum {
-    ASCII_PATH = OP_LEN_GET_BY_ID8 + OP_LEN_MOV + OP_LEN_ADD_I8_N + OP_LEN_CALL_THIS1 +
-        OP_LEN_LOAD_CONST_F64 + OP_LEN_BIT_AND + OP_LEN_JSTRICT_NEQ_I8_8 +
-        2 * OP_LEN_INC_DEC + OP_LEN_PUT_BY_VAL + OP_LEN_JMP
-};
-
-static __attribute__((noinline)) const uint8_t *ascii_rows(
-    const VmState *vm, const uint8_t *cage, const Pic4 *ics, uint64_t *regs,
-    const uint8_t *test, const uint8_t *body, uint32_t *budget
-) {
-    const uint8_t *get = body;
-    const uint8_t *save = get + OP_LEN_GET_BY_ID8;
-    const uint8_t *step = save + OP_LEN_MOV;
-    const uint8_t *call = step + OP_LEN_ADD_I8_N;
-    const uint8_t *mask = call + OP_LEN_CALL_THIS1;
-    const uint8_t *bit = mask + OP_LEN_LOAD_CONST_F64;
-    const uint8_t *branch = bit + OP_LEN_BIT_AND;
-    const uint8_t *update = branch + OP_LEN_JSTRICT_NEQ_I8_8;
-    uint8_t index = test[1], end = test[2], method = get[1], text = get[2], old = save[1];
-    if (*save != OP_MOV || save[2] != index || *step != OP_ADD_I8_N || step[1] != index ||
-        step[2] != old || step[3] != 1 || *call != OP_CALL_THIS1 || call[2] != method ||
-        call[3] != text || call[4] != old || *mask != OP_LOAD_CONST_F64 || mask[1] != method ||
-        vm->consts[rd_u16(mask + 2)] != 4294967168.0 || *bit != OP_BIT_AND ||
-        bit[2] != call[1] || bit[3] != method || *branch != OP_JSTRICT_NEQ_I8_8 ||
-        branch[1] != bit[1] || branch[2] != 0) return body;
-    int copy = *update == OP_INC_DEC;
-    uint8_t total = update[2], array = 0;
-    const uint8_t *jump;
-    if (copy) {
-        const uint8_t *inc = update + OP_LEN_INC_DEC;
-        const uint8_t *store = inc + OP_LEN_INC_DEC;
-        if (update[1] != old || update[3] || *inc != OP_INC_DEC ||
-            inc[1] != total || inc[2] != old || inc[3] != 1 || *store != OP_PUT_BY_VAL ||
-            store[2] != old || store[3] != call[1]) return body;
-        array = store[1];
-        jump = store + OP_LEN_PUT_BY_VAL;
-    } else {
-        if (*update != OP_ADD_I8_N || update[1] != total || update[3] != 1) return body;
-        jump = update + OP_LEN_ADD_I8_N;
-    }
-    if (*jump != OP_JMP || rd_i16(jump + 1) != test - jump) return body;
-    uint8_t outputs[] = { method, old, index, call[1], bit[1], total };
-    for (unsigned j = 0; j < sizeof(outputs); ++j) {
-        uint8_t r = outputs[j];
-        if (r == end || r == text || (copy && r == array)) return body;
-        for (unsigned i = 0; i < j; ++i) if (r == outputs[i]) return body;
-    }
-    uint64_t native;
-    if (!inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, ics + get[4], &native) ||
-        (native & PTAG_MASK) != PTAG_OBJECT) return body;
-    const uint8_t *fn = cage + (uint32_t)native;
-    if (*fn != CELL_NATIVE_FN || rd_u32(fn + OFF_HDR_EXTRA) != BID_STRING_CHAR_CODE_AT ||
-        rd_u32(fn + OFF_NF_BOUND_CAP)) return body;
-    uint32_t start, limit, offset;
-    if (regs[index] >= UINT64_C(0x41e0000000000000) || regs[end] >= UINT64_C(0x41e0000000000000) ||
-        regs[total] >= UINT64_C(0x41e0000000000000) ||
-        !decode_nonnegative_index(u64_to_f64(regs[index]), &start) ||
-        !decode_nonnegative_index(u64_to_f64(regs[end]), &limit) ||
-        !decode_nonnegative_index(u64_to_f64(regs[total]), &offset) || start >= limit) return body;
-    const uint8_t *src = one_byte_text(vm, cage, regs[text], limit, UINT32_MAX);
-    if (!src) return body;
-    uint32_t n = 0, remain = limit - start;
-    if (remain > *budget) remain = *budget;
-    while (n < remain && src[start + n] < 128u) ++n;
-    if (!n) return body;
-    if (copy) {
-        uint8_t *dst = writable_bytes(vm, cage, regs[array], offset + n - 1u);
-        if (!dst) return body;
-        memcpy(dst + offset, src + start, n);
-    }
-    regs[method] = f64_to_u64(4294967168.0);
-    regs[index] = f64_to_u64((double)(start + n));
-    regs[old] = f64_to_u64((double)((copy ? offset : start) + n - 1u));
-    regs[call[1]] = f64_to_u64((double)src[start + n - 1u]);
-    regs[bit[1]] = 0;
-    regs[total] = f64_to_u64((double)(offset + n));
-    *budget -= n - 1u;
-    return test;
-}
+} DispatchCache;
 #endif

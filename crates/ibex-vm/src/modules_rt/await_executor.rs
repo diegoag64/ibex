@@ -51,8 +51,11 @@ pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8]) {
         && f.flags == ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE
         && matches!(code.len(), 25 | 26)
         && let Some(id) = await_executor(code)
-        && std::env::var_os("IBEX_JIT_NO_AWAIT_EXECUTOR").is_none()
     {
+        #[cfg(feature = "jit")]
+        if std::env::var_os("IBEX_JIT_NO_AWAIT_EXECUTOR").is_some() {
+            return;
+        }
         f.pad0 = AWAIT_EXECUTOR;
         f.pad1 = u32::from(id);
     }
@@ -119,9 +122,15 @@ fn tail_await_keeps_pending_reactions_order_and_exception_fallback() {
         test();
     "#;
     let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
-    let run = |jit| {
+    let run = |fast: bool| {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
-        if jit {
+        #[cfg(not(feature = "jit"))]
+        if !fast {
+            vm.state.gc_stress = 1;
+            vm.heap.gc_stress = true;
+        }
+        #[cfg(feature = "jit")]
+        if fast {
             vm.jit_hotness_threshold = 2;
             vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
         }
@@ -132,9 +141,12 @@ fn tail_await_keeps_pending_reactions_order_and_exception_fallback() {
             .modules
             .iter()
             .any(|m| m.funcs.iter().any(|f| f.pad0 == AWAIT_EXECUTOR));
+        #[cfg(not(feature = "jit"))]
+        assert!(classified);
+        #[cfg(feature = "jit")]
         assert_eq!(
             classified,
-            jit && std::env::var_os("IBEX_JIT_NO_AWAIT_EXECUTOR").is_none()
+            fast && std::env::var_os("IBEX_JIT_NO_AWAIT_EXECUTOR").is_none()
         );
         vm.fuel_spent()
     };

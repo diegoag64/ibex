@@ -98,13 +98,15 @@ int ibex_try_construct_promise_fast(
         p_v = PTAG_OBJECT | (uint64_t)p_off;
         r1_v = PTAG_OBJECT | (uint64_t)r1_off;
         r2_v = PTAG_OBJECT | (uint64_t)r2_off;
-#ifdef IBEX_JIT
         /* @ref LLP 0032.002#2.4 — no guest entry or collection until the
          * verified executor finishes or we return to ordinary dispatch. */
         enum { AWAIT_EXECUTOR = 16 }; /* modules_rt/await_executor.rs */
         if (efm->init_kind == AWAIT_EXECUTOR && !efm->aot_fn &&
+#ifdef IBEX_JIT
             vm->jit_fns && !vm->jit_fns[efid] && vm->jit_hotness &&
-            vm->jit_hotness[efid] == UINT16_MAX && (uint16_t)(cw0 >> 16) == 1u &&
+            vm->jit_hotness[efid] == UINT16_MAX &&
+#endif
+            (uint16_t)(cw0 >> 16) == 1u &&
             vm->nursery_end - vm->nursery_ptr >= 32u) {
             uint32_t input;
             memcpy(&input, cl + 24, 4);
@@ -127,7 +129,6 @@ int ibex_try_construct_promise_fast(
             /* A miss neither allocates nor publishes the callback. */
             vm->nursery_ptr = off;
         }
-#endif
     }
 
     /* Root executor on a synthetic holder frame across allocation & executor call. */
