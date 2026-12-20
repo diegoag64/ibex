@@ -237,3 +237,127 @@ pub(crate) fn prefix(
     }
     None
 }
+
+// @ref LLP 0032.003#2.3 — the forward entry resumes at the first key
+// lookup on a miss. Decode liveness only for a matching pair of calls.
+#[cfg(target_os = "macos")]
+pub(crate) fn compare_records(
+    id: u32,
+    view: &ibex_bc::format::ModuleView<'_>,
+    code: &[ibex_bc::decode::DecodedInst],
+) -> Option<(u32, CompiledCode)> {
+    use ibex_bc::{Opcode, decode::DecodedOp::*};
+    if !(30..=256).contains(&code.len()) {
+        return None;
+    }
+    let mut analysis = None;
+    for d in code {
+        let JStrictEq { target, .. } = d.op else {
+            continue;
+        };
+        if target <= d.pc {
+            continue;
+        }
+        let start = code.binary_search_by_key(&target, |x| x.pc).ok()?;
+        if code[start].opcode != Opcode::GetGlobalById8
+            || !code[start + 1..]
+                .iter()
+                .take(6)
+                .any(|x| matches!(x.op, GetGlobalById { .. }))
+        {
+            continue;
+        }
+        let fa = analysis
+            .get_or_insert_with(|| ibex_aot::analyze::analyze_function(view, id).ok())
+            .as_ref()?;
+        let Some((fields, extra, exit)) = ibex_aot::record_comparison(fa, start) else {
+            continue;
+        };
+        if !ibex_bc::decode::distinct_inline_caches(view.function_code(&fa.meta)?, code)
+            || std::env::var_os("IBEX_JIT_NO_RECORD_COMPARE").is_some()
+        {
+            return None;
+        }
+        let pc = target.try_into().ok()?;
+        let compiled = emit_scan(id, JitHelperId::RecordCompare, pc, exit, |a| {
+            a.mov_imm64(2, fields);
+            a.mov_imm64(3, extra);
+        })?;
+        return Some((pc, compiled));
+    }
+    None
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn comparing_records_rechecks_keys_and_observes_accessor_effects() {
+    // All headers use the same forward join. Leave enough plain pairs
+    // to distinguish a successful scan from eight consecutive misses.
+    let src = r#"
+        function count(a, b) {
+            let n = 0;
+            if (a.tag !== b.tag) return -1;
+            const x = Object.keys(a.data), y = Object.keys(b.data);
+            for (let i=0; i<y.length; ++i) {
+                const k = y[i];
+                if (k !== 'omit' && a.data[k] !== b.data[k]) ++n;
+            }
+            for (let j=0; j<x.length; ++j) {
+                const k = x[j];
+                if (k !== 'omit' && !(k in b.data)) ++n;
+            }
+            return n;
+        }
+        let a = {tag:0,data:{x:1,omit:0,z:'test'}};
+        let b = {tag:0,data:{x:2,omit:1,z:'test'}};
+        for (let i=0; i<28; ++i) print(count(a,b));
+        b.data.x = a.data.x;
+        print(count(a,b));
+        a.data.z = NaN;
+        print(count(a,a));
+        b.tag = 1;
+        print(count(a,b));
+        b.tag = 0;
+        delete b.data.z;
+        print(count(a,b));
+        let reads = 0;
+        let c = {tag:0, get data(){++reads; return a.data}};
+        print(count(c,a),reads);
+        const keys = Object.keys;
+        Object.keys = function(x){++reads; return keys(x)};
+        print(count(a,a),reads);
+        Object.keys = keys;
+        print(count(a,a));
+    "#;
+    let enabled = [
+        "IBEX_JIT_NO_RECORD_COMPARE",
+        "IBEX_JIT_NO_REGIONS",
+        "IBEX_JIT_NO_BASELINE",
+    ]
+    .iter()
+    .all(|key| std::env::var_os(key).is_none());
+    crate::arch::region_tests::compare_pauses(src, None, 2, 17, true);
+    if enabled {
+        use ibex_compile::{CompileOptions, compile_source};
+        use ibex_vm::{RunOutcome, Vm, VmConfig};
+        let bc = compile_source(src, &CompileOptions::default()).unwrap();
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        crate::driver_jit::install_runtime_jit(&mut vm, crate::CompileConfig::default(), 2);
+        assert!(matches!(
+            vm.run_module_stepped(bc).unwrap(),
+            RunOutcome::Completed(_)
+        ));
+        let table = vm.modules[0]
+            .jit_loops
+            .as_ref()
+            .expect("compiled comparison");
+        assert!(table[1].entry.is_some());
+        assert_eq!(table[1].misses, 0);
+    }
+}

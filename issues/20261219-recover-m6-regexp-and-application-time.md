@@ -205,3 +205,9 @@ In the [ARM64 comparison](../bench/js-engines-m6.md#short-product-loops-on-macos
 ## Returning an updated field on December 20
 
 In the [two-mini comparison](../bench/js-engines-m6.md#returning-an-updated-field-on-macos-arm64) RayTrace took 0.56% more CPU than on `f634cf44` (+0.12 to +0.94%). GraphQL, protocol parsing and React DOM SSR increased by 0.19%, 0.30% and 0.28%. Against the fixed baseline Exact shop, React TSX and the access log were up 0.53%, 0.25% and 0.32%. Continue tracking these workloads alongside the 8.63% cumulative reduction on fixed V8 work.
+
+## Enumerable record comparison on December 20
+
+The [M6 comparison](../bench/js-engines-m6.md#comparing-enumerable-fields-on-macos-arm64) flagged NavierStokes at +0.62% (+0.31 to +1.28%) versus `c6ee1eda` and −0.05% (−0.35 to +0.37%) versus `4e00e064`. Async SSE measured +0.44% (−0.65 to +1.16%) versus the parent and +0.93% (+0.40 to +1.46%) versus the fixed baseline.
+
+With two copies of each build on D, 36 rounds of NavierStokes gave +0.94% (−0.91 to +3.99%) and 56 of Async SSE gave +0.47% (−2.23 to +2.12%) against the parent. Both point estimates are still positive. The repeats leave the size of any regression uncertain.

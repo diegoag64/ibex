@@ -2,6 +2,13 @@
 use crate::abi::VmState;
 
 unsafe extern "C" {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn ibex_jit_record_compare(
+        vm: *mut VmState,
+        fp: *mut crate::abi::CallFrame,
+        layout: u64,
+        extra: u64,
+    ) -> u32;
     pub(super) fn ibex_try_iter_open_fast(
         vm: *mut VmState,
         cage: *mut u8,

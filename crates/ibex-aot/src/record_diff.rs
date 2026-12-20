@@ -301,7 +301,7 @@ pub(crate) fn emit(out: &mut String, helpers: &mut String, ctx: &EmitCtx<'_>, st
         return;
     }
     if let Some((calls, scan, fused, exit)) = recognize(ctx.fa, start) {
-        let helper = include_str!("record_diff.c");
+        let helper = include_str!("../../ibex-vm/src/dispatch_record_diff.h");
         if !helpers.contains("static int ibex_aot_record_differences(") {
             helpers.push_str(helper);
         }
@@ -376,4 +376,23 @@ fn recognize(fa: &FuncAnalysis, start: usize) -> Option<([Call; 2], Scan, u8, us
     }
     let fused = u8::from(changed.fused_backedge) + u8::from(missing.fused_backedge);
     Some((calls, changed, fused, r.pc()?))
+}
+
+/// @ref LLP 0004#enumerable-record-comparisons — same proof as the AOT emitter.
+/// Return the live register and PIC indices for two field sources. The
+/// optional string index is one-based. Zero means no excluded key.
+pub fn record_comparison(fa: &FuncAnalysis, start: usize) -> Option<(u64, u64, u32)> {
+    let ([a, b], scan, fused, exit) = recognize(fa, start)?;
+    let fields = u64::from_le_bytes([
+        a.global_ic,
+        a.method_ic,
+        a.source.base,
+        a.source.field?.1,
+        b.source.base,
+        b.source.field?.1,
+        scan.counter,
+        fused,
+    ]);
+    let extra = u64::from(a.method) | (scan.skip.map_or(0, |s| u64::from(s) + 1) << 16);
+    Some((fields, extra, exit.try_into().ok()?))
 }

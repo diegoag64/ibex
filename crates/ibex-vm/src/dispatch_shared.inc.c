@@ -393,6 +393,14 @@ L_jstrict_eq_body: {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        /* @ref LLP 0032.003#2.3 — forward entry before a pair of key scans. */
+        if (sh_rel > 0 && ip[sh_rel] == OP_GET_GLOBAL_BY_ID8 && vm->jit_loops) {
+            ip += sh_rel;
+            sh_u32 = fp->fn_id;
+            goto L_try_jit_region;
+        }
+#endif
         NEXT_AT(ip + sh_rel);
     }
 #ifdef IBEX_JIT

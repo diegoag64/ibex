@@ -1171,4 +1171,18 @@ int32_t ibex_jit_rest_index(VmState *vm, CallFrame *fp, uint64_t *out, uint64_t 
 miss:
     return ibex_aot_dispatch_interpreted(vm, fp, fp->fn_id, out);
 }
+
+/* @ref LLP 0032.003#2.3 — decode the two proved field sources and
+ * the accumulator, then check every live value in the shared scan. */
+#include "dispatch_record_diff.h"
+uint32_t ibex_jit_record_compare(VmState *vm, CallFrame *fp, uint64_t layout, uint64_t extra) {
+    uint8_t global = layout, method = layout >> 8, a = layout >> 16, left = layout >> 24;
+    uint8_t b = layout >> 32, right = layout >> 40, acc = layout >> 48, fused = layout >> 56;
+    const Pic4 *ics = vm->funcs[fp->fn_id].ics;
+    uint64_t *regs = fp->regs;
+    uint64_t skip = extra >> 16;
+    return ibex_aot_record_differences(vm, vm->cage_base, &ics[global], &ics[method], (uint16_t)extra,
+        regs[a], &ics[left], regs[b], &ics[right], skip ? vm->mod_strings[skip - 1] : 0u,
+        skip != 0, fused, &regs[acc], &vm->fuel_budget_left);
+}
 #endif

@@ -82,6 +82,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_native_regexp.h");
     println!("cargo:rerun-if-changed=src/dispatch_compact.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_ctor_inline.h");
+    println!("cargo:rerun-if-changed=src/dispatch_record_diff.h");
     println!("cargo:rerun-if-changed=src/dispatch_mega.h");
     println!("cargo:rerun-if-changed=src/dispatch_cached_fields.h");
     println!("cargo:rerun-if-changed=src/dispatch_map_lookup.h");

@@ -1,8 +1,4 @@
 //! Runtime VM hooks for `crates/ibex-ssa` (shared between Arm A AOT `.o` and Arm B opt-in JIT).
-//!
-//! Separated into its own module to keep `vm.rs`, `aot_rt.rs`, and `dispatch_abi.h` cleanly under
-//! the 1,500-line cap while keeping every `--features jit` runtime hook `0 B` in default/iOS builds.
-//!
 //! @ref LLP 0029#31-dedicated-vm-owned-jit_root_stack-never-extending-fp-regsbc_num_regs — dedicated GC-traced jit_root_stack
 //! @ref LLP 0029#32-explicit-deopt-trampoline-osr-entry-leaf-entry-fuel--jit_depth-fallback — explicit deopt trampoline
 
@@ -89,7 +85,7 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + 9 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+    + 10 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
     + 16 * cfg!(feature = "jit") as usize
     + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
@@ -253,6 +249,8 @@ pub enum JitHelperId {
     ByteReader,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     RestIndex,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    RecordCompare,
 }
 
 #[cfg(feature = "jit")]
@@ -1103,6 +1101,8 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(byte_reader::read as *const core::ffi::c_void),
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         SyncPtr(scans::ibex_jit_rest_index as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_record_compare as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }
