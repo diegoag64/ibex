@@ -333,21 +333,28 @@ impl<'a> Arm64Asm<'a> {
             self.b_cond(ArmCond::Ne, miss);
         }
         self.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
+        // @ref LLP 0032.001#2.3 — only an exact capacity makes every
+        // header bit outside the flags byte part of a single equality.
+        if let Some(cap) = exact {
+            if cap < u32::from(min) || cap > u32::from(u16::MAX) {
+                self.b(miss);
+                return;
+            }
+            let expected = (u64::from(shape) << 32) | (u64::from(cap) << 16) | u64::from(CELL_OBJECT);
+            self.ldr_x(X_SCR1, X_SCR2, 0);
+            self.mov_imm64(X_SCR3, expected);
+            self.eor_x(X_SCR1, X_SCR1, X_SCR3);
+            self.ins(0xF270_DC1F | (X_SCR1 << 5)); // TST Xn, #0xffffffffffff00ff
+            self.b_cond(ArmCond::Ne, miss);
+            return;
+        }
         self.ldrb_w(X_SCR1, X_SCR2, 0);
         self.cmp_w_imm(X_SCR1, u32::from(CELL_OBJECT));
         self.b_cond(ArmCond::Ne, miss);
-        if exact.is_some() || min != 0 {
+        if min != 0 {
             self.ldrh_w(X_SCR1, X_SCR2, 2);
-            if let Some(cap) = exact {
-                if cap < u32::from(min) {
-                    self.b(miss);
-                }
-                self.cmp_w_const(X_SCR1, X_SCR3, cap);
-                self.b_cond(ArmCond::Ne, miss);
-            } else {
-                self.cmp_w_const(X_SCR1, X_SCR3, u32::from(min));
-                self.b_cond(ArmCond::Cc, miss);
-            }
+            self.cmp_w_const(X_SCR1, X_SCR3, u32::from(min));
+            self.b_cond(ArmCond::Cc, miss);
         }
         self.ldr_w(X_SCR1, X_SCR2, 4);
         self.cmp_w_const(X_SCR1, X_SCR3, shape);
@@ -621,6 +628,26 @@ impl<'a> Arm64Asm<'a> {
     pub fn fcvtzs_x_d(&mut self, xd: u32, dn: u32) {
         self.ins(0x9E78_0000 | (dn << 5) | xd);
     }
+}
+
+#[test]
+fn exact_header_skips_only_flags_and_rejects_impossible_capacities() {
+    let emit = |exact| {
+        let mut buf = CodeBuf::new();
+        let miss = buf.new_label();
+        Arm64Asm::new(&mut buf).guard_shape(0xabcd_1234, 2, exact, true, miss);
+        buf.bind(miss);
+        buf.hot.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect::<Vec<_>>()
+    };
+    let code = emit(Some(2));
+    // Load the header, materialize all four halfwords, XOR and mask.
+    assert_eq!(code[1], 0xf940_016a);
+    assert_eq!(code[2..6].iter().map(|w| (w >> 5) & 0xffff).collect::<Vec<_>>(),
+               [u32::from(crate::abi::CELL_OBJECT), 2, 0x1234, 0xabcd]);
+    assert_eq!(&code[6..8], &[0xca0c_014a, 0xf270_dd5f]);
+    assert!(!emit(None).contains(&0xf270_dd5f));
+    assert_eq!(emit(Some(1)).len(), 2);
+    assert_eq!(emit(Some(65536)), emit(Some(1)));
 }
 
 #[test]

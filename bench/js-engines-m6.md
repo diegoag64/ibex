@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 20, 2026, [reusing checked fields across instance tests](#reusing-checked-fields-across-instance-tests) and combining ARM64 header checks reduced CPU time on fixed EarleyBoyer by 2.29% across three M6 Macs. Total CPU time across 13 applications was little changed. Both Bun and Node still scored higher on EarleyBoyer.
+
 On December 20, 2026, [reading dense JSON rows](#reading-dense-json-rows) cut position-feed execution time by 2.90% across three M6 Macs and 5.13% on 450b with the JIT. With JIT support excluded, the gains were 3.18% and 2.48% respectively. Fixed RegExp took more CPU on both architectures.
 
 On December 20, 2026, [forwarding through an ARM64 method](#forwarding-through-an-arm64-method) cut fixed Richards CPU time by 9.30% across 60 M6 pairs. All three Macs retired about 7.8% fewer instructions. In the full V8-v7 suite, Ibex beat both Bun and Node on 3 of 8 tests on each of minis E and F and on 5 of 8 on Ryzen 450b. Richards still trails Bun on all three.
@@ -13729,4 +13731,124 @@ The standard harness also ran the first ten applications 48 times per engine. Wh
 |---|---:|---:|---:|---:|
 | M6 E | 3/8 | 4/13 | 4/13 | 10/13 |
 | M6 F | 3/8 | 2/13 | 3/13 | 11/13 |
+| Ryzen 450b | 6/8 | 3/13 | 4/13 | 13/13 |
+
+## Reusing checked fields across instance tests
+
+The macOS ARM64 JIT can now read a constructor once when testing two objects against it. Previously the compiler discarded the first read at every `instanceof`. On the path that stays in compiled code, both ways to check the type only read the heap. A custom hook or proxy still takes control at the original test. An intervening getter or store can still force a fresh lookup.
+
+The ARM64 JIT also checks an object's kind, exact inline capacity and full shape together. A single header read ignores the flags byte. A minimum capacity still requires a separate bounds check. Both changes leave interpreter-only builds, including Exact's Android and iOS configuration, unchanged.
+
+In the first 24 pairs across three M6 Macs, the final build used **2.29% less CPU for EarleyBoyer** (95% interval 1.72 to 3.16% less). EarleyBoyer retained all eight compiled instance tests. On D, the number of global loads fell from 38 to 29 and shape checks from 84 to 75. Hot code fell from 37,936 to 36,928 bytes. Four runs per build with the macOS process counters showed 3.03% fewer retired instructions.
+
+### What changed on each architecture
+
+The x86-64 JIT already recognizes two adjacent instance checks and uses the first lookup in both. It needs both constructor loads to recognize that pattern. Removing the second load earlier in compilation took **342.36% more CPU** on 450b in 24 pairs (+341.64 to +344.83%). We excluded this trial from the final x86-64 build. The final build’s ELF `.text` section matches the parent byte for byte. The two files differ in 20 build ID bytes and 81 bytes of `.data.rel.ro`.
+
+The first three RayTrace trials tested field checks, smaller three-field receivers and layout of the initializer cache hit. The strongest clear result was 0.32% less CPU on D. We kept all three out of the final build. Separate sampling on D put 30.4% and 24.5% of EarleyBoyer samples in two generated functions and 13.1% in the pair constructor helper. This led to the instance test trials. On Ryzen, tracing code addresses again after the JIT moved trained functions reduced unmatched RayTrace samples to 2.5%.
+
+In a second screen we rotated the parent and three alternatives 20 times per Mac. The table gives median paired CPU changes on fixed EarleyBoyer. Negative values favor the change.
+
+| Change | D | E | F | Combined, 95% interval |
+|---|---:|---:|---:|---:|
+| Reuse checked fields | −1.72% | −3.17% | −1.52% | −1.65% (−1.78 to −1.55) |
+| Also load the cache entry early | −2.11% | −5.96% | −2.02% | −2.15% (−2.33 to −1.99) |
+| Reuse fields and check the header once | −2.41% | −4.08% | −2.45% | −2.47% (−2.56 to −2.34) |
+
+We chose the last row. Its improvement over reusing fields alone was 0.76% (0.60 to 0.88% less CPU). The early cache load was less consistent. Its first scratch build clobbered the cache address and failed before timing. The table uses the corrected version.
+
+### Parent comparison
+
+We built [93e50bda](https://github.com/expo/ibex/commit/93e50bda10a3f44edc458c72f3672293a18b9469) and the changes with Rust 1.99.1 and `cargo build --offline --locked --release -p ibex-cli --features jit --bin ibex3`. Both ran the same bytecode with `--jit --print-fuel`, plus `--no-lockdown --max-heap-mb 512` for fixed V8-v7 work. For each workload we randomized the launch order, then reversed it in the next round. We checked output and fuel on every run. EarleyBoyer checks its results internally and used 126,839,197 ticks. The [data file](results-js-engines-m6-jit-followup.json) records the inputs, builds, launch order and timings under `instanceFacts`.
+
+We sum process CPU time across the workloads within each round before taking the ratio. Intervals use 4,000 bootstrap samples of the paired host and round observations with seed 6062. They describe these measurements on shared machines. Load varied sharply during the run, especially on D and F. The intervals for individual workloads have no adjustment for multiple comparisons.
+
+| Three M6 Macs | Pairs | Median CPU change | 95% interval |
+|---|---:|---:|---:|
+| Eight fixed workloads | 24 | −0.75% | −1.95 to −0.45% |
+| EarleyBoyer | 24 | −2.29% | −3.16 to −1.72% |
+| RayTrace | 24 | −0.54% | −3.52 to +7.89% |
+| Splay | 24 | +0.12% | −0.33 to +0.95% |
+| All 13 applications | 180 | −0.02% | −0.16 to +0.08% |
+
+For the same 13 applications the change was −0.02% on D, −0.19% on E and +1.16% on F. All three intervals included zero. On 450b the initial eight fixed-work pairs per item showed 0.48% less CPU overall. The 60 application pairs showed a change of −0.16% (−0.48 to +0.20%). Since the executable code on 450b stayed the same, we treated the apparent individual gains and losses there as a reason to run more controls.
+
+### Repeat measurements
+
+We rotated two copies each of the parent and final executable, checking their hashes and summing both copies of each build within a round. This gives another comparison with the parent and two comparisons between identical files.
+
+| Process CPU time | Rounds | Final vs parent | Parent copies | Final copies |
+|---|---:|---:|---:|---:|
+| D, eight fixed workloads | 24 | +0.81% (−0.67 to +1.75) | +0.96% (−0.91 to +3.07) | −1.60% (−3.28 to +1.49) |
+| D, EarleyBoyer | 24 | −2.15% (−4.63 to +0.41) | +0.24% (−3.79 to +5.62) | −1.77% (−6.43 to +0.34) |
+| E and F, EarleyBoyer | 40 | −1.39% (−2.32 to −0.33) | −2.71% (−4.98 to +0.91) | −0.04% (−2.50 to +2.30) |
+| D, all 13 applications | 40 | −1.04% (−1.79 to +1.49) | +0.32% (−2.65 to +2.20) | +0.66% (−2.14 to +3.07) |
+| E and F, all 13 applications | 80 | −0.19% (−0.93 to +0.68) | −0.69% (−1.77 to +0.20) | −1.22% (−1.73 to +0.03) |
+| 450b, Crypto | 48 | −0.46% (−0.82 to +0.21) | −0.25% (−0.90 to +0.30) | +0.17% (−0.14 to +0.56) |
+| 450b, Splay | 48 | +0.25% (−0.37 to +0.49) | −0.10% (−0.44 to +0.40) | +0.26% (−0.26 to +0.77) |
+| 450b, Prettier | 48 | +0.41% (+0.16 to +0.78) | −0.12% (−0.40 to +0.31) | +0.51% (+0.21 to +0.75) |
+
+Across all 64 Mac rotations with two copies of each build, EarleyBoyer used 1.51% less CPU (−2.62 to −0.49%). The two parent copies differed by −1.19% (−3.59 to +1.03%) and the two final copies by −0.55% (−2.63 to +0.78%). The reduction across all eight workloads in the first experiment did not repeat clearly on D. Across 120 rotations of the 13 applications the change was −0.32% (−1.15 to +0.58%).
+
+On E and F, shop-page execution took 1.74% longer in the copy comparison (+0.23 to +3.99%). A repeat of 320 rotations changed this to +0.31% (−0.01 to +0.56%). Increasing the number of timed calls from eight to 128 gave −0.48% (−0.79 to −0.14%) across another 192 rotations. Neither build compiled any guest functions in either version of this workload. We found no consistent shop-page slowdown.
+
+On 450b the initial Crypto gain and Splay loss both had intervals spanning zero on repeat. Prettier changed direction from −0.59% in the first 60 pairs to +0.41% in 48 rotations. Two identical copies of the final build differed by +0.51% in those same rotations. We found no repeatable x86-64 loss. Compiler traces for EarleyBoyer, RayTrace, Richards and DeltaBlue matched the parent in instruction listings and code sizes.
+
+### Timed scores and validation
+
+The standard V8-v7 run below keeps all eight workloads. As a second check, we selected one suite at a time just before the runner began. Twelve runs per engine rotated in blocks of four. Each block changed the order of the parent, the final build, Bun and Node. Across 24 EarleyBoyer rotations on E and F, the median paired score rose 1.98% (−0.38 to +7.20%). The fixed-work CPU saving is clearer than the timed score change. Both peers remain faster on EarleyBoyer.
+
+| Workload | Parent | Final | Bun | Node | Paired score change |
+|---|---:|---:|---:|---:|---:|
+| E, EarleyBoyer | 23393.5 | 23016.5 | 145454.5 | 127003.5 | +1.36% (−13.38 to +6.01) |
+| F, EarleyBoyer | 22180.0 | 24704.5 | 124736.0 | 137215.5 | +6.05% (−0.82 to +13.81) |
+| 450b, EarleyBoyer | 56847.0 | 56640.0 | 73257.5 | 71904.5 | −0.11% (−0.66 to +0.15) |
+| E, Splay | 75749.5 | 71748.5 | 65422.5 | 103506.0 | −1.38% (−10.58 to +0.32) |
+| F, Splay | 49664.5 | 55874.0 | 43185.0 | 74079.0 | +10.78% (−0.32 to +18.59) |
+
+The isolated Splay score changed by +0.32% (−2.79 to +9.07%) across E and F. Ibex beat Bun and trailed Node on both Macs in that test. In the complete suite it beat both on F and trailed Bun on E. We kept both measurements. A run that starts with Splay has different warm-up and heap history.
+
+### Correctness checks
+
+A separate script changed constructor bindings, replaced prototypes, froze and sealed records, passed primitives and deeper chains, and exercised getters, a proxy and a throwing `Symbol.hasInstance`. The two builds agreed with Node and Bun. All 40 Ibex runs across the four machines used 6,061 ticks. We ran each build in the interpreter and with a JIT threshold of four, including separate runs with global reuse disabled, the ARM instance prediction disabled and garbage collection stress enabled. A compiler trace on E confirmed that the second type test reused the first constructor. The test following a write still had its own lookup.
+
+On D, 236 compiler tests and 291 VM tests passed with JIT support. On 450b the counts were 887 and 285. Both hosts passed Clippy with warnings denied, three fuel and out-of-memory tests, 83 conformance tests with and without GC stress, five library tests and 107 active Test262 core cases. We ran the JavaScript suites in the interpreter and with the lowered JIT threshold. For the Android and iOS configuration, see [Exact's dependency check and the Android measurements](jitless-arm-mobile.md#android-at-exacts-eb230598-pin).
+
+### Per-workload comparison with Bun 1.5.0 and Node 26.15.1
+
+Each cell lists Ibex with the JIT, Bun and Node, in that order. Bold indicates that Ibex strictly beat both. The V8-v7 scores use three rotations per engine with higher scores better. Application execution times use milliseconds with lower times better. The first ten use 32 rounds with high-resolution clocks. The three smaller applications use the standard harness with 36 samples, two warm-ups and eight inner runs.
+
+| V8-v7 | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| Richards | 15247 / 99654 / 69270 | 16098 / 103513 / 89300 | **46355 / 46239 / 37367** |
+| DeltaBlue | 16959 / 150756 / 190704 | 17620 / 171464 / 223228 | **98721 / 67659 / 87302** |
+| Crypto | 38553 / 161380 / 80129 | 48212 / 167496 / 117840 | **58329 / 53837 / 48134** |
+| RayTrace | 34187 / 315827 / 196097 | 44207 / 346315 / 246416 | 76293 / 109666 / 104042 |
+| EarleyBoyer | 25731 / 169599 / 147229 | 33460 / 178218 / 199240 | 56130 / 72257 / 68510 |
+| RegExp | **48052 / 46642 / 21114** | **61583 / 49235 / 23275** | **18510 / 17984 / 10393** |
+| Splay | 64085 / 73880 / 35139 | **77799 / 72377 / 30091** | **45032 / 25979 / 17358** |
+| NavierStokes | **101209 / 72271 / 71232** | **121391 / 75905 / 55502** | **69006 / 42950 / 48182** |
+
+| Application | M6 E | M6 F | Ryzen 450b |
+|---|---:|---:|---:|
+| react-tsx-native | 6.256 / 4.362 / 8.855 | 6.229 / 4.357 / 8.827 | **12.729 / 13.040 / 29.524** |
+| react-dom-ssr | 14.699 / 8.867 / 12.309 | 14.707 / 8.866 / 12.271 | 42.939 / 31.944 / 38.224 |
+| edge-api-hono | **2.729 / 2.827 / 3.177** | **2.724 / 2.835 / 3.181** | 11.225 / 9.491 / 13.636 |
+| graphql-engine | 20.006 / 13.506 / 14.288 | 19.989 / 13.604 / 14.331 | **46.066 / 46.812 / 50.334** |
+| search-etl-minisearch | 16.857 / 14.102 / 18.942 | 16.832 / 14.112 / 18.896 | 44.168 / 41.700 / 55.745 |
+| css-linter-postcss | 12.482 / 6.539 / 7.091 | 12.478 / 6.521 / 7.050 | 30.376 / 22.208 / 31.188 |
+| prettier-format-js | 47.354 / 27.688 / 28.231 | 47.329 / 27.717 / 28.130 | 119.076 / 102.716 / 97.956 |
+| async-sse-pipeline | 2.506 / 1.782 / 2.535 | 2.497 / 1.783 / 2.515 | 7.932 / 5.900 / 9.305 |
+| protocols-msgpack-xml-csv | 24.029 / 12.010 / 14.253 | 24.023 / 12.062 / 14.426 | 53.470 / 40.099 / 52.997 |
+| spatial-delaunay-rbush | 14.414 / 8.649 / 10.539 | 14.392 / 8.683 / 10.539 | 26.533 / 21.710 / 33.490 |
+| exact3-shop-page | **0.142 / 0.150 / 0.232** | **0.143 / 0.150 / 0.232** | **0.440 / 0.443 / 0.747** |
+| server-access-log | **0.308 / 0.326 / 0.542** | **0.308 / 0.325 / 0.542** | **0.971 / 1.195 / 2.023** |
+| server-position-feed | 0.414 / 0.367 / 0.602 | 0.414 / 0.367 / 0.606 | 1.208 / 0.985 / 1.722 |
+
+The standard harness also ran the first ten applications 48 times per engine. Whole-process time includes startup. The counts exclude the V8-v7 composite. The data file includes source and executable hashes.
+
+| Host | V8-v7 | Standard execution | Higher-resolution execution | Whole process |
+|---|---:|---:|---:|---:|
+| M6 E | 2/8 | 2/13 | 3/13 | 10/13 |
+| M6 F | 3/8 | 2/13 | 3/13 | 10/13 |
 | Ryzen 450b | 6/8 | 3/13 | 4/13 | 13/13 |
