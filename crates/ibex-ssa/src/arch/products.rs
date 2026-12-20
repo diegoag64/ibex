@@ -11,6 +11,9 @@ use crate::hir::{
 };
 use crate::lir::Loc;
 
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(super) mod entry;
+
 pub(super) struct Product {
     pub(super) src: ValId,
     pub(super) dst: ValId,

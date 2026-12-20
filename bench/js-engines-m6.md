@@ -14286,3 +14286,17 @@ The x86-64 JIT could already recognize a counted loop that calls methods on cons
 Each mini completed 12 fixed-work and 54 application rounds with all three builds. The parent JIT is unchanged from `25fdd721`. A separate 36-round DeltaBlue comparison on one mini measured −23.12% (−23.81 to −21.60%) relative to the same executable with `IBEX_JIT_NO_COPY_WALK=1`. Median retired instructions fell from 34.61 billion to 25.70 billion. All answers and fuel totals matched. Entries are median paired ratios, summing workloads per round for totals. Intervals use 4,000 bootstrap samples of complete rotations within each host.
 
 On 450b the x86-64 JIT measured −0.22% (−0.70 to +0.24%) for the fixed suite and −0.25% (−0.37 to −0.02%) for applications against the parent. See `armCopyWalk` in the [raw results](results-js-engines-m6-jit-followup.json) and the [regression log](../issues/20261219-recover-m6-regexp-and-application-time.md).
+
+## Short product loops on macOS ARM64
+
+The ARM64 JIT now recognizes the same bounded product loops as the x86-64 JIT at function entry. It can start directly from the arguments and run up to 64 updates. A failed check restores the original elements before returning to the normal entry. See [LLP 0032.003 §2.2](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md).
+
+| Process CPU on two M6 minis | vs. `04e81dac` | vs. fixed `4e00e064` |
+| --- | ---: | ---: |
+| Crypto | −8.64% (−12.80 to −5.90%) | −8.39% (−12.53 to −6.36%) |
+| All eight fixed V8 workloads | −0.85% (−2.32 to −0.11%) | −8.60% (−9.49 to −6.56%) |
+| All 13 applications | +0.43% (−0.84 to +0.80%) | −0.11% (−0.64 to +0.54%) |
+
+Both machines had other build traffic. Separate 39-round comparisons on each machine isolated the entry path using `IBEX_JIT_NO_PRODUCT_ENTRY=1` on the same binary. Enabling it took **10.03% less CPU** on Crypto (−12.07 to −6.43%), with individual medians of −10.25% and −9.54%. Retired instructions fell from 17.70 billion to 16.02 billion on both machines. The suite comparisons used 15 and 12 fixed-work rounds and 54 and 48 application rounds respectively. All answers and fuel totals matched. Entries are median paired ratios, summing workloads per round for totals. Intervals use 4,000 bootstrap samples of complete rotations within each host and experiment.
+
+On 450b, repeat comparisons against the parent with two copies of each binary measured −0.08% (−0.27 to +0.05%) across all applications. Splay remained slower by 0.69% (+0.52 to +1.18%). See `armProductEntry` in the [raw results](results-js-engines-m6-jit-followup.json) and the [Linux](../issues/20261219-recover-linux-regexp-and-postcss-cpu.md) and [ARM64](../issues/20261219-recover-m6-regexp-and-application-time.md) regression logs.

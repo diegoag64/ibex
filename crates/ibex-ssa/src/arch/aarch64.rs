@@ -152,6 +152,8 @@ pub fn emit_aarch64(
                 || packed_doubles() && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
     };
     em.emit_prologue();
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    em.try_product_entry();
     let nullish = type_test::nullish_branches(hir);
     for bi in 0..hir.blocks.len() {
         em.emit_block(bi, nullish.get(bi).copied().flatten())?;
@@ -618,7 +620,6 @@ impl<'a> Arm64Emitter<'a> {
         self.buf.set_section(Section::Hot);
         self.buf.bind(lbl_done);
     }
-
     fn emit_block(&mut self, bi: usize, nullish: Option<ValId>) -> Result<(), String> {
         self.buf.set_section(Section::Hot);
         let lbl = self.bb_labels[bi];
@@ -694,8 +695,7 @@ impl<'a> Arm64Emitter<'a> {
                     let target_pc = self.hir.blocks[then_bb.0 as usize].bc_pc;
                     self.emit_backedge_fuel(target_pc, then_bb.0 as usize);
                 }
-                let tlbl = self.bb_labels[then_bb.0 as usize];
-                Arm64Asm::new(&mut self.buf).b(tlbl);
+                Arm64Asm::new(&mut self.buf).b(self.bb_labels[then_bb.0 as usize]);
 
                 self.buf.bind(lbl_else);
                 self.emit_edge_moves(else_bb.0 as usize, &else_args);
@@ -703,8 +703,7 @@ impl<'a> Arm64Emitter<'a> {
                     let target_pc = self.hir.blocks[else_bb.0 as usize].bc_pc;
                     self.emit_backedge_fuel(target_pc, else_bb.0 as usize);
                 }
-                let elbl = self.bb_labels[else_bb.0 as usize];
-                Arm64Asm::new(&mut self.buf).b(elbl);
+                Arm64Asm::new(&mut self.buf).b(self.bb_labels[else_bb.0 as usize]);
             }
             Terminator::Deopt { deopt } => {
                 let dlbl = self.alloc_deopt_stub(deopt);

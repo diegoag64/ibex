@@ -197,3 +197,7 @@ In the [no-JIT decimal trial](../bench/js-engines-m6.md#reusing-decimal-inputs-i
 ## Array field copies on December 20
 
 In the [field copy comparison](../bench/js-engines-m6.md#copying-fields-in-a-packed-array-on-macos-arm64), NavierStokes used 0.39% more CPU than the parent (+0.12 to +0.59%). Against fixed `4e00e064`, Splay was +1.10%, Exact shop +0.77%, React server rendering +0.25%, React TSX +0.37% and access log +0.46%. No application showed a clear increase against the parent across both hosts. On the first mini, repeat runs of RegExp (114 rotations) and Exact shop, Prettier and React server rendering (96) found no increase against either the parent or the same binary with the new loop disabled.
+
+## Short product loops on December 20
+
+In the [ARM64 comparison](../bench/js-engines-m6.md#short-product-loops-on-macos-arm64), Prettier measured +0.81% process CPU (+0.009 to +3.22%) against `04e81dac`, and the SSE pipeline measured +1.28% (+0.11 to +6.13%) against fixed `4e00e064`. Both minis had concurrent build activity. Neither increase appeared against both references, and the total over all 13 applications had intervals spanning zero. Recheck these two under quieter conditions.

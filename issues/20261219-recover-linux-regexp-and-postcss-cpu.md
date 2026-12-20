@@ -65,3 +65,9 @@ On 450b the [shared compiler proof](../bench/js-engines-m6.md#short-list-appends
 ## Conditional updates on December 20
 
 On 450b, React TSX used 1.39% more CPU (+0.15 to +2.15%) than fixed `4e00e064` in the [conditional update comparison](../bench/js-engines-m6.md#conditional-updates-on-macos-arm64). No individual application had a clear increase against `1570d4c7` in the same 54 rounds. Retain the fixed comparison on the next change to the shared method decoder.
+
+## Short product loops on December 20
+
+**Splay remains slower on 450b.** Moving the entry proof into a common module changed the x86-64 binary. In the [short product loop comparison](../bench/js-engines-m6.md#short-product-loops-on-macos-arm64), 27 rounds of fixed work against `04e81dac` gave +0.76% on Splay (+0.70 to +0.90%), +1.31% on Crypto, +0.35% on RayTrace and +0.54% on Richards. Repeating these four workloads for 32 rotations with two copies per build gave +0.69% on Splay (+0.52 to +1.18%) and +0.24% on Crypto (+0.005 to +0.66%). The intervals for the other two included zero.
+
+Across the first 120 application rounds in two runs the total was +0.49% (+0.33 to +0.67%). Exact shop, GraphQL, Prettier, protocol parsing and React TSX flagged. In 84 rotations of two copies per build the total was −0.08% (−0.27 to +0.05%) and none of those five increases repeated. React DOM SSR measured +0.36% (+0.06 to +0.59%). Preserve the fixed bytecode and the copy controls when checking layout sensitivity on later builds.
