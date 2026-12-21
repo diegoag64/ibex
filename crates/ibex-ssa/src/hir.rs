@@ -641,6 +641,9 @@ pub struct HirFunction {
     /// @ref LLP 0032.002#2.4 — live chained calls in a loop without handlers.
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     pub(crate) factory_loop: bool,
+    /// @ref LLP 0032.003#2.1 — keep the calls surrounding a receiver update in compiled code.
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    pub(crate) repeated_methods: bool,
     /// @ref LLP 0032.003#2.1 — function ID and register count of each omitted predicate frame.
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     pub(crate) type_frames: Vec<(u32, u16)>,
@@ -687,6 +690,8 @@ impl HirFunction {
             own_store_pcs: Vec::new(),
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             factory_loop: false,
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            repeated_methods: false,
             #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
             type_frames: Vec::new(),
             string_slices: Vec::new(),

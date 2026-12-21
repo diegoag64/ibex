@@ -331,7 +331,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         let mut length = None;
         let mut static_leaves = None;
         let mut recompile_body = Vec::new();
-        #[cfg(all(unix, target_arch = "x86_64"))]
+        #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
         let mut method_loop = false;
         #[cfg(all(unix, target_arch = "x86_64"))]
         let mut table_candidate = false;
@@ -411,21 +411,21 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 || crate::arch::x86_64_baseline::access::loop_methods::indexed_call(vm, mod_id, fn_id, &insts); }
             finalized_record = cfg!(all(unix, target_arch = "x86_64")) && meta.exc_count == 0 && crate::build_cfg::rebuild::finalized_record(m, fn_id, &insts);
             let probe = if state_filter && meta.exc_count != 0 { CallProbe::ProtectedEntry } else { CallProbe::Entry };
-            // @ref LLP 0032.002#2.4 — sample infrequent receivers before fixing slot guards.
+            // @ref LLP 0032.003#2.1 — sample readers and repeated updates before fixing slot guards.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            let readers = !force_ssa && meta.exc_count == 0
-                && crate::arch::aarch64::call::readers::candidate(vm, mod_id, fn_id, code, &insts);
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if !recompiling && threshold.is_none() && env_max_fn.is_none() && env_only_fn.is_none()
-                && (readers || (meta.exc_count == 0 && meta.num_ics > 32 && meta.code_len <= 1280
-                    && crate::build_calls::factory_loop(&insts)))
-                && vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?.defer_once((mod_id, fn_id))
             {
-                vm.modules[mod_id as usize].jit_hotness[fn_id as usize] = if readers { 384 } else { 768 };
-                return None;
+                let eligible = !force_ssa && meta.exc_count == 0;
+                let readers = eligible && crate::arch::aarch64::call::readers::candidate(vm, mod_id, fn_id, code, &insts);
+                method_loop = eligible && crate::arch::aarch64::call::readers::updates(code, &insts);
+                if !recompiling && threshold.is_none() && env_max_fn.is_none() && env_only_fn.is_none()
+                    && (method_loop || readers || meta.exc_count == 0 && meta.num_ics > 32 && meta.code_len <= 1280 && crate::build_calls::factory_loop(&insts))
+                    && vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?.defer_once((mod_id, fn_id))
+                {
+                    vm.modules[mod_id as usize].jit_hotness[fn_id as usize] = if method_loop { 6144 } else if readers { 384 } else { 768 };
+                    return None;
+                }
+                force_ssa |= readers || method_loop;
             }
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            { force_ssa |= readers; }
             let mut try_ssa = finalized_record || force_ssa || (crate::build_cfg::quick_profitability_precheck(&insts)
                 && !(filter && call_heavy(&insts, probe)));
             // @ref LLP 0032.003#2.1 — two field selectors followed by an argument choice.
@@ -628,7 +628,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             compile_cfg.build.despec_pcs = pcs.clone();
         }
         compile_cfg.build.guard_bit_calls = force_ssa && length.is_none() && env_only_fn.is_none();
-        #[cfg(all(unix, target_arch = "x86_64"))]
+        #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
         { compile_cfg.build.method_loop = method_loop; force_ssa |= method_loop; }
         let require_factory = finalized_record && !compile_cfg.build.skip_profitability
             && !force_ssa && snap.mono_callees.is_empty();

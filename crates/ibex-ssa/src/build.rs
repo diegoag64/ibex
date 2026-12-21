@@ -144,12 +144,12 @@ pub fn build_hir(
     // @ref LLP 0032.003#2.1 — both hints still require live array guards.
     let live = snap.live_realm && handlers.is_empty();
     let factory_loop = live && crate::build_calls::factory_loop(&insts);
-    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-    { hir.factory_loop = factory_loop; }
     let receiver = live.then(|| crate::build_calls::indexed_receiver(&insts)).flatten();
     let indexed = receiver.or_else(|| if factory_loop { factory::indexed(&insts) } else { None });
     let repeated = cfg.method_loop && snap.live_realm && handlers.is_empty()
         && crate::build_inline_helpers::repeated_methods(&insts);
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    { hir.factory_loop = factory_loop; hir.repeated_methods = repeated; }
     let packed = ibex_heap::ElementsKind::PackedValues as u8;
     // @ref LLP 0032.001#2.1 — keep OSR, handlers and recompilation on the complete graph.
     let cold_scanner = !cfg.skip_profitability && snap.live_realm && handlers.is_empty()

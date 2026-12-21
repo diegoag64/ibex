@@ -22,6 +22,10 @@ fn string_or_bigint(a: &mut Arm64Asm<'_>) {
 impl Arm64Emitter<'_> {
     // @ref LLP 0032.003#2.1 — coercion resumes at the comparison after the read.
     pub(super) fn object_eq(&mut self, dst: ValId, lhs: ValId, rhs: ValId, neq: bool, deopt: u32) {
+        #[cfg(all(test, target_os = "macos"))]
+        if self.hir.repeated_methods {
+            REPEATED.set(true);
+        }
         let miss = self.alloc_deopt_stub(deopt);
         let compare = self.buf.new_label();
         self.load_gp(X_SCR0, lhs);
@@ -181,5 +185,51 @@ fn comparing_cold_fields_preserves_left_to_right_effects() {
     "#;
     for step in [1, 13, 19, 67, u64::MAX] {
         assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static REPEATED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn guarded_readers_compare_updated_fields_once() {
+    use super::packed::tests::run;
+
+    let src = r#"
+        var config={active:{}}, calls=0, coercions=0;
+        function Job() { this.key=config.active; this.value=0 }
+        Job.prototype.start=function(n){ calls++; this.value=n };
+        Job.prototype.ready=function(){ return this.value % 2 };
+        Job.prototype.adjust=function(n){ calls++; this.value=n+1 };
+        Job.prototype.read=function(){ return this.value };
+        Job.prototype.run=function(n){
+            this.start(n);
+            if (!this.ready()) return this.key==config.active;
+            this.adjust(n);
+            return this.read();
+        };
+        var job=new Job(), sum=0;
+        for(var i=0;i<60;i++) sum+=job.run(i);
+        job.key={};
+        print(sum,job.run(20),calls);
+        config.active={valueOf(){coercions++;return 7}};
+        job.key=7;
+        print(job.run(22),coercions,calls);
+        Job.prototype.adjust=function(n){ calls++; this.value=n-1 };
+        print(job.run(23),coercions,calls);
+    "#;
+    REPEATED.set(false);
+    for step in [7, 19, u64::MAX] {
+        let expected = run(src, step, false);
+        assert!(expected.0.contains("true 1 92"), "{expected:?}");
+        assert_eq!(run(src, step, true), expected, "step {step}");
+    }
+    if std::env::var_os("IBEX_JIT_NO_REPEATED_METHOD").is_none()
+        && std::env::var_os("IBEX_GC_STRESS").is_none()
+    {
+        assert!(REPEATED.get());
     }
 }

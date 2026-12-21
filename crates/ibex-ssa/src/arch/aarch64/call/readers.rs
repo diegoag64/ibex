@@ -25,6 +25,10 @@ pub(crate) struct Read {
     arms: [u16; 2],
 }
 
+pub(crate) fn updates(code: &[u8], ops: &[ibex_bc::decode::DecodedInst]) -> bool {
+    crate::build_inline_helpers::repeated_methods(ops) && distinct_inline_caches(code, ops)
+}
+
 // Allow a second receiver shape to appear before committing the caller.
 // This controls admission only. Every emitted read checks the live receiver.
 pub(crate) fn candidate(

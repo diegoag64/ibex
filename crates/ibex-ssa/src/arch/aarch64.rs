@@ -146,6 +146,7 @@ pub fn emit_aarch64(
                 || hir.factory_loop && crate::build_calls::nested_calls(hir)
                 // @ref LLP 0032.002#2.1 — saved calls in construction and collection loops.
                 || cfg!(target_os = "macos") && (crate::build_calls::returns_derived_record(hir)
+                    || hir.repeated_methods
                     || hir.num_ics >= 4 && crate::build_calls::repeated_collection_reads(hir))
                 || crate::build_cfg::compares_records(hir)
                 || crate::build_cfg::updates_fields(hir) || crate::build_cfg::rebuilds_pair(hir)
