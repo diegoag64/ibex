@@ -27,3 +27,7 @@ On 450b the [December 20 comparison](../bench/js-engines-20261220.md) measured +
 ## Saved ARM64 calls on December 21
 
 In the [field-reader comparison](../bench/js-engines-m6.md#saved-calls-in-compiled-arm64-readers), React DOM and access-log CPU rose 3.26% and 5.26% against `b577cea1`. Rechecking in 180 triples on each of D and F gave −0.06% (−0.56 to +0.36%) and −0.40% (−1.04 to +0.26%) respectively. Splay was +4.60% and React DOM +3.62% against `4e00e064`. On D, 27 more Splay triples gave +3.66% (−1.17 to +9.04%) and 90 React DOM triples gave +2.35% (−7.15 to +7.87%). Repeat on an idle host before attributing these changes to code layout. Even the byte-identical Linux binaries differed by 2.16% for Crypto. See `armReaderCalls` in the [raw data](../bench/results-js-engines-20261220.json).
+
+## NavierStokes on ARM64 on December 21
+
+The [selector update](../bench/js-engines-m6.md#inlining-setters-on-macos-arm64) raised fixed NavierStokes CPU time by 0.53% (+0.46 to +0.64%) from `2be5c371` in 96 rotations per Mini on D and E, using two identical copies of each build. In 120 rotations on D the change from the same binary with `IBEX_JIT_NO_ARM_SETTER=1` was −0.06% (−0.10 to +0.05%). Compare emitted code and placement with the parent before attributing the difference to setter execution. Raw rotations and instructions are under `armSelectorUpdates` in [the results](../bench/results-js-engines-20261220.json).

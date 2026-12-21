@@ -261,7 +261,7 @@ impl Arm64Emitter<'_> {
 
     // @ref LLP 0032.001#2.3 — mirror pack_sv_noalloc. FJCVTZS sets Z
     // only for an exact i32, excluding -0 and all NaN-boxed tags.
-    fn store_number(a: &mut Arm64Asm<'_>, offset: u32, slow: Label) {
+    pub(super) fn store_number(a: &mut Arm64Asm<'_>, offset: u32, slow: Label) {
         a.fmov_d_x(D_SCR0, 4);
         a.fjcvtzs_w_d(5, D_SCR0);
         a.b_cond(ArmCond::Ne, slow);

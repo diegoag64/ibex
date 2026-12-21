@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 21, 2026, [inlining setters on macOS ARM64](#inlining-setters-on-macos-arm64) cut isolated DeltaBlue CPU time by 4.26% and raised its upstream score by 3.23%. A separate repeat measured a 0.53% CPU cost on NavierStokes. The JIT-free ARM64 and Linux x86-64 executables matched their parents byte for byte.
+
 On December 21, 2026, [compiling repeated method calls](#repeated-method-calls-on-macos-arm64) reduced isolated DeltaBlue CPU time by 2.67% on two M6 Minis. The [x86-64 comparison](#what-keeps-arm64-behind) shows how much DeltaBlue benefits from inlining methods in loops and reducing call overhead.
 
 On December 21, 2026, [keeping ARM64 callers compiled across field reads](#saved-calls-in-compiled-arm64-readers) lowered fixed DeltaBlue CPU time by 9.50%. Across all eight fixed workloads, CPU fell 17.19% from `4e00e064`. DeltaBlue still lost to both peers in all 12 timed rounds.
@@ -14549,3 +14551,42 @@ Before this change, on `e2d57dd1`, Mini E ran 48 four-way rotations of the 13 ap
 | JIT enabled with adaptive thresholds | −6.71% | +4.53% |
 
 In a separate diagnostic launch Exact shop compiled zero functions. On F the interpreter build had lower median in-app time on seven of the ten packaged applications in 36 rotations. The adaptive JIT led on MiniSearch, spatial indexing and protocol parsing. These are macOS ARM64 measurements. The differences include dispatch and runtime paths selected at build time. For Exact, keep measuring the actual no-JIT mobile build.
+
+## Inlining setters on macOS ARM64
+
+The opt-in JIT now handles a method that writes through a selector, a receiver reset and an empty method in callers that repeatedly query and update the same receiver. This removes guest frame setup while retaining the ordinary call on a failed check. The [method rules](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md) specify the bytecode, stack, fuel and mutation checks. The [measurements](results-js-engines-20261220.json) are under `armSelectorUpdates`.
+
+### Fixed work and upstream timing
+
+D and E ran 24 balanced rotations each of isolated DeltaBlue, including a copy of the candidate with the shortcut disabled. They separately ran 12 rotations of all eight fixed V8 workloads and 39 of all 13 packaged applications per Mini. All input hashes, answers and fuel totals matched. Entries are median paired changes in process CPU time with 95% bootstrap intervals over complete rotations within each host. Each suite total compares the sum of its times in a round.
+
+| macOS ARM64 JIT | From parent `2be5c371` | From fixed baseline `4e00e064` |
+| --- | ---: | ---: |
+| DeltaBlue alone | −4.26% (−5.27 to −3.04%) | −38.36% (−39.16 to −37.14%) |
+| DeltaBlue in the fixed suite | −2.21% (−4.52 to +5.16%) | −37.35% (−38.48 to −34.06%) |
+| Eight fixed V8 workloads | −0.81% (−1.40 to +0.36%) | −18.66% (−19.75 to −18.21%) |
+| 13 applications | +0.37% (−0.31 to +0.82%) | −0.32% (−1.14 to +0.78%) |
+
+Isolated DeltaBlue used 3.23% fewer instructions than the parent across six counter runs per binary. Compared with the same executable running with `IBEX_JIT_NO_ARM_SETTER=1`, it used 4.09% less CPU (−5.60 to −3.70%) and 3.19% fewer instructions. In a separate counting build on F the number of interpreted bytecodes fell from 74,874,195 to 69,310,713. The method that writes through the selector went from 3,859,200 to 993,976. The reset to a global member went from 2,424,000 to 12,295. Forwarding through another method still took 2,203,203 in both runs. The comparable x86-64 total was 3,125,255.
+
+E and F also loaded the entire V8 suite and selected DeltaBlue. At 432 iterations per launch, 36 rotations per host showed 2.32% less CPU (−3.32 to −1.49%) than the parent. With the upstream timer, 15 rotations per host raised the score by 3.23% (+2.03 to +4.15%) from the parent and 2.23% (+0.72 to +3.49%) from the disabled option. Higher scores are better.
+
+In a separate 12 rotations on F the median scores were 17,683 for this build, 14,553 for the fixed baseline, 147,806.5 for Bun 1.5.0 and 204,860 for Node 26.15.1. Ibex beat both peers in zero rounds. The two peers scored 8.36× and 11.59× as high as Ibex. All machines were shared and load varied substantially. Use comparisons within a run.
+
+### Regression checks
+
+NavierStokes initially took 1.18% more CPU than the parent on D and E. F measured +0.59% in nine repeats. On D, 120 dedicated rotations measured +0.32% (+0.25 to +0.36%) against the parent and −0.06% (−0.10 to +0.05%) against the disabled option. D and E each ran 96 more rotations with two copies of each binary, summing each pair before computing the ratio. This confirmed a **0.53% increase** (+0.46 to +0.64%). The [regression tracker](../issues/20261219-recover-fixed-workload-time-after-streamlining.md) records the unresolved cost.
+
+The initial increase on React DOM and the async pipeline on D did not recur in 108 rotations of eight applications on D or 66 rotations of all 13 on F. F measured −0.23% (−0.47 to +0.01%) for the application total. The ARM64 build with JIT support compiled out and the 450b Linux x86-64 JIT build were each byte-identical to their respective parents. No mobile performance change is attributed to this patch.
+
+### Close application races on 450b
+
+On Linux x86-64, 120 four-engine rotations used high-resolution in-application timers, the same source workloads, checked answers and unchanged guest fuel. Median times are milliseconds. Wins count rounds in which Ibex was faster than both peers.
+
+| Application | Baseline | Ibex | Bun 1.5.0 | Node 26.15.1 | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| React TSX | 12.967 | 12.964 | 12.960 | 29.656 | 67/120 |
+| GraphQL | 45.959 | 46.003 | 47.529 | 50.614 | 85/120 |
+| MiniSearch | 44.173 | 44.118 | 41.971 | 56.655 | 24/120 |
+
+Against Bun, median paired time changed by −0.33% (−1.47 to +0.05%) on React TSX, −3.10% (−4.50 to −1.50%) on GraphQL and +5.47% (+4.51 to +6.04%) on MiniSearch. None of the three changed clearly from `4e00e064`. In a separate 40-round comparison, fixed compilation thresholds from 4 to 512 did not consistently improve these three applications over the adaptive policy.

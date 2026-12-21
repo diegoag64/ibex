@@ -11,6 +11,16 @@ fn enabled() -> bool {
 // Local plan for an object-valued field. No additional VM method tag.
 const OBJECT_FIELD: u8 = 0;
 
+// An ordinary reader publishes its result. The other cases return
+// undefined and can only be selected in a repeated-method caller.
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Return,
+    Ignore,
+    Reset,
+    Set { shape: u32, slot: u16 },
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Read {
     result: ValId,
@@ -23,6 +33,7 @@ pub(crate) struct Read {
     owner: u32,
     value: u16,
     arms: [u16; 2],
+    action: Action,
 }
 
 pub(crate) fn updates(code: &[u8], ops: &[ibex_bc::decode::DecodedInst]) -> bool {
@@ -118,6 +129,7 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
     if !distinct_inline_caches(code, &ops) {
         return vec![];
     }
+    let updates = h.repeated_methods && std::env::var_os("IBEX_JIT_NO_ARM_SETTER").is_none();
     let mut out = vec![];
     for i in h.insts.iter().filter(|i| !i.dead) {
         let HirOp::CallProp {
@@ -131,13 +143,25 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
         else {
             continue;
         };
-        if !args.is_empty() || bc_pc != h.deopts[deopt as usize].bc_pc {
+        let setter = updates && args.len() == 1;
+        if (!args.is_empty() && !setter) || bc_pc != h.deopts[deopt as usize].bc_pc {
             continue;
         }
         if !ops.iter().any(|d| {
             d.pc == bc_pc as usize
-                && matches!(d.op,
-                DecodedOp::CallProp0 { atom: name, ic: index, .. } if name == atom && index == ic)
+                && match d.op {
+                    DecodedOp::CallProp0 {
+                        atom: name,
+                        ic: index,
+                        ..
+                    } => !setter && name == atom && index == ic,
+                    DecodedOp::CallProp1 {
+                        atom: name,
+                        ic: index,
+                        ..
+                    } => setter && name == atom && index == ic,
+                    _ => false,
+                }
         }) {
             continue;
         }
@@ -168,14 +192,12 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
             else {
                 continue;
             };
-            if let Some(p) = Read::plan(
-                vm,
-                module,
-                fn_id,
-                recv_shape_id,
-                proto_mutation_epoch,
-                i.val,
-            ) {
+            let plan = |id| Read::plan(vm, module, id, recv_shape_id, proto_mutation_epoch, i.val);
+            let mut selected = (!setter).then(|| plan(fn_id)).flatten();
+            if selected.is_none() && updates {
+                selected = Read::update(vm, module, fn_id, recv_shape_id, i.val, setter);
+            }
+            if let Some(p) = selected {
                 if out.len() == 16 {
                     return out;
                 }
@@ -188,7 +210,7 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
 
 impl Arm64Emitter<'_> {
     pub(super) fn reader(&mut self, inst: &crate::hir::HirInst) -> Option<Label> {
-        let HirOp::CallProp { obj, .. } = inst.op else {
+        let HirOp::CallProp { obj, ref args, .. } = inst.op else {
             return None;
         };
         let plans = &self.lir.readers;
@@ -198,6 +220,17 @@ impl Arm64Emitter<'_> {
         EMITTED.set(true);
         let slow = self.buf.new_label();
         let done = self.buf.new_label();
+        // Reserve for the largest case before testing receiver shapes.
+        // X8 holds the original tagged argument until every check succeeds.
+        let nested = plans
+            .iter()
+            .any(|p| p.result == inst.val && matches!(p.action, Action::Set { .. }));
+        if nested {
+            if !self.use_jscvt {
+                return None;
+            }
+            self.load_gp(8, args[0]);
+        }
         self.load_gp(6, obj);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.cmp_pointer_tag(6, 0, VAL_PTAG_OBJECT);
@@ -209,14 +242,20 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Ne, slow);
         for depth in [VM_OFF_AOT_DEPTH, VM_OFF_JIT_DEPTH] {
             a.ldr_w(2, X_VM, depth as u32);
-            a.cmp_w_imm(2, C_AOT_MAX_DEPTH);
+            a.cmp_w_imm(2, C_AOT_MAX_DEPTH - u32::from(nested));
             a.b_cond(ArmCond::Cs, slow);
         }
         let regs = cases.clone().map(|p| p.regs).fold(first.regs, u16::max);
         check_child_space(&mut a, regs, slow);
+        if nested {
+            a.add_x_imm(2, X_FP, 2 * SIZE_CALL_FRAME as u32);
+            a.ldr_x(3, X_VM, VM_OFF_FRAMES_END as u32);
+            a.cmp_x(2, 3);
+            a.b_cond(ArmCond::Cs, slow);
+        }
         let fuel = 15;
         a.ldr_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
-        a.cmp_w_imm(fuel, 1);
+        a.cmp_w_imm(fuel, 1 + u32::from(nested));
         a.b_cond(ArmCond::Ls, slow);
         let success = a.buf.new_label();
         let mut cases = std::iter::once(&first).chain(cases).peekable();
@@ -244,6 +283,180 @@ impl Arm64Emitter<'_> {
 // @ref LLP 0007.019#2.2 — the VM verified the exact body, arity and
 // cache ordering. Resolve fields separately for each receiver shape.
 impl Read {
+    // @ref LLP 0032.003#2.1 — accept only a complete verified body.
+    // No outgoing call can escape the selector or observe a partial write.
+    fn update(
+        vm: &Vm,
+        module: u32,
+        id: u32,
+        shape: u32,
+        result: ValId,
+        setter: bool,
+    ) -> Option<Self> {
+        use DecodedOp as Op;
+        let m = &vm.modules[module as usize];
+        let v = m.view();
+        let meta = v.function_meta(id)?;
+        let f = m.funcs.get(id as usize)?;
+        if f.code.is_null()
+            || f.aot_fn.is_some()
+            || f.num_params != u16::from(setter)
+            || f.flags != 0
+            || f.num_regs > 255
+            || f.num_upvalues != 0
+            || meta.exc_count != 0
+            || meta.code_len > 24
+        {
+            return None;
+        }
+        let code = v.function_code(&meta)?;
+        let ops = decode_all(code).ok()?;
+        if !distinct_inline_caches(code, &ops) || ops.last()?.op != Op::RetUndef {
+            return None;
+        }
+        let epoch = vm.shapes.proto_mutation_epoch;
+        let mut out = Self {
+            result,
+            regs: f.num_regs,
+            epoch,
+            shape,
+            field: 0,
+            kind: OBJECT_FIELD,
+            global: None,
+            owner: 0,
+            value: 0,
+            arms: [0; 2],
+            action: Action::Ignore,
+        };
+        if setter && ops.len() == 1 {
+            return Some(out);
+        }
+        let [load, read, tail @ .., put, _] = ops.as_slice() else {
+            return None;
+        };
+        let Op::LoadThis(this) = load.op else {
+            return None;
+        };
+        let Op::PutById {
+            obj,
+            val,
+            atom,
+            ic: store,
+        } = put.op
+        else {
+            return None;
+        };
+        let caches = m.ics_storage.get(id as usize)?;
+        let key = |atom: u16| {
+            m.mod_str_atoms
+                .get(atom as usize)
+                .copied()
+                .filter(|&k| k != u32::MAX)
+        };
+        let field = |sh, atom| {
+            let p = vm.shapes.lookup(sh, key(atom)?)?;
+            (p.slot < 512 && p.attrs & ibex_vm::shape::PROP_ACCESSOR == 0).then_some(p.slot as u16)
+        };
+        let cached = |ic: u8, atom| {
+            let e = caches.get(ic as usize)?.entries.first()?;
+            let sh = e.shape_id;
+            if sh == 0
+                || !vm.shapes.is_valid_id(sh)
+                || vm.shapes.is_dict(sh)
+                || e.kind_epoch & 255 != C_PIC_OWN_INLINE
+            {
+                return None;
+            }
+            let slot = field(sh, atom)?;
+            (u32::from(slot) == e.slot).then_some((sh, slot))
+        };
+        let writable = |sh| {
+            vm.shapes.all_own_props_writable(sh)
+                && !vm.shapes.is_immutable_proto(sh)
+                && !vm.shapes.is_frozen(sh)
+                && !vm.shapes.is_proto(sh)
+        };
+        if setter {
+            let Op::CallProp0 {
+                obj: receiver,
+                dst,
+                ic,
+                ..
+            } = read.op
+            else {
+                return None;
+            };
+            if !tail.is_empty()
+                || this == 0
+                || dst == 0
+                || this != receiver
+                || dst != obj
+                || val != 0
+            {
+                return None;
+            }
+            let (target, slot) = cached(store, atom)?;
+            if !writable(target) {
+                return None;
+            }
+            let mut one = ibex_vm::abi::Pic4::default();
+            one.entries[0] = *caches
+                .get(ic as usize)?
+                .entries
+                .iter()
+                .find(|e| e.shape_id == shape)?;
+            let IcHint::ProtoJsMethod { fn_id, .. } =
+                classify_live_pic(vm, &one, vm.shapes.proto_epoch & 0x00ff_ffff, epoch)?
+            else {
+                return None;
+            };
+            let mut selector = Self::plan(vm, module, fn_id, shape, epoch, result)?;
+            if !matches!(selector.kind, OBJECT_FIELD | Method::FIELD_CHOICE) {
+                return None;
+            }
+            selector.regs = selector.regs.checked_add(f.num_regs)?;
+            selector.action = Action::Set {
+                shape: target,
+                slot,
+            };
+            return Some(selector);
+        }
+        if obj != this || val == obj || !writable(shape) {
+            return None;
+        }
+        out.field = field(shape, atom)?;
+        out.action = Action::Reset;
+        if tail.is_empty() && read.op == Op::LoadFalse(val) {
+            return Some(out);
+        }
+        let Op::GetGlobalById {
+            dst: g,
+            atom: global,
+            ..
+        } = read.op
+        else {
+            return None;
+        };
+        let [get] = tail else {
+            return None;
+        };
+        let Op::GetById {
+            obj: owner,
+            dst,
+            atom: member,
+            ic,
+        } = get.op
+        else {
+            return None;
+        };
+        if g == this || owner != g || dst != val {
+            return None;
+        }
+        out.global = Some(composition::Global::sample(vm, vm.state.global_obj, key(global)?)?.0);
+        (out.owner, out.value) = cached(ic, member)?;
+        Some(out)
+    }
+
     fn plan(vm: &Vm, module: u32, id: u32, shape: u32, epoch: u32, result: ValId) -> Option<Self> {
         let m = &vm.modules[module as usize];
         let v = m.view();
@@ -327,6 +540,7 @@ impl Read {
             owner: 0,
             value: 0,
             arms: [0; 2],
+            action: Action::Return,
         };
         if !matches!(kind, OBJECT_FIELD | Method::ARRAY_READ) {
             let key = ops.iter().find_map(|op| match op.op {
@@ -371,31 +585,19 @@ impl Read {
             a.cmp_w_imm(2, SV_TAG_OBJECT);
             a.b_cond(ArmCond::Ne, slow);
         };
-        object(
-            a,
-            0,
-            self.shape,
-            self.field.max(self.arms[0]).max(self.arms[1]),
-        );
-        a.ldr_w(4, 0, field(self.field));
-        if self.kind == OBJECT_FIELD {
-            #[cfg(test)]
-            PLAIN.set(true);
-            check_obj(a, 4);
-            a.mov_imm64(X_SCR2, VAL_PTAG_OBJECT);
-            a.orr_x(X_SCR2, X_SCR2, 4);
-        } else if self.kind == Method::ARRAY_READ {
-            check_obj(a, 4);
-            a.add_x_uxtw(4, X_CAGE, 4);
-            a.ldrb_w(2, 4, 0);
-            a.cmp_w_imm(2, CELL_ARRAY as u32);
-            a.b_cond(ArmCond::Ne, slow);
-            a.ldr_w(2, 4, 4);
-            a.ucvtf_d_w(D_SCR0, 2);
-            a.fmov_x_d(X_SCR2, D_SCR0);
-        } else {
+        let writable = |a: &mut Arm64Asm<'_>, r| {
+            a.ldr_w(2, r, 0);
+            a.mov_imm64(
+                3,
+                u64::from(
+                    C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO | ibex_heap::FLAG_CELL_IS_PROTO,
+                ),
+            );
+            a.and_w(2, 2, 3);
+            a.cbnz_w(2, slow);
+        };
+        let member = |a: &mut Arm64Asm<'_>, global: composition::Global| {
             a.ldr_w(1, X_VM, VM_OFF_GLOBAL_OBJ as u32);
-            let global = self.global.expect("a field comparison needs a global");
             #[cfg(test)]
             if global.overflow.is_some() {
                 OVERFLOW.set(true);
@@ -404,32 +606,87 @@ impl Read {
             a.add_x_uxtw(1, X_CAGE, 1);
             object(a, 1, self.owner, self.value);
             a.ldr_w(1, 1, field(self.value));
-            for r in [1, 4] {
-                a.and_w_low_three(2, r);
+            a.and_w_low_three(2, 1);
+            a.cmp_w_imm(2, SV_TAG_SMI);
+            a.b_cond(ArmCond::Ne, slow);
+        };
+        object(
+            a,
+            0,
+            self.shape,
+            self.field.max(self.arms[0]).max(self.arms[1]),
+        );
+        if matches!(self.action, Action::Reset) {
+            #[cfg(test)]
+            RESET.set(true);
+            writable(a, 0);
+            if let Some(global) = self.global {
+                member(a, global);
+            } else {
+                a.mov_imm64(1, u64::from(ibex_value::SmallValue::FALSE.0));
+            }
+            a.str_w(1, 0, field(self.field));
+        } else if !matches!(self.action, Action::Ignore) {
+            a.ldr_w(4, 0, field(self.field));
+            if self.kind == OBJECT_FIELD {
+                #[cfg(test)]
+                PLAIN.set(true);
+                check_obj(a, 4);
+                a.mov_imm64(X_SCR2, VAL_PTAG_OBJECT);
+                a.orr_x(X_SCR2, X_SCR2, 4);
+            } else if self.kind == Method::ARRAY_READ {
+                check_obj(a, 4);
+                a.add_x_uxtw(4, X_CAGE, 4);
+                a.ldrb_w(2, 4, 0);
+                a.cmp_w_imm(2, CELL_ARRAY as u32);
+                a.b_cond(ArmCond::Ne, slow);
+                a.ldr_w(2, 4, 4);
+                a.ucvtf_d_w(D_SCR0, 2);
+                a.fmov_x_d(X_SCR2, D_SCR0);
+            } else {
+                member(a, self.global.expect("a field comparison needs a global"));
+                a.and_w_low_three(2, 4);
                 a.cmp_w_imm(2, SV_TAG_SMI);
                 a.b_cond(ArmCond::Ne, slow);
+                a.cmp_w(1, 4);
+                if self.kind == Method::FIELD_CHOICE {
+                    a.ldr_w(1, 0, field(self.arms[0]));
+                    a.ldr_w(3, 0, field(self.arms[1]));
+                    a.csel_w(1, 1, 3, ArmCond::Eq);
+                    check_obj(a, 1);
+                    a.mov_imm64(X_SCR2, VAL_PTAG_OBJECT);
+                } else {
+                    a.cset_w(
+                        1,
+                        if self.kind == Method::FIELD_EQ {
+                            ArmCond::Eq
+                        } else {
+                            ArmCond::Ne
+                        },
+                    );
+                    a.mov_imm64(X_SCR2, VAL_ETAG_FALSE);
+                }
+                a.orr_x(X_SCR2, X_SCR2, 1);
             }
-            a.cmp_w(1, 4);
-            if self.kind == Method::FIELD_CHOICE {
-                a.ldr_w(1, 0, field(self.arms[0]));
-                a.ldr_w(3, 0, field(self.arms[1]));
-                a.csel_w(1, 1, 3, ArmCond::Eq);
-                check_obj(a, 1);
-                a.mov_imm64(X_SCR2, VAL_PTAG_OBJECT);
-            } else {
-                a.cset_w(
-                    1,
-                    if self.kind == Method::FIELD_EQ {
-                        ArmCond::Eq
-                    } else {
-                        ArmCond::Ne
-                    },
-                );
-                a.mov_imm64(X_SCR2, VAL_ETAG_FALSE);
+
+            if let Action::Set { shape, slot } = self.action {
+                #[cfg(test)]
+                SETTER.set(true);
+                a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR2);
+                object(a, X_SCR2, shape, slot);
+                writable(a, X_SCR2);
+                a.mov_x(4, 8);
+                Arm64Emitter::store_number(a, field(slot), slow);
             }
-            a.orr_x(X_SCR2, X_SCR2, 1);
         }
-        a.sub_w_imm(fuel, fuel, 1);
+        if !matches!(self.action, Action::Return) {
+            a.mov_imm64(X_SCR2, VAL_ETAG_UNDEFINED);
+        }
+        a.sub_w_imm(
+            fuel,
+            fuel,
+            1 + u32::from(matches!(self.action, Action::Set { .. })),
+        );
         a.str_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
     }
 }
@@ -437,6 +694,8 @@ impl Read {
 #[cfg(test)]
 thread_local! {
     pub(super) static SAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SETTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RESET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static OVERFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -592,5 +851,63 @@ fn guarded_readers_preserve_saved_calls_and_plain_fields() {
     {
         assert!(PLAIN.get());
         assert!(SAVED.get());
+    }
+}
+
+#[test]
+fn guarded_readers_check_writes_before_committing_or_replaying() {
+    use super::super::packed::tests::run;
+    let src = r#"
+        var config={active:1}, effects=0;
+        function Job() {
+            this.mode=1; this.left={value:0}; this.right={value:1};
+        }
+        Job.prototype.begin=function(n){effects++;this.mode=n%2};
+        Job.prototype.ready=function(){return this.mode!=config.active};
+        Job.prototype.set=function(n){this.target().value=n};
+        Job.prototype.target=function(){return this.mode==config.active?this.left:this.right};
+        Job.prototype.reset=function(){this.mode=config.active};
+        Job.prototype.run=function(n){
+            this.begin(n);
+            if(this.ready()) effects++;
+            this.set(n);
+            var out=this.target();
+            this.reset();
+            return out.value;
+        };
+        var job=new Job(), sum=0;
+        for(var i=0;i<60;i++) sum+=job.run(i);
+        print(sum,job.left.value,job.right.value,effects,job.mode);
+        print(1/job.run(-0),job.run(2.5),job.run(268435456));
+        config.active=2;
+        print(job.run(2),job.mode,effects);
+        Object.defineProperty(job.right,"value",{get(){return 17},set(n){effects+=n}});
+        print(job.run(4),effects);
+        Job.prototype.target=function(){effects++;return this.left};
+        print(job.run(6),effects);
+        Object.freeze(job.left);
+        try { print(job.run(7),effects) } catch(e) {print(effects)}
+        job.left={value:1};
+        Object.defineProperty(config,"active",{get(){effects++;return 1}});
+        print(job.run(2),effects);
+    "#;
+    SETTER.set(false);
+    RESET.set(false);
+    for step in [2, 7, 19, u64::MAX] {
+        assert_eq!(run(src, step, true), run(src, step, false), "step {step}");
+    }
+    if enabled()
+        && [
+            "IBEX_JIT_NO_REPEATED_METHOD",
+            "IBEX_JIT_NO_FIELD_CHOICE",
+            "IBEX_JIT_NO_ARM_SETTER",
+            "IBEX_GC_STRESS",
+            "IBEX_JIT_NO_ARM_CALL",
+        ]
+        .iter()
+        .all(|k| std::env::var_os(k).is_none())
+    {
+        assert!(SETTER.get());
+        assert!(RESET.get());
     }
 }
