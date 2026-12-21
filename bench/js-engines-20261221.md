@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[ARM64 method returns and adjacent fields](#arm64-method-returns-and-adjacent-fields) on `d7e751ca` cut fixed Richards CPU by **5.10%** and Splay by **5.79%** against the parent. Since `4e00e064`, M6 fixed V8 CPU fell **29.30%** with JIT and application time fell **16.14%** without JIT. Splay won four of six full-suite rounds and only two of 16 isolated rounds.
+
 [Deferring ARM64 wrapper frames](#deferring-arm64-wrapper-frames) on `1b2c5076` cut fixed Richards CPU by **5.14%** against the parent. Since `4e00e064`, the ARM64 JIT used **26.89% less CPU** on the eight fixed V8 workloads. Application time with JIT remains close to baseline.
 
 [Reusing JSON layouts, decimal strings and Map positions](#reusing-json-layouts-decimal-strings-and-map-positions) on `43d2f7cf` cut Exact shop’s timed work **9.33% on 450b and 5.78% on M6** with JIT. MiniSearch CPU fell **6.11%** on the ARM64 interpreter. The JIT won **3/8 V8-v7 and 4/13 applications** on ARM64 and **6/8 and 3/13** on 450b by majority against both peers.
@@ -1439,3 +1441,106 @@ Further JIT work looks worthwhile if it can eliminate the separate task call in 
 We dropped a comparison rewrite that prevented the compiler from recognizing a whole string distance loop. MiniSearch used 8.42% more CPU on F and 5.49% more on 450b. Reusing the interpreter’s Map lookup on 450b saved 2.11% on MiniSearch but changed suite CPU by +0.20% [−0.20%, +0.73%]. Training the interpreter’s C code on 26 separate fixtures raised application CPU 12.53% on E. Retaining separate dispatch branches and disabling outlining still cost 13.57%.
 
 The [raw results](./results-js-engines-20261221.json) under `deferredWrapper` include hashes, samples, controls and test counts.
+
+## ARM64 method returns and adjacent fields
+
+[Commit `d7e751ca`](https://github.com/expo/ibex/commit/d7e751ca6a54a3e168b76565736fcb145b1d4b76) adds two optimizations to the macOS ARM64 JIT. The E and F minis each ran 42 paired rounds against main at `1bc69915` and against the same executable with both changes disabled. Lower CPU is better. Brackets give 95% bootstrap intervals over complete rotations within each host.
+
+| Fixed work | CPU vs parent | CPU vs disabled | Retired instructions vs parent, E / F |
+|---|---:|---:|---:|
+| Richards | −5.10% [−5.68%, −4.00%] | −4.91% [−5.43%, −3.94%] | −3.91% / −3.97% |
+| Splay | −5.79% [−7.95%, −4.20%] | −5.15% [−5.74%, −3.33%] | −0.28% / −0.28% |
+
+**Richards.** In one checked, untimed run, 691 of 2,328 handler calls had no input, a nonempty first list and an empty second list, then suspended. Another 232 removed an item from the first list. The ARM64 compiler can now follow a second read-only branch to the same return and carry the old link through an indexed update. The comparison must use two packed integers. A layout change, getter or possible old-to-young reference takes the existing fallback. See [LLP 0032.002](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md) §2.2.
+
+On D, the second path alone saved 5.46% in 24 paired rounds. A separate 36-round trial gave −1.14% [−5.07%, +0.78%] for adding link replacement. Its incremental timing remains uncertain. The scheduler grew from 9,504 to 11,552 hot bytes. With both changes disabled, the one remaining instruction difference from the parent was the width of the store that saves the receiver offset.
+
+**Splay.** Objects can store a field in two adjacent slots depending on insertion order. If the two expected layout IDs differ by a power of two, a masked subtraction both checks the ID and selects the slot. The JIT still checks capacity, object kind and the write barrier. See [LLP 0032.002](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md) §2.3. The hot tree operation shrank from 5,760 to 5,616 bytes. Independent testing on F gave −6.32% [−9.05%, −2.77%] against the parent across 96 rounds. The much smaller change in instruction count leaves the source of the cycle savings less certain.
+
+### Cumulative results at fixed work
+
+We kept the bytecode, checksums and fuel totals from `4e00e064`. E and F each ran six rounds of all eight fixed workloads and 18 of all 13 applications. Totals sum process CPU within each round before comparison. The first fixed sweep has only two complete rotations per host. The minis also ran other builds during testing.
+
+| M6 JIT | CPU vs parent | CPU vs fixed baseline |
+|---|---:|---:|
+| All eight V8 workloads | −0.43% [−1.30%, +2.04%] | −29.30% [−29.64%, −28.53%] |
+| Richards | −3.97% [−4.90%, −3.63%] | −46.54% [−47.33%, −46.13%] |
+| DeltaBlue | +2.22% [+0.74%, +5.00%] | −52.90% [−54.27%, −51.59%] |
+| RayTrace | +0.14% [−3.19%, +0.56%] | −20.70% [−22.57%, −19.87%] |
+| Splay | −6.06% [−7.21%, −2.61%] | −6.72% [−11.89%, −3.28%] |
+| All 13 applications | −1.04% [−3.35%, +0.53%] | +0.38% [−0.62%, +3.19%] |
+
+The two focused gains reproduced on both minis. The full JIT suite and application totals did not establish a change from the parent. D and E independently captured the generated code for all 21 inputs. Only the scheduler and the tree operation differed in the saved buffers. Some inputs had no saved buffers. The initial DeltaBlue slowdown did not reproduce in 24 more rounds on D, which gave −1.94% [−4.28%, +4.35%] against the parent.
+
+E repeated the eight workloads for 15 rounds, with a CPU change of +0.19% [−2.37%, +1.87%] against the parent. In 60 more rounds per host on D and E, the four shorter applications together changed −0.20% [−3.14%, +1.70%]. These repeats used the same executable with the new paths disabled as a third control.
+
+### Competition with Bun 1.5.0 and Node 26.15.1 on M6
+
+The latest stable releases were rechecked December 21. E and F each ran three rotations of the complete V8-v7 suite. Scores below are medians, higher is better. A win requires beating both peers in the same round. Ibex won a strict majority on **3/8 workloads**.
+
+| V8-v7 | Ibex | Bun | Node | Wins / 6 |
+|---|---:|---:|---:|---:|
+| Richards | 16,324 | 75,085.5 | 54,534.5 | 0 |
+| DeltaBlue | 19,157.5 | 122,169.5 | 151,390.5 | 0 |
+| Crypto | 28,178 | 94,951 | 62,378 | 0 |
+| RayTrace | 29,991.5 | 179,225.5 | 152,401 | 0 |
+| EarleyBoyer | 19,425 | 112,493 | 94,778 | 0 |
+| RegExp | 37,396 | 31,988 | 16,100.5 | 4 |
+| Splay | 48,353 | 43,728 | 24,758.5 | 4 |
+| NavierStokes | 76,129 | 54,092 | 55,249 | 5 |
+| Score | 31,959 | 77,687 | 61,061.5 | 0 |
+
+**Splay is still contested.** D filtered the suite to Splay and ran 16 additional rotations with the parent included. The paired score improved +8.07% [+4.50%, +18.35%] from the parent, but Ibex beat both peers in only 2/16 rounds. The medians were 46,511 for Ibex, 40,803 for Bun and 55,915 for Node. These isolated results stay separate from the full suite.
+
+D ran 30 rotations across the 13 applications with the current and fixed Ibex JIT and interpreter builds. These are median internal milliseconds. Lower is better. The JIT won **4/13** applications and the interpreter **3/13**. MiniSearch split its rounds evenly despite its favorable median.
+
+| Application | JIT | Interpreter | Bun | Node | JIT wins / 30 | Interpreter wins / 30 |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 8.389 | 8.415 | 8.159 | 19.369 | 10 | 9 |
+| react-dom-ssr | 24.686 | 21.752 | 18.779 | 26.913 | 2 | 6 |
+| edge-api-hono | 4.332 | 4.168 | 6.418 | 5.819 | 20 | 25 |
+| graphql-engine | 32.289 | 31.867 | 32.150 | 35.070 | 6 | 10 |
+| search-etl-minisearch | 27.646 | 34.032 | 30.401 | 41.616 | 15 | 11 |
+| css-linter-postcss | 19.218 | 18.676 | 12.737 | 14.970 | 4 | 3 |
+| prettier-format-js | 76.746 | 76.183 | 67.404 | 64.940 | 4 | 5 |
+| async-sse-pipeline | 3.563 | 3.659 | 3.427 | 5.897 | 12 | 10 |
+| protocols-msgpack-xml-csv | 40.101 | 43.817 | 24.967 | 32.207 | 3 | 3 |
+| spatial-delaunay-rbush | 22.361 | 33.374 | 18.080 | 23.347 | 2 | 0 |
+| exact3-shop-page | 0.200 | 0.190 | 0.325 | 0.525 | 21 | 23 |
+| server-access-log | 0.431 | 0.445 | 0.586 | 1.110 | 19 | 20 |
+| server-position-feed | 0.500 | 0.704 | 0.706 | 1.381 | 20 | 12 |
+
+Across all applications, internal time since the fixed baseline changed +3.44% [−3.90%, +5.84%] with JIT and −16.14% [−19.22%, −11.20%] without. On Exact shop, interpreter time fell 13.62% [4.76%, 18.03%] from the fixed baseline. Compared with the current JIT, interpreter time differed by −8.16% [−13.40%, −5.53%] on shop and +0.95% [−5.71%, +8.28%] over all 13. These are Mac measurements. They leave the Android decision open.
+
+No interpreter change shipped in this commit. On E, combining the object header check and property-cache probe cost +0.86% [+0.54%, +1.19%] across 13 apps. Handing the result to the next property read changed CPU by +0.19% [−6.54%, +6.35%] and increased retired instructions on all 13. We dropped both experiments.
+
+### What the x86-64 comparison isolates
+
+On 450b, disabling the second return and all the optimizations that depend on it increased Richards CPU by 307%. Disabling indexed stores alone increased Splay CPU by 9.92%. Neither figure predicts the improvement on ARM64. The x86-64 compiler can fold more of the enclosing methods.
+
+The larger gap is DeltaBlue. Node scored **7.90×** as high as Ibex in the ARM64 suite. On 450b the broad `IBEX_JIT_NO_BASELINE` switch raised DeltaBlue CPU by 758% over 12 paired rounds, compared with 3.31% on RayTrace. The switch affects several decisions in the [JIT driver](../crates/ibex-ssa/src/driver_jit.rs). We used a separate diagnostic build to distinguish two of them.
+
+* **Whole function** skips the x86-64 baseline compiler’s function selection and warmup. This tier can compile functions the optimizing compiler would decline.
+* **Method loop** skips the [candidate check](../crates/ibex-ssa/src/arch/x86_64_baseline/access/loop_methods.rs) that delays compilation for more feedback and sends eligible method loops to the optimizing compiler.
+
+The table reports median CPU changes against the same executable with normal selection. We used eight four-way rounds for DeltaBlue and 12 for the apps. Positive numbers mean a slowdown. Effects overlap.
+
+| 450b workload | Whole function off | Method loop off | Both off |
+|---|---:|---:|---:|
+| DeltaBlue | +2.51% | +571.65% | +730.51% |
+| react-tsx-native | +38.80% | +1.00% | +37.87% |
+| graphql-engine | +6.17% | −0.16% | +6.01% |
+| search-etl-minisearch | +22.91% | −1.06% | +22.47% |
+| prettier-format-js | +16.99% | +0.24% | +17.01% |
+| protocols-msgpack-xml-csv | +37.18% | −0.33% | +37.47% |
+| Five apps together | +21.26% | −0.13% | +20.99% |
+
+The two results point to different work. **Prioritize method loops on ARM64 for DeltaBlue.** In a separate trace, disabling that check removed four optimizing compilations from 450b, for functions 39, 66, 83 and 85. ARM64 already compiled 39, 83 and 85. Compare which calls remain inside those functions and which receiver checks repeat on each iteration. The [earlier Bun and Node traces](#where-the-arm64-jit-spends-time-on-richards-and-deltablue) show both engines inlining multiple implementations.
+
+**For applications, test whole-function compilation on React TSX and protocols first.** On 450b these workloads were especially sensitive to that tier. Disabling only compiled loop regions in a separate ten-round trial cost 16.77% across the five applications and 0.39% on DeltaBlue. These are measurements of x86-64 behavior. For Exact without JIT, improving interpreter dispatch remains a separate problem.
+
+### Checks and data for the ARM64 comparison
+
+All three M6 minis built the same release executable. D and F each passed 267 library tests and 10 integration tests. Separate focused runs passed with GC stress enabled, with deferred frames disabled and with the new optimizations disabled. The new test exercises an inline global and an overflow fallback, comparing output and fuel pauses against the interpreter. On 450b the release executable was byte-identical to the parent. Its 888 library tests and 11 integration tests passed. Clippy passed on all three testing hosts. The [Linux workspace job on the parent commit](https://github.com/expo/ibex/actions/runs/50803326213/job/156782713313) failed in `brands::addon_libuv_inheritance_and_shutdown`.
+
+The [raw results](./results-js-engines-20261221.json) under `armForwardAndSlots` include input and binary checks, paired rounds, peer scores, diagnostic switches, the temporary driver changes and test counts.
