@@ -305,8 +305,9 @@ pub struct FuncExecMeta {
     pub code: *const u8,
     /// Pointer to this function's mutable `Pic4` side table.
     pub ics: *mut Pic4,
-    /// Pointer to this function's f64 constant pool (module-wide).
-    pub consts: *const f64,
+    /// Verified register indices or the low 64 bits of a predicate mask.
+    /// The active module supplies its constant pool through VmState::consts.
+    pub loop_operands: [u8; size_of::<usize>()],
     /// Optional ahead-of-time compiled native entry point (`None` = interpreted `.ibc`).
     pub aot_fn: Option<IbexAotFn>,
     pub num_regs: u16,
@@ -321,14 +322,17 @@ pub struct FuncExecMeta {
     /// one or two calls forwarding an object to a method (11),
     /// a parent call (12), return append (13), a unary test (14), a JIT
     /// writer specialized for a primitive first argument (15), or a verified
-    /// tail await executor (16). On ARM64 without the JIT, 32–34 mark a
-    /// verified rest wrapper, selector or relative read (see rest_index),
-    /// 35 a captured string append and 36–38 a record comparison with
-    /// zero to two fused backedges (see record_diff).
+    /// tail await executor (16). Without the JIT, ARM64 uses 27..=32
+    /// for read-only methods, 33..=35 for loops, 36..=44 for callbacks
+    /// and tests, 45..=51 for record, array and return plans, 52..=54 for
+    /// rest forwarding, 55 for a captured append and 56..=58 for a pair
+    /// of field-backed key loops with zero to two fused backedges.
     pub pad0: u8,
     /// Pre-sized inline slot capacity for constructor allocations (`0` = uncomputed, else even in `2..=32`).
     pub ctor_inline_cap: u8,
-    /// Two lookup atoms, a zero-default mask, one nibble per nested argument,
+    /// Tags 43 and 44 store bits 64..96 of the predicate mask here.
+    /// Tag 46 stores two sentinels, an addend register and a bound register.
+    /// Other tags store two lookup atoms, a zero-default mask, one nibble per nested argument,
     /// a return or resume PC, or four bytes for the update PC, field count,
     /// arithmetic flags and optional factory lookup depth. Bit 16 selects
     /// a second record, bit 17 groups three factory results, and bit 18
@@ -339,6 +343,8 @@ pub struct FuncExecMeta {
     /// Tail await executors store the fulfillment callback function index.
     /// Mixed constructors encode one nibble per field.
     /// Direct constructors use bit 31 for four-slot allocation of pairs.
+    /// Edit rows store the header PC and two byte-sized property cache sites.
+    /// A record comparison stores the first return PC, remaining span and counter register.
     pub pad1: u32,
 }
 
@@ -347,7 +353,7 @@ impl Default for FuncExecMeta {
         Self {
             code: core::ptr::null(),
             ics: core::ptr::null_mut(),
-            consts: core::ptr::null(),
+            loop_operands: [0; size_of::<usize>()],
             aot_fn: None,
             num_regs: 0,
             num_params: 0,
@@ -1136,6 +1142,9 @@ pub struct VmState {
     pub(crate) decimals: DecimalInputs,
     #[cfg(feature = "host-async-context")]
     pub async_context_atom: u32,
+    /// @ref LLP 0001#3.4 — active code range and interpreter table bias.
+    #[cfg(ibex_direct_dispatch)]
+    pub(crate) dispatch_window: [usize; 3],
 }
 
 impl VmState {
@@ -1259,6 +1268,24 @@ pub struct VmCaches {
     // @ref LLP 0007.011#2.1 — only the numeric bits and compact JSON,
     // never the array or its backing storage. A zero length is empty.
     pub(crate) json_pairs: [core::cell::Cell<JsonPair>; 1024],
+    // @ref LLP 0007.011#2.1 — cleared together with json_pred.
+    pub(crate) json_layout: JsonLayout,
+    // @ref LLP 0007.003#2.3 — numeric positions only. Shape zero means vacant.
+    #[cfg(not(feature = "jit"))]
+    pub(crate) byte_slots: [core::cell::Cell<ByteSlot>; 128],
+}
+
+#[cfg(not(feature = "jit"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ByteSlot {
+    pub epoch: u64,
+    pub shape: u32,
+    pub slot: u32,
+}
+
+#[cfg(not(feature = "jit"))]
+impl ByteSlot {
+    pub const DIRTY: u16 = 16384;
 }
 
 #[repr(C)]
@@ -1284,6 +1311,21 @@ pub struct JsonKeyPredEntry {
     pub raw_len: u8,
     pub pad: u8,
     pub raw_bytes: [u8; 28],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JsonLayout {
+    pub shape: u32,
+    pub count: u8,
+    pub heads: [JsonHead; 8],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JsonHead {
+    pub first: u64,
+    pub last: u64,
+    pub length: u8,
+    pub quoted: u8,
 }
 
 impl VmCaches {

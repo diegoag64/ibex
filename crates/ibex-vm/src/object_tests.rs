@@ -1185,3 +1185,69 @@ fn jit_preserves_first_constructor_overflow_slots() {
         assert_eq!(caps.iter().copied().max(), Some(if jit { 12 } else { 14 }));
     }
 }
+
+#[cfg(not(feature = "jit"))]
+#[test]
+fn frozen_lengths_share_an_immutable_descriptor_but_keep_their_values() {
+    // @ref LLP 0007.017#2.1 — a new length descriptor needs no dictionary.
+    use crate::object_es2024::{aux_props_of, set_integrity_level};
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let mut shape = None;
+    let epoch = vm.shapes.proto_mutation_epoch;
+    let optimized = !vm.heap.gc_stress && vm.state.gc_stress == 0;
+    for n in [0, 2, 1, 4] {
+        let array = alloc_array(&mut vm, 4, ElementsKind::PackedDouble).unwrap();
+        let r = vm.push_root(Value::from_object(array));
+        for _ in 0..n {
+            let current = vm.root_at(r).as_ptr().unwrap();
+            array_push(&mut vm, current, Value::from_f64(4.0)).unwrap();
+        }
+        let live = vm.root_at(r);
+        let frozen = set_integrity_level(&mut vm, live, true).unwrap();
+        assert_eq!(vm.root_at(r), frozen);
+        let props = aux_props_of(&vm, frozen.as_ptr().unwrap());
+        assert!(!props.is_null());
+        let id = unsafe { (*vm.heap.ptr_to_raw(props).cast::<ibex_heap::CellHeader>()).extra };
+        let length = vm.shapes.lookup(id, vm.wk.length).unwrap();
+        assert_eq!(length.attrs, 0);
+        assert_eq!(
+            crate::object::read_own_slot(&vm, props, length.slot).as_f64(),
+            Some(f64::from(n))
+        );
+        if optimized {
+            assert!(!vm.shapes.is_dict(id));
+            assert_eq!(id, *shape.get_or_insert(id));
+            assert_eq!(vm.shapes.proto_mutation_epoch, epoch);
+        }
+        vm.pop_roots(r);
+    }
+}
+
+#[test]
+fn freezing_dense_and_sparse_arrays_preserves_descriptors_and_trap_entry() {
+    let src = r#"
+        let reads = 0;
+        const key = Symbol("key");
+        const handler = { get(t,k) { reads++; return t[k]; } };
+        const receiver = new Proxy({ x: 3 },handler);
+        function read() { return receiver.x; }
+        for (let i = 0; i < 6; i++) {
+            const a = i % 2 === 0 ? [1,2,3] : [1,,3];
+            if (i === 2) Object.defineProperty(a,key,{value:7,configurable:true});
+            if (i === 3) Object.defineProperty(a,"length",{writable:false});
+            if (i === 4) Object.seal(a);
+            const child = i === 5 ? Object.create(a) : null;
+            if (read() !== 3 || read() !== 3) throw 1;
+            if (Object.freeze(a) !== a || !Object.isFrozen(a)) throw 2;
+            const desc = Object.getOwnPropertyDescriptor(a,"length");
+            if (desc.value !== 3 || desc.writable || desc.configurable || desc.enumerable) throw 3;
+            if (Reflect.set(a,"length",5) || Reflect.set(a,"b",2)) throw 4;
+            if (i === 2 && (a[key] !== 7 || Reflect.ownKeys(a)[4] !== key)) throw 5;
+            if (i === 5 && child.length !== 3) throw 6;
+            if (read() !== 3 || read() !== 3) throw 7;
+            Object.freeze(a);
+        }
+        globalThis.answer = reads;
+    "#;
+    check_cached_calls(src, 24.0, true);
+}

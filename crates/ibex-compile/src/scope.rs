@@ -1237,6 +1237,14 @@ impl<'a> Analysis<'a> {
             .and_then(|r| self.scoping.get_reference(r).symbol_id())
     }
 
+    // @ref LLP 0007.014#2.4 — each handler invocation owns its catch binding.
+    // Oxc also sets FunctionScopedVariable on simple catch parameters to permit
+    // a same-name var declaration. That bit does not extend their lifetime.
+    pub fn fresh_on_scope_entry(&self, symbol: SymbolId) -> bool {
+        let flags = self.scoping.symbol_flags(symbol);
+        flags.is_catch_variable() || !flags.is_function_scoped_declaration()
+    }
+
     pub fn is_cell(&self, symbol: SymbolId) -> bool {
         if self.is_elided_const(symbol) {
             return false;

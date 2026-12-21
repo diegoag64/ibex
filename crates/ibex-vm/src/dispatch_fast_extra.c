@@ -340,21 +340,28 @@ int ibex_try_array_slice_fast(
 ) {
     if (__builtin_expect(vm->gc_stress
                          || (slow_this & PTAG_MASK) != PTAG_OBJECT
-                         || slow_argc > 2u
-                         || vm->array_push_clean_epoch != vm->proto_epoch
-                         || vm->array_ctor_slot >= 256u, 0)) return 0;
-    const uint8_t *ap_cell = cage + vm->array_proto;
-    uint32_t ap_meta; memcpy(&ap_meta, ap_cell, 4);
-    uint64_t live_ctor_v;
-    if (__builtin_expect(!inline_read_own_slot(cage, ap_cell, ap_meta >> 16, vm->array_ctor_slot, &live_ctor_v)
-                         || live_ctor_v != (PTAG_OBJECT | (uint64_t)vm->array_ctor), 0)) return 0;
+                         || slow_argc > 2u, 0)) return 0;
     const uint8_t *arr = cage + (uint32_t)slow_this;
     uint64_t ahdr; memcpy(&ahdr, arr, 8);
     uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
-    if (__builtin_expect((ameta & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY, 0)) return 0;
-    uint32_t aproto, st_off, aprops;
-    memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
-    if (__builtin_expect(aprops != 0u || aproto != vm->array_proto, 0)) return 0;
+    uint32_t aproto = vm->array_proto, st_off;
+    if (__builtin_expect((ameta & 0xffu) == CELL_ARRAY, 1)) {
+        if ((ameta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != 0u ||
+            vm->array_push_clean_epoch != vm->proto_epoch || vm->array_ctor_slot >= 256u) return 0;
+        const uint8_t *ap_cell = cage + aproto;
+        uint32_t ap_meta; memcpy(&ap_meta, ap_cell, 4);
+        uint64_t live_ctor_v;
+        if (!inline_read_own_slot(cage, ap_cell, ap_meta >> 16, vm->array_ctor_slot, &live_ctor_v)
+            || live_ctor_v != (PTAG_OBJECT | (uint64_t)vm->array_ctor)) return 0;
+        uint32_t proto, props;
+        memcpy(&proto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&props, arr + 16, 4);
+        if (props != 0u || proto != aproto) return 0;
+    } else {
+        /* A non-array does not consult species. Its indexed slots begin at
+         * the same offset as SV storage. Check the selected slots for holes. */
+        if (!argument_span(vm, arr, ameta, alen, &alen)) return 0;
+        st_off = (uint32_t)slow_this;
+    }
     uint32_t start = 0u, end = alen;
     if (slow_argc >= 1u && slow_args[0] != ETAG_UNDEFINED) {
         if (__builtin_expect(slow_args[0] >= FIRST_TAG_BITS, 0)) return 0;
@@ -368,10 +375,13 @@ int ibex_try_array_slice_fast(
     /* @ref LLP 0003#5-relocatable-offset32-snapshots-cratesibex-vmsrcsnapshotrs — even empty arrays need storage in IBS0. */
     if (count == 0u) return inline_try_array_ctor_fast(vm, cage, NULL, 0u, out_res);
     if (count > 64u || st_off == 0u) return 0;
-    uint32_t ek = ameta >> 16;
+    uint32_t ek = 2u;
     const uint8_t *st = cage + st_off;
-    uint32_t st_len; memcpy(&st_len, st + 8, 4);
-    if (__builtin_expect(end > st_len, 0)) return 0;
+    if ((ameta & 0xffu) == CELL_ARRAY) {
+        ek = ameta >> 16;
+        uint32_t st_len; memcpy(&st_len, st + 8, 4);
+        if (__builtin_expect(end > st_len, 0)) return 0;
+    }
     if (ek == 0u) {
         uint32_t st_sz = (16u + count * 8u + 7u) & ~7u;
         uint32_t np = vm->nursery_ptr;
@@ -1155,6 +1165,13 @@ static inline const ByValEntry *by_val_lookup_raw_2way(
     return NULL;
 }
 
+/* @ref LLP 0007.017#2.3 — same signed-key partition as Rust by_val_i16_key.
+ * Both callers first verify that the numeric key is an exact signed 16-bit integer. */
+static inline uint32_t by_val_i16_key(int32_t i) {
+    if (i >= 0) return 0x80000000u | (uint32_t)i;
+    return 0xffff0000u | ((uint32_t)i & 0x7fffu);
+}
+
 int ibex_try_get_by_val_int_fast(
     const VmState *vm,
     const uint8_t *cage,
@@ -1169,7 +1186,7 @@ int ibex_try_get_by_val_int_fast(
     const uint8_t *obj = cage + (uint32_t)ov;
     uint64_t hdr; memcpy(&hdr, obj, 8);
     uint32_t meta = (uint32_t)hdr, kind = meta & 0xffu;
-    uint32_t raw_key = (si >= 0) ? (0x80000000u | (uint32_t)si) : (0xffff0000u | (uint32_t)(uint16_t)(int16_t)si);
+    uint32_t raw_key = by_val_i16_key(si);
     if (kind == CELL_ARRAY) {
         if (si >= 0) return 0;
         uint32_t props; memcpy(&props, obj + 16, 4);
@@ -1234,7 +1251,7 @@ int ibex_try_put_by_val_int_fast(
     }
     if (__builtin_expect((meta & FLAG_FROZEN) != 0u, 0)) return 0;
     uint32_t sh = (uint32_t)(hdr >> 32);
-    uint32_t raw_key = (si >= 0) ? (0x80000000u | (uint32_t)si) : (0xffff0000u | (uint32_t)(uint16_t)(int16_t)si);
+    uint32_t raw_key = by_val_i16_key(si);
     const ByValEntry *be = by_val_lookup_raw_2way(vm->by_val_put, sh, raw_key);
     if (__builtin_expect(be == NULL, 0)) return 0;
     uint32_t sk = be->slot_kind, slot = sk & 0x007fffffu, bkind = sk >> 24, icap = meta >> 16;

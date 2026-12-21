@@ -340,7 +340,7 @@ pub(crate) fn has_special_loop(module: &crate::PreparedModule<'_>, fa: &FuncAnal
     for pc in &fa.cfg_label_pcs {
         crate::append_loop::emit(&mut grid, &mut String::new(), module, fa, fa.pc_to_idx[pc], prefix);
         crate::loop_opt_grid::emit(&mut grid, fa, fa.pc_to_idx[pc]);
-        let _ = crate::interval_search::emit(&mut grid, fa, fa.pc_to_idx[pc]);
+        let _ = crate::interval_search::emit(&mut grid, &mut String::new(), fa, fa.pc_to_idx[pc]);
     }
     (!fa.counted_loops.is_empty() && crate::typed_emit::tagged_fill(fa).is_none())
         || !grid.is_empty()
@@ -651,7 +651,7 @@ pub(super) fn emit_function_inner(
                 crate::append_loop::emit(out, &mut helpers.code, module, fa, inst_idx, prefix);
             }
             crate::loop_opt_grid::emit(out, fa, inst_idx);
-            let _ = crate::interval_search::emit(out, fa, inst_idx);
+            let _ = crate::interval_search::emit(out, &mut helpers.code, fa, inst_idx);
             if let Some(walk) = indexed_walks.get(&inst_idx) {
                 walk.emit(out, &ctx);
             }

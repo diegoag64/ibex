@@ -201,10 +201,14 @@ fi
 # Passing `--target "$RUST_HOST"` ensures RUSTFLAGS applies only to target crates
 # (never to host build.rs scripts), avoiding build-script instrumentation and warnings.
 
+# @ref LLP 0023#5.1 — the final build also links ibex-aot-rt, which enables
+# ssa-abi on the shared VM. Train the same control flow in both passes.
+TRAIN_CLI=(-p ibex-cli --features ibex-vm/ssa-abi)
+
 echo "==> [1/4] Building & training C-instrumented ibex3 (dispatch.c)..."
 CC="$CLANG_BIN" \
 IBEX_PGO_GEN="$PGO_DATA/c-raw" \
-  cargo rustc -p ibex-cli --release --bin ibex3 --target "$RUST_HOST" --target-dir "$PGO_BUILD" -- \
+  cargo rustc "${TRAIN_CLI[@]}" --release --bin ibex3 --target "$RUST_HOST" --target-dir "$PGO_BUILD" -- \
     "${C_LINK_ARGS[@]}"
 
 LLVM_PROFILE_FILE="$PGO_DATA/c-raw/c-%p-%m.profraw" \
@@ -226,7 +230,7 @@ echo "    merged ${#C_RAW_FILES[@]} C profile(s) -> $PGO_DATA/c.profdata"
 echo "==> [2/4] Building & training Rust-instrumented ibex3 (all Rust crates)..."
 CC="$CLANG_BIN" \
 RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cprofile-generate=$PGO_DATA/rust-raw" \
-  cargo build --release --bin ibex3 --target "$RUST_HOST" --target-dir "$PGO_BUILD"
+  cargo build "${TRAIN_CLI[@]}" --release --bin ibex3 --target "$RUST_HOST" --target-dir "$PGO_BUILD"
 
 LLVM_PROFILE_FILE="$PGO_DATA/rust-raw/rust-%p-%m.profraw" \
   node "$ROOT/bench/pgo-train.mjs" \
@@ -245,6 +249,11 @@ echo "    merged ${#RUST_RAW_FILES[@]} Rust profile(s) -> $PGO_DATA/rust.profdat
 
 echo "==> [3/4] Building final PGO release ibex3 + libibex_aot_rt.a (Clang PGO + Rust PGO + fat LTO)..."
 PGO_FLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cprofile-use=$PGO_DATA/rust.profdata -Cllvm-args=-hot-callsite-threshold=1200 -Cllvm-args=-inline-cold-callsite-threshold=0"
+if [[ "$RUST_HOST" == aarch64-apple-darwin ]]; then
+  # @ref LLP 0023#5.1 — keep the profile-guided thresholds without
+  # duplicating large parts of the builtin dispatcher at each native entry.
+  PGO_FLAGS="$PGO_FLAGS -Cllvm-args=-inline-enable-cost-benefit-analysis=false"
+fi
 CC="$CLANG_BIN" \
 IBEX_PGO_USE="$PGO_DATA/c.profdata" \
 RUSTFLAGS="$PGO_FLAGS" \
@@ -275,7 +284,7 @@ if [[ $MODE == --bolt ]]; then
   echo "==> Building the BOLT interpreter from ${#BOLT_INPUTS[@]} training inputs"
   CC="$CLANG_BIN" IBEX_PGO_USE="$PGO_DATA/c.profdata" CARGO_PROFILE_RELEASE_STRIP=none \
     RUSTFLAGS="$PGO_FLAGS -C link-arg=-Wl,--emit-relocs" \
-    cargo build --locked --release -p ibex-cli --target "$RUST_HOST" --target-dir "$PGO_BUILD"
+    cargo build --locked --release "${TRAIN_CLI[@]}" --target "$RUST_HOST" --target-dir "$PGO_BUILD"
 
   optimize_with_bolt "$OUT_DIR/ibex3-bolt"
 fi

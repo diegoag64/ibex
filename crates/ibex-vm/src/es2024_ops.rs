@@ -496,6 +496,23 @@ pub fn builtin_property_is_enumerable(
     // ES2024 §20.1.3.4 step 1: ToPropertyKey(V) BEFORE ToObject(this)!
     let atom = crate::es2024_wave2::to_property_key_atom(vm, vm.root_at(r_key))
         .inspect_err(|_| vm.pop_roots(saved))?;
+    // @ref LLP 0001#3.3 — obtain the current descriptor after key
+    // conversion, which may have changed the receiver or collected.
+    let receiver = vm.root_at(saved);
+    if receiver.is_object() && !vm.roots.atoms.is_oom() {
+        let ptr = receiver.as_ptr().unwrap();
+        // SAFETY: receiver is a live rooted object, and no heap borrow
+        // or pointer crosses another call into guest code.
+        let header = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if header.kind() == Some(CellKind::Object) {
+            let enumerable = match vm.shapes.lookup(header.extra, atom) {
+                Some(desc) => desc.attrs & crate::shape::PROP_ENUMERABLE != 0,
+                None => boxed_string_atom(vm, receiver, atom).is_some(),
+            };
+            vm.pop_roots(saved);
+            return Ok(Value::from_bool(enumerable));
+        }
+    }
     let key_norm = if let Some(sid) = vm.roots.atoms.symbol_for_atom(atom) {
         Value::from_symbol(sid)
     } else {

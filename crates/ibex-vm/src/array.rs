@@ -1286,20 +1286,20 @@ pub(crate) fn try_fast_array_write(
     Ok(true)
 }
 
-/// Pre-verify a non-constructor `Closure` callback once before an Array iteration loop.
+/// Pre-verify a non-constructor `Closure` callback once before an iteration loop.
 #[inline]
 pub(crate) fn resolve_fast_closure(vm: &mut Vm, cb: Value) -> Option<(u32, u32, *const u8)> {
     if !cb.is_object() {
         return None;
     }
     let ptr = cb.as_ptr().unwrap();
-    let (hdr, mod_id) = unsafe {
-        let cl = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ClosureCell);
-        (cl.header, cl.module_id)
-    };
+    let raw = vm.heap.ptr_to_raw(ptr);
+    // Only the header is common to closures and the other callable cells.
+    let hdr = unsafe { *raw.cast::<ibex_heap::CellHeader>() };
     if hdr.kind() != Some(CellKind::Closure) {
         return None;
     }
+    let mod_id = unsafe { (*raw.cast::<ibex_heap::ClosureCell>()).module_id };
     let fn_id = hdr.extra;
     let fn_flags = vm
         .modules

@@ -1,3 +1,35 @@
+#ifdef IBEX_JIT
+IBEX_ALWAYS_INLINE uint8_t *ctor_allocate(VmState *vm, uint8_t *cage, uint32_t inst_sh, uint32_t proto_v) {
+    uint32_t off = vm->nursery_ptr;
+    vm->nursery_ptr = off + 64u;
+    uint8_t *inst = cage + off;
+    uint64_t iw0 = (uint64_t)(CELL_OBJECT | (12u << 16)) | ((uint64_t)inst_sh << 32);
+    uint64_t iw1 = ((uint64_t)(uint32_t)proto_v) << 32;
+    uint64_t emp2 = (uint64_t)SV_EMPTY | ((uint64_t)SV_EMPTY << 32);
+    memcpy(inst, &iw0, 8);
+    memcpy(inst + 8, &iw1, 8);
+    for (size_t i = 16; i < 64; i += 8) memcpy(inst + i, &emp2, 8);
+    return inst;
+}
+
+/* @ref LLP 0007.019#2.2 — a recent object append on this child
+ * shape predicts only the backing kind. Preserve the full reservation
+ * for the child and Array() before publishing either. */
+IBEX_ALWAYS_INLINE int init_list_child(
+    VmState *vm, uint8_t *cage, uint32_t saved, uint32_t shape, uint32_t proto
+) {
+    if (vm->nursery_end - saved < 136u || !shape) return 0;
+    uint8_t *nested = ctor_allocate(vm, cage, shape, proto);
+    uint32_t store = saved + 64u, array = store + 32u;
+    const uint32_t backing[] = { CELL_SV_ARRAY, 4, 0, 0, SV_EMPTY, SV_EMPTY, SV_EMPTY, SV_EMPTY };
+    const uint32_t list[] = { CELL_ARRAY | (1u << 16), 0, vm->array_proto, store, 0, vm->empty_shape_id };
+    memcpy(cage + store, backing, sizeof backing);
+    memcpy(cage + array, list, sizeof list);
+    memcpy(nested + OFF_OBJ_SLOTS, &array, 4);
+    vm->nursery_ptr = array + 24u;
+    return 1;
+}
+
 #if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0032.003#2.3 — the caller checked the ordinary double
  * reservation, which also covers packed words and alignment padding.
@@ -16,6 +48,11 @@ static __attribute__((noinline)) uint32_t init_integer_literal(
     vm->literals.backing = off;
     return off;
 }
+#endif
+
+#else
+/* The interpreter uses one stack-local ForwardEntry for the live lookups. */
+#include "dispatch_jit_cache.h"
 #endif
 
 /* @ref LLP 0007.019#2.2 — both initializer lookups require an actual object.
@@ -160,6 +197,40 @@ IBEX_ALWAYS_INLINE int init_numbers(
     return 1;
 }
 
+IBEX_ALWAYS_INLINE uint32_t init_forward_fields(
+    VmState *vm, uint8_t *cage, const FuncExecMeta *target, uint8_t *inst,
+    uint32_t shape, const uint64_t *args, uint32_t argc
+) {
+    uint32_t values[8];
+    /* The only consumer of the fresh arguments object is the checked apply.
+     * Its dense slots would contain the incoming values in exactly this order.
+     * Allocate only the surviving field boxes. A miss can still discard them. */
+    if (target->init_data == (1u << argc) - 1u) {
+        /* @ref LLP 0007.019#2.2 — unroll packing and publication for three
+         * numeric fields. A miss can still use per-field reservations. */
+        int packed = argc == 3 ? init_numbers(vm, cage, args, 3, inst, shape)
+                               : init_numbers(vm, cage, args, argc, inst, shape);
+        if (packed) return 2;
+    }
+    uint32_t saved = vm->nursery_ptr;
+    for (uint32_t i = 0; i < argc; ++i) {
+        uint64_t v = args[i];
+        if ((v & PTAG_MASK) == PTAG_CELL || v == ETAG_EMPTY) goto retry;
+        if (target->init_data & (1u << i)) {
+            if (v >= FIRST_TAG_BITS) goto retry;
+            double n = u64_to_f64(v);
+            if (n == 0.0 || n != n) v = 0;
+        }
+        if (!try_pack_sv_fast(vm, cage, v, &values[i])) goto retry;
+    }
+    memcpy(inst + 16, values, argc * 4u);
+    memcpy(inst + 4, &shape, 4);
+    return 2;
+retry:
+    vm->nursery_ptr = saved;
+    return 0;
+}
+
 /* @ref LLP 0007.019#2.2 — remember a complete sequence of data
  * transitions only after both live lookups and all target checks succeed.
  * Only standard methods without own properties can reuse an apply slot. */
@@ -173,15 +244,20 @@ static __attribute__((noinline)) const FuncExecMeta *init_forward_uncached(
     if (!method || !init_applies(vm, cage, ctor, cage + method, hdr, &entry)) return NULL;
     uint32_t id = (uint32_t)(hdr >> 32);
     const FuncExecMeta *target = &vm->funcs[id];
-    if ((target->init_kind != INIT_FIELDS && target->init_kind != INIT_DIRECT && target->init_kind != INIT_NESTED) ||
-        argc != target->num_params || target->aot_fn || !target->code || remaining < target->num_regs ||
-        vm->jit_fns[id] || vm->jit_hotness[id] != 0xffffu) return NULL;
-    if (target->init_kind != INIT_NESTED) {
+    if (argc != target->num_params || target->aot_fn || !target->code || remaining < target->num_regs)
+        return NULL;
+#ifdef IBEX_JIT
+    if (vm->jit_fns[id] || vm->jit_hotness[id] != 0xffffu) return NULL;
+    if (target->init_kind != INIT_NESTED)
+#endif
+    {
+        if (target->init_kind != INIT_FIELDS && target->init_kind != INIT_DIRECT) return NULL;
         entry.final_shape = argc == 3 ? ibex_init_shape(vm, target, shape, 3)
                                       : ibex_init_shape(vm, target, shape, argc);
         if (!entry.final_shape) return NULL;
     }
     *final_shape = entry.final_shape;
+#ifdef IBEX_JIT
     ForwardCache *cache = &vm->forward_cache;
     if (cache->enabled && entry.apply) {
         if (!cache->valid || cache->epoch != vm->proto_epoch || cache->module != vm->cur_module_id) {
@@ -197,9 +273,30 @@ static __attribute__((noinline)) const FuncExecMeta *init_forward_uncached(
         if (e->shape && e->shape != shape) ++e;
         *e = entry;
     }
+#endif
     return target;
 }
 
+#ifdef IBEX_FAST_NUMERIC_STEPS
+/* @ref LLP 0007.019#2.2 — the caller reserved the original instance and
+ * checked the first frame. Only a verified forwarder can skip two entries. */
+IBEX_ALWAYS_INLINE uint32_t init_interpreted(
+    VmState *vm, uint8_t *cage, const FuncExecMeta *ctor, uint8_t *inst, uint32_t shape,
+    const CallFrame *frame, const uint64_t *args, uint32_t argc, size_t remaining, uint32_t budget
+) {
+    if (ctor->aot_fn || budget <= 1u || argc > 8u || argc > rd_u16(inst + 2)) return 0;
+    if (ctor->init_kind == INIT_DIRECT && argc == ctor->num_params) {
+        if (argc == 2u) return ibex_init_direct(vm, ctor, inst, shape, args, 2u);
+        return ibex_init_direct(vm, ctor, inst, shape, args, argc);
+    }
+    if (ctor->init_kind != INIT_FORWARD || budget <= 2u || frame + 1 >= vm->frames_end ||
+        vm->args_cache_epoch != vm->proto_epoch || !vm->args_shapes[argc]) return 0;
+    uint32_t end;
+    const FuncExecMeta *target = init_forward_uncached(vm, cage, ctor, shape, argc, remaining, &end);
+    if (!target) return 0;
+    return init_forward_fields(vm, cage, target, inst, end, args, argc);
+}
+#else
 /* Recheck both property values even on an epoch hit. Plain writes to
  * prototype data slots need not change their layout. The method can also
  * acquire its own apply or change prototype while staying in the slot. */
@@ -232,40 +329,6 @@ IBEX_ALWAYS_INLINE const FuncExecMeta *init_forward_plan(
         }
     }
     return init_forward_uncached(vm, cage, ctor, shape, argc, remaining, final_shape);
-}
-
-IBEX_ALWAYS_INLINE uint32_t init_forward_fields(
-    VmState *vm, uint8_t *cage, const FuncExecMeta *target, uint8_t *inst, uint32_t shape,
-    const uint64_t *args, uint32_t argc
-) {
-    uint32_t values[8];
-    /* The only consumer of the fresh arguments object is the checked apply.
-     * Its dense slots would contain the incoming values in exactly this order.
-     * Allocate only the surviving field boxes. A miss can still discard them. */
-    if (target->init_data == (1u << argc) - 1u) {
-        /* @ref LLP 0007.019#2.2 — unroll packing and publication for three
-         * numeric fields. A miss can still use per-field reservations. */
-        int packed = argc == 3 ? init_numbers(vm, cage, args, 3, inst, shape)
-                               : init_numbers(vm, cage, args, argc, inst, shape);
-        if (packed) return 2;
-    }
-    uint32_t saved = vm->nursery_ptr;
-    for (uint32_t i = 0; i < argc; ++i) {
-        uint64_t v = args[i];
-        if ((v & PTAG_MASK) == PTAG_CELL || v == ETAG_EMPTY) goto retry;
-        if (target->init_data & (1u << i)) {
-            if (v >= FIRST_TAG_BITS) goto retry;
-            double n = u64_to_f64(v);
-            if (n == 0.0 || n != n) v = 0;
-        }
-        if (!try_pack_sv_fast(vm, cage, v, &values[i])) goto retry;
-    }
-    memcpy(inst + 16, values, argc * 4u);
-    memcpy(inst + 4, &shape, 4);
-    return 2;
-retry:
-    vm->nursery_ptr = saved;
-    return 0;
 }
 
 #if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
@@ -433,32 +496,6 @@ static __attribute__((noinline)) uint32_t init_nested(
     memcpy(inst + OFF_OBJ_SLOTS, &saved, 4);
     memcpy(inst + 4, &add->aux_u32, 4);
     return 1 + ticks;
-}
-
-/* @ref LLP 0007.019#2.2 — like inline_pic_get_own_props, but take
- * only the first entry and leave object references in packed form.
- * Shapes fix the logical slot. The live capacity fixes its location. */
-IBEX_ALWAYS_INLINE uint32_t init_object_slot(const uint8_t *cage, uint32_t owner, const Pic4 *ic) {
-    const PicEntry *e = ic->entries;
-    uint64_t hdr;
-    const uint8_t *obj = cage + owner;
-    memcpy(&hdr, obj, 8);
-    if ((uint8_t)hdr != CELL_OBJECT || (uint32_t)(hdr >> 32) != e->shape_id) return 0;
-    uint32_t cap = (uint16_t)(hdr >> 16), slot = e->slot;
-    uint8_t kind = (uint8_t)e->kind_epoch;
-    if (kind == PIC_OWN_OVERFLOW) slot += e->aux_u32;
-    else if (kind != PIC_OWN_INLINE) return 0;
-    if (slot < cap) {
-        memcpy(&owner, obj + OFF_OBJ_SLOTS + (size_t)slot * 4u, 4);
-    } else {
-        uint32_t offset, len;
-        memcpy(&offset, obj + OFF_OBJ_OVERFLOW, 4);
-        if (!offset) return 0;
-        memcpy(&len, cage + offset + OFF_SVA_LEN, 4);
-        if (slot - cap >= len) return 0;
-        memcpy(&owner, cage + offset + OFF_SVA_SLOTS + (size_t)(slot - cap) * 4u, 4);
-    }
-    return (owner & STAG_MASK) == STAG_OBJECT ? owner : 0;
 }
 
 IBEX_ALWAYS_INLINE int mixed_argument(
@@ -1396,80 +1433,5 @@ commit:
 
 #endif
 
-#ifdef __x86_64__
-#if defined(__unix__) || defined(__APPLE__)
-/* @ref LLP 0032.002#2.1 — after a packed insertion, a repeated
- * assignment is redundant only when the live write PIC also succeeds.
- * No getter, setter or observable operation may run along this tail. */
-IBEX_ALWAYS_INLINE int append_unchanged(
-    VmState *vm, const FuncExecMeta *f, CallFrame *fp, const uint8_t *ip
-) {
-    if (*ip == OP_RET_UNDEF) return 1;
-    uint8_t *cage = vm->cage_base;
-    uint8_t target = f->code[1], src;
-    uint32_t value;
-    if (*ip == OP_LOAD_FALSE) {
-        src = ip[1];
-        value = SV_FALSE;
-        ip += OP_LEN_LOAD_FALSE;
-    } else if ((*ip == OP_GET_GLOBAL_BY_ID8 || *ip == OP_GET_GLOBAL_BY_ID) && ip[1] != target) {
-        const uint8_t *read = ip + OP_LENGTHS[*ip];
-        if ((*read != OP_GET_BY_ID8 && *read != OP_GET_BY_ID) || read[2] != ip[1]) return 0;
-        uint32_t owner = init_object_slot(cage, vm->global_obj, f->ics + read[-1]);
-        if (!owner) return 0;
-        const uint8_t *member = own_inline_slot(cage + owner, f->ics + read[OP_LENGTHS[*read] - 1]);
-        if (!member) return 0;
-        memcpy(&value, member, 4);
-        if ((value & STAG_MASK) != STAG_SMI) return 0;
-        src = read[1];
-        ip = read + OP_LENGTHS[*read];
-    } else return 0;
-    if (src == target || (*ip != OP_PUT_BY_ID8 && *ip != OP_PUT_BY_ID) ||
-        ip[1] != target || ip[2] != src || ip[OP_LENGTHS[*ip]] != OP_RET_UNDEF ||
-        fp->regs[target] != fp->this_val) return 0;
-    uint8_t *obj = cage + (uint32_t)fp->this_val;
-    const PicEntry *entry = f->ics[ip[OP_LENGTHS[*ip] - 1]].entries;
-    uint64_t hdr;
-    memcpy(&hdr, obj, 8);
-    if (entry->shape_id != (uint32_t)(hdr >> 32)) ++entry;
-    if ((uint16_t)hdr != CELL_OBJECT || (uint32_t)(hdr >> 32) != entry->shape_id ||
-        (uint8_t)entry->kind_epoch != PIC_OWN_INLINE || entry->slot >= (uint16_t)(hdr >> 16)) return 0;
-    uint32_t current;
-    memcpy(&current, obj + OFF_OBJ_SLOTS + entry->slot * 4u, 4);
-    return current == value;
-}
-
-/* Every real frame is already installed. An insertion miss resumes
- * after the last completed call. A completed return restores the
- * destination even when the caller uses it for the next receiver. */
-static __attribute__((noinline)) const uint8_t *finish_append(
-    VmState *vm, CallFrame *fp, const FuncExecMeta *f
-) {
-    CallFrame *outer = fp;
-    fp->regs[f->code[1]] = fp->this_val;
-    if (f->init_kind == RETURN_APPEND) {
-        const FuncExecMeta *parent = append_parent(vm, vm->cage_base, fp, f);
-        if (!parent) return f->code + OP_LEN_LOAD_THIS;
-        vm->fp = ++fp;
-        --vm->fuel_budget_left;
-        f = parent;
-        fp->regs[f->code[1]] = fp->this_val;
-    }
-    const uint8_t *ip = f->code + OP_LEN_LOAD_THIS;
-    for (;;) {
-        if (vm->fuel_budget_left <= 2u) return ip;
-        uint32_t hits = append_calls(vm, fp, f, vm->fuel_budget_left);
-        if (!hits) return ip;
-        vm->fuel_budget_left -= hits * 2u;
-        ip = append_resume(f->code, f->init_data, hits);
-        if (!append_unchanged(vm, f, fp, ip)) return ip;
-        fp->saved_regs[fp->dst_reg] = ETAG_UNDEFINED;
-        ip = fp->saved_ip;
-        vm->fp = --fp;
-        f = vm->funcs + fp->fn_id;
-        if (fp != outer) break;
-    }
-    return after_append(vm, fp, f, ip);
-}
-#endif
+#include "dispatch_append.h"
 #endif

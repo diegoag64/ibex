@@ -65,7 +65,7 @@ fn executable(ir: &Ir, start: usize) -> Option<usize> {
     })
 }
 
-fn implicit_frame_read(bytes: &[u8]) -> bool {
+pub(super) fn implicit_frame_read(bytes: &[u8]) -> bool {
     // Both read through the actual argument count, beyond the encoded registers.
     const CALL_SUPER_FORWARD: u16 = 415;
     bytes.first() == Some(&(Opcode::NewRestArray as u8))

@@ -51,6 +51,35 @@ pub(super) fn bytes_eq_short(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
+// @ref LLP 0007.012#2.2 — for short keys compare exactly the first n
+// bytes of a little-endian word. Never read past either slice at end of input.
+#[inline(always)]
+pub(super) fn predicted_key_matches(input: &[u8], key: &[u8], n: usize) -> bool {
+    if (1..=8).contains(&n)
+        && let (Some(a), Some(b)) = (input.first_chunk(), key.first_chunk())
+    {
+        let diff = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
+        return diff << ((8 - n) * 8) == 0;
+    }
+    if n > input.len() || n > key.len() {
+        return false;
+    }
+    if (9..=16).contains(&n) {
+        // @ref LLP 0007.012#2.2 — the first and last words cover the
+        // key and colon without examining the following value.
+        let words = |bytes: &[u8]| {
+            (
+                u64::from_ne_bytes(bytes[..8].try_into().unwrap()),
+                u64::from_ne_bytes(bytes[n - 8..n].try_into().unwrap()),
+            )
+        };
+        let a = words(input);
+        let b = words(key);
+        return (a.0 == b.0) & (a.1 == b.1);
+    }
+    bytes_eq_short(&input[..n], &key[..n])
+}
+
 const RECORD_SLOTS: u16 = 8;
 
 #[derive(Clone, Copy)]
@@ -83,7 +112,16 @@ pub(crate) fn try_inline_record(vm: &mut Vm, input: Value) -> Option<Value> {
         return None;
     }
     let mut fields = [RecordField::Immediate(SmallValue::EMPTY); RECORD_SLOTS as usize];
-    let (shape, count) = scan_record(vm, raw, true, &mut fields)?;
+    let (shape, count) = match use_layout(&vm.caches.json_layout, raw, &mut fields) {
+        Some(hit) => hit,
+        None => {
+            let hit = scan_record(vm, raw, true, &mut fields)?;
+            // The current predictor supplied every transition. The layout
+            // uses the same reset bit, even if later calls replace the chain.
+            learn_layout(&mut vm.caches, vm.shapes.root_shape_id(), hit.0, &fields[..hit.1]);
+            hit
+        }
+    };
     let object = vm.state.nursery_ptr;
     let mut next = object + ibex_heap::object_size(RECORD_SLOTS) as u32;
     // The capacity check covers the object, every inline string, and alignment.
@@ -170,6 +208,117 @@ fn record_key_matches(prefix: &[u8], key: &[u8], latin1: bool) -> bool {
     }
 }
 
+// @ref LLP 0007.011#2.1 — A successful full lookup supplies an ordered set of key prefixes. The
+// punctuation before each name and the opening quote of a text value are
+// included. Only the structural bytes are retained across calls.
+#[cold]
+fn learn_layout(caches: &mut crate::abi::VmCaches, root: u32, shape: u32, fields: &[RecordField<'_>]) {
+    let mut layout = crate::abi::JsonLayout {
+        shape,
+        count: fields.len() as u8,
+        ..Default::default()
+    };
+
+    let mut cur = root;
+    for (i, field) in fields.iter().enumerate() {
+        let pred = &caches.json_pred[record_prediction_slot(cur, root)];
+        debug_assert_eq!((pred.parent_shape, usize::from(pred.slot)), (cur, i));
+        cur = pred.next_shape;
+        let key = &pred.raw_bytes[..usize::from(pred.raw_len)];
+        let text = usize::from(matches!(field, RecordField::Text(_)));
+        let n = key.len() + 1 + text;
+        if n > 16 || !key.is_ascii() {
+            return;
+        }
+        let mut prefix = [0; 16];
+        prefix[0] = if i == 0 { b'{' } else { b',' };
+        prefix[1..1 + key.len()].copy_from_slice(key);
+        if text != 0 {
+            prefix[n - 1] = b'"';
+        }
+        layout.heads[i] = crate::abi::JsonHead {
+            length: n as u8,
+            quoted: text as u8,
+            first: u64::from_le_bytes(prefix[..8].try_into().unwrap()),
+            last: u64::from_le_bytes(prefix[n.saturating_sub(8)..][..8].try_into().unwrap()),
+        };
+    }
+    debug_assert_eq!(cur, shape);
+    caches.json_layout = layout;
+}
+
+#[inline]
+fn use_layout<'a>(
+    layout: &crate::abi::JsonLayout,
+    mut rest: &'a [u8],
+    fields: &mut [RecordField<'a>; RECORD_SLOTS as usize],
+) -> Option<(u32, usize)> {
+    let count = usize::from(layout.count);
+    if count == 0 {
+        return None;
+    }
+    for (head, field) in layout.heads[..count].iter().zip(fields.iter_mut()) {
+        let n = usize::from(head.length);
+        if let Some(&word) = rest.first_chunk() {
+            let first = u64::from_le_bytes(word);
+            if n <= 8 {
+                if (first ^ head.first) << ((8 - n) * 8) != 0 {
+                    return None;
+                }
+            } else {
+                let last = u64::from_le_bytes(rest.get(n - 8..n)?.try_into().unwrap());
+                if ((first ^ head.first) | (last ^ head.last)) != 0 {
+                    return None;
+                }
+            }
+        } else if rest.get(..n)? != &head.first.to_le_bytes()[..n] {
+            return None;
+        }
+        rest = &rest[n..];
+        if head.quoted != 0 {
+            let len = record_string_len(rest)?;
+            *field = RecordField::Text(&rest[..len]);
+            rest = &rest[len + 1..];
+        } else {
+            let value;
+            (value, rest) = record_primitive(rest)?;
+            *field = RecordField::Immediate(value);
+        }
+    }
+    (rest == b"}").then_some((layout.shape, count))
+}
+
+#[inline(always)]
+fn record_primitive(mut rest: &[u8]) -> Option<(SmallValue, &[u8])> {
+    let value = match *rest.first()? {
+        digit @ b'0'..=b'9' => {
+            let mut number = i32::from(digit - b'0');
+            rest = &rest[1..];
+            if number != 0 {
+                while let Some(&digit @ b'0'..=b'9') = rest.first() {
+                    number = number.checked_mul(10)?.checked_add(i32::from(digit - b'0'))?;
+                    rest = &rest[1..];
+                }
+            }
+            SmallValue::from_smi(number)?
+        }
+        b't' => {
+            rest = rest.strip_prefix(b"true")?;
+            SmallValue::TRUE
+        }
+        b'f' => {
+            rest = rest.strip_prefix(b"false")?;
+            SmallValue::FALSE
+        }
+        b'n' => {
+            rest = rest.strip_prefix(b"null")?;
+            SmallValue::NULL
+        }
+        _ => return None,
+    };
+    Some((value, rest))
+}
+
 fn scan_record<'a>(
     vm: &Vm,
     bytes: &'a [u8],
@@ -197,30 +346,11 @@ fn scan_record<'a>(
                 *field = RecordField::Text(&tail[..len]);
                 rest = &tail[len + 1..];
             }
-            digit @ b'0'..=b'9' => {
-                let mut number = i32::from(digit - b'0');
-                rest = &rest[1..];
-                if number != 0 {
-                    while let Some(&digit @ b'0'..=b'9') = rest.first() {
-                        number = number.checked_mul(10)?.checked_add(i32::from(digit - b'0'))?;
-                        rest = &rest[1..];
-                    }
-                }
-                *field = RecordField::Immediate(SmallValue::from_smi(number)?);
+            _ => {
+                let value;
+                (value, rest) = record_primitive(rest)?;
+                *field = RecordField::Immediate(value);
             }
-            b't' => {
-                rest = rest.strip_prefix(b"true")?;
-                *field = RecordField::Immediate(SmallValue::TRUE);
-            }
-            b'f' => {
-                rest = rest.strip_prefix(b"false")?;
-                *field = RecordField::Immediate(SmallValue::FALSE);
-            }
-            b'n' => {
-                rest = rest.strip_prefix(b"null")?;
-                *field = RecordField::Immediate(SmallValue::NULL);
-            }
-            _ => return None,
         }
         if rest == b"}" {
             return Some((shape, slot + 1));
@@ -309,15 +439,16 @@ pub(super) fn alloc_ascii_nursery_json(vm: &mut Vm, slice: &[u8]) -> Result<Heap
                 (*cell).byte_len = len as u32;
                 let dst = raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>());
                 let src = slice.as_ptr();
-                if len <= 32 {
-                    let mut i = 0usize;
-                    while i + 8 <= len {
-                        core::ptr::write_unaligned(
-                            dst.add(i) as *mut u64,
-                            core::ptr::read_unaligned(src.add(i) as *const u64),
-                        );
-                        i += 8;
-                    }
+                // @ref LLP 0007.012#2.2 — each copy stays in bounds. The
+                // two writes may cover the same bytes of the fresh cell.
+                if (17..=32).contains(&len) {
+                    core::ptr::copy_nonoverlapping(src, dst, 16);
+                    core::ptr::copy_nonoverlapping(src.add(len - 16), dst.add(len - 16), 16);
+                } else if (8..=16).contains(&len) {
+                    core::ptr::copy_nonoverlapping(src, dst, 8);
+                    core::ptr::copy_nonoverlapping(src.add(len - 8), dst.add(len - 8), 8);
+                } else if len < 8 {
+                    let mut i = 0;
                     if i + 4 <= len {
                         core::ptr::write_unaligned(
                             dst.add(i) as *mut u32,
@@ -402,6 +533,35 @@ pub(super) fn store_inline_slot_deferred(
         vm.heap.write_barrier_sv(cur_obj, sv);
     }
     Ok(())
+}
+
+// @ref LLP 0008#1.2 — fill only the inline-packable prefix of a new
+// PackedValues array. A collection can move the array or its storage as
+// soon as the next number needs boxing. Publish both lengths before returning.
+#[inline]
+pub(super) fn pack_nursery_prefix(vm: &mut Vm, arr: HeapPtr32, base: usize) -> usize {
+    // SAFETY: alloc_array created both cells for these rooted values. This
+    // loop cannot allocate. New nursery storage needs no write barrier.
+    unsafe {
+        let array = vm.heap.ptr_to_raw(arr).cast::<ArrayCell>();
+        let storage = (*array).storage;
+        if !vm.heap.is_nursery(storage) {
+            return 0;
+        }
+        let data = vm.heap.ptr_to_raw(storage).cast::<SmallValueArrayCell>();
+        let slots = data.add(1).cast::<SmallValue>();
+        let mut count = 0;
+        for &value in &vm.roots.handles[base..] {
+            let Ok(sv) = SmallValue::try_pack_inline(value) else {
+                break;
+            };
+            slots.add(count).write(sv);
+            count += 1;
+        }
+        (*data).len = count as u32;
+        (*array).header.extra = count as u32;
+        count
+    }
 }
 
 /// Single-pass SIMD scan finding the first JSON special byte (`< 0x20`, `"`, `\`)
@@ -729,6 +889,52 @@ mod tests {
     }
 
     #[test]
+    fn short_layout_revalidates_structure_and_payload_and_clears_on_reset() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        let template = vm.capture_realm_template().unwrap();
+        let seed = r#"{"abcdefghijk":"abc","key":7,"x":1}"#;
+        json_parse(&mut vm, seed).unwrap();
+        let input = Value::from_string(vm.alloc_str(seed).unwrap());
+        try_inline_record(&mut vm, input).unwrap();
+        let layout = vm.caches.json_layout;
+        assert_eq!(layout.count, 3);
+        let mut fields = [RecordField::Immediate(SmallValue::EMPTY); RECORD_SLOTS as usize];
+        for good in [
+            r#"{"abcdefghijk":"","key":false,"x":0}"#,
+            r#"{"abcdefghijk":"a long value","key":null,"x":true}"#,
+            r#"{"abcdefghijk":"!","key":212,"x":23}"#,
+        ] {
+            assert!(use_layout(&layout, good.as_bytes(), &mut fields).is_some());
+            let input = Value::from_string(vm.alloc_str(good).unwrap());
+            let result = try_inline_record(&mut vm, input).unwrap();
+            let out = json_stringify(&mut vm, result).unwrap();
+            assert_eq!(vm.format_value(out), good);
+        }
+        for cut in 0..seed.len() {
+            assert!(use_layout(&layout, &seed.as_bytes()[..cut], &mut fields).is_none());
+        }
+        for bad in [
+            r#"{"abcxefghijk":"abc","key":7,"x":1}"#,
+            r#"{"abcdefghijk":"abc","kez":7,"x":1}"#,
+            r#"{"abcdefghijk":"abc","key":7,"y":1}"#,
+            r#"{"abcdefghijk":"é","key":7,"x":1}"#,
+            r#"{"abcdefghijk":"a\t","key":7,"x":1}"#,
+            r#"{"abcdefghijk":0,"key":7,"x":1}"#,
+            r#"{"abcdefghijk":"abc","key":01,"x":1}"#,
+            r#"{"abcdefghijk":"abc","key":7,"x":1}!"#,
+        ] {
+            assert!(
+                use_layout(&layout, bad.as_bytes(), &mut fields).is_none(),
+                "{bad}"
+            );
+        }
+        vm.reset_from_template(&template).unwrap();
+        assert_eq!(vm.caches.json_layout.count, 0);
+    }
+
+    #[test]
     fn inline_record_declines_before_allocating() {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         vm.heap.gc_stress = false;
@@ -838,11 +1044,47 @@ mod tests {
             "1e10",
             "-2.5e-7",
             "1.7976931348623157e308",
+            "12345678901234567890123456789012345678901234567890",
+            "-0.00000000000000000000000009",
+            "-0.00000000000000000000000000",
+            "4.9406564584124654e-324",
         ];
         for s in cases {
             let parsed = json_parse(&mut vm, s).unwrap().as_f64().unwrap();
             let expected = s.parse::<f64>().unwrap();
             assert_eq!(parsed.to_bits(), expected.to_bits(), "mismatch for {s}");
+        }
+    }
+
+    #[test]
+    fn predicted_keys_match_through_the_colon_only() {
+        let key = b"\"different_key_name\":";
+        for n in 1..=key.len() {
+            for len in 0..=key.len() {
+                for diff in 0..=key.len() {
+                    let mut input = *key;
+                    if diff < key.len() {
+                        input[diff] ^= 1;
+                    }
+                    assert_eq!(
+                        predicted_key_matches(&input[..len], key, n),
+                        len >= n && diff >= n,
+                        "n={n}, len={len}, diff={diff}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_nursery_strings_preserve_every_byte_at_word_boundaries() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        for len in 0..=34 {
+            let text = &"0123456789abcdefghijklmnopqrstuvwxyz"[..len];
+            let json = format!(r#"["{text}","z","{text}"]"#);
+            let parsed = json_parse(&mut vm, &json).unwrap();
+            let out = json_stringify(&mut vm, parsed).unwrap();
+            assert_eq!(vm.format_value(out), json);
         }
     }
 

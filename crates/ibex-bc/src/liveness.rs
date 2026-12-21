@@ -202,7 +202,6 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
         | DecodedOp::NewArray { dst, .. }
         | DecodedOp::NewArrayWithBuffer { dst, .. }
         | DecodedOp::NewClosure { dst, .. }
-        | DecodedOp::NewRestArray { dst, .. }
         | DecodedOp::GetUpval { dst, .. } => {
             d.insert(dst);
         }
@@ -337,6 +336,14 @@ pub fn op_use_def(op: DecodedOp, num_regs: u16) -> (RegSet, RegSet) {
                 if r < num_regs {
                     u.insert(r as u8);
                 }
+            }
+            d.insert(dst);
+        }
+        DecodedOp::NewRestArray { dst, start } => {
+            // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — argc
+            // can reach any slot from start, including the old destination.
+            for r in u16::from(start)..num_regs.min(256) {
+                u.insert(r as u8);
             }
             d.insert(dst);
         }
@@ -535,6 +542,34 @@ pub fn compute_liveness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rest_array_reads_the_argument_suffix_before_writing_its_result() {
+        let op = DecodedOp::NewRestArray { dst: 254, start: 253 };
+        let (reads, writes) = op_use_def(op, 256);
+        assert_eq!(reads.iter().collect::<Vec<_>>(), [253, 254, 255]);
+        assert_eq!(writes.iter().collect::<Vec<_>>(), [254]);
+
+        let empty = DecodedOp::NewRestArray { dst: 1, start: 3 };
+        assert_eq!(op_use_def(empty, 3).0, RegSet::EMPTY);
+        assert_eq!(op_use_def(empty, 2).0, RegSet::EMPTY);
+    }
+
+    #[test]
+    fn later_rest_array_keeps_implicit_arguments_live_across_a_call() {
+        let insts = [
+            Inst { pc: 0, len: 3, op: DecodedOp::Call0 { dst: 2, callee: 0 } },
+            Inst { pc: 3, len: 3, op: DecodedOp::NewRestArray { dst: 3, start: 2 } },
+            Inst { pc: 6, len: 2, op: DecodedOp::Ret(3) },
+        ];
+        let (before, after, _) = compute_liveness(&insts, &[], 5);
+        assert_eq!(before[0].iter().collect::<Vec<_>>(), [0, 3, 4]);
+        // The spill set excludes each result, which is produced on return.
+        assert_eq!(after[0].iter().collect::<Vec<_>>(), [3, 4]);
+        assert_eq!(before[1].iter().collect::<Vec<_>>(), [2, 3, 4]);
+        assert!(after[1].is_empty());
+        assert_eq!(before[2].iter().collect::<Vec<_>>(), [3]);
+    }
 
     #[test]
     fn forwarded_super_keeps_implicit_argument_slots_live() {

@@ -27,6 +27,8 @@ pub mod dataview;
 pub mod date;
 pub mod descriptor;
 pub mod diagnostics;
+#[cfg(ibex_direct_dispatch)]
+mod dispatch_map;
 pub mod es2024_ops;
 pub mod es2024_wave;
 mod es2024_wave2;
@@ -85,6 +87,7 @@ mod regexp_exec_fast;
 mod regexp_fast;
 pub mod regexp_js;
 pub mod regexp_parse;
+mod regexp_trial;
 pub mod regexp_unicode;
 pub mod root;
 pub mod set_es2025;

@@ -20,7 +20,9 @@ static __attribute__((noinline)) int prepare_prefix(PrefixPlan *plan, const uint
     const uint8_t *end = test + OP_LEN_JLESS8;
     if (*end != OP_JMP8) return 0;
     const uint8_t *sum = end + OP_LEN_JMP8;
-    if (*sum != OP_ADD_N || sum[3] != inc[1] || (int8_t)test[3] != sum - test) return 0;
+    /* The unconditional jump may terminate the function. Prove the
+     * taken edge reaches sum before inspecting its opcode or operands. */
+    if ((int8_t)test[3] != sum - test || *sum != OP_ADD_N || sum[3] != inc[1]) return 0;
     const uint8_t *left = sum + OP_LEN_ADD_N;
     if (*left != OP_GET_BY_VAL || left[3] != sum[1]) return 0;
     const uint8_t *right = left + OP_LEN_GET_BY_VAL;

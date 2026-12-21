@@ -246,12 +246,10 @@ static __attribute__((noinline)) int ibex_fn_call_native_target(
                 new_args = apply_buf;
                 new_argc = alen;
             }
-        } else if ((ameta & 0xffu) == CELL_OBJECT && (ameta & FLAG_OBJ_NON_CONFIG) != 0u) {
-            uint32_t aicap = ameta >> 16;
-            if (alen == 0u || aicap < 4u || aicap > 20u || vm->args_shapes[aicap - 4u] != alen) return 0;
-            uint32_t ak_found = aicap - 4u;
+        } else if ((ameta & 0xffu) == CELL_OBJECT) {
+            uint32_t ak_found;
+            if (!argument_span(vm, arr, ameta, alen, &ak_found)) return 0;
             const uint32_t *sp = (const uint32_t *)(arr + 16);
-            if (sp[ak_found] != ((ak_found << 3) | STAG_SMI)) return 0;
             for (uint32_t _i = 0u; _i < ak_found; _i++) apply_buf[_i] = unpack_sv(cage, sp[_i]);
             new_args = apply_buf;
             new_argc = ak_found;
@@ -360,12 +358,10 @@ __attribute__((noinline)) int ibex_try_fn_call_fast(
                 }
             }
             new_argc = alen;
-        } else if ((ameta & 0xffu) == CELL_OBJECT && (ameta & FLAG_OBJ_NON_CONFIG) != 0u) {
-            uint32_t aicap = ameta >> 16;
-            if (alen == 0u || aicap < 4u || aicap > 20u || vm->args_shapes[aicap - 4u] != alen) return 0;
-            uint32_t ak_found = aicap - 4u;
+        } else if ((ameta & 0xffu) == CELL_OBJECT) {
+            uint32_t ak_found;
+            if (!argument_span(vm, arr, ameta, alen, &ak_found)) return 0;
             const uint32_t *sp = (const uint32_t *)(arr + 16);
-            if (sp[ak_found] != ((ak_found << 3) | STAG_SMI)) return 0;
             if (ak_found > (uint32_t)nregs) fregs = (uint16_t)ak_found;
             if (nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs) return 0;
             for (uint32_t _i = 0u; _i < ak_found; _i++) new_regs[_i] = unpack_sv(cage, sp[_i]);
@@ -1302,7 +1298,7 @@ uint32_t ibex_jit_record_compare(VmState *vm, CallFrame *fp, uint64_t layout, ui
     uint64_t skip = extra >> 16;
     return ibex_aot_record_differences(vm, vm->cage_base, &ics[global], &ics[method], (uint16_t)extra,
         regs[a], &ics[left], regs[b], &ics[right], skip ? vm->mod_strings[skip - 1] : 0u,
-        skip != 0, fused, &regs[acc], &vm->fuel_budget_left);
+        skip != 0, fused, &regs[acc], &vm->fuel_budget_left, NULL);
 }
 #endif
 
@@ -1310,7 +1306,7 @@ uint32_t ibex_jit_record_compare(VmState *vm, CallFrame *fp, uint64_t layout, ui
 /* @ref LLP 0032.003#2.3 — the caller checked a taken JLess8 to the lookup. */
 uint32_t ibex_write_rows(VmState *vm, CallFrame *fp, const uint8_t *test, uint32_t budget) {
     if (budget <= 2u || vm->gc_stress || fp + 1 >= vm->frames_end || fp->mod_id != vm->cur_module_id) return budget;
-    enum { APPEND_STRING = 35, /* rest_index.rs */
+    enum { APPEND_STRING = 55, /* rest_index.rs */
            BACK = OP_LEN_GET_LENGTH + OP_LEN_ADD_I8_N + OP_LEN_JLESS8 +
                   OP_LEN_JMP8 + OP_LEN_GET_BY_ID8 + OP_LEN_GET_BY_VAL +
                   OP_LEN_CALL_THIS1 + OP_LEN_INC_DEC };
@@ -1384,7 +1380,7 @@ uint32_t ibex_write_rows(VmState *vm, CallFrame *fp, const uint8_t *test, uint32
 /* @ref LLP 0004#enumerable-record-comparisons — read only the two verified
  * compact calls. A miss leaves all guest registers and fuel unchanged. */
 const uint8_t *ibex_compare_records(VmState *vm, CallFrame *fp, const uint8_t *ip, uint32_t *budget) {
-    enum { COMPARE_RECORDS = 36 }; /* record_diff.rs */
+    enum { COMPARE_RECORDS = 56 }; /* record_diff.rs */
     if (fp->mod_id != vm->cur_module_id || fp->fn_id >= vm->num_funcs) return NULL;
     const FuncExecMeta *f = &vm->funcs[fp->fn_id];
     uint32_t data = f->init_data;
@@ -1398,7 +1394,7 @@ const uint8_t *ibex_compare_records(VmState *vm, CallFrame *fp, const uint8_t *i
     uint32_t skip = data >> 24;
     if (!ibex_aot_record_differences(vm, vm->cage_base, &ics[ip[3]], &ics[method[4]], method[3],
             regs[left[2]], &ics[left[4]], regs[right[2]], &ics[right[4]], skip ? vm->mod_strings[skip - 1] : 0u,
-            skip != 0, fused, &regs[(uint8_t)(data >> 16)], budget)) return NULL;
+            skip != 0, fused, &regs[(uint8_t)(data >> 16)], budget, NULL)) return NULL;
     return ip + (uint8_t)(data >> 8);
 }
 #endif

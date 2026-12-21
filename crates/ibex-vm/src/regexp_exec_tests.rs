@@ -3,6 +3,121 @@
 use super::*;
 
 #[test]
+fn nested_counter_writes_restore_the_first_value_and_charge_each_retry() {
+    let re = crate::regexp::compile_regexp("x", 0).unwrap();
+    for slots in [1, 2, 3, 12] {
+        let last = (slots - 1) as u16;
+        // The outer branch changes one counter twice. The inner branch
+        // changes the first and last counters, then both branches fail.
+        let ops = [
+            Op::Split(1, 10),
+            Op::SetCounter(last, 77),
+            Op::DecCounter(last),
+            Op::Split(4, 8),
+            Op::SetCounter(0, 9),
+            Op::SetCounter(last, 0),
+            Op::SetCounter(0, 3),
+            Op::Lit(b'x' as u16),
+            Op::JZero(last, 10),
+            Op::Lit(b'y' as u16),
+            Op::Match,
+        ];
+        let original = (1..=slots).collect::<Vec<_>>();
+        let mut state = ExecScratch::new(2, slots);
+        for grant in 0..=11 {
+            state.reset();
+            state.prog.copy_from_slice(&original);
+            let mut left = grant;
+            let result = re.exec_ops(
+                &ops,
+                RegExpInput::Latin1(b"z"),
+                0,
+                false,
+                &mut state,
+                &mut left,
+            );
+            assert_eq!(left, 0);
+            match grant {
+                3 => assert_eq!(state.bt_prog.len(), slots.min(2)),
+                7 => assert_eq!(state.bt_prog.len(), slots.min(2) + slots),
+                8 => {
+                    assert_eq!(state.prog[slots - 1], 76);
+                    assert_eq!(state.bt_prog.len(), slots.min(2));
+                }
+                _ => {}
+            }
+            if grant < 11 {
+                assert!(matches!(result, Err(RegExpError::BudgetExceeded)));
+            } else {
+                assert!(result.unwrap());
+                assert_eq!(state.prog, original);
+                assert!(state.bt_prog.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_retries_restore_shared_capture_and_progress_checkpoints() {
+    let re = crate::regexp::compile_regexp("(a)", 0).unwrap();
+    // The outer alternative and the greedy run start with the same state.
+    // Each length overwrites both arrays, as does the inner alternative.
+    let ops = [
+        Op::Split(1, 9),
+        Op::GreedyDigit(false, 0),
+        Op::Save(2),
+        Op::MarkProgress(0),
+        Op::Split(5, 8),
+        Op::SetCounter(0, 77),
+        Op::Save(3),
+        Op::Lit(b'x' as u16),
+        Op::Lit(b'y' as u16),
+        Op::Match,
+    ];
+    let mut state = ExecScratch::new(4, 1);
+    let cost = 1 + 1 + 3 + 4 * 7 + 1;
+    for budget in 0..=cost {
+        state.reset();
+        let mut left = budget;
+        let result = re.exec_ops(
+            &ops,
+            RegExpInput::Latin1(b"123"),
+            0,
+            false,
+            &mut state,
+            &mut left,
+        );
+        assert_eq!(left, 0);
+        if budget < cost {
+            assert!(matches!(result, Err(RegExpError::BudgetExceeded)));
+        } else {
+            assert!(result.unwrap());
+            assert_eq!(state.caps, [UNSET; 4]);
+            assert_eq!(state.prog, [UNSET]);
+        }
+    }
+}
+
+#[test]
+fn backtracking_undoes_captures_published_by_lookahead() {
+    let re = crate::regexp::compile_regexp("(?=(ab))ac|ab", 0).unwrap();
+    let mut state = ExecScratch::new(4, re.num_progress_slots);
+    let mut left = 100;
+    assert!(
+        re.exec_ops(
+            &re.ops,
+            RegExpInput::Latin1(b"ab"),
+            0,
+            false,
+            &mut state,
+            &mut left
+        )
+        .unwrap()
+    );
+    assert_eq!(state.caps, [0, 2, UNSET, UNSET]);
+}
+
+#[test]
 fn rejected_alternative_restores_captures_and_charges_the_first_atom() {
     let re = crate::regexp::compile_regexp("(a)?b", FLAG_I).unwrap();
     // Only the failing arm clears the previously saved capture and progress.
@@ -40,6 +155,106 @@ fn rejected_alternative_restores_captures_and_charges_the_first_atom() {
                 assert_eq!(left, budget - cost);
                 assert_eq!(state.caps, [0, bytes.len(), saved, 1]);
                 assert_eq!(state.prog[0], saved);
+            }
+        }
+    }
+}
+
+#[test]
+fn class_probe_preserves_original_position_for_a_retry() {
+    let re = crate::regexp::compile_regexp("[ab]", FLAG_I).unwrap();
+    let ops = [
+        Op::Split(1, 4),
+        Op::Class(0),
+        Op::Dot,
+        Op::AnchorEnd,
+        Op::Save(0),
+        Op::Match,
+    ];
+    for (text, cost, pos) in [(b"Ab".as_slice(), 6, 2), (b"A", 5, 0), (b"c", 4, 0)] {
+        let mut state = ExecScratch::new(2, 0);
+        let mut left = cost;
+        let input = RegExpInput::Latin1(text);
+        assert!(
+            re.exec_ops(&ops, input, 0, false, &mut state, &mut left)
+                .unwrap()
+        );
+        assert_eq!(state.caps[0], pos);
+        assert_eq!(left, 0);
+    }
+}
+
+// @ref LLP 0003#2 — only the failed alternatives can skip subprogram entry.
+#[test]
+fn failed_lookahead_branches_keep_their_step_cost() {
+    let mut re = crate::regexp::compile_regexp("(?=[ab])(?=a)", FLAG_I).unwrap();
+    re.sub_progs[0].ops = vec![
+        Op::Split(1, 3),
+        Op::Class(0),
+        Op::Jump(7),
+        Op::Split(4, 6),
+        Op::Lit(99),
+        Op::Jump(7),
+        Op::Lookaround(1, true, true),
+        Op::Match,
+    ];
+    for (text, hit, cost) in [
+        (b"de", false, 8),
+        (b"Ae", true, 10),
+        (b"dC", true, 8),
+        (b"da", true, 6),
+    ] {
+        let ops = [Op::Lookaround(0, hit, false), Op::Match];
+        for budget in 0..=cost + 1 {
+            let mut scratch = ExecScratch::new(2, 0);
+            let mut left = budget;
+            let input = RegExpInput::Latin1(text);
+            let result = re.exec_ops(&ops, input, 1, false, &mut scratch, &mut left);
+            if budget < cost {
+                assert!(matches!(result, Err(RegExpError::BudgetExceeded)));
+            } else {
+                assert!(matches!(result, Ok(true)));
+            }
+            assert_eq!(left, budget.saturating_sub(cost));
+        }
+    }
+}
+
+#[test]
+fn adjacent_unit_assertions_charge_the_original_subprogram() {
+    let mut re = crate::regexp::compile_regexp("(?=[ab])", FLAG_I).unwrap();
+    for (sub, cost) in [
+        (vec![Op::Class(0), Op::Match], 1),
+        (
+            vec![
+                Op::Split(1, 3),
+                Op::Class(0),
+                Op::Jump(4),
+                Op::Lit(99),
+                Op::Match,
+            ],
+            3,
+        ),
+    ] {
+        re.sub_progs[0].ops = sub;
+        for behind in [false, true] {
+            for text in [b"A".as_slice(), b"c", b"d", b""] {
+                let hit = text == b"A" || (cost == 3 && text == b"c");
+                let ops = [Op::Lookaround(0, hit, behind), Op::Match];
+                let expected = 2 + cost + usize::from(hit && (behind || cost == 3));
+                for budget in 0..=expected + 1 {
+                    let mut state = ExecScratch::new(2, 0);
+                    let mut left = budget;
+                    let pos = if behind { text.len() } else { 0 };
+                    let input = RegExpInput::Latin1(text);
+                    let result = re.exec_ops(&ops, input, pos, false, &mut state, &mut left);
+                    if budget < expected {
+                        assert!(matches!(result, Err(RegExpError::BudgetExceeded)));
+                    } else {
+                        assert!(result.unwrap());
+                    }
+                    assert_eq!(left, budget.saturating_sub(expected));
+                }
             }
         }
     }

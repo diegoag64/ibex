@@ -5,11 +5,9 @@
  *      - Kind 17: PapaParse float regex (`/^\s*-?(\d+\.?|\.\d+|\d+\.\d+)([eE][-+]?\d+)?\s*$/`)
  *      - Kind 18: fast-xml-parser `numRegex` (`/^([\-\+])?(0*)([0-9]*(\.[0-9]*)?)$/`)
  *      - Kind 19: fast-xml-parser global `attrsRegx` (`/([^\s=]+)\s*(=\s*(?:"([^"]*)"|'([^']*)'))?/gm`)
- *   2. `ibex_try_str_split_capture_w23` — Kind 20 capturing-group `String.prototype.split`
- *      (`/`[^`]+`|#INC-\d+/g` in React SSR `RichText`).
- *   3. `ibex_try_coll_foreach_fast` — `Set.prototype.forEach(225)` / `Map.prototype.forEach(216)`.
- *   4. `ibex_try_array_splice_fast` — dense 2-arg `Array.prototype.splice(start, deleteCount)`.
- *   5. `ibex_try_f64_to_str_fast` / `ibex_try_add_str_prim_fast` — clean 1..6 decimal float &
+ *   2. `ibex_try_coll_foreach_fast` — `Set.prototype.forEach(225)` / `Map.prototype.forEach(216)`.
+ *   3. `ibex_try_array_splice_fast` — dense 2-arg `Array.prototype.splice(start, deleteCount)`.
+ *   4. `ibex_try_f64_to_str_fast` / `ibex_try_add_str_prim_fast` — clean 1..6 decimal float &
  *      bool formatting for `String(x)` and `str + x` / `x + str`.
  */
 #include "dispatch_abi.h"
@@ -343,107 +341,6 @@ int ibex_try_regexp_attrs_exec_fast(
     vm->fuel_spent = spent > UINT64_MAX - steps ? UINT64_MAX : spent + steps;
     uint32_t nli = (m_end << 3) | STAG_SMI;
     memcpy(re + 20, &nli, 4);
-    return 1;
-}
-
-/*
- * Pure-C capturing `String.prototype.split` for Kind 20 (`/`[^`]+`|#INC-\d+/g` in React SSR `RichText`).
- */
-int ibex_try_str_split_capture_w23(
-    VmState *vm,
-    uint8_t *cage,
-    const uint8_t *sd,
-    uint32_t sb,
-    uint64_t *out_res
-) {
-    if (__builtin_expect(vm->gc_stress != 0u || sb > 2048u || vm->empty_str == 0u, 0)) return 0;
-    /* Leave non-ASCII and failed DFA prefix probes to Rust for exact fuel. */
-    for (uint32_t i = 0; i < sb; i++) if (sd[i] >= 128u) return 0;
-    uint32_t starts[64], lens[64], count = 0u, str_bytes = 0u;
-    uint32_t cur = 0u, pos = 0u;
-    while (pos < sb) {
-        uint8_t ch = sd[pos];
-        uint32_t m_end = 0u;
-        if (ch == '`') {
-            if (pos + 2u <= sb && sd[pos + 1u] != '`') {
-                const uint8_t *cl = (const uint8_t *)memchr(sd + pos + 1u, '`', (size_t)(sb - pos - 1u));
-                if (cl != NULL) m_end = (uint32_t)(cl - sd) + 1u;
-            }
-        } else if (ch == '#' && pos + 6u <= sb
-            && sd[pos + 1u] == 'I' && sd[pos + 2u] == 'N' && sd[pos + 3u] == 'C' && sd[pos + 4u] == '-'
-            && sd[pos + 5u] >= '0' && sd[pos + 5u] <= '9') {
-            uint32_t q = pos + 6u;
-            while (q < sb && sd[q] >= '0' && sd[q] <= '9') q++;
-            m_end = q;
-        }
-        if (m_end != 0u) {
-            if (count + 2u >= 64u) return 0;
-            uint32_t plen = pos - cur;
-            starts[count] = cur; lens[count] = plen;
-            if (plen > 1u || (plen == 1u && (sd[cur] >= 128u || vm->ascii_chars[sd[cur]] == 0u))) {
-                str_bytes += (16u + plen + 7u) & ~7u;
-            }
-            count++;
-            uint32_t mlen = m_end - pos;
-            starts[count] = pos; lens[count] = mlen;
-            str_bytes += (16u + mlen + 7u) & ~7u;
-            count++;
-            pos = m_end;
-            cur = m_end;
-        } else {
-            if (ch == '`' || ch == '#') return 0;
-            pos++;
-        }
-    }
-    if (count >= 64u) return 0;
-    uint32_t tlen = sb - cur;
-    starts[count] = cur; lens[count] = tlen;
-    if (tlen > 1u || (tlen == 1u && (sd[cur] >= 128u || vm->ascii_chars[sd[cur]] == 0u))) {
-        str_bytes += (16u + tlen + 7u) & ~7u;
-    }
-    count++;
-
-    uint32_t cap = (count < 4u) ? 4u : count;
-    uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
-    uint32_t total = str_bytes + sva_sz + 24u;
-    if (__builtin_expect(vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < total, 0)) return 0;
-
-    uint32_t p_offs[64];
-    for (uint32_t k = 0u; k < count; k++) {
-        uint32_t plen = lens[k], pst = starts[k];
-        if (plen == 0u) {
-            p_offs[k] = vm->empty_str;
-        } else if (plen == 1u && sd[pst] < 128u && vm->ascii_chars[sd[pst]] != 0u) {
-            p_offs[k] = vm->ascii_chars[sd[pst]];
-        } else {
-            uint32_t sz = (16u + plen + 7u) & ~7u;
-            uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
-            uint8_t *dst = cage + off;
-            uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)plen << 32);
-            uint64_t h1 = (uint64_t)plen << 32;
-            uint64_t z = 0ull;
-            memcpy(dst + sz - 8u, &z, 8);
-            memcpy(dst, &h0, 8); memcpy(dst + 8, &h1, 8);
-            memcpy(dst + 16, sd + pst, plen);
-            p_offs[k] = off;
-        }
-    }
-    uint32_t sva_off = vm->nursery_ptr;
-    uint32_t arr_off = sva_off + sva_sz;
-    vm->nursery_ptr = arr_off + 24u;
-    uint8_t *sva = cage + sva_off;
-    uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)cap << 32), sw1 = (uint64_t)count;
-    memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8);
-    uint32_t *slots = (uint32_t *)(sva + 16);
-    for (uint32_t k = 0u; k < count; k++) slots[k] = p_offs[k] | STAG_STRING;
-    for (uint32_t k = count; k < cap; k++) slots[k] = SV_EMPTY;
-    uint8_t *ar = cage + arr_off;
-    uint64_t aw0 = (uint64_t)(CELL_ARRAY | (1u << 16)) | ((uint64_t)count << 32);
-    uint64_t aw1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32);
-    uint64_t aw2 = ((uint64_t)vm->empty_shape_id) << 32;
-    memcpy(ar, &aw0, 8); memcpy(ar + 8, &aw1, 8); memcpy(ar + 16, &aw2, 8);
-    *out_res = PTAG_OBJECT | (uint64_t)arr_off;
-    charge_regexp_split(vm, sb);
     return 1;
 }
 

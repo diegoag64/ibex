@@ -888,42 +888,14 @@ pub fn try_invoke_promise_finally_cb(
         _ => return None,
     };
     let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-    let mut scope = vm.root_scope();
-    let h_val = scope.root(val);
-    let _h_fin = scope.root(on_finally);
-
-    let cleanup_res = match scope.vm().call_value(on_finally, Value::UNDEFINED, &[]) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    let cleanup_promise = match builtin_promise_resolve(scope.vm(), &[cleanup_res]) {
-        Ok(p) => p,
-        Err(e) => return Some(Err(e)),
-    };
-    let h_p = scope.root(cleanup_promise);
-
-    let thunk_cap = if is_reject { 2u32 } else { 1u32 };
-    let thunk_fn = match alloc_native_fn(scope.vm(), BuiltinId::PromiseFinally as u32, "", thunk_cap) {
-        Ok(f) => f,
-        Err(_) => return Some(Err(scope.vm().make_range_error("Out of memory"))),
-    };
-    let h_thunk = scope.root(Value::from_object(thunk_fn));
-    let cont_fn = match alloc_native_fn(scope.vm(), BuiltinId::BoundCallback as u32, "", u32::MAX) {
-        Ok(f) => f,
-        Err(_) => return Some(Err(scope.vm().make_range_error("Out of memory"))),
-    };
-    let thunk_live = scope.get(h_thunk);
-    let val_live = scope.get(h_val);
-    scope.vm().attach_bound_callback(
-        cont_fn,
-        BoundCallback::BoundFn {
-            target: thunk_live,
-            this_arg: val_live,
-            preset_args: Vec::new(),
-        },
-    );
-    let p_live = scope.get(h_p);
-    Some(builtin_promise_then(scope.vm(), p_live, &[Value::from_object(cont_fn)]))
+    // @ref LLP 0007.010#3 — the two compact callbacks always use the
+    // realm constructor. Cleanup and adoption still follow ES2024.
+    let ctor = Value::from_object(vm.roots.intrinsics.promise_ctor);
+    let rejected = if is_reject { Value::TRUE } else { Value::FALSE };
+    Some(crate::promise_es2024::builtin_promise_finally_handler(
+        vm,
+        &[ctor, on_finally, rejected, val],
+    ))
 }
 
 /// `Promise.all` / `Promise.allSettled` / `Promise.race` / `Promise.any`.

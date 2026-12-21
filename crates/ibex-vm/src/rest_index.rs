@@ -4,13 +4,13 @@
 use ibex_bc::decode::{DecodedInst, DecodedOp::*};
 
 #[cfg(not(feature = "jit"))]
-const WRAPPER: u8 = 32;
+const WRAPPER: u8 = 52;
 #[cfg(not(feature = "jit"))]
-const SELECTOR: u8 = 33;
+const SELECTOR: u8 = 53;
 #[cfg(not(feature = "jit"))]
-const RELATIVE: u8 = 34;
+const RELATIVE: u8 = 54;
 #[cfg(not(feature = "jit"))]
-const APPEND_STRING: u8 = 35;
+const APPEND_STRING: u8 = 55;
 
 #[cfg(not(feature = "jit"))]
 pub(crate) fn classify(f: &mut crate::abi::FuncExecMeta, code: &[u8], handlers: u16) {

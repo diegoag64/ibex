@@ -47,6 +47,21 @@ impl RegExpCache {
 }
 
 impl Vm {
+    #[inline]
+    pub(crate) fn clamp_nursery_to_heap_limit(&mut self) {
+        let rem = self
+            .heap
+            .max_heap_bytes
+            .saturating_sub(self.heap.charged_bytes());
+        let cap_end = self
+            .state
+            .nursery_ptr
+            .saturating_add(rem.min(u32::MAX as usize) as u32);
+        if cap_end < self.state.nursery_end {
+            self.state.nursery_end = cap_end;
+        }
+    }
+
     /// O(1) host-heap byte footprint of all guest-growable kernel vectors outside the GC cage.
     #[inline]
     pub fn kernel_aux_bytes_estimate(&self) -> usize {
@@ -79,6 +94,10 @@ impl Vm {
         total = total.saturating_add(self.roots.promise_settled.capacity());
         total = total.saturating_add(self.roots.combinator_remaining.capacity().saturating_mul(4));
         total = total.saturating_add(self.regexps.approx_bytes());
+        #[cfg(ibex_direct_dispatch)]
+        {
+            total = total.saturating_add(self.dispatch_map_bytes);
+        }
         total = total.saturating_add(self.heap.ept.capacity_bytes());
         total = total.saturating_add(
             self.roots

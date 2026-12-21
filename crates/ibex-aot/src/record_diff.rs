@@ -18,6 +18,7 @@ pub(crate) fn emit(out: &mut String, helpers: &mut String, ctx: &EmitCtx<'_>, st
         skip: excluded,
         fused,
         exit,
+        ..
     }) = recognize(ctx.fa, start)
     {
         let helper = include_str!("../../ibex-vm/src/dispatch_record_diff.h");
@@ -32,7 +33,7 @@ pub(crate) fn emit(out: &mut String, helpers: &mut String, ctx: &EmitCtx<'_>, st
         };
         let _ = write!(
             out,
-            "    if (ibex_aot_record_differences(vm, cage, &ics[{}u], &ics[{}u], {}u, r{}, {}, r{}, {}, {}, {}, {fused}u, &r{}, &budget)) {{",
+            "    if (ibex_aot_record_differences(vm, cage, &ics[{}u], &ics[{}u], {}u, r{}, {}, r{}, {}, {}, {}, {fused}u, &r{}, &budget, NULL)) {{",
             a.global_ic,
             a.method_ic,
             a.method,
@@ -61,6 +62,7 @@ pub fn record_comparison(fa: &FuncAnalysis, start: usize) -> Option<(u64, u64, u
         skip,
         fused,
         exit,
+        ..
     } = recognize(fa, start)?;
     let fields = u64::from_le_bytes([
         a.global_ic,

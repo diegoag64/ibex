@@ -23,12 +23,15 @@ static int ibex_aot_diff_string(VmState *vm, uint8_t *cage, uint64_t a, uint64_t
 static int ibex_aot_record_differences(
     VmState *vm, uint8_t *cage, const Pic4 *global, const Pic4 *method_ic, uint16_t atom,
     uint64_t a, const Pic4 *left_ic, uint64_t b, const Pic4 *right_ic, uint32_t skipped_string,
-    int has_skip, uint32_t fused_edges, uint64_t *accumulator, uint32_t *budget
+    int has_skip, uint32_t fused_edges, uint64_t *accumulator, uint32_t *budget, const uint64_t *first
 ) {
     /* Allow the two small ordinary Object.keys allocations to have succeeded
        without taking a safepoint. Refuse cold caches, GC stress and low fuel. */
     if (vm->gc_stress || *accumulator >= FIRST_TAG_BITS || (has_skip && !skipped_string) ||
         vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < 512u) return 0;
+    /* An interpreter caller has already evaluated the first argument.
+       A getter could have changed the field or the global method. Require
+       its value to match the data slot used in the two later walks. */
     uint64_t receiver, callee, left, right;
     if (!ibex_aot_plain_field(cage, PTAG_OBJECT | vm->global_obj, global, &receiver) ||
         ibex_aot_compact_get_by_id(vm, cage, receiver, atom, method_ic, &callee) != 1 ||
@@ -36,7 +39,7 @@ static int ibex_aot_record_differences(
     const uint8_t *fn = cage + (uint32_t)callee;
     if (fn[0] != CELL_NATIVE_FN || rd_u32(fn + OFF_NF_BOUND_CAP) || rd_u32(fn + OFF_HDR_EXTRA) != BID_OBJECT_KEYS ||
         !ibex_aot_plain_field(cage, a, left_ic, &left) || !ibex_aot_plain_field(cage, b, right_ic, &right) ||
-        (left & PTAG_MASK) != PTAG_OBJECT || (right & PTAG_MASK) != PTAG_OBJECT) return 0;
+        (first && left != *first) || (left & PTAG_MASK) != PTAG_OBJECT || (right & PTAG_MASK) != PTAG_OBJECT) return 0;
     const uint8_t *pa = cage + (uint32_t)left, *pb = cage + (uint32_t)right;
     uint32_t ma = rd_u32(pa), mb = rd_u32(pb), shape = rd_u32(pa + OFF_HDR_EXTRA);
     if ((uint8_t)ma != CELL_OBJECT || (uint8_t)mb != CELL_OBJECT || !shape || shape != rd_u32(pb + OFF_HDR_EXTRA)) return 0;

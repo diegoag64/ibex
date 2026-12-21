@@ -349,6 +349,28 @@ pub(crate) fn alloc_empty_root_object(
     Ok(obj_ptr)
 }
 
+/// Check both ends of a short string. On serialization, also copy the
+/// loaded bytes into the reserved cell. Overlapping stores agree byte for byte.
+/// @ref LLP 0007.008#3-single-pass-nursery-ascii-string-alloc--inline-write_inline_slot_rooted-cratesibex-seam — bounded ASCII words
+#[inline(always)]
+fn short_ascii(bytes: &[u8], mut copy: impl FnMut(usize, &[u8])) -> bool {
+    let len = bytes.len();
+    debug_assert!((4..=16).contains(&len));
+    if len >= 8 {
+        let head = bytes.first_chunk::<8>().unwrap();
+        let tail = bytes.last_chunk::<8>().unwrap();
+        copy(0, head);
+        copy(len - 8, tail);
+        (u64::from_ne_bytes(*head) | u64::from_ne_bytes(*tail)) & 0x8080_8080_8080_8080 == 0
+    } else {
+        let head = bytes.first_chunk::<4>().unwrap();
+        let tail = bytes.last_chunk::<4>().unwrap();
+        copy(0, head);
+        copy(len - 4, tail);
+        (u32::from_ne_bytes(*head) | u32::from_ne_bytes(*tail)) & 0x8080_8080 == 0
+    }
+}
+
 /// Single-pass SWAR ASCII check + nursery bump-allocation for `JsSerializer::serialize_str`.
 ///
 /// @ref LLP 0007.008#3-single-pass-nursery-ascii-string-alloc--inline-write_inline_slot_rooted-cratesibex-seam — single-pass ASCII nursery string copy
@@ -368,26 +390,35 @@ pub(crate) fn alloc_str_nursery_fast(vm: &mut Vm, v: &str) -> Result<Value, Serd
             unsafe {
                 let raw = vm.state.cage_base.add(off as usize);
                 let dst = raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>());
-                let mut hi = 0u8;
-                let mut i = 0usize;
-                while i + 8 <= len {
-                    let w = core::ptr::read_unaligned(bytes.as_ptr().add(i) as *const u64);
-                    core::ptr::write_unaligned(dst.add(i) as *mut u64, w);
-                    if (w & 0x8080_8080_8080_8080) != 0 {
-                        hi = 0x80;
-                        break;
+                let ascii = if (4..=16).contains(&len) {
+                    // The nursery range is still unpublished. No source word
+                    // reaches outside the string or aliases this allocation.
+                    short_ascii(bytes, |at, word| {
+                        core::ptr::copy_nonoverlapping(word.as_ptr(), dst.add(at), word.len());
+                    })
+                } else {
+                    let mut hi = 0u8;
+                    let mut i = 0usize;
+                    while i + 8 <= len {
+                        let w = core::ptr::read_unaligned(bytes.as_ptr().add(i) as *const u64);
+                        core::ptr::write_unaligned(dst.add(i) as *mut u64, w);
+                        if (w & 0x8080_8080_8080_8080) != 0 {
+                            hi = 0x80;
+                            break;
+                        }
+                        i += 8;
                     }
-                    i += 8;
-                }
-                if hi == 0 {
-                    while i < len {
-                        let b = *bytes.get_unchecked(i);
-                        *dst.add(i) = b;
-                        hi |= b;
-                        i += 1;
+                    if hi == 0 {
+                        while i < len {
+                            let b = *bytes.get_unchecked(i);
+                            *dst.add(i) = b;
+                            hi |= b;
+                            i += 1;
+                        }
                     }
-                }
-                if (hi & 0x80) == 0 {
+                    hi & 0x80 == 0
+                };
+                if ascii {
                     let cell = raw as *mut ibex_heap::StringInlineCell;
                     (*cell).header = CellHeader::new(CellKind::StringInline, 0, 0, len as u32);
                     (*cell).hash = 0;
@@ -587,7 +618,12 @@ pub(crate) fn as_ascii_str_trusted(vm: &Vm, val: Value) -> Option<&str> {
                 byte_len,
             )
         };
-        if bytes.is_ascii() {
+        let ascii = if (4..=16).contains(&byte_len) {
+            short_ascii(bytes, |_, _| {})
+        } else {
+            bytes.is_ascii()
+        };
+        if ascii {
             return Some(unsafe { core::str::from_utf8_unchecked(bytes) });
         }
         return None;

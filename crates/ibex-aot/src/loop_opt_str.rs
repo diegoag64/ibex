@@ -682,12 +682,12 @@ pub(crate) fn emit_ascii_prefix(
         }
     }
 
-    helpers.push_str(include_str!("ascii_prefix.c"));
+    helpers.push_str(include_str!("../../ibex-vm/src/dispatch_ascii_prefix.h"));
     let dest = output.map_or_else(|| "ETAG_UNDEFINED".to_string(), |reg| format!("r{reg}"));
     let copy = u8::from(output.is_some());
     let _ = writeln!(
         out,
-        "    {{ uint32_t n = ibex_aot_ascii_prefix(vm, cage, &ics[{ic}u], r{string}, r{index}, r{limit}, r{cursor}, {dest}, budget, {copy});"
+        "    {{ uint32_t n = ibex_aot_ascii_prefix(vm, cage, &ics[{ic}u], r{string}, r{index}, r{limit}, r{cursor}, {dest}, budget, {copy}, 0);"
     );
     let _ = writeln!(
         out,

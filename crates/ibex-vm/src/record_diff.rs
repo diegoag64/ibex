@@ -7,7 +7,7 @@ use ibex_bc::{
     record_diff::recognize,
 };
 
-const COMPARE_RECORDS: u8 = 36;
+const COMPARE_RECORDS: u8 = 56;
 
 pub(crate) fn classify(f: &mut FuncExecMeta, code: &[u8], handlers: u16) {
     // Each of the two calls reads a global, a method and a field. Both
@@ -36,7 +36,7 @@ fn layout(code: &[u8], num_regs: u16) -> Option<([u8; 4], u8)> {
     use Opcode::{CallThis1, GetById8, GetGlobalById8};
     let instructions = decode_all(code).ok()?;
     // The interpreter reads the original operands of these compact calls.
-    // Reject implicit argument reads that are absent from op_use_def.
+    // Keep rest-array materialization on the original interpreter path.
     let call = [GetGlobalById8, GetById8, GetById8, CallThis1];
     let start = instructions
         .windows(8)

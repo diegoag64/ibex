@@ -107,6 +107,26 @@ fn mask_has(mask: &[u64; 2], b: u8) -> bool {
 }
 
 impl FastMatcher {
+    // This covers only non-sticky one-byte scans that cannot decline mid-match.
+    pub(crate) fn fixed_flat_cost(&self) -> bool {
+        match self {
+            Self::SingleClass {
+                non_ascii_bail: false,
+                ..
+            }
+            | Self::ClassRun {
+                non_ascii_bail: false,
+                ..
+            } => true,
+            Self::Literal {
+                bytes,
+                anchored_start: false,
+                anchored_end: false,
+            } => !bytes.is_empty(),
+            _ => false,
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn is_cap1_whole_match(&self) -> bool {
         matches!(self, Self::StickyAlt2Lit { has_cap1: true, .. })
@@ -121,6 +141,31 @@ impl FastMatcher {
             } => Some((ascii_mask, non_ascii_bail)),
             _ => None,
         }
+    }
+
+    // @ref LLP 0003#2 — a visitor can consume spans of a single class
+    // without collecting them. A rejected byte discards the entire attempt.
+    #[inline]
+    pub(crate) fn visit_single_class(
+        bytes: &[u8],
+        global: bool,
+        mask: &[u64; 2],
+        non_ascii_bail: bool,
+        mut visit: impl FnMut(&[usize]) -> Option<()>,
+    ) -> Option<()> {
+        for (i, &b) in bytes.iter().enumerate() {
+            if b < 128 {
+                if mask_has(mask, b) {
+                    visit(&[i, i + 1])?;
+                    if !global {
+                        break;
+                    }
+                }
+            } else if non_ascii_bail {
+                return None;
+            }
+        }
+        Some(())
     }
 
     /// Fast zero-NFA global/non-global scan into `FlatMatches` for Latin-1 (and UTF-16 `RequiredByte`).
@@ -154,19 +199,10 @@ impl FastMatcher {
                 non_ascii_bail,
             } => {
                 let mut caps = Vec::with_capacity(if global { 16 } else { 2 });
-                for (i, &b) in bytes.iter().enumerate() {
-                    if b < 128 {
-                        if mask_has(ascii_mask, b) {
-                            caps.push(i);
-                            caps.push(i + 1);
-                            if !global {
-                                break;
-                            }
-                        }
-                    } else if *non_ascii_bail {
-                        return None;
-                    }
-                }
+                Self::visit_single_class(bytes, global, ascii_mask, *non_ascii_bail, |span| {
+                    caps.extend_from_slice(span);
+                    Some(())
+                })?;
                 Some(FlatMatches {
                     num_captures: 1,
                     caps,
@@ -786,3 +822,156 @@ pub(crate) use analyze::{
     analyze_fast_matcher, build_regexp_fast_entry, extract_required_literal,
     extract_small_start_bytes,
 };
+
+#[cfg(not(feature = "jit"))]
+impl CompiledRegExp {
+    // @ref LLP 0003#2 — all paths consume a byte or a maximal nonempty run.
+    // A successful arm cannot fail later, so its alternatives are never read.
+    pub(crate) fn ordered_runs(
+        &self,
+        bytes: &[u8],
+        budget: usize,
+    ) -> Option<(Result<FlatMatches, RegExpError>, usize)> {
+        use crate::regexp::{FLAG_S, is_line_term};
+        use Op::*;
+        if self.num_captures != 1
+            || self.flags & (FLAG_I | FLAG_Y) != 0
+            || self.anchored_start
+            || self.multiline_anchored_start
+            || !self.literal_prefix.is_empty()
+            || self.required_literal.is_some()
+            || self.small_start_bytes.count != 0
+        {
+            return None;
+        }
+        let [Save(0), body @ .., Save(1), Match] = self.ops.as_slice() else {
+            return None;
+        };
+        let count = body.len() / 3 + 1;
+        if !(2..=16).contains(&count) || body.len() % 3 != 1 {
+            return None;
+        }
+        // One bit per arm. After choosing by priority, a greedy arm keeps
+        // consuming any byte with its bit set, including overlapping classes.
+        let mut accepts = [0u16; 256];
+        let mut runs = 0u16;
+        let unicode = self.flags & FLAG_U != 0;
+        for i in 0..count {
+            let arm = if i + 1 == count {
+                &body[3 * i]
+            } else {
+                let [Split(a, b), op, Jump(end)] = &body[3 * i..3 * i + 3] else {
+                    return None;
+                };
+                if *a != 2 + 3 * i || *b != 4 + 3 * i || *end != body.len() + 1 {
+                    return None;
+                }
+                op
+            };
+            if let Class(id) | GreedyClass(id, 1) | PossessiveClass(id, 1) = *arm {
+                let class = &self.classes[id as usize];
+                if !class.unicode_props.is_empty() || class.ranges.len() > 32 {
+                    return None;
+                }
+            }
+            let bit = 1u16 << i;
+            if matches!(
+                arm,
+                GreedyClass(_, 1)
+                    | PossessiveClass(_, 1)
+                    | GreedyWord(_, 1)
+                    | GreedySpace(_, 1)
+                    | GreedyDigit(_, 1)
+                    | GreedyDot(1)
+            ) {
+                runs |= bit;
+            }
+            for (unit, mask) in accepts.iter_mut().enumerate() {
+                let u = unit as u16;
+                if match *arm {
+                    Class(id) | GreedyClass(id, 1) | PossessiveClass(id, 1) => {
+                        self.classes[id as usize].matches_mode(u, false, unicode)
+                    }
+                    Word(neg) | GreedyWord(neg, 1) => is_word(u) != neg,
+                    Space(neg) | GreedySpace(neg, 1) => is_space(u) != neg,
+                    Digit(neg) | GreedyDigit(neg, 1) => is_digit(u) != neg,
+                    Dot | GreedyDot(1) => self.flags & FLAG_S != 0 || !is_line_term(u),
+                    Lit(lit) => u == lit,
+                    _ => return None,
+                } {
+                    *mask |= bit;
+                }
+            }
+        }
+        // Only unfiltered failures visit the bytecode. A filtered byte can
+        // still extend an earlier greedy run, so keep this table separate.
+        let fbm = self.fast_matcher.latin1_first_byte_mask();
+        let mut ignored = [false; 256];
+        for (b, skip) in ignored.iter_mut().enumerate() {
+            *skip = if let Some((mask, bail)) = fbm {
+                if b < 128 {
+                    mask[b >> 6] & (1u64 << (b & 63)) == 0
+                } else {
+                    !bail
+                }
+            } else {
+                self.has_first_ascii_mask && b < 128 && !self.first_ascii_allows(b as u8)
+            };
+        }
+
+        let mut i = 0;
+        let mut caps = Vec::new();
+        let mut left = budget;
+        while i < bytes.len() {
+            let b = bytes[i] as usize;
+            if ignored[b] {
+                i += 1;
+                continue;
+            }
+            let bits = accepts[b];
+            let cost = if bits == 0 {
+                i += 1;
+                // Initial save, all atoms and all but the last split.
+                2 * count
+            } else {
+                let arm = bits.trailing_zeros() as usize;
+                let bit = 1 << arm;
+                let start = i;
+                i += 1;
+                let scanning = runs & bit != 0;
+                if scanning {
+                    while i < bytes.len() && accepts[bytes[i] as usize] & bit != 0 {
+                        i += 1;
+                    }
+                }
+                caps.extend([start, i]);
+                // Search, two saves, one atom, Match. Previous failures
+                // add a split and atom each. A nonfinal winner adds a
+                // split and jump. A greedy scan pays per consumed unit.
+                5 + 2 * arm
+                    + 2 * usize::from(arm + 1 < count)
+                    + if scanning { i - start } else { 0 }
+            };
+            let Some(next) = left.checked_sub(cost) else {
+                return Some((Err(RegExpError::BudgetExceeded), budget));
+            };
+            left = next;
+        }
+        // Include the last unsuccessful search, even after a trailing hit.
+        let last = 1 + if self.has_first_ascii_mask || fbm.is_some() {
+            0
+        } else {
+            2 * count
+        };
+        let Some(next) = left.checked_sub(last) else {
+            return Some((Err(RegExpError::BudgetExceeded), budget));
+        };
+        Some((
+            Ok(FlatMatches {
+                num_captures: 1,
+                caps,
+            }),
+            budget - next,
+        ))
+    }
+}

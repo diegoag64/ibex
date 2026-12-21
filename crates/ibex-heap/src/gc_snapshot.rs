@@ -189,6 +189,15 @@ impl Heap {
         };
         let compact = !IS_MAJOR && self.compact_scan_enabled();
         let records = compact && gc_compact::record_scan_enabled();
+        // @ref LLP 0028.001#2.4 — no old-space pre-fault hooks on these targets.
+        let spans = compact
+            && !self.gc_stress
+            && cfg!(all(
+                not(debug_assertions),
+                not(feature = "jit"),
+                target_arch = "aarch64",
+                any(target_os = "android", target_os = "ios", target_os = "macos")
+            ));
         let mut evac = Evac::<IS_MAJOR>::new(self, status);
         let base = evac.base;
         let mut added_weak = false;
@@ -199,7 +208,11 @@ impl Heap {
             if compact {
                 // @ref LLP 0028.001#2.2 — no weak cells in a compact run.
                 // SAFETY: off is the next initialized cell in the minor queue.
-                let next = unsafe { evac.heap.scan_run(off, hdr, records, evac.status) };
+                let next = if spans {
+                    unsafe { evac.heap.scan_spans(off, evac.status) }
+                } else {
+                    unsafe { evac.heap.scan_run(off, hdr, records, evac.status) }
+                };
                 if next != off || *evac.status != GC_STATUS_OK {
                     *scan = next;
                     continue;

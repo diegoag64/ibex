@@ -77,9 +77,14 @@ pub fn set_http_stream_host(vm: &Vm, actions: Option<Box<dyn HttpStreamHostActio
         .set_host_ext_slot(HTTP_STREAM_EXT_SLOT, Some(state));
 }
 
-static WEB_FETCH_DATA_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_fetch_data.ibc"));
-static WEB_STREAMS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_streams.ibc"));
-static WEB_FETCH_HTTP_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_fetch_http.ibc"));
+static WEB_FETCH_DATA_IBC: crate::EmbeddedModule = crate::EmbeddedModule::new(include_bytes!(
+    concat!(env!("OUT_DIR"), "/web_fetch_data.ibc")
+));
+static WEB_STREAMS_IBC: crate::EmbeddedModule =
+    crate::EmbeddedModule::new(include_bytes!(concat!(env!("OUT_DIR"), "/web_streams.ibc")));
+static WEB_FETCH_HTTP_IBC: crate::EmbeddedModule = crate::EmbeddedModule::new(include_bytes!(
+    concat!(env!("OUT_DIR"), "/web_fetch_http.ibc")
+));
 
 fn web_data_err_to_js(vm: &mut Vm, err: WebDataError) -> Value {
     let msg = err.to_string();
@@ -393,11 +398,7 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
         def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), name, mod_id, op)?;
     }
     // 1. Streams tier (provides ReadableStream / WritableStream / TransformStream + byte stream helper)
-    let streams_bytes = crate::decode_embedded_ibc(WEB_STREAMS_IBC)
-        .inspect_err(|_| vm.pop_roots(r_b))?;
-    let ns_st = vm
-        .run_module(streams_bytes)
-        .inspect_err(|_| vm.pop_roots(r_b))?;
+    let ns_st = WEB_STREAMS_IBC.run(vm).inspect_err(|_| vm.pop_roots(r_b))?;
     let r_ns_st = vm.push_root(ns_st);
     let a_init = vm.roots.atoms.intern("init");
     let init_st = get_prop_by_atom(vm, vm.root_at(r_ns_st), a_init);
@@ -412,10 +413,8 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
     let r_st = vm.push_root(streams_internal);
 
     // 2. Data tier (Headers, Blob, File, FormData)
-    let data_bytes = crate::decode_embedded_ibc(WEB_FETCH_DATA_IBC)
-        .inspect_err(|_| vm.pop_roots(r_b))?;
-    let ns_data = vm
-        .run_module(data_bytes)
+    let ns_data = WEB_FETCH_DATA_IBC
+        .run(vm)
         .inspect_err(|_| vm.pop_roots(r_b))?;
     let r_nd = vm.push_root(ns_data);
     let init_data = get_prop_by_atom(vm, vm.root_at(r_nd), a_init);
@@ -439,10 +438,8 @@ pub fn install_web_fetch(vm: &mut Vm) -> Result<(), VmError> {
     }
 
     // 3. HTTP tier (Request, Response)
-    let http_bytes = crate::decode_embedded_ibc(WEB_FETCH_HTTP_IBC)
-        .inspect_err(|_| vm.pop_roots(r_b))?;
-    let ns_http = vm
-        .run_module(http_bytes)
+    let ns_http = WEB_FETCH_HTTP_IBC
+        .run(vm)
         .inspect_err(|_| vm.pop_roots(r_b))?;
     let r_nh = vm.push_root(ns_http);
     let init_http = get_prop_by_atom(vm, vm.root_at(r_nh), a_init);

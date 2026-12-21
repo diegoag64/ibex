@@ -501,6 +501,24 @@ pub fn builtin_promise_catch_es2024(
     scope.vm().call_value(then_fn, t, &[Value::UNDEFINED, r])
 }
 
+// @ref LLP 0007.010#3 — exact default constructor and species with the
+// ordinary then method. Recheck after each guest call.
+fn direct_chain(vm: &mut Vm, this: Value) -> bool {
+    #[cfg(feature = "host-async-context")]
+    if vm.state.async_context_atom != 0 {
+        return false;
+    }
+    !cfg!(feature = "jit")
+        && !vm.heap.gc_stress
+        && vm.state.gc_stress == 0
+        && vm.profiler.is_none()
+        && vm.deadline.is_none()
+        && vm.interrupt_handle().is_none()
+        && vm.state.fuel_remaining_u64 == u64::MAX
+        && is_plain_promise_cell(vm, this)
+        && crate::object_fast::is_promise_combinator_clean(vm)
+}
+
 /// ES2024 §27.2.5.3 `Promise.prototype.finally(onFinally)` (generic + `SpeciesConstructor`).
 pub fn builtin_promise_finally_es2024(
     vm: &mut Vm,
@@ -509,6 +527,9 @@ pub fn builtin_promise_finally_es2024(
 ) -> Result<Value, Value> {
     if !this.is_object() {
         return Err(vm.make_type_error("Promise.prototype.finally called on non-object"));
+    }
+    if direct_chain(vm, this) {
+        return crate::promise::builtin_promise_finally(vm, this, args, 0);
     }
     let on_fin = args.first().copied().unwrap_or(Value::UNDEFINED);
     let mut scope = vm.root_scope();
@@ -581,6 +602,11 @@ pub fn builtin_promise_finally_handler(vm: &mut Vm, args: &[Value]) -> Result<Va
     );
     let h_cont = scope.root(Value::from_object(cont));
     let pv = scope.get(h_p);
+    // The cleanup ran user code. Its result may have its own then method.
+    if direct_chain(scope.vm(), pv) {
+        let f = scope.get(h_cont);
+        return crate::promise::builtin_promise_then(scope.vm(), pv, &[f]);
+    }
     let a_then = scope.vm().roots.atoms.intern("then");
     let then_fn = get_prop_result(scope.vm(), pv, a_then, None)?;
     let pv = scope.get(h_p);

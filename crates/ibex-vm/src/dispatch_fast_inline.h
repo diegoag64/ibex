@@ -10,24 +10,6 @@
 #ifndef IBEX_DISPATCH_FAST_INLINE_H
 #define IBEX_DISPATCH_FAST_INLINE_H
 
-/* @ref LLP 0003#2 — use the fixed arity helper only on direct calls. */
-#ifdef IBEX_JIT
-extern int ibex_direct_exec(VmState *, uint8_t *, uint64_t, const uint64_t *, uint64_t *);
-extern int ibex_direct_replace(VmState *, uint8_t *, uint64_t, const uint64_t *, uint64_t *);
-#endif
-
-static inline int dispatch_native_fast(VmState *vm, uint8_t *cage, uint32_t bid,
-                                       uint64_t receiver, const uint64_t *args, uint32_t argc,
-                                       uint64_t *out) {
-#ifdef IBEX_JIT
-    if (bid == BID_REGEXP_EXEC && argc == 1 && !vm->no_regexp_route)
-        return ibex_direct_exec(vm, cage, receiver, args, out);
-    if (bid == BID_STRING_REPLACE && argc == 2 && !vm->no_regexp_route)
-        return ibex_direct_replace(vm, cage, receiver, args, out);
-#endif
-    return ibex_try_call_native_fast(vm, cage, bid, receiver, args, argc, out);
-}
-
 /* Only ranges of at least 1,024 positions can require a separate native fill charge. */
 extern int32_t ibex_defer_fill_lookup(VmState *, uint64_t, uint64_t, uint64_t, uint32_t);
 IBEX_ALWAYS_INLINE int ibex_may_defer_fill_lookup(const VmState *vm, uint64_t receiver) {
@@ -40,31 +22,20 @@ IBEX_ALWAYS_INLINE int ibex_may_defer_fill_lookup(const VmState *vm, uint64_t re
 
 /* Out-of-line generic descriptor CapFast helper in dispatch_native.c (zero AOT call-site bloat). */
 extern int ibex_try_call_cap_fast_desc(
-    VmState *vm,
-    const CapFastEntry *e,
-    const uint64_t *args,
-    uint32_t argc,
-    uint64_t *out_res
+    VmState *vm, const CapFastEntry *e, const uint64_t *args,
+    uint32_t argc, uint64_t *out_res
 );
 
 /* Out-of-line UTF-8 fallback for register-ABI `(&str, ...)` CapFast leaves in dispatch_native.c. */
 extern int ibex_try_call_cap_fast_str_slow(
-    VmState *vm,
-    const CapFastEntry *e,
-    const uint64_t *args,
-    uint32_t argc,
-    uint64_t *out_res
+    VmState *vm, const CapFastEntry *e, const uint64_t *args,
+    uint32_t argc, uint64_t *out_res
 );
 
 /* @ref LLP 0007.003#11-pre-spill-zero-safepoint-leaf-helper-ibex_try_call_native_or_cap_fast — pre-spill compact_ics leaf helper */
 extern int ibex_try_call_native_or_cap_fast(
-    VmState *vm,
-    uint8_t *cage,
-    uint64_t cv,
-    uint64_t tv,
-    const uint64_t *args,
-    uint32_t argc,
-    uint64_t *out_res
+    VmState *vm, uint8_t *cage, uint64_t cv, uint64_t tv,
+    const uint64_t *args, uint32_t argc, uint64_t *out_res
 );
 
 IBEX_ALWAYS_INLINE int ibex_try_call_cap_fast(
@@ -138,6 +109,64 @@ IBEX_ALWAYS_INLINE int ibex_try_call_cap_fast(
     return 1;
 }
 
+/* @ref LLP 0007.005#1 — only after resolving the live native function.
+ * Preserve signed zero and canonicalize libm NaNs before boxing. */
+IBEX_ALWAYS_INLINE int inline_unary_math(uint32_t bid, uint64_t arg, uint64_t *out) {
+    if (bid < BID_MATH_ABS || bid > BID_MATH_EXP || arg >= FIRST_TAG_BITS) return 0;
+    double x = u64_to_f64(arg), result;
+    switch (bid) {
+    case BID_MATH_ABS:   result = fabs(x); break;
+    case BID_MATH_FLOOR: result = floor(x); break;
+    case BID_MATH_CEIL:  result = ceil(x); break;
+    case BID_MATH_ROUND: {
+        double f = floor(x);
+        result = isfinite(x) && x - f >= 0.5 ? copysign(f + 1.0, x) : f;
+        break;
+    }
+    case BID_MATH_TRUNC: result = trunc(x); break;
+    case BID_MATH_SQRT:  result = sqrt(x); break;
+    case BID_MATH_SIN:   result = sin(x); break;
+    case BID_MATH_COS:   result = cos(x); break;
+    case BID_MATH_LOG:   result = log(x); break;
+    case BID_MATH_EXP:   result = exp(x); break;
+    default: return 0;
+    }
+    *out = f64_to_u64(result);
+    return 1;
+}
+
+/* @ref LLP 0007.007#3-final-runtime-polish — the caller resolved the native
+ * push. A miss leaves the array and the destination untouched. */
+IBEX_ALWAYS_INLINE int inline_array_push_one(
+    VmState *vm, uint8_t *cage, uint64_t receiver, uint64_t value, uint64_t *out
+) {
+    if ((receiver & PTAG_MASK) != PTAG_OBJECT || vm->array_push_clean_epoch != vm->proto_epoch) return 0;
+    uint8_t *array = cage + (uint32_t)receiver;
+    uint64_t header;
+    memcpy(&header, array, 8);
+    uint32_t meta = (uint32_t)header, len = (uint32_t)(header >> 32);
+    if ((meta & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
+        rd_u32(array + OFF_ARR_PROTO) != vm->array_proto) return 0;
+    uint32_t storage = rd_u32(array + OFF_ARR_STORAGE);
+    if (!storage || len >= rd_u32(cage + storage + OFF_HDR_EXTRA)) return 0;
+    uint8_t *data = cage + storage;
+    if ((meta >> 16) == 1u) {
+        uint32_t sv;
+        if (!pack_sv_noalloc(value, &sv)) return 0;
+        memcpy(data + OFF_SVA_SLOTS + (size_t)len * 4u, &sv, 4);
+        check_write_barrier(vm, cage, storage, sv);
+    } else if ((meta >> 16) == 0u && value < FIRST_TAG_BITS) {
+        memcpy(data + OFF_DA_ELEMS + (size_t)len * 8u, &value, 8);
+    } else {
+        return 0;
+    }
+    ++len;
+    memcpy(data + OFF_SVA_LEN, &len, 4);
+    memcpy(array + OFF_HDR_EXTRA, &len, 4);
+    *out = f64_to_u64((double)len);
+    return 1;
+}
+
 /* Arity-specialized inline AOT leaf fast paths (register args, zero stack `_ca` on hit).
  * Handles exact-arity pure-f64 CapFast leaves (`CAP_FAST_F64[_VAL]_1..4`) and unary Math
  * (`sqrt`/`abs`/`floor`/`ceil`) inline, falling back to `ibex_try_call_native_or_cap_fast`
@@ -172,41 +201,8 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_1(
                 }
             }
         }
-    } else if (bid == BID_ARRAY_PUSH && (tv & PTAG_MASK) == PTAG_OBJECT
-        && __builtin_expect(vm->array_push_clean_epoch == vm->proto_epoch, 1)) {
-        /* @ref LLP 0007.007#3-final-runtime-polish — inline 1-arg Array.prototype.push fast path */
-        uint8_t *arr = cage + (uint32_t)tv;
-        uint64_t ahdr; memcpy(&ahdr, arr, 8);
-        uint32_t ameta = (uint32_t)ahdr, alen = (uint32_t)(ahdr >> 32);
-        uint32_t aproto, st_off;
-        memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4);
-        if (__builtin_expect((ameta & 0xffu) == CELL_ARRAY
-            && (ameta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == 0u
-            && aproto == vm->array_proto && st_off != 0u, 1)) {
-            uint16_t ek = (uint16_t)(ameta >> 16);
-            uint8_t *st = cage + st_off;
-            uint32_t cap; memcpy(&cap, st + 4, 4);
-            if (__builtin_expect(alen < cap, 1)) {
-                if (ek == 1u) {
-                    uint32_t sv;
-                    if (__builtin_expect(pack_sv_noalloc(a0, &sv), 1)) {
-                        memcpy(st + 16 + (size_t)alen * 4u, &sv, 4);
-                        check_write_barrier(vm, cage, st_off, sv);
-                        uint32_t nl = alen + 1u;
-                        memcpy(st + 8, &nl, 4); memcpy(arr + 4, &nl, 4);
-                        *out_res = f64_to_u64((double)nl);
-                        return 1;
-                    }
-                } else if (ek == 0u && a0 < FIRST_TAG_BITS) {
-                    double dv = u64_to_f64(a0);
-                    memcpy(st + 16 + (size_t)alen * 8u, &dv, 8);
-                    uint32_t nl = alen + 1u;
-                    memcpy(st + 8, &nl, 4); memcpy(arr + 4, &nl, 4);
-                    *out_res = f64_to_u64((double)nl);
-                    return 1;
-                }
-            }
-        }
+    } else if (bid == BID_ARRAY_PUSH) {
+        if (inline_array_push_one(vm, cage, tv, a0, out_res)) return 1;
     } else if (bid == BID_ARRAY_IS_ARRAY) {
         if (inline_try_array_is_array(vm, cage, a0, out_res)) return 1;
     } else if (__builtin_expect(a0 < FIRST_TAG_BITS, 1)) {
@@ -350,142 +346,155 @@ IBEX_ALWAYS_INLINE int ibex_aot_call_leaf_4(
     return ibex_try_call_native_or_cap_fast(vm, cage, cv, tv, ca, 4u, out_res);
 }
 
-IBEX_ALWAYS_INLINE int ibex_try_call_dataview_fast(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint32_t bid,
-    uint64_t slow_this,
-    const uint64_t *slow_args,
-    uint32_t slow_argc,
-    uint64_t *out_res
-) {
-    if (__builtin_expect(vm->dataview_shape_id == 0u || (slow_this & PTAG_MASK) != PTAG_OBJECT, 0)) {
-        return 0;
-    }
-    const uint8_t *dvo = cage + (uint32_t)slow_this;
-    uint64_t dhdr; memcpy(&dhdr, dvo, 8);
-    if (__builtin_expect(((uint32_t)dhdr & 0xffu) != CELL_OBJECT
-        || (uint32_t)(dhdr >> 32) != vm->dataview_shape_id
-        || ((uint32_t)dhdr >> 16) < 3u, 0)) {
-        return 0;
-    }
-    uint64_t off_v = slow_argc >= 1u ? slow_args[0] : ETAG_UNDEFINED;
-    int32_t goff = 0;
-    if (__builtin_expect(off_v < FIRST_TAG_BITS, 1)) {
-        double od = u64_to_f64(off_v);
-        if (__builtin_expect(od >= 0.0 && od <= 2147483632.0 && (double)(int32_t)od == od, 1)) {
-            goff = (int32_t)od;
-        } else {
-            return 0;
-        }
-    } else if (off_v != ETAG_UNDEFINED) {
-        return 0;
-    }
-    uint32_t sv0, sv1, sv2;
-    memcpy(&sv0, dvo + 16, 4); memcpy(&sv1, dvo + 20, 4); memcpy(&sv2, dvo + 24, 4);
-    uint64_t ab_v = unpack_sv(cage, sv0), voff_v = unpack_sv(cage, sv1), vlen_v = unpack_sv(cage, sv2);
-    if (__builtin_expect((ab_v & PTAG_MASK) != PTAG_OBJECT
-        || voff_v >= FIRST_TAG_BITS || vlen_v >= FIRST_TAG_BITS, 0)) {
-        return 0;
-    }
-    const uint8_t *ab = cage + (uint32_t)ab_v;
-    uint64_t abhdr; memcpy(&abhdr, ab, 8);
-    if (__builtin_expect(((uint32_t)abhdr & 0xffu) != CELL_ARRAY_BUFFER, 0)) return 0;
-    uint32_t ab_h; memcpy(&ab_h, ab + 16, 4);
-    double voff_d = u64_to_f64(voff_v), vlen_d = u64_to_f64(vlen_v);
-    if (__builtin_expect(!(voff_d >= 0.0 && voff_d <= 2147483647.0 && vlen_d >= 0.0 && vlen_d <= 2147483647.0), 0)) {
-        return 0;
-    }
-    uint32_t voff = (uint32_t)voff_d, vlen = (uint32_t)vlen_d;
-    uint32_t ab_len = (uint32_t)(abhdr >> 32), ugoff = (uint32_t)goff;
-    int is_get = (bid <= BID_DATAVIEW_GET_FLOAT64);
-    uint32_t k = is_get ? (bid - 424u) : (bid - 434u);
-    uint32_t width = (k <= 1u) ? 1u : (k <= 3u) ? 2u : (k <= 6u) ? 4u : 8u;
-    if (is_get) {
-        const uint8_t *ab_dp; uint32_t ab_ept_len;
-        if (__builtin_expect(!ept_resolve_buffer_ro(vm, ab_h, &ab_dp, &ab_ept_len), 0)) return 0;
-        if (__builtin_expect((uint64_t)voff + (uint64_t)vlen > (uint64_t)ab_len
-            || (uint64_t)ugoff + (uint64_t)width > (uint64_t)vlen
-            || (uint64_t)voff + (uint64_t)ugoff + (uint64_t)width > (uint64_t)ab_ept_len, 0)) {
-            return 0;
-        }
-        int le = 0;
-        if (width > 1u && slow_argc >= 2u) {
-            uint64_t lev = slow_args[1];
-            if (lev == ETAG_TRUE) le = 1;
-            else if (lev != ETAG_FALSE && lev != ETAG_UNDEFINED) return 0;
-        }
-        const uint8_t *cell_p = ab_dp + voff + ugoff;
-        double dv = 0.0;
-        if (k == 6u) {
-            uint32_t raw; memcpy(&raw, cell_p, 4);
-            if (!le) raw = __builtin_bswap32(raw);
-            float fv; memcpy(&fv, &raw, 4);
-            dv = (double)fv;
-        } else if (k == 5u) {
-            uint32_t raw; memcpy(&raw, cell_p, 4);
-            if (!le) raw = __builtin_bswap32(raw);
-            dv = (double)raw;
-        } else if (k == 4u) {
-            uint32_t raw; memcpy(&raw, cell_p, 4);
-            if (!le) raw = __builtin_bswap32(raw);
-            dv = (double)(int32_t)raw;
-        } else if (k == 0u) {
-            dv = (double)(int8_t)cell_p[0];
-        } else if (k == 1u) {
-            dv = (double)cell_p[0];
-        } else if (k <= 3u) {
-            uint16_t raw; memcpy(&raw, cell_p, 2);
-            if (!le) raw = __builtin_bswap16(raw);
-            dv = (k == 2u) ? (double)(int16_t)raw : (double)raw;
-        } else {
-            uint64_t raw; memcpy(&raw, cell_p, 8);
-            if (!le) raw = __builtin_bswap64(raw);
-            memcpy(&dv, &raw, 8);
-        }
-        *out_res = f64_to_u64(dv);
-        return 1;
-    } else if (slow_argc >= 2u && slow_args[1] < FIRST_TAG_BITS) {
-        uint8_t *ab_dp; uint32_t ab_ept_len;
-        if (__builtin_expect(!ept_resolve_buffer_rw(vm, ab_h, &ab_dp, &ab_ept_len), 0)) return 0;
-        if (__builtin_expect((uint64_t)voff + (uint64_t)vlen > (uint64_t)ab_len
-            || (uint64_t)ugoff + (uint64_t)width > (uint64_t)vlen
-            || (uint64_t)voff + (uint64_t)ugoff + (uint64_t)width > (uint64_t)ab_ept_len, 0)) {
-            return 0;
-        }
-        int le = 0;
-        if (width > 1u && slow_argc >= 3u) {
-            uint64_t lev = slow_args[2];
-            if (lev == ETAG_TRUE) le = 1;
-            else if (lev != ETAG_FALSE && lev != ETAG_UNDEFINED) return 0;
-        }
-        uint8_t *cell_p = ab_dp + voff + ugoff;
-        double sv_d = u64_to_f64(slow_args[1]);
-        if (k == 6u) {
-            float fv = f64_to_f32_safe(sv_d);
-            uint32_t raw; memcpy(&raw, &fv, 4);
-            if (!le) raw = __builtin_bswap32(raw);
-            memcpy(cell_p, &raw, 4);
-        } else if (k <= 1u) {
-            cell_p[0] = (uint8_t)(uint32_t)js_to_i32(sv_d);
-        } else if (k <= 3u) {
-            uint16_t raw = (uint16_t)(uint32_t)js_to_i32(sv_d);
-            if (!le) raw = __builtin_bswap16(raw);
-            memcpy(cell_p, &raw, 2);
-        } else if (k <= 5u) {
-            uint32_t raw = (uint32_t)js_to_i32(sv_d);
-            if (!le) raw = __builtin_bswap32(raw);
-            memcpy(cell_p, &raw, 4);
-        } else {
-            uint64_t raw; memcpy(&raw, &sv_d, 8);
-            if (!le) raw = __builtin_bswap64(raw);
-            memcpy(cell_p, &raw, 8);
-        }
-        *out_res = ETAG_UNDEFINED;
+/* @ref LLP 0007.001#3.2 — each slot fits 31 unsigned bits, so offset + length
+ * cannot wrap. Reject length-tracking views and recheck the backing store. */
+IBEX_ALWAYS_INLINE int dataview_size(const uint8_t *cage, uint32_t sv, uint32_t *size) {
+    if (__builtin_expect((sv & (STAG_MASK | 0x80000000u)) == STAG_SMI, 1)) {
+        *size = sv >> 3;
         return 1;
     }
-    return 0;
+    if ((sv & STAG_MASK) != STAG_BOXED_DOUBLE) return 0;
+    uint64_t bits = unpack_sv(cage, sv);
+    return bits < UINT64_C(0x41e0000000000000) && decode_nonnegative_index(u64_to_f64(bits), size);
 }
+
+IBEX_ALWAYS_INLINE int dataview_range(
+    const VmState *vm, const uint8_t *cage, uint64_t receiver, uint32_t *handle,
+    uint32_t *offset, uint32_t *length
+) {
+    if (!vm->dataview_shape_id || (receiver & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *view = cage + (uint32_t)receiver;
+    uint32_t meta, shape;
+    memcpy(&meta, view, 4); memcpy(&shape, view + 4, 4);
+    if ((meta & (0xffu | FLAG_DATAVIEW)) != (CELL_OBJECT | FLAG_DATAVIEW) ||
+        shape != vm->dataview_shape_id || (meta >> 16) < 3u) return 0;
+    uint32_t buf, off, len;
+    memcpy(&buf, view + 16, 4); memcpy(&off, view + 20, 4); memcpy(&len, view + 24, 4);
+    if (!buf || (buf & STAG_MASK) != STAG_OBJECT ||
+        !dataview_size(cage, off, offset) || !dataview_size(cage, len, length)) return 0;
+    const uint8_t *ab = cage + buf;
+    uint32_t cap;
+    memcpy(&meta, ab, 4); memcpy(&cap, ab + 4, 4);
+    if ((meta & (0xffu | FLAG_AB_SHARED | FLAG_AB_RESIZABLE)) != CELL_ARRAY_BUFFER ||
+        *offset + *length > cap) return 0;
+    memcpy(handle, ab + 16, 4);
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE uint32_t dataview_width(uint32_t k) {
+    return k <= 1u ? 1u : k <= 3u ? 2u : k <= 6u ? 4u : 8u;
+}
+
+IBEX_ALWAYS_INLINE int dataview_index(uint64_t arg, uint32_t *idx) {
+    if (arg == ETAG_UNDEFINED) { *idx = 0; return 1; }
+    return arg < UINT64_C(0x41e0000000000000) && decode_nonnegative_index(u64_to_f64(arg), idx);
+}
+
+/* The caller has validated the live backing store, range, kind and byte order. */
+IBEX_ALWAYS_INLINE double dataview_number(const uint8_t *p, uint32_t k, int le) {
+    uint32_t width = dataview_width(k);
+    double dv;
+    if (width == 4u) {
+        uint32_t raw; memcpy(&raw, p, 4);
+        if (!le) raw = __builtin_bswap32(raw);
+        if (k == 6u) {
+            float f; memcpy(&f, &raw, 4);
+            dv = (double)f;
+        } else {
+            dv = k == 5u ? (double)raw : (double)(int32_t)raw;
+        }
+    } else if (width == 1u) {
+        dv = k == 0u ? (double)(int8_t)*p : (double)*p;
+    } else if (width == 2u) {
+        uint16_t raw; memcpy(&raw, p, 2);
+        if (!le) raw = __builtin_bswap16(raw);
+        dv = k == 2u ? (double)(int16_t)raw : (double)raw;
+    } else {
+        uint64_t raw; memcpy(&raw, p, 8);
+        if (!le) raw = __builtin_bswap64(raw);
+        memcpy(&dv, &raw, 8);
+    }
+    return dv;
+}
+
+IBEX_ALWAYS_INLINE int dataview_read(
+    const uint8_t *base, uint32_t len, uint32_t bid, uint64_t index, uint64_t endian, uint64_t *out
+) {
+    uint32_t k = bid - BID_DATAVIEW_GET_INT8, idx;
+    uint32_t width = dataview_width(k);
+    if (k > 7u || !dataview_index(index, &idx) || idx + width > len) return 0;
+    int le = endian == ETAG_TRUE;
+    if (width > 1 && !le && endian != ETAG_FALSE && endian != ETAG_UNDEFINED) return 0;
+    const uint8_t *p = base + idx;
+    *out = f64_to_u64(dataview_number(p, k, le));
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE int dataview_bytes(
+    const VmState *vm, const uint8_t *cage, uint64_t receiver, const uint8_t **bytes, uint32_t *len
+) {
+    uint32_t handle, offset, cap;
+    const uint8_t *data;
+    if (!dataview_range(vm, cage, receiver, &handle, &offset, len) ||
+        !ept_resolve_buffer_ro(vm, handle, &data, &cap) || offset + *len > cap) return 0;
+    *bytes = data + offset;
+    return 1;
+}
+
+IBEX_ALWAYS_INLINE void dataview_store_number(uint8_t *cell_p, uint32_t k, int le, double sv_d) {
+    if (k == 6u) {
+        float fv = f64_to_f32_safe(sv_d);
+        uint32_t raw; memcpy(&raw, &fv, 4);
+        if (!le) raw = __builtin_bswap32(raw);
+        memcpy(cell_p, &raw, 4);
+    } else if (k <= 1u) {
+        cell_p[0] = (uint8_t)(uint32_t)js_to_i32(sv_d);
+    } else if (k <= 3u) {
+        uint16_t raw = (uint16_t)(uint32_t)js_to_i32(sv_d);
+        if (!le) raw = __builtin_bswap16(raw);
+        memcpy(cell_p, &raw, 2);
+    } else if (k <= 5u) {
+        uint32_t raw = (uint32_t)js_to_i32(sv_d);
+        if (!le) raw = __builtin_bswap32(raw);
+        memcpy(cell_p, &raw, 4);
+    } else {
+        uint64_t raw; memcpy(&raw, &sv_d, 8);
+        if (!le) raw = __builtin_bswap64(raw);
+        memcpy(cell_p, &raw, 8);
+    }
+}
+
+IBEX_ALWAYS_INLINE int ibex_try_call_dataview_fast(
+    const VmState *vm, const uint8_t *cage, uint32_t bid, uint64_t receiver,
+    const uint64_t *args, uint32_t argc, uint64_t *out
+) {
+    if (bid <= BID_DATAVIEW_GET_FLOAT64) {
+        const uint8_t *base;
+        uint32_t len;
+        return dataview_bytes(vm, cage, receiver, &base, &len) &&
+            dataview_read(base, len, bid, argc ? args[0] : ETAG_UNDEFINED,
+                          argc >= 2u ? args[1] : ETAG_UNDEFINED, out);
+    }
+    uint32_t k = bid - BID_DATAVIEW_SET_INT8;
+    uint32_t width = dataview_width(k);
+    uint32_t handle, offset, len, cap, idx;
+    uint8_t *data;
+    if (k > 7u || argc < 2u || args[1] >= FIRST_TAG_BITS || !dataview_index(args[0], &idx) ||
+        !dataview_range(vm, cage, receiver, &handle, &offset, &len) || idx + width > len ||
+        !ept_resolve_buffer_rw(vm, handle, &data, &cap) || offset + len > cap) return 0;
+    uint64_t endian = argc >= 3u ? args[2] : ETAG_UNDEFINED;
+    int le = endian == ETAG_TRUE;
+    if (width > 1 && !le && endian != ETAG_FALSE && endian != ETAG_UNDEFINED) return 0;
+    uint8_t *cell_p = data + offset + idx;
+    double sv_d = u64_to_f64(args[1]);
+    dataview_store_number(cell_p, k, le, sv_d);
+    *out = ETAG_UNDEFINED;
+    return 1;
+}
+
+extern int ibex_add_literal_tail(
+    VmState *vm, uint8_t *cage, uint64_t left, uint64_t right, uint32_t literal, uint64_t *out
+);
 
 #if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
 #define IBEX_DIRECT_METHOD_CALLS 1
@@ -497,41 +506,24 @@ extern int ibex_try_number_to_fixed_fast(
 #endif
 extern int ibex_try_array_slice_fast(
     VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
-#ifdef IBEX_DIRECT_METHOD_CALLS
-extern int ibex_add_literal_tail(VmState *, uint8_t *, uint64_t, uint64_t, uint32_t, uint64_t *);
-#endif
 extern int ibex_try_add_str_fast(
-    VmState *vm,
-    uint8_t *cage,
-    uint64_t a,
-    uint64_t b,
-    uint64_t *out_val
+    VmState *vm, uint8_t *cage, uint64_t a,
+    uint64_t b, uint64_t *out_val
 );
 
 extern int ibex_try_regexp_lit_test_fast(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint64_t pat_v,
-    uint64_t flg_v,
-    uint64_t inp_v,
-    uint64_t *out_val
+    const VmState *vm, const uint8_t *cage, uint64_t pat_v,
+    uint64_t flg_v, uint64_t inp_v, uint64_t *out_val
 );
 
 extern int ibex_try_new_rest_array_fast(
-    VmState *vm,
-    uint8_t *cage,
-    const CallFrame *fp,
-    uint32_t start,
-    uint64_t *out_val
+    VmState *vm, uint8_t *cage, const CallFrame *fp,
+    uint32_t start, uint64_t *out_val
 );
 
 extern int ibex_try_call_builtin_extra(
-    VmState *vm,
-    uint8_t *cage,
-    uint32_t bid,
-    const uint64_t *args,
-    uint32_t argc,
-    uint64_t *out_val
+    VmState *vm, uint8_t *cage, uint32_t bid,
+    const uint64_t *args, uint32_t argc, uint64_t *out_val
 );
 int ibex_try_ta_fill_zero_fast(
     const VmState *vm,
@@ -551,7 +543,7 @@ int ibex_try_put_arr_append(
     uint64_t vv
 );
 
-extern int ibex_try_str_split_capture_w23(VmState *vm, uint8_t *cage, const uint8_t *sd, uint32_t sb, uint64_t *out_res);
+extern uint32_t ibex_regexp_split_spans(const VmState *, uint32_t, const uint8_t *, uint32_t, uint32_t *, uint32_t *);
 extern int ibex_try_add_str_prim_fast(VmState *vm, uint8_t *cage, uint64_t a, uint64_t b, uint64_t *out_res) IBEX_COLD;
 IBEX_ALWAYS_INLINE int parse_ascii_arr_idx(
     const VmState *vm,
@@ -1005,7 +997,7 @@ static inline int inline_try_array_ctor_fast(
 
 /* C nursery fast path for Latin-1 String.prototype.split(sep):
  * - 1-char or 2-char Latin-1 string delimiter (e.g. '.', ' ', '||')
- * - ClassRun RegExp delimiter (fe->kind == 7u, e.g. /\s+/) when fuel is unlimited and RegExp.prototype is clean.
+ * - Class runs and one-pass regular expressions with an intact prototype.
  * Handles up to 64 pieces and inputs <= 1024 bytes. */
 static inline int inline_try_str_split_fast(
     VmState *vm,
@@ -1084,17 +1076,19 @@ static inline int inline_try_str_split_fast(
         && vm->regexp_split_valid_epoch != 0u && vm->regexp_split_valid_epoch == vm->proto_epoch) {
         const uint8_t *re = cage + (uint32_t)a0;
         uint64_t rhdr; memcpy(&rhdr, re, 8);
+        if (((uint32_t)rhdr & (0xffu | FLAG_FROZEN)) != CELL_REGEXP || !sb) return 0;
         uint32_t rproto, rflags, rprops;
         memcpy(&rproto, re + 8, 4); memcpy(&rflags, re + 16, 4); memcpy(&rprops, re + 24, 4);
         uint32_t cid = (uint32_t)(rhdr >> 32);
-        if (((uint32_t)rhdr & 0xffu) != CELL_REGEXP || rproto != vm->regexp_proto || rprops != 0u
-            || (rflags & 32u) != 0u || cid >= vm->num_regexp_fast) return 0;
+        if (rproto != vm->regexp_proto || rprops != 0u ||
+                (rflags & 32u) != 0u || cid >= vm->num_regexp_fast) return 0;
         const RegExpFastEntry *fe = &vm->regexp_fast[cid];
-        if (sb == 0u) return 0;
-        if (fe->kind == 20u) {
-            return ibex_try_str_split_capture_w23(vm, cage, sd, sb, out_res);
+        if ((rflags & 1u) != 0u || fe->kind != 7u) {
+            count = ibex_regexp_split_spans(vm, cid, sd, sb, starts, lens);
+            if (!count) return 0;
+            str_bytes_need = sb + 23u * count; /* disjoint slices, headers and worst padding */
+            goto split_ready;
         }
-        if ((rflags & 1u) != 0u || fe->kind != 7u) return 0;
         uint64_t m0 = fe->mask_lo, m1 = fe->mask_hi;
         uint32_t bail = fe->aux;
         uint32_t cur = 0u, pos = 0u;
@@ -1133,6 +1127,7 @@ static inline int inline_try_str_split_fast(
     } else {
         return 0;
     }
+split_ready:;
     uint32_t cap = (count < 4u) ? 4u : count;
     uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
     uint32_t total_sz = str_bytes_need + sva_sz + 24u;
@@ -1336,7 +1331,7 @@ IBEX_ALWAYS_INLINE uint32_t typeof_object_tag(
 
 /* `JTypeOf` test: does `typeof v` match tag `t` (`ibex_bc::spec::TYPEOF_TAG_*`, bit 7 negates)? */
 IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const VmState *vm, const uint8_t *cage, uint64_t v, uint32_t t) {
-#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
     /* @ref LLP 0001#3.1 — bit n accepts verified TYPEOF_TAG n. Only the
      * internal object test includes functions and excludes null. */
     enum { UNDEF = 1, OBJ = 2, BOOL_VAL = 4, NUM = 8, STR = 16, SYM = 32,
@@ -1371,17 +1366,6 @@ IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const VmState *vm, const uint8
     return hit ^ (t >> 7);
 #endif
 }
-
-extern int ibex_try_iter_close_closure_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t iter_v, uint32_t suppress, uint32_t *io_budget);
-extern int ibex_try_array_append_iterable_w24(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t dst_v, uint64_t src_v, uint32_t *io_budget);
-extern int ibex_try_fn_apply_hof_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t target, const uint64_t *call_args, uint32_t call_argc, uint32_t *io_budget, uint64_t *out_res);
-extern int ibex_rt_instanceof_fast(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint64_t lhs,
-    uint64_t rhs,
-    uint32_t *out_res
-);
 
 #ifdef IBEX_SHARED_MEMORY
 #include "dispatch_shared_mem.h"
@@ -1494,6 +1478,20 @@ IBEX_ALWAYS_INLINE int inline_ta_put(const VmState *vm, const uint8_t *cage, uin
         memcpy(dp + (size_t)idx * 8u, &dv, 8); return 1;
     }
     return 0;
+}
+
+/* @ref LLP 0007.016#24-c--dense-rust-fast-paths-for-arrayprototypeslice--arrayprototypeshift-dispatch_fast_extrac-array_genericrs-pic_cachers-intrinsicsrs — shared argument span.
+ * Strict arguments have four extra inline fields. Their data slots can change
+ * without changing shape, so read the length and elements from this receiver. */
+static inline int argument_span(const VmState *vm, const uint8_t *obj,
+                                uint32_t meta, uint32_t shape, uint32_t *count) {
+    uint32_t n = (meta >> 16) - 4u;
+    if ((meta & (0xffu | FLAG_OBJ_NON_CONFIG)) != (CELL_OBJECT | FLAG_OBJ_NON_CONFIG) ||
+        !shape || n > 16u || vm->args_shapes[n] != shape) return 0;
+    uint32_t len; memcpy(&len, obj + 16 + 4 * n, 4);
+    if (len != ((n << 3) | STAG_SMI)) return 0;
+    *count = n;
+    return 1;
 }
 
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */

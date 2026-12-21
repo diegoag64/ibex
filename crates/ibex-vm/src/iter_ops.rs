@@ -188,14 +188,15 @@ pub fn init_iterator_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
 }
 
 /// Returns `true` if `%ArrayIteratorPrototype%.next` is still the unmodified intrinsic `IteratorNext`.
-pub(crate) fn array_iter_next_is_default(vm: &mut Vm) -> bool {
+pub(crate) fn array_iter_next_is_default(vm: &Vm) -> bool {
     let p = vm.roots.intrinsics.array_iter_proto;
     if p.is_null() {
         return true;
     }
-    let a_next = vm.roots.atoms.intern("next");
-    let nv = get_prop_by_atom(vm, Value::from_object(p), a_next);
-    is_builtin_fn(vm, nv, BuiltinId::IteratorNext)
+    // An accessor must run once with the iterator as its receiver. Leave
+    // that lookup to the ordinary protocol, even if it returns the builtin.
+    lookup_data_prop_pure(vm, p, vm.wk.next)
+        .is_some_and(|nv| is_builtin_fn(vm, nv, BuiltinId::IteratorNext))
 }
 
 /// Obtain the per-kind iterator prototype inheriting from `vm.roots.iter_proto`

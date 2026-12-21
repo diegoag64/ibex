@@ -386,6 +386,24 @@ fn length_hoisting_requires_a_stable_unescaped_array() {
 }
 
 #[test]
+fn escaped_catch_parameters_are_per_invocation() {
+    for body in [
+        "function run(a){ for(let i=1;i<=3;i++) try{throw i} catch(e){a.push(()=>++e)} }",
+        "function* run(a){ for(let i=1;i<=3;i++) try{throw i} catch(e){a.push(()=>++e);yield 0} }",
+    ] {
+        let invoke = if body.starts_with("function*") {
+            "const g=run(a);g.next();g.next();g.next();g.next();"
+        } else {
+            "run(a);"
+        };
+        let bytes = compile(&format!(
+            "{body} function benchMain(){{const a=[];{invoke}return a[0]()*1000+a[1]()*100+a[2]()*10+a[0]();}}"
+        ));
+        assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 2343.0, "{body}");
+    }
+}
+
+#[test]
 fn by_value_iteration_captures_keep_es_per_iteration_bindings() {
     let bytes = compile(
         "function benchMain(){const a=[];for(let i=0;i<3;i++)a.push(()=>()=>i);return a[0]()()*100+a[1]()()*10+a[2]()();}",

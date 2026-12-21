@@ -74,6 +74,32 @@ L_load_str_body: {
             NEXT_AT(sh_next);
         }
 #endif
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        /* @ref LLP 0001#3.4 — read the left operand after publishing
+         * the literal. Back edges still use the normal fuel check. */
+        if ((*sh_next == OP_JSTRICT_EQ8 || *sh_next == OP_JSTRICT_NEQ8) &&
+            sh_next[2] == ip[1] && (int8_t)sh_next[3] > 0) {
+            uint64_t lhs = regs[sh_next[1]];
+            int equal = lhs == lit;
+            if (!equal && (lhs & PTAG_MASK) == PTAG_STRING) {
+                uint32_t len = rd_u32(cage + (uint32_t)lhs + OFF_HDR_EXTRA);
+                if (len == rd_u32(cage + sp + OFF_HDR_EXTRA)) {
+                    int order;
+                    equal = compare_single_units(vm, cage, lhs, lit, &order)
+                        ? order == 0 : (len == 0 || ibex_str_eq_same_len(vm, cage, lhs, lit));
+                }
+            }
+            int take = equal == (*sh_next == OP_JSTRICT_EQ8);
+            const uint8_t *next = sh_next + (take ? sh_next[3] : OP_LEN_JSTRICT_EQ8);
+            if (*next == OP_LOAD_STR8) {
+                ip = next;
+                sh_u32 = ip[2];
+                sh_next = ip + OP_LEN_LOAD_STR8;
+                goto L_load_str_body;
+            }
+            NEXT_AT(next);
+        }
+#endif
         /* @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — skip the next dispatch on a string case miss
          * Matches still use the branch handler, including its backedge fuel check. */
         if (*sh_next == OP_JSTRICT_EQ && sh_next[2] == ip[1]) {
@@ -110,11 +136,11 @@ L_get_global_by_id_body: {
         uint32_t kind = pic->entries[0].kind_epoch & 0xffu;
         if (__builtin_expect(kind == PIC_OWN_INLINE, 1)) {
             uint32_t sv; memcpy(&sv, gobj + 16 + pic->entries[0].slot * 4u, 4);
-            NEXT_AT(global_result(cage, ics, regs, sh_next, sv, dst));
+            NEXT_AT(global_result(vm, cage, ics, regs, sh_next, sv, dst));
         } else if (kind == PIC_OWN_OVERFLOW) {
             uint32_t ov_off; memcpy(&ov_off, gobj + 8, 4);
             uint32_t sv; memcpy(&sv, cage + ov_off + 16 + pic->entries[0].slot * 4u, 4);
-            NEXT_AT(global_result(cage, ics, regs, sh_next, sv, dst));
+            NEXT_AT(global_result(vm, cage, ics, regs, sh_next, sv, dst));
         }
     }
     int is8 = (*ip == OP_GET_GLOBAL_BY_ID8);
@@ -195,6 +221,26 @@ L_put_global_by_id_body: {
 L_jmp_body:
     if (sh_rel <= 0) {
         if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        if (sh_rel <= -64 && *ip == OP_JMP) {
+            uint8_t op = ip[sh_rel];
+            if (op == OP_LT || op == OP_LE || op == OP_GT || op == OP_GE)
+                budget -= method_loop(vm, cage, fp, regs, ip + sh_rel, ip, budget, ics);
+        }
+        if (sh_rel <= -128 && *ip == OP_JMP && integer_candidate(ip[sh_rel])) {
+            /* @ref LLP 0001#8 — throttle repeated side exits at the same
+             * backedge. Only the bytecode address escapes a failed lap. */
+            unsigned slot = ((uintptr_t)ip >> 2) & 7;
+            uint8_t *retry = &cache.retry_count[slot];
+            if (cache.skipped_loops[slot] != (uintptr_t)ip || (*retry && --*retry == 0)) {
+                uint32_t work = budget;
+                const uint8_t *next_pc = run_integer_loop(vm, cage, regs, ip + sh_rel, ip,
+                                                         &work, &cache.skipped_loops[slot], retry);
+                budget = work;
+                NEXT_AT(next_pc);
+            }
+        }
+#endif
 #ifdef IBEX_JIT
         ip += sh_rel;
         /* @ref LLP 0032.003#2.3 — backedges use the second per-function array. */
@@ -327,13 +373,12 @@ L_jtypeof_body:
 
 L_jless_body: {
     uint64_t a = regs[ip[1]], b = regs[ip[2]];
-    if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+    if (__builtin_expect(numeric_pair(a, b), 1)) {
         if (u64_to_f64(a) < u64_to_f64(b)) {
             if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
-#if defined(__aarch64__) && !defined(IBEX_JIT)
-            if (sh_rel <= -ASCII_PATH && ip[sh_rel] == OP_GET_BY_ID8 && !vm->gc_stress) {
-                const uint8_t *next = ascii_rows(vm, cage, ics, regs, ip, ip + sh_rel, &budget);
-                NEXT_AT(next);
+#ifdef IBEX_FAST_NUMERIC_STEPS
+            if (sh_rel < 0 && ip[sh_rel] == OP_GET_BY_ID8 && budget > 1) {
+                budget -= ascii_loop(vm, cage, ics, regs, ip + sh_rel, ip, budget);
             }
 #endif
 #ifdef IBEX_JIT
@@ -362,7 +407,7 @@ L_jless_body: {
 
 L_jle_n_body: {
     uint64_t a = regs[ip[1]], b = regs[ip[2]];
-    if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+    if (__builtin_expect(numeric_pair(a, b), 1)) {
         if (u64_to_f64(a) <= u64_to_f64(b)) {
             if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
             NEXT_AT(ip + sh_rel);
@@ -447,7 +492,7 @@ L_jstrict_neq_body: {
 
 L_jstrict_eq_i8_body: {
     uint64_t a = regs[ip[1]];
-    if (a < FIRST_TAG_BITS && u64_to_f64(a) == (double)(int8_t)ip[2]) {
+    if (strict_eq_i8(a, (int8_t)ip[2])) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
@@ -458,7 +503,7 @@ L_jstrict_eq_i8_body: {
 
 L_jstrict_neq_i8_body: {
     uint64_t a = regs[ip[1]];
-    if (!(a < FIRST_TAG_BITS && u64_to_f64(a) == (double)(int8_t)ip[2])) {
+    if (!(strict_eq_i8(a, (int8_t)ip[2]))) {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
@@ -549,6 +594,12 @@ L_new_object_buf_body: {
             memcpy(op_p + 16 + (size_t)nip[2] * 4u, &sv, 4);
             nip += OP_LEN_PUT_OWN_BY_SLOT;
         }
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        if (*nip == OP_GET_BY_ID8 && nip[OP_LEN_GET_BY_ID8] == OP_PUT_OWN_BY_SLOT) {
+            const uint8_t *end = copy_fields(vm, cage, ics, regs, nip, dst, op_p, icap, &cache.fields);
+            nip = end ? end : copy_literal_fields(vm, cage, ics, regs, nip, dst, op_p, icap);
+        }
+#endif
         NEXT_AT(nip);
     }
     PREP_SLOW();
@@ -623,21 +674,86 @@ L_get_by_id_body: {
             if (__builtin_expect(kind == PIC_OWN_INLINE, 1)) {
                 uint64_t val;
                 if (__builtin_expect(inline_read_own_slot(cage, obj, meta >> 16, e->slot, &val), 1)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                    if (*ip == OP_GET_BY_ID8) {
+                        static void *const field_choices[READ_COUNT] = {
+#define FIELD_ACTION(op_) [READ_##op_] = &&L_field_condition_##op_
+                            FIELD_ACTION(BOOL), FIELD_ACTION(NIL), FIELD_ACTION(TRUTH),
+                            FIELD_ACTION(NUM), FIELD_ACTION(STR), FIELD_ACTION(WORD),
+                            FIELD_ACTION(INT8), FIELD_ACTION(LOWER), FIELD_ACTION(GREATER),
+                            FIELD_ACTION(LE), FIELD_ACTION(GE),
+#undef FIELD_ACTION
+                        };
+                        uintptr_t *words = dispatch_words(jt, ip);
+                        /* The condition and the typed read share operand words.
+                         * Only a successful promotion can replace either proof. */
+                        if (train_own_read(words, meta, sh, e, &&L_canonical_read, &&L_promoted_read)) {
+                            void *action = field_choices[after_field(ip, words, val)];
+                            if (action) {
+                                *words = (uintptr_t)action;
+                            } else {
+                                /* The two operand hints come from this immutable
+                                 * instruction. No guest address enters the map. */
+                                uint32_t sv = rd_u32(obj + OFF_OBJ_SLOTS + (size_t)e->slot * 4u);
+                                words[3] = ohdr;
+                                words[4] = ((uint64_t)ip[1] << 32) | ip[2];
+                                switch (sv & STAG_MASK) {
+                                case STAG_OBJECT: *words = (uintptr_t)&&L_typed_OBJECT; break;
+                                case STAG_STRING: *words = (uintptr_t)&&L_typed_STRING; break;
+                                case STAG_SMI: *words = (uintptr_t)&&L_typed_SMI; break;
+                                case STAG_BOXED_DOUBLE: *words = (uintptr_t)&&L_typed_BOXED_DOUBLE; break;
+                                case STAG_IMMEDIATE: *words = (uintptr_t)&&L_typed_IMMEDIATE; break;
+                                default: break;
+                                }
+                            }
+                        }
+                    } else {
+                        uintptr_t *words = dispatch_words(jt, ip);
+                        train_own_read(words, meta, sh, e, &&L_general_wide, &&L_wide_read);
+                    }
+#endif
                     regs[dst] = val;
                     NEXT_AT(sh_next);
                 }
             } else if (kind == PIC_OWN_OVERFLOW) {
                 uint64_t val;
                 if (__builtin_expect(inline_read_own_slot(cage, obj, meta >> 16, e->aux_u32 + e->slot, &val), 1)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                    if (*ip == OP_GET_BY_ID8 && sh && e->kind_epoch == PIC_OWN_OVERFLOW) {
+                        uintptr_t *words = dispatch_words(jt, ip);
+                        if (*words != (uintptr_t)&&L_canonical_read && (words[2] >> 32) <= 4u) {
+                            words[4] = ((uint64_t)sh << 32) | (e->aux_u32 + e->slot);
+                            *words = (uintptr_t)&&L_overflow_read;
+                        }
+                    }
+#endif
                     regs[dst] = val;
                     NEXT_AT(sh_next);
                 }
             } else if (kind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                if (*ip == OP_GET_BY_ID8 && sh) {
+                    uintptr_t *words = dispatch_words(jt, ip);
+                    if (*words != (uintptr_t)&&L_canonical_read && (words[2] >> 32) <= 4u) {
+                        words[4] = (uintptr_t)(e - ics[sh_u8].entries);
+                        *words = (uintptr_t)&&L_read_PIC_PROTO_INLINE;
+                    }
+                }
+#endif
                 uint8_t *holder = cage + e->aux_u32;
                 uint32_t sv; memcpy(&sv, holder + 16 + e->slot * 4u, 4);
                 regs[dst] = unpack_sv(cage, sv);
                 NEXT_AT(sh_next);
             } else if (kind == PIC_PROTO_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                if (*ip == OP_GET_BY_ID8 && sh) {
+                    uintptr_t *words = dispatch_words(jt, ip);
+                    if (*words != (uintptr_t)&&L_canonical_read && (words[2] >> 32) <= 4u) {
+                        words[4] = (uintptr_t)(e - ics[sh_u8].entries);
+                        *words = (uintptr_t)&&L_read_PIC_PROTO_OVERFLOW;
+                    }
+                }
+#endif
                 uint32_t ov_off, ov_len, sv;
                 memcpy(&ov_off, cage + e->aux_u32 + 8, 4);
                 if (__builtin_expect(ov_off != 0u, 1)) {
@@ -649,6 +765,15 @@ L_get_by_id_body: {
                     }
                 }
             } else if (kind == PIC_ABSENT && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                if (*ip == OP_GET_BY_ID8 && sh) {
+                    uintptr_t *words = dispatch_words(jt, ip);
+                    if (*words != (uintptr_t)&&L_canonical_read && (words[2] >> 32) <= 4u) {
+                        words[4] = (uintptr_t)(e - ics[sh_u8].entries);
+                        *words = (uintptr_t)&&L_read_PIC_ABSENT;
+                    }
+                }
+#endif
                 regs[dst] = ETAG_UNDEFINED;
                 NEXT_AT(sh_next);
             } else {
@@ -675,6 +800,14 @@ L_get_by_id_body: {
             uint8_t ic = is8 ? ip[4] : ip[5];
             uint64_t sv_val;
             if (ibex_try_get_non_obj_cell(vm, cage, obj, ohdr, atom, &ics[ic], &sv_val)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                if (is8 && (sv_val & PTAG_MASK) == PTAG_OBJECT) {
+                    uintptr_t *words = dispatch_words(jt, ip);
+                    if (*words != (uintptr_t)&&L_canonical_read) {
+                        *words = (uintptr_t)&&L_method_value;
+                    }
+                }
+#endif
                 regs[dst] = sv_val;
                 NEXT_AT(ip + OP_LENGTHS[*ip]);
             }
@@ -685,6 +818,14 @@ L_get_by_id_body: {
         uint8_t ic = is8 ? ip[4] : ip[5];
         uint64_t sv_val;
         if (ibex_try_get_by_id_prim(vm, cage, ov, atom, &ics[ic], &sv_val)) {
+#ifdef IBEX_DIRECT_DISPATCH
+            if (*ip == OP_GET_BY_ID8 && (ov & PTAG_MASK) == PTAG_STRING) {
+                uintptr_t *words = dispatch_words(jt, ip);
+                if (*words != (uintptr_t)&&L_canonical_read && (words[2] >> 32) <= 4u) {
+                    *words = (uintptr_t)&&L_string_read;
+                }
+            }
+#endif
             regs[dst] = sv_val;
             NEXT_AT(ip + OP_LENGTHS[*ip]);
         }
@@ -1094,336 +1235,7 @@ L_new_closure1_body: {
     NEXT_AT(ip + OP_LENGTHS[*ip]);
 }
 
-/* @ref LLP 0032.002#2.4 — probe only the read-only prefix of a live
- * entry. TRY_CALL_CLOSURE verified the current callee and both stack
- * bounds. Never publish this partial frame. A miss or short budget
- * continues with normal frame setup and the original resolved callee. */
-#ifdef IBEX_JIT
-#define TRY_READ_PROBE() do { \
-    if (_fm->init_kind == READ_PROBE && budget > 1u && !_fm->aot_fn && \
-        vm->jit_fns && vm->jit_depth < IBEX_AOT_MAX_DEPTH) { \
-        IbexAotFn probe = vm->jit_fns[_fn_id]; \
-        if (probe) { \
-            _nxt->regs = NULL; \
-            _nxt->this_val = ov; \
-            if (probe(vm, _nxt, regs + dst) == 0) { \
-                --budget; \
-                NEXT_AT(ret_ip); \
-            } \
-        } \
-    } \
-} while (0)
-#else
-#define TRY_READ_PROBE() ((void)0)
-#endif
-
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
-/* @ref LLP 0007.019#2.2 — after the ordinary closure and stack checks. */
-#define TRY_FIELD_READ(argc_, arg_) do { \
-    if ((uint32_t)(_fm->init_kind - FIELD_ARRAY_READ) <= FIELD_PUSH - FIELD_ARRAY_READ || \
-        ((argc_) == 1 && _fm->init_kind == LIMIT_GUARD)) { \
-        uint32_t ticks = ibex_try_field_read(vm, cage, _fm, _fn_id, ov, argc_, arg_, budget, \
-                                         _nxt, new_regs, regs + dst); \
-        if (ticks) { budget -= ticks; NEXT_AT(ret_ip); } \
-    } \
-} while (0)
-#else
-#define TRY_FIELD_READ(argc_, arg_) ((void)0)
-#endif
-
-L_call_prop0_body: {
-    uint8_t dst = ip[1];
-    uint64_t ov = regs[ip[2]], callee_v = ETAG_UNDEFINED;
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
-    /* @ref LLP 0032.004#2.2 — allocate the ordinary iterator on a live method hit. */
-    if (cached_map_method(vm, cage, ics[sh_u8].entries, ov) == BID_MAP_KEYS) {
-        const uint8_t *next = ibex_open_map_keys(vm, cage, ics, regs, ip, ov);
-        if (next) NEXT_AT(next);
-    }
-#endif
-    if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {
-        int is8 = (*ip == OP_CALL_PROP0_8);
-        uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
-        uint8_t ic = is8 ? ip[4] : ip[5];
-        if (!(ics[ic].entries[3].shape_id != 0u && ibex_try_call_prop_mega_get(vm, cage, ov, atom, &callee_v))) {
-            PREP_SLOW();
-            uint64_t ov_tmp = ov;
-            callee_v = ibex_slow_get_prop_for_call(vm, &ov_tmp, atom, &ics[ic]);
-            ov = ov_tmp;
-            CHECK_SLOW_STATUS();
-        }
-    }
-    uint8_t step_len = OP_LENGTHS[*ip];
-    const uint8_t *ret_ip = ip + step_len;
-    TRY_CALL_CLOSURE(callee_v, ov, ret_ip, dst, step_len, 0u, 0, {
-        TRY_FIELD_READ(0u, ETAG_UNDEFINED);
-        TRY_READ_PROBE();
-    });
-    if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT && (ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
-        uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
-        if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_ARRAY_POP, 0)) {
-            if (pop_array_element(cage, (uint32_t)ov, regs + dst)) NEXT_AT(ret_ip);
-#if defined(__aarch64__) && !defined(IBEX_JIT)
-        } else if ((uint8_t)nch == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_MAP_KEYS &&
-                   !rd_u32(cage + (uint32_t)callee_v + OFF_NF_BOUND_CAP)) {
-            /* @ref LLP 0032.004#2.2 — enter only after resolving keys on this receiver. */
-            const uint8_t *next = ibex_open_map_keys(vm, cage, ics, regs, ip, ov);
-            if (next) NEXT_AT(next);
-#elif defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
-        } else if ((uint8_t)nch == CELL_NATIVE_FN && (uint32_t)(nch >> 32) == BID_MAP_KEYS) {
-            /* @ref LLP 0032.004#2.2 — keep the concrete native iterator. */
-            if (ibex_try_coll_iter_create_fast(vm, cage, BID_MAP_KEYS, ov, regs + dst)) NEXT_AT(ret_ip);
-#endif
-        }
-    }
-    slow_callee = callee_v; slow_this = ov;
-    slow_args = NULL; slow_argc = 0u;
-    slow_dst = dst; slow_ret_ip = ret_ip;
-    goto L_call_native_slow;
-}
-
-#undef TRY_READ_PROBE
-
-L_call_prop1_body: {
-    uint8_t dst = ip[1], a0_r = ip[3];
-    uint64_t ov = regs[ip[2]], a0 = regs[a0_r], callee_v = ETAG_UNDEFINED;
-#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
-    uint64_t map_result;
-    if (try_cached_map_lookup(vm, cage, ics[sh_u8].entries, ov, a0, &map_result)) {
-        regs[dst] = map_result;
-        NEXT_AT(ip + OP_LENGTHS[*ip]);
-    }
-#endif
-    if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {
-        int is8 = (*ip == OP_CALL_PROP1_8);
-        uint16_t atom = is8 ? (uint16_t)ip[4] : rd_u16(ip + 4);
-        uint8_t ic = is8 ? ip[5] : ip[6];
-        if (!(ics[ic].entries[3].shape_id != 0u && ibex_try_call_prop_mega_get(vm, cage, ov, atom, &callee_v))) {
-            PREP_SLOW();
-            uint64_t ov_tmp = ov;
-            callee_v = ibex_slow_get_prop_for_call(vm, &ov_tmp, atom, &ics[ic]);
-            ov = ov_tmp;
-            CHECK_SLOW_STATUS();
-            a0 = regs[a0_r];
-        }
-    }
-    uint8_t step_len = OP_LENGTHS[*ip];
-    const uint8_t *ret_ip = ip + step_len;
-    TRY_CALL_CLOSURE(callee_v, ov, ret_ip, dst, step_len, 1u, 0, {
-        TRY_FIELD_READ(1u, a0);
-        new_regs[0] = a0;
-    });
-    if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
-        uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
-        if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN, 1)) {
-            uint32_t nbid = (uint32_t)(nch >> 32);
-#if defined(__aarch64__) && !defined(IBEX_JIT)
-            /* @ref LLP 0032.004#2.2 — use the live native and the original argument. */
-            if ((nbid == BID_MAP_GET || nbid == BID_MAP_HAS || nbid == BID_SET_HAS) &&
-                !rd_u32(cage + (uint32_t)callee_v + OFF_NF_BOUND_CAP) &&
-                ibex_try_coll_lookup_fast(vm, cage, ov, &a0, (nbid << 16) | 1u, regs + dst)) NEXT_AT(ret_ip);
-#endif
-            if (nbid == BID_STRING_CHAR_CODE_AT && (ov & PTAG_MASK) == PTAG_STRING && a0 < FIRST_TAG_BITS) {
-                const uint8_t *sc = cage + (uint32_t)ov;
-                uint64_t shdr; memcpy(&shdr, sc, 8);
-                uint32_t skind = (uint32_t)shdr & (0xffu | FLAG_TWO_BYTE);
-                double di = u64_to_f64(a0);
-                uint32_t slen = (uint32_t)(shdr >> 32);
-                if (__builtin_expect(di >= 0.0 && di < (double)slen, 1)) {
-                    uint32_t ii = (uint32_t)di;
-                    if (__builtin_expect((double)ii == di, 1)) {
-                        if (__builtin_expect(skind == CELL_STRING_INLINE, 1)) {
-                            regs[dst] = f64_to_u64((double)sc[16 + ii]);
-                            NEXT_AT(ret_ip);
-                        } else if (skind == CELL_STRING_EXT) {
-                            uint32_t handle, cbytes;
-                            memcpy(&handle, sc + OFF_STR_EXT_EPT, 4);
-                            memcpy(&cbytes, sc + OFF_STR_EXT_BYTE_LEN, 4);
-                            uint8_t *ep; uint32_t elen;
-                            if (ept_resolve(vm, handle, EPT_KIND_STRING, &ep, &elen) && ii < cbytes && ii < elen) {
-                                regs[dst] = f64_to_u64((double)ep[ii]);
-                                NEXT_AT(ret_ip);
-                            }
-                        }
-                    }
-                }
-            } else if (nbid == BID_ARRAY_PUSH && (ov & PTAG_MASK) == PTAG_OBJECT
-                && __builtin_expect(vm->array_push_clean_epoch == vm->proto_epoch, 1)) {
-                uint8_t *ar = cage + (uint32_t)ov;
-                uint64_t ah; memcpy(&ah, ar, 8);
-                uint32_t am = (uint32_t)ah, al = (uint32_t)(ah >> 32), ap, sto;
-                memcpy(&ap, ar + 8, 4); memcpy(&sto, ar + 12, 4);
-                if (__builtin_expect((am & (0xffu | FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) == CELL_ARRAY
-                    && ap == vm->array_proto && sto != 0u, 1)) {
-                    uint8_t *st = cage + sto; uint32_t cap; memcpy(&cap, st + 4, 4);
-                    if (__builtin_expect(al < cap, 1)) {
-                        uint16_t ek = (uint16_t)(am >> 16);
-                        if (ek == 1u) {
-                            uint32_t sv;
-                            if (__builtin_expect(pack_sv_noalloc(a0, &sv), 1)) {
-                                memcpy(st + 16 + (size_t)al * 4u, &sv, 4);
-                                check_write_barrier(vm, cage, sto, sv);
-                                uint32_t nl = al + 1u;
-                                memcpy(st + 8, &nl, 4); memcpy(ar + 4, &nl, 4);
-                                regs[dst] = f64_to_u64((double)nl); NEXT_AT(ret_ip);
-                            }
-                        } else if (ek == 0u && a0 < FIRST_TAG_BITS) {
-                            double dv = u64_to_f64(a0);
-                            memcpy(st + 16 + (size_t)al * 8u, &dv, 8);
-                            uint32_t nl = al + 1u;
-                            memcpy(st + 8, &nl, 4); memcpy(ar + 4, &nl, 4);
-                            regs[dst] = f64_to_u64((double)nl); NEXT_AT(ret_ip);
-                        }
-                    }
-                }
-            } else if (nbid == BID_STRING_INCLUDES || nbid == BID_STRING_INDEX_OF) {
-                uint64_t result;
-                /* @ref LLP 0007.009#2 — the property resolved to the native one-argument search. */
-                if (ibex_try_str_indexof_1(cage, nbid, ov, a0, &result)) {
-                    regs[dst] = result;
-                    NEXT_AT(ret_ip);
-                }
-            } else if (nbid == BID_NUMBER_TO_FIXED) {
-#if defined(IBEX_JIT) || defined(__aarch64__)
-                /* @ref LLP 0007.019#2.5 — exact bits, the native method and numeric
-                 * precision. Preserve fallback if the ordinary allocation could collect. */
-                if (a0 == f64_to_u64(2.0) && !vm->gc_stress &&
-                    (ov == vm->decimals.numbers[0] || ov == vm->decimals.numbers[1])) {
-                    uint32_t off = vm->decimals.strings[ov != vm->decimals.numbers[0]];
-                    if (off && (uint64_t)vm->nursery_ptr + 32u <= vm->nursery_end) {
-                        regs[dst] = PTAG_STRING | off;
-                        NEXT_AT(ret_ip);
-                    }
-                }
-#endif
-                uint64_t result;
-                /* @ref LLP 0007.019#2.5 — reuse the guarded numeric formatter. */
-#ifdef IBEX_DIRECT_METHOD_CALLS
-                int hit = ibex_try_number_to_fixed_fast(vm, cage, ov, &a0, 1u, &result);
-#else
-                int hit = ibex_try_call_w16_fast(vm, cage, nbid, ov, &a0, 1u, &result);
-#endif
-                if (hit) {
-                    regs[dst] = result;
-                    NEXT_AT(ret_ip);
-                }
-            } else if (nbid == BID_MAP_GET || nbid == BID_MAP_HAS || nbid == BID_SET_HAS) {
-                /* @ref LLP 0032.004#2.2 — the live property already resolved to this native function */
-                uint64_t res;
-                slow_abuf[0] = a0;
-                /* @ref LLP 0032.003#2.3 — recheck the last iterated slot against this map. */
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
-                int hit = ibex_jit_coll_lookup(vm, cage, ov, slow_abuf, (nbid << 16) | 1u, &res);
-#else
-                int hit = ibex_try_coll_lookup_fast(vm, cage, ov, slow_abuf, (nbid << 16) | 1u, &res);
-#endif
-                if (hit) {
-                    regs[dst] = res;
-                    NEXT_AT(ret_ip);
-                }
-            } else if (nbid == BID_ARRAY_IS_ARRAY) {
-                uint64_t ar_res;
-                if (inline_try_array_is_array(vm, cage, a0, &ar_res)) { regs[dst] = ar_res; NEXT_AT(ret_ip); }
-            } else if (nbid == BID_FUNCTION_CALL && (ov & PTAG_MASK) == PTAG_OBJECT) {
-                /* 0-arg `fn.call(recv)` inline closure push (Prettier's 146k `e.call(n)`!). */
-                TRY_CALL_CLOSURE(ov, a0, ret_ip, dst, step_len, 0u, 0, {});
-            } else if (nbid == BID_STRING_FROM_CHAR_CODE && a0 < FIRST_TAG_BITS) {
-                uint16_t u = (uint16_t)(uint32_t)js_to_i32(u64_to_f64(a0));
-                if (__builtin_expect(u < 128u && vm->ascii_chars[u] != 0u, 1)) {
-                    regs[dst] = PTAG_STRING | (uint64_t)vm->ascii_chars[u];
-                    NEXT_AT(ret_ip);
-                }
-            }
-        }
-    }
-    slow_callee = callee_v; slow_this = ov;
-    slow_abuf[0] = a0;
-    slow_args = slow_abuf; slow_argc = 1u;
-    slow_dst = dst; slow_ret_ip = ret_ip;
-    goto L_call_native_slow;
-}
-
-#undef TRY_FIELD_READ
-
-L_call_prop2_body: {
-    uint8_t dst = ip[1], a0_r = ip[3], a1_r = ip[4];
-    uint64_t ov = regs[ip[2]], a0 = regs[a0_r], a1 = regs[a1_r], callee_v = ETAG_UNDEFINED;
-    if (__builtin_expect(!inline_pic_get_obj(vm, cage, ov, &ics[sh_u8], &callee_v), 0)) {
-        int is8 = (*ip == OP_CALL_PROP2_8);
-        uint16_t atom = is8 ? (uint16_t)ip[5] : rd_u16(ip + 5);
-        uint8_t ic = is8 ? ip[6] : ip[7];
-        if (!(ics[ic].entries[3].shape_id != 0u && ibex_try_call_prop_mega_get(vm, cage, ov, atom, &callee_v))) {
-            PREP_SLOW();
-            uint64_t ov_tmp = ov;
-            callee_v = ibex_slow_get_prop_for_call(vm, &ov_tmp, atom, &ics[ic]);
-            ov = ov_tmp;
-            CHECK_SLOW_STATUS();
-            a0 = regs[a0_r]; a1 = regs[a1_r];
-        }
-    }
-    uint8_t step_len = OP_LENGTHS[*ip];
-    const uint8_t *ret_ip = ip + step_len;
-    TRY_CALL_CLOSURE(callee_v, ov, ret_ip, dst, step_len, 2u, 0, {
-        new_regs[0] = a0; new_regs[1] = a1;
-        TRY_RECORD_FACTORY(ret_ip);
-    });
-#undef TRY_RECORD_FACTORY
-    if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
-        uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
-        if (__builtin_expect(((uint32_t)nch & 0xffu) == CELL_NATIVE_FN, 1)) {
-            uint32_t nbid = (uint32_t)(nch >> 32);
-            if (__builtin_expect(nbid == BID_FUNCTION_APPLY && (ov & PTAG_MASK) == PTAG_OBJECT && (a1 & PTAG_MASK) == PTAG_OBJECT, 0)) {
-                /* 1-elem PackedValues `fn.apply(recv, restArr)` inline closure push (Prettier's 146k `Ku.apply(n, o)`!). */
-                const uint8_t *arr = cage + (uint32_t)a1;
-                uint64_t ahdr; memcpy(&ahdr, arr, 8);
-                if (__builtin_expect(ahdr == ((uint64_t)(CELL_ARRAY | (1u << 16)) | (1ull << 32)), 1)) {
-                    uint32_t aproto, st_off, aprops;
-                    memcpy(&aproto, arr + 8, 4); memcpy(&st_off, arr + 12, 4); memcpy(&aprops, arr + 16, 4);
-                    if (__builtin_expect(aprops == 0u && aproto == vm->array_proto && st_off != 0u, 1)) {
-                        const uint8_t *st = cage + st_off;
-                        uint32_t slen, sv0; memcpy(&slen, st + 8, 4); memcpy(&sv0, st + 16, 4);
-                        if (__builtin_expect(slen >= 1u && sv0 != SV_EMPTY, 1)) {
-                            uint64_t arg0 = unpack_sv(cage, sv0);
-                            TRY_CALL_CLOSURE(ov, a0, ret_ip, dst, step_len, 1u, 0, {
-                                new_regs[0] = arg0;
-                            });
-                        }
-                    }
-                }
-            } else if (__builtin_expect(nbid == BID_FUNCTION_CALL && (ov & PTAG_MASK) == PTAG_OBJECT, 0)) {
-                /* 1-arg `fn.call(recv, a1)` inline closure push. */
-                TRY_CALL_CLOSURE(ov, a0, ret_ip, dst, step_len, 1u, 0, {
-                    new_regs[0] = a1;
-                });
-#ifdef IBEX_DIRECT_METHOD_CALLS
-            } else if (nbid == BID_ARRAY_SLICE) {
-                /* @ref LLP 0007.016#2.4 — retain the live receiver and both bounds
-                 * for ordinary dispatch if the dense slice helper declines. */
-                slow_abuf[0] = a0; slow_abuf[1] = a1;
-                uint64_t result;
-                if (ibex_try_array_slice_fast(vm, cage, ov, slow_abuf, 2u, &result)) {
-                    regs[dst] = result;
-                    NEXT_AT(ret_ip);
-                }
-                slow_callee = callee_v; slow_this = ov;
-                slow_args = slow_abuf; slow_argc = 2u;
-                slow_dst = dst; slow_ret_ip = ret_ip;
-                goto L_dispatch_native_miss;
-#endif
-            } else if (__builtin_expect(nbid == BID_MATH_IMUL && (a0 < FIRST_TAG_BITS) & (a1 < FIRST_TAG_BITS), 0)) {
-                int32_t ia = js_to_i32(u64_to_f64(a0)), ib = js_to_i32(u64_to_f64(a1));
-                double d = (double)(int32_t)((uint32_t)ia * (uint32_t)ib);
-                uint64_t u; memcpy(&u, &d, 8);
-                regs[dst] = u;
-                NEXT_AT(ret_ip);
-            }
-        }
-    }
-    slow_callee = callee_v; slow_this = ov;
-    slow_abuf[0] = a0; slow_abuf[1] = a1; slow_args = slow_abuf; slow_argc = 2u;
-    slow_dst = dst; slow_ret_ip = ret_ip;
-    goto L_call_native_slow;
-}
+#include "dispatch_method.inc.c"
 
 L_iter_next_body: {
     uint8_t dst = ip[1];

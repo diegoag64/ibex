@@ -54,7 +54,7 @@ struct CachedProp {
 }
 
 impl CachedProp {
-    #[inline(never)]
+    #[inline(always)]
     fn write_short_text(self, key_bytes: &[u8], out: &mut Vec<u8>, first: bool, raw: &[u8]) -> bool {
         if self.prefix_len > 16 || !short_plain_ascii(raw) {
             return false;
@@ -1088,7 +1088,11 @@ mod tests {
         let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
         let source = r#"
             const child = {z: "café", 7: -0, drop: undefined, x: [1.25, NaN, Infinity]};
-            globalThis.tree = [child, child, null, false, undefined];
+            globalThis.tree = [child, child, null, false, undefined, "x", Symbol(), true, 1, 2.5, []];
+            globalThis.holed = [child, , 3];
+            const short = [child];
+            short.length = 16;
+            globalThis.short = short;
             const cycle = {head: child};
             cycle.tail = cycle;
             globalThis.looping = cycle;
@@ -1101,7 +1105,16 @@ mod tests {
         assert!(json_stringify_obj::write_plain(&vm, val, &mut out, &mut ctx));
         assert!(!ctx.all_ascii);
         let expected = r#"{"7":0,"z":"café","x":[1.25,null,null]}"#;
-        assert_eq!(String::from_utf8(out).unwrap(), format!("[{expected},{expected},null,false,null]"));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(r#"[{expected},{expected},null,false,null,"x",null,true,1,2.5,[]]"#)
+        );
+        // Quoted-field offsets belong to a single output buffer.
+        for name in ["holed", "short", "looping"] {
+            let mut ctx = FastStringifyCtx::new(&mut vm, atom, vec![], vec![], vec![]);
+            let value = vm.get_global(name);
+            assert!(!json_stringify_obj::write_plain(&vm, value, &mut vec![], &mut ctx));
+        }
         let cycle = vm.get_global("looping");
         assert!(!json_stringify_obj::write_plain(&vm, cycle, &mut vec![], &mut ctx));
         assert!(json_stringify(&mut vm, cycle).is_err());

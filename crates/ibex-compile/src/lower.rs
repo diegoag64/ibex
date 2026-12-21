@@ -932,12 +932,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .collect::<Vec<_>>();
         symbols.sort_by_key(|s| self.analysis.scoping.symbol_span(*s).start);
         for symbol in symbols {
-            if !self
-                .analysis
-                .scoping
-                .symbol_flags(symbol)
-                .is_function_scoped_declaration()
-            {
+            if self.analysis.fresh_on_scope_entry(symbol) {
                 if self.locals.contains_key(&symbol) {
                     let boxed = self.is_array_boxed(symbol);
                     if self.analysis.is_cell(symbol) {

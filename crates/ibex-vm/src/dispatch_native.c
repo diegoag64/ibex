@@ -5,6 +5,7 @@
 
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
+#include "dispatch_string_unit.h"
 
 extern int ibex_try_replace_ascii_suffix(VmState *vm, uint8_t *cage, const RegExpFastEntry *fe,
     uint64_t source, const uint8_t *bytes, uint32_t len, uint64_t replacement, uint64_t *out);
@@ -18,7 +19,6 @@ extern int ibex_try_regexp_attrs_exec_fast(VmState *vm, uint8_t *cage, uint8_t *
 extern int ibex_try_array_splice_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_string_ctor_f64_fast(VmState *vm, uint8_t *cage, uint64_t a0, uint64_t *out_res);
 extern int ibex_try_array_from_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
-extern int ibex_try_has_own_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t bid_argc, uint64_t *out_res);
 extern int ibex_try_str_starts_ends_with_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t bid_argc, uint64_t *out_res);
 extern int ibex_try_string_at_fast(VmState *vm, uint8_t *cage, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
 extern int ibex_try_object_assign_fast(VmState *vm, uint8_t *cage, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
@@ -61,42 +61,18 @@ static inline void check_native_args(VmState *vm, uint8_t *cage, uint64_t *out_r
  * same matcher and bailout rules for the general native router. */
 #include "dispatch_native_regexp.h"
 
-static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+#define IBEX_NATIVE_NAME ibex_try_call_native_fast
+#define IBEX_NATIVE_PARAMETERS (VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, \
+                                const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res)
+#define IBEX_NATIVE_ARGUMENTS(id_) (vm, cage, (id_), slow_this, slow_args, slow_argc, out_res)
+#include "dispatch_native_table.h"
 
-/* O(1) switch router: zero stack frame so coll/extra/w16/dataview tail-call without spilling. */
-int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res) {
+IBEX_NATIVE_BODY int ibex_try_call_native_body IBEX_NATIVE_PARAMETERS;
+
+IBEX_NATIVE_ROUTER {
     check_native_args(vm, cage, out_res);
     if (bid >= BID_MATH_ABS && bid <= BID_MATH_CLZ32) {
         switch (bid) {
-        case BID_MATH_ABS:
-            if (slow_argc == 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(fabs(u64_to_f64(slow_args[0]))); return 1; }
-            return 0;
-        case BID_MATH_FLOOR:
-            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(floor(u64_to_f64(slow_args[0]))); return 1; }
-            return 0;
-        case BID_MATH_CEIL:
-            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(ceil(u64_to_f64(slow_args[0]))); return 1; }
-            return 0;
-        case BID_MATH_TRUNC:
-            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(trunc(u64_to_f64(slow_args[0]))); return 1; }
-            return 0;
-        case BID_MATH_ROUND:
-            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) {
-                double x = u64_to_f64(slow_args[0]), r;
-                if (x != x || !isfinite(x) || x == 0.0 || fabs(x) >= 4503599627370496.0) r = x;
-                else if (x > 0.0 && x < 0.5) r = 0.0;
-                else if (x >= -0.5 && x < 0.0) r = -0.0;
-                else { double f = floor(x); r = (x - f >= 0.5) ? (f + 1.0) : f; }
-                *out_res = f64_to_u64(r);
-                return 1;
-            }
-            return 0;
-        case BID_MATH_SQRT:
-            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(sqrt(u64_to_f64(slow_args[0]))); return 1; }
-            return 0;
-        case BID_MATH_LOG:
-            if (slow_argc >= 1u && slow_args[0] < FIRST_TAG_BITS) { *out_res = f64_to_u64(log(u64_to_f64(slow_args[0]))); return 1; }
-            return 0;
         case BID_MATH_IMUL:
             if (slow_argc >= 2u && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
                 int32_t ia = js_to_i32(u64_to_f64(slow_args[0])), ib = js_to_i32(u64_to_f64(slow_args[1]));
@@ -150,7 +126,7 @@ int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t
             }
             return 0;
         default:
-            return 0;
+            return slow_argc >= 1u && inline_unary_math(bid, slow_args[0], out_res);
         }
     }
     if (bid == BID_MATH_ATAN2 && slow_argc >= 2u && slow_args[0] < FIRST_TAG_BITS && slow_args[1] < FIRST_TAG_BITS) {
@@ -168,39 +144,10 @@ int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t
         return 1;
     }
     switch (bid) {
-    /* @ref LLP 0001#3.4 — read the same UTF-16 unit for both methods.
-     * Leave receiver and argument coercion to the general implementation. */
     case BID_STRING_CHAR_AT:
-    case BID_STRING_CHAR_CODE_AT: {
-        if ((slow_this & PTAG_MASK) != PTAG_STRING) return 0;
-        uint64_t arg = slow_argc ? slow_args[0] : ETAG_UNDEFINED;
-        if (arg >= FIRST_TAG_BITS && arg != ETAG_UNDEFINED) return 0;
-        const uint8_t *str = cage + (uint32_t)slow_this;
-        uint32_t meta, units, bytes;
-        const uint8_t *data;
-        memcpy(&meta, str, 4);
-        if (!str_raw_view(vm, cage, str, meta, &data, &units, &bytes)) return 0;
-        double d = arg == ETAG_UNDEFINED ? 0.0 : u64_to_f64(arg);
-        if (d != d) d = 0.0;
-        /* Fractions between -1 and 0 truncate to zero. Check the empty
-         * string separately before converting the bounded index. */
-        if (!units || d <= -1.0 || d >= (double)units) {
-            if (bid == BID_STRING_CHAR_AT) {
-                if (!vm->empty_str) return 0;
-                *out_res = PTAG_STRING | vm->empty_str;
-            } else *out_res = CANONICAL_NAN_BITS;
-            return 1;
-        }
-        uint32_t i = (uint32_t)d;
-        uint16_t code;
-        if (meta & FLAG_TWO_BYTE) memcpy(&code, data + (size_t)i * 2u, 2);
-        else code = data[i];
-        if (bid == BID_STRING_CHAR_AT) {
-            if (code >= 128u || !vm->ascii_chars[code]) return 0;
-            *out_res = PTAG_STRING | vm->ascii_chars[code];
-        } else *out_res = f64_to_u64((double)code);
-        return 1;
-    }
+    case BID_STRING_CHAR_CODE_AT:
+        return inline_string_unit(vm, cage, slow_this, bid,
+                                  slow_argc ? slow_args[0] : ETAG_UNDEFINED, out_res);
     case BID_NUMBER_IS_FINITE:
     case BID_NUMBER_IS_INTEGER:
     case BID_NUMBER_IS_SAFE_INTEGER:
@@ -273,7 +220,7 @@ int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t
     }
 }
 
-static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res) {
+IBEX_NATIVE_BODY int ibex_try_call_native_body IBEX_NATIVE_PARAMETERS {
     switch (bid) {
     case BID_FUNCTION_CALL: if ((slow_this & PTAG_MASK) == PTAG_OBJECT) {
         const uint8_t *fn_c = cage + (uint32_t)slow_this;
@@ -1129,26 +1076,7 @@ int ibex_try_call_native_or_cap_fast(
     if (nbid == BID_INVOKE_HOST_CAP) {
         return ibex_try_call_cap_fast(vm, cl, cw0, args, argc, out_res);
     }
-    if (nbid == BID_MATH_SQRT && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(sqrt(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_ABS && argc == 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(fabs(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_FLOOR && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(floor(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_CEIL && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(ceil(u64_to_f64(args[0])));
-        return 1;
-    }
-    if (nbid == BID_MATH_TRUNC && argc >= 1u && args[0] < FIRST_TAG_BITS) {
-        *out_res = f64_to_u64(trunc(u64_to_f64(args[0])));
-        return 1;
-    }
+    if (argc >= 1u && inline_unary_math(nbid, args[0], out_res)) return 1;
     if (nbid == BID_MATH_IMUL && argc >= 2u && args[0] < FIRST_TAG_BITS && args[1] < FIRST_TAG_BITS) {
         int32_t ia = js_to_i32(u64_to_f64(args[0])), ib = js_to_i32(u64_to_f64(args[1]));
         *out_res = f64_to_u64((double)(int32_t)((uint32_t)ia * (uint32_t)ib));

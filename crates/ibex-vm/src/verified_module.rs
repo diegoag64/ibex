@@ -2,8 +2,8 @@
 //! once-verified loading across multiple [`Vm`] instances and threads.
 //!
 //! Constructing a [`VerifiedModule`] runs full header validation, capability manifest
-//! decoding, and `ibex_bc::verify_function_cached` over every function in the module
-//! eagerly once. Loading a [`VerifiedModule`] into a [`Vm`] still enforces every
+//! decoding, and eager bytecode verification of every function in the module.
+//! Loading a [`VerifiedModule`] into a [`Vm`] still enforces every
 //! per-VM admission gate (heap poison, re-entrancy, runtime profile bits,
 //! `CapabilityResolver::verify_module_load`, and multi-package frozen `globalThis`),
 //! shares the immutable `Arc` bytecode/metadata/constant tables, and skips redundant
@@ -100,10 +100,13 @@ impl VerifiedModule {
         let func_metas: Arc<[FunctionMeta]> = Arc::from(func_metas.into_boxed_slice());
 
         let mut verify_cache = VerifyCache::new(nf);
-        for i in 0..nf {
-            verify_function_cached(&view, i as u32, &mut verify_cache)
-                .map_err(|e| VmError::Verify(e.to_string()))?;
-            if view.function_code(&func_metas[i]).is_none() {
+        for (i, meta) in func_metas.iter().enumerate() {
+            // @ref LLP 0007.012#2.3 — only a complete child proof from this traversal counts.
+            if !verify_cache.verified_child(i as u32) {
+                verify_function_cached(&view, i as u32, &mut verify_cache)
+                    .map_err(|e| VmError::Verify(e.to_string()))?;
+            }
+            if view.function_code(meta).is_none() {
                 return Err(VmError::Verify(format!("fn#{i} code out of bounds")));
             }
         }
@@ -169,11 +172,12 @@ impl Vm {
         let ns = inner.header.num_strings as usize;
         let no = inner.header.num_obj_tmpls as usize;
         let na = inner.header.num_arr_tmpls as usize;
-        let (funcs, ics_storage) =
-            Self::build_func_exec_metas(&inner.func_metas, inner.consts.as_ptr());
+        let (funcs, ics_storage) = Self::build_func_exec_metas(&inner.func_metas);
         let empty_doubles: Arc<[f64]> = Arc::from([]);
         let mod_id = self.install_loaded_module(
             LoadedModule {
+                #[cfg(ibex_direct_dispatch)]
+                dispatch_map: Default::default(),
                 #[cfg(feature = "host-source-text")]
                 source_files: Vec::new(),
                 bytes: Arc::clone(&inner.bytes),
@@ -203,8 +207,7 @@ impl Vm {
                 jit_param_poly2: vec![Vec::new(); nf].into_boxed_slice(),
                 #[cfg(feature = "jit")]
                 jit_osr_fns: Vec::new(),
-                #[cfg(feature = "jit")]
-                jit_reads: None,
+                native_reads: None,
                 #[cfg(feature = "jit")]
                 batch_sample: Default::default(),
                 #[cfg(feature = "jit")]
@@ -408,6 +411,60 @@ mod tests {
         let err = vm.ensure_verified_in(a, parent).unwrap_err();
         assert!(matches!(err, VmError::Verify(s) if s.contains("inst.closure_uninit")));
         assert!(vm.modules[a as usize].funcs[parent as usize].code.is_null());
+    }
+
+    #[test]
+    fn lazy_and_eager_verification_reuse_only_complete_child_checks() {
+        let mut mb = ModuleBuilder::new();
+        let name_str = mb.intern_string("nested");
+        let function = |code, num_upvalues| FuncBuild {
+            name_str,
+            num_regs: 2,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues,
+            flags: 0,
+            code,
+            handlers: vec![],
+        };
+        let mut body = Emitter::new();
+        body.emit_u8_u8(Opcode::GetUpval, 0, 0);
+        body.emit_u8_u8(Opcode::LoadCell, 1, 0);
+        body.emit_u8(Opcode::Ret, 1);
+        // Only the middle function owes a cell to its child. Its missing
+        // initialization must still be diagnosed when we enter it.
+        let wrapper = |child, captures| {
+            let mut body = Emitter::new();
+            body.emit_u8_u16_u8(Opcode::NewClosure, 0, child, 1);
+            body.emit_u8(Opcode::Ret, 0);
+            function(body.finish(), captures)
+        };
+        // Parent first, so the eager walk also has both kinds of cached result.
+        let root = u32::from(mb.add_function(wrapper(1, 0)));
+        let middle = mb.add_function(wrapper(2, 1));
+        let leaf = mb.add_function(function(body.finish(), 1));
+        mb.set_entry(root);
+        let bytes = mb.finish();
+        let err = VerifiedModule::from_bytes(bytes.as_slice()).unwrap_err();
+        assert!(err.to_string().contains("inst.closure_uninit"), "{err}");
+
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let module = vm.load_module_id(bytes).unwrap();
+        vm.ensure_verified_in(module, root).unwrap();
+        let loaded = &vm.modules[module as usize];
+        assert!(loaded.verify_cache.verified_child(leaf.into()));
+        assert!(!loaded.verified[leaf as usize]);
+        assert!(!loaded.verify_cache.verified_child(middle.into()));
+
+        let code = vm.ensure_verified_in(module, leaf.into()).unwrap();
+        let loaded = &vm.modules[module as usize];
+        // Rechecking as a root would replace the completed child entry.
+        assert!(loaded.verify_cache.verified_child(leaf.into()));
+        assert!(loaded.verified[leaf as usize]);
+        assert!(!code.is_null());
+        assert!(!loaded.funcs[leaf as usize].ics.is_null());
+        let err = vm.ensure_verified_in(module, middle.into()).unwrap_err();
+        assert!(err.to_string().contains("inst.closure_uninit"), "{err}");
     }
 
     #[test]

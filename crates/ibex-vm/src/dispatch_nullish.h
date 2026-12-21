@@ -1,8 +1,8 @@
-/* @ref LLP 0004#indexed-array-loops — guard both present elements and leave the final fuel unit to the ordinary loop. */
-#ifndef IBEX_AOT_NULLISH_SLOTS
-#define IBEX_AOT_NULLISH_SLOTS
+/* @ref LLP 0004#indexed-array-loops — check own elements and leave the final fuel unit to the ordinary loop. */
+#ifndef IBEX_NULLISH_SLOTS
+#define IBEX_NULLISH_SLOTS
 /* Read only an ordinary array's present compact elements. Each inspected slot must contain its own value. */
-static inline int ibex_aot_tagged_slots(uint8_t *cage, uint64_t array, uint32_t *limit,
+static inline int ibex_tagged_slots(const uint8_t *cage, uint64_t array, uint32_t *limit,
                                 const uint32_t **values) {
     if ((array & PTAG_MASK) != PTAG_OBJECT) return 0;
     const uint8_t *cell = cage + (uint32_t)array;
@@ -20,9 +20,9 @@ static inline int ibex_aot_tagged_slots(uint8_t *cage, uint64_t array, uint32_t 
     *values = (const uint32_t *)(cage + store + 16);
     return 1;
 }
-static inline uint32_t ibex_aot_nullish_slots(uint8_t *cage, uint64_t bound, uint64_t states,
-                                    uint64_t entries, uint64_t guard, uint64_t index,
-                                    uint32_t budget) {
+static inline uint32_t ibex_nullish_slots(const uint8_t *cage, uint64_t bound, uint64_t states,
+                                         uint64_t entries, uint64_t guard, uint64_t index,
+                                         uint32_t budget, int has_state, uint64_t *last) {
     if (budget <= 1u || guard == ETAG_UNDEFINED || index >= FIRST_TAG_BITS ||
         (bound & PTAG_MASK) != PTAG_OBJECT) return 0;
     const uint8_t *cell = cage + (uint32_t)bound;
@@ -33,15 +33,16 @@ static inline uint32_t ibex_aot_nullish_slots(uint8_t *cage, uint64_t bound, uin
     if (!(d >= 0.0 && d < (double)limit)) return 0;
     uint32_t first = (uint32_t)d;
     if (d != (double)first) return 0;
-    const uint32_t *flags, *values;
-    if (!ibex_aot_tagged_slots(cage, states, &limit, &flags) ||
-        !ibex_aot_tagged_slots(cage, entries, &limit, &values) || first >= limit) return 0;
+    const uint32_t *flags = NULL, *values;
+    if ((has_state && !ibex_tagged_slots(cage, states, &limit, &flags)) ||
+        !ibex_tagged_slots(cage, entries, &limit, &values) || first >= limit) return 0;
     uint32_t count = limit - first;
     if (count >= budget) count = budget - 1u;
     if (count > 64u) count = 64u;
     uint32_t n = 0;
-    while (n < count && flags[first + n] == SV_NULL &&
+    while (n < count && (!flags || flags[first + n] == SV_NULL) &&
            (values[first + n] == SV_UNDEFINED || values[first + n] == SV_NULL)) ++n;
+    if (n && last) *last = values[first + n - 1] == SV_NULL ? ETAG_NULL : ETAG_UNDEFINED;
     return n;
 }
 #endif

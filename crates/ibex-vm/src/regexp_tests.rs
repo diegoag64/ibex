@@ -1,6 +1,54 @@
 use super::*;
-#[cfg(feature = "jit")]
 use crate::regexp_exec::Trial;
+
+#[test]
+fn string_match_observes_symbol_flags_and_exec_in_order() {
+    let bytes = ibex_compile::compile_source(
+        r#"
+        const rx = /x/;
+        const p = RegExp.prototype;
+        const match = Object.getOwnPropertyDescriptor(p, Symbol.match);
+        const flags = Object.getOwnPropertyDescriptor(p, "flags");
+        const exec = Object.getOwnPropertyDescriptor(p, "exec");
+        function check() { return "x".match(rx); }
+        for (let i = 0; i < 20; i++) if (check()[0] !== "x") throw "warm";
+        let order = "";
+        Object.defineProperty(p, "exec", { configurable: true, get() {
+            order += "e";
+            return exec.value;
+        }});
+        Object.defineProperty(p, Symbol.match, { configurable: true, get() {
+            order += "m";
+            return function (s) { return this === rx && s === "x" ? 123 : 0; };
+        }});
+        if (check() !== 123 || order !== "m") throw "match";
+        Object.defineProperty(p, Symbol.match, match);
+        Object.defineProperty(p, "flags", { configurable: true, get() {
+            order += "f";
+            return "";
+        }});
+        if (check()[0] !== "x" || order !== "mfe") throw "flags";
+        Object.defineProperty(p, "flags", flags);
+        Object.defineProperty(p, "exec", exec);
+        if (check()[0] !== "x" || order !== "mfe") throw "restore";
+        Object.defineProperty(rx, Symbol.match, { get() { throw 456; } });
+        try { check(); throw "missed"; } catch (err) { if (err !== 456) throw err; }
+        globalThis.ok = 1;
+        "#,
+        &Default::default(),
+    )
+    .unwrap();
+    for fuel_budget in [u64::MAX, 100_000] {
+        let mut vm = crate::Vm::new(crate::VmConfig {
+            lockdown: false,
+            fuel_budget,
+            ..Default::default()
+        })
+        .unwrap();
+        vm.run_module(bytes.clone()).unwrap();
+        assert_eq!(vm.get_global("ok").as_f64(), Some(1.0));
+    }
+}
 
 // @ref LLP 0001#3.4 — a literal can feed a cached lookup, a getter or a throw.
 #[test]
@@ -104,6 +152,48 @@ fn short_suffix_replacement_charges_hits_misses_and_empty_inputs() {
         let mut vm = crate::Vm::new(crate::VmConfig { fuel_budget, ..Default::default() }).unwrap();
         vm.run_module(bytes.clone()).unwrap();
         assert_eq!(vm.get_global("answer").as_f64(), Some(750.0));
+        vm.fuel_spent()
+    };
+    assert_eq!(run(u64::MAX), run(1_000_000));
+}
+
+// @ref LLP 0007.018#2.4 — flat exec misses and wide replacements use the Rust scan charges.
+#[test]
+fn class_misses_and_wide_replacements_agree_with_metered_execution() {
+    let bytes = ibex_compile::compile_source(
+        r#"
+        function check(s, suffix, digits, letter, replacement) {
+            const a = s.replace(suffix, replacement);
+            const b = s.replace(digits, replacement);
+            const c = s.replace(letter, replacement);
+            const m = digits.exec(s);
+            const n = letter.exec(s);
+            return a.length * 3 + b.length + c.length + (m ? m.index : -1) + (n ? n.index : -1);
+        }
+        let sum = 0;
+        for (const size of [0,1,2,3,7,8,15,16,18,31,32,33,47,59,62,63,64,65,95,96,97,
+                            127,128,129,255,256,257,512,1025]) {
+            const miss = "!".repeat(size);
+            for (const re of [/^[A-Z]{2,4}$/, /red|blue/, /[a-z]/, /[0-9]+/, /ab+c/]) {
+                if (re.exec(miss) !== null) throw "unexpected match";
+            }
+            const text = "a".repeat(size);
+            for (const r of ["!", "🍏", "☄", "é", "$&", ""]) {
+                sum += check(text + "/123", /\/\d+$/, /\d+/, /[,:]/, r);
+                sum += check(text + "/xy", /\/\d+$/, /\d+/, /[,:]/, r);
+                sum += check(text, /1\d{2,}$/, /\d+/, /[,:]/, r);
+                sum += check(text + "x1112", /1\d{2,}$/, /[23]+/, /[,:]/, r);
+            }
+        }
+        globalThis.answer = sum;
+        "#,
+        &Default::default(),
+    )
+    .unwrap();
+    let run = |fuel_budget| {
+        let mut vm = crate::Vm::new(crate::VmConfig { fuel_budget, ..Default::default() }).unwrap();
+        vm.run_module(bytes.clone()).unwrap();
+        assert_eq!(vm.get_global("answer").as_f64(), Some(469_762.0));
         vm.fuel_spent()
     };
     assert_eq!(run(u64::MAX), run(1_000_000));
@@ -620,7 +710,6 @@ fn unread_exec_preserves_exact_spans_and_charges() {
     }
 }
 
-#[cfg(feature = "jit")]
 #[test]
 fn only_unused_native_results_can_skip_the_match_array() {
     use crate::{Vm, VmConfig};
@@ -630,6 +719,8 @@ fn only_unused_native_results_can_skip_the_match_array() {
         function ignore(r, s) { r.exec(s); }
         function observe(r, s) { const result = r.exec(s); return result[2]; }
         const re = /(ab):([0-9]+)/g;
+        // The first real match initializes the shared match-array layout.
+        if (observe(/(ab):([0-9]+)/, "ab:7") !== "7") throw "warmup";
         ignore(re, 'ab:123');
         const end = re.lastIndex;
         ignore(re, 'abc');
@@ -643,37 +734,42 @@ fn only_unused_native_results_can_skip_the_match_array() {
         &Default::default(),
     )
     .unwrap();
-    let run = |jit| {
+    let run = |jit: bool, budget| {
         let mut vm = Vm::new(VmConfig {
             lockdown: false,
+            fuel_budget: budget,
             ..Default::default()
         })
         .unwrap();
         vm.heap.gc_stress = false;
         vm.state.gc_stress = 0;
+        #[cfg(not(feature = "jit"))]
+        assert!(!jit);
+        #[cfg(feature = "jit")]
         if jit {
             vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
         }
-        thread_local! { static SKIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-        SKIPPED.set(false);
-        let (hooks, _) = vm.regexp_trial.unwrap();
-        vm.regexp_trial = Some((hooks, |vm, rx, s, discard| {
+        thread_local! { static SKIPPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+        vm.get_empty_str().unwrap();
+        SKIPPED.set(0);
+        vm.regexp_trial.as_mut().unwrap().exec = |vm, rx, s, discard| {
             let v = crate::regexp_es2024::try_exec(vm, rx, s, discard);
-            if discard {
-                assert_eq!(v, Some(Value::UNDEFINED));
-                SKIPPED.set(true);
+            if discard && v == Some(Value::UNDEFINED) {
+                SKIPPED.set(SKIPPED.get() + 1);
             }
             v
-        }));
+        };
         vm.run_module(bytes.clone()).unwrap();
-        assert_eq!(SKIPPED.get(), jit);
+        assert_eq!(SKIPPED.get(), if budget == u64::MAX { 2 } else { 0 });
         assert_eq!(vm.get_global("result").as_f64(), Some(505.0));
         vm.fuel_spent()
     };
-    assert_eq!(run(true), run(false));
+    let full = run(false, 100_000);
+    assert_eq!(run(false, u64::MAX), full);
+    #[cfg(feature = "jit")]
+    assert_eq!(run(true, u64::MAX), full);
 }
 
-#[cfg(feature = "jit")]
 #[test]
 fn unread_replace_skips_only_the_unobserved_output() {
     use crate::{Vm, VmConfig};
@@ -704,28 +800,29 @@ fn unread_replace_skips_only_the_unobserved_output() {
         &Default::default(),
     )
     .unwrap();
-    let run = |jit| {
-        let mut vm = Vm::new(VmConfig { lockdown: false, ..Default::default() }).unwrap();
+    let run = |budget| {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: budget,
+            ..Default::default()
+        })
+        .unwrap();
         vm.heap.gc_stress = false;
         vm.state.gc_stress = 0;
-        if jit {
-            vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
-        }
         let start = vm.state.nursery_ptr;
         vm.run_module(bytes.clone()).unwrap();
         assert_eq!(vm.get_global("result").as_f64(), Some(121.0));
         (vm.fuel_spent(), vm.state.nursery_ptr - start)
     };
-    let (ticks, bytes) = run(false);
-    let (actual, used) = run(true);
+    let (ticks, bytes) = run(100_000);
+    let (actual, used) = run(u64::MAX);
     assert_eq!(ticks, actual);
     assert!(used < bytes, "the unused string should not have been allocated");
 }
 
-#[cfg(feature = "jit")]
 #[test]
 fn wide_replace_keeps_small_heaps_on_the_rooted_path() {
-    use crate::jit_rt::regexp_scan::discard_replace;
+    use crate::regexp_trial::discard_replace;
     use crate::object::get_prop_by_atom;
     use crate::regexp_js::{alloc_regexp, set_regexp_last_index};
     use crate::{Vm, VmConfig};
@@ -755,10 +852,9 @@ fn wide_replace_keeps_small_heaps_on_the_rooted_path() {
     }
 }
 
-#[cfg(feature = "jit")]
 #[test]
 fn unread_replace_declines_before_charging_or_resetting_last_index() {
-    use crate::jit_rt::regexp_scan::discard_replace;
+    use crate::regexp_trial::discard_replace;
     use crate::object::get_prop_by_atom;
     use crate::regexp_js::{alloc_regexp, set_regexp_last_index, string_replace_regexp};
     use crate::{InterruptHandle, Vm, VmConfig};
@@ -831,7 +927,6 @@ fn unread_replace_declines_before_charging_or_resetting_last_index() {
     vm.pop_roots(root);
 }
 
-#[cfg(feature = "jit")]
 #[test]
 fn unread_trial_costs_follow_string_lifetimes_and_program_identity() {
     use crate::regexp_exec::ExecScratch;
@@ -884,7 +979,6 @@ fn unread_trial_costs_follow_string_lifetimes_and_program_identity() {
     vm.pop_roots(root);
 }
 
-#[cfg(feature = "jit")]
 #[test]
 fn unread_indexed_exec_keeps_the_actual_end_and_charge() {
     use crate::object::get_prop_by_atom;
@@ -901,6 +995,11 @@ fn unread_indexed_exec_keeps_the_actual_end_and_charge() {
     assert!(Trial::exec(1, 64).is_none());
     let ptr = vm.alloc_str("abbb").unwrap();
     let subject = vm.push_root(Value::from_string(ptr));
+    // Initialize the array layout through the same path as the first real match.
+    vm.get_empty_str().unwrap();
+    let warm = alloc_regexp(&mut vm, "a", "").unwrap();
+    let text = vm.root_at(subject);
+    crate::regexp_js::builtin_regexp_exec(&mut vm, warm, &[text]).unwrap();
     vm.collect_minor().unwrap();
     for (flags, bits) in [("g", FLAG_G), ("y", FLAG_Y)] {
         for source in ["(?=abbb)|b+", "b+", "z+", "(?=abbb)abbb", "(?=bbb)bbb"] {
@@ -942,10 +1041,9 @@ fn unread_indexed_exec_keeps_the_actual_end_and_charge() {
 }
 
 // @ref LLP 0003#2 — admit longer scans only where the complete charge fits.
-#[cfg(feature = "jit")]
 #[test]
 fn promoted_global_replacements_keep_the_full_charge_and_decline_atomically() {
-    use crate::jit_rt::regexp_scan::discard_replace;
+    use crate::regexp_trial::discard_replace;
     use crate::object::get_prop_by_atom;
     use crate::regexp_js::{alloc_regexp, set_regexp_last_index, string_replace_regexp};
     use crate::{Vm, VmConfig};
@@ -1265,4 +1363,131 @@ fn llp0035_exact_ecma262_canonicalize_i_and_iu() {
     assert!(test_re("[\u{1E900}]", FLAG_I | FLAG_U, "\u{1E922}"));
     assert!(test_re(r"(\u{10400})\1", FLAG_I | FLAG_U, "\u{10400}\u{10428}"));
     assert!(!test_re(r"(\u{10400})\1", FLAG_U, "\u{10400}\u{10428}"));
+}
+
+#[test]
+fn bounded_regexp_split_returns_whole_results_or_declines_before_allocation() {
+    use core::mem::MaybeUninit;
+
+    let scan = |pattern: &str, flags: u32, input: &[u8]| {
+        let re = compile_regexp(pattern, flags).unwrap();
+        let mut starts = [MaybeUninit::new(u32::MAX); 64];
+        let mut lens = starts;
+        let count = crate::regexp_dfa::split_into_offsets(&re, input, &mut starts, &mut lens);
+        (0..count as usize)
+            .map(|i| {
+                // SAFETY: the test initialized every slot with a sentinel.
+                let (start, len) = unsafe { (starts[i].assume_init(), lens[i].assume_init()) };
+                let start = start as usize;
+                input[start..start + len as usize].to_vec()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let fields = scan("([,;])", FLAG_G, b"x;,yz;");
+    assert_eq!(fields, ["x", ";", "", ",", "yz", ";", ""].map(|s| s.as_bytes()));
+    assert_eq!(scan(",", 0, &[b','; 63]).len(), 64);
+    assert!(scan(",", 0, &[b','; 64]).is_empty());
+    assert_eq!(scan("([,;])", 0, &[b';'; 31]).len(), 63);
+    assert!(scan("([,;])", 0, &[b';'; 32]).is_empty());
+    assert_eq!(scan(",", 0, b"a,\xff"), [b"a", b"\xff"]);
+    for (pattern, flags) in [
+        ("a*", 0),
+        ("(?<sep>,)", 0),
+        ("(,)(;)", 0),
+        (",", FLAG_Y),
+        ("(?=,)", 0),
+    ] {
+        assert!(scan(pattern, flags, b"x,;z").is_empty(), "{pattern}");
+    }
+}
+
+#[test]
+fn read_trials_preserve_wide_captures_last_index_and_overrides() {
+    use crate::{Vm, VmConfig};
+    let bytes = ibex_compile::compile_source(
+        r#"
+        const s = "a界", rx = /^(a)(?=.+$)(.+)$/, sticky = /(.)(.)/y;
+        function match(r, t) { return t.match(r); }
+        function test(r, t) { return r.test(t); }
+        let sum = 0;
+        for (let i = 0; i < 60; ++i) {
+            const a = match(rx, s);
+            if (a[1] !== "a" || a[2] !== "界" || a.index !== 0 || a.input !== s) throw "capture";
+            a[2] = "mutated";
+            if (!test(rx, s) || !test(sticky, s) || sticky.lastIndex !== 2) throw "hit";
+            if (test(sticky, s) || sticky.lastIndex !== 0) throw "miss";
+            ++sum;
+        }
+        rx.exec = () => { ++sum; return null; };
+        if (test(rx, s) || match(rx, s) !== null) throw "override";
+        globalThis.result = sum;
+        "#,
+        &Default::default(),
+    ).unwrap();
+    let run = |fuel_budget, poll| {
+        let mut vm = Vm::new(VmConfig { lockdown: false, fuel_budget, ..Default::default() }).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        if poll {
+            vm.set_preempt_check(Some(Box::new(|| false)));
+        }
+        thread_local! { static HITS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+        HITS.set(0);
+        vm.regexp_trial.as_mut().unwrap().read = |vm, rx, text, test| {
+            let result = crate::regexp_trial::read(vm, rx, text, test);
+            if result.is_some() {
+                HITS.set(HITS.get() | (1 << u8::from(test)));
+            }
+            result
+        };
+        vm.run_module(bytes.clone()).unwrap();
+        assert_eq!(vm.get_global("result").as_f64(), Some(62.0));
+        assert_eq!(HITS.get(), if fuel_budget == u64::MAX && !poll { 3 } else { 0 });
+        vm.fuel_spent()
+    };
+    let regular = run(100_000, false);
+    assert_eq!(regular, run(u64::MAX, true));
+    assert_eq!(regular, run(u64::MAX, false));
+}
+
+#[test]
+fn nonglobal_match_and_replace_coerce_last_index_before_matching() {
+    let bytes = ibex_compile::compile_source(
+        r#"
+        function keyOf(dict) { return k => dict[k]; }
+        const get = keyOf({ a:"A", b:"B" });
+        const r = /[ab]/;
+        let seen = 0;
+        const read = { valueOf() { ++seen; return 0; } };
+        r.lastIndex = read;
+        if ("ab".replace(r, get) !== "Ab" || seen !== 1) throw "project";
+        if ("ab".replace(r, "c") !== "cb" || seen !== 2) throw "literal";
+        if ("z".match(r) !== null || seen !== 3) throw "match miss";
+        if ("z".replace(r, get) !== "z" || seen !== 4) throw "replace miss";
+        if (r.lastIndex !== read) throw "changed";
+        r.lastIndex = { valueOf() { throw 42; } };
+        try { "ab".replace(r, get); throw "miss"; } catch (e) { if (e !== 42) throw e; }
+        try { "z".match(r); throw "miss"; } catch (e) { if (e !== 42) throw e; }
+        for (const x of [3, -1.5, "2", "text"]) {
+            r.lastIndex = x;
+            if ("ab".replace(r, get) !== "Ab" || r.lastIndex !== x) throw "cursor";
+            if ("ab".match(r)[0] !== "a" || r.lastIndex !== x) throw "start";
+        }
+        const g = /[ab]/g;
+        g.lastIndex = read;
+        if ("ab".replace(g, get) !== "AB" || seen !== 4 || g.lastIndex !== 0) throw "global";
+        globalThis.ok = 1;
+        "#,
+        &Default::default(),
+    ).unwrap();
+    for fuel_budget in [u64::MAX, 100_000] {
+        let mut vm = crate::Vm::new(crate::VmConfig {
+            lockdown: false,
+            fuel_budget,
+            ..Default::default()
+        }).unwrap();
+        vm.run_module(bytes.clone()).unwrap();
+        assert_eq!(vm.get_global("ok").as_f64(), Some(1.0));
+    }
 }

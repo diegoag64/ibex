@@ -4,6 +4,8 @@ use crate::liveness::{Inst, RegSet, op_use_def};
 
 pub struct Comparison {
     pub calls: [Call; 2],
+    /// Continuation after the first key list, used by the interpreter.
+    pub second_pc: usize,
     pub counter: u8,
     pub skip: Option<u32>,
     pub fused: u8,
@@ -328,6 +330,7 @@ pub fn recognize(
         values,
     };
     let first = r.keys(0)?;
+    let second_pc = r.pc()?;
     r.forget_temporaries();
     let calls = [first, r.keys(1)?];
     r.forget_temporaries();
@@ -358,6 +361,7 @@ pub fn recognize(
     let fused = u8::from(changed.fused_backedge) + u8::from(missing.fused_backedge);
     Some(Comparison {
         calls,
+        second_pc,
         counter: changed.counter,
         skip: changed.skip,
         fused,

@@ -21,6 +21,27 @@ fn run_web_js(src: &str) -> Vec<String> {
 }
 
 #[test]
+fn concurrent_installs_create_independent_web_realms() {
+    let workers = (0..4)
+        .map(|i| {
+            std::thread::spawn(move || {
+                let out = run_web_js(&format!(
+                    "console.log(Event.prototype.realm);
+                     Event.prototype.realm = {i};
+                     const controller = new AbortController();
+                     controller.abort(new Event('test'));
+                     console.log(controller.signal.reason.realm);"
+                ));
+                assert_eq!(out, ["undefined".to_owned(), i.to_string()]);
+            })
+        })
+        .collect::<Vec<_>>();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn dom_exception_properties_codes_and_inheritance() {
     let out = run_web_js(
         r#"
