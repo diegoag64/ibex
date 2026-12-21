@@ -157,10 +157,15 @@ impl Alphabet {
         size_of::<Symbols>()
     }
 
+    #[inline]
+    pub(crate) fn symbol(&self, b: u8) -> u8 {
+        self.0.get(b as usize).copied().unwrap_or(b)
+    }
+
     pub(crate) fn classify<'a>(&self, text: &[u8], buffer: &'a mut [u8]) -> &'a [u8] {
         let key = &mut buffer[..text.len()];
         for (dst, &b) in key.iter_mut().zip(text) {
-            *dst = self.0.get(b as usize).copied().unwrap_or(b);
+            *dst = self.symbol(b);
         }
         key
     }

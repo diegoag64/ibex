@@ -7,6 +7,15 @@ use crate::regexp::{
 use crate::regexp_exec::{ExecScratch, FlatMatches, UNSET, charge_steps};
 use std::sync::{Arc, Weak};
 
+#[cfg(not(feature = "jit"))]
+#[path = "regexp_short.rs"]
+mod short;
+
+#[cfg(feature = "jit")]
+type MatchTag = u8;
+#[cfg(not(feature = "jit"))]
+type MatchTag = u16;
+
 // @ref LLP 0003#2 — cache only positions and cost. The caller still
 // handles lastIndex, charges the matcher and builds fresh JS objects.
 #[derive(Default)]
@@ -25,7 +34,9 @@ struct ShortEntry {
     count: u8,
     start: u8,
     end: u8,
-    mode: u8,
+    mode: MatchTag,
+    #[cfg(not(feature = "jit"))]
+    life: u8,
 }
 
 const MISSING: u8 = u8::MAX;
@@ -41,7 +52,7 @@ const _: () = assert!(MAX_BACKTRACK_STEPS <= u32::MAX as usize && SHORT_LIMIT < 
 const _: () = assert!(SHORT_SLOTS * size_of::<ShortEntry>() <= 128 * (size_of::<ShortEntry>() - 32));
 
 impl ShortMatches {
-    fn slot(&mut self, program: &Arc<CompiledRegExp>, text: &[u8], mode: u8) -> Option<(usize, bool)> {
+    fn slot(&mut self, program: &Arc<CompiledRegExp>, text: &[u8], mode: MatchTag) -> Option<(usize, bool)> {
         if self.entries.is_empty() {
             // Small jobs need no table. Allocation failure is an ordinary miss.
             if self.probes < 32 {
@@ -60,20 +71,27 @@ impl ShortMatches {
                 hash = hash.wrapping_mul(31) ^ u32::from(b);
             }
         }
-        let mixed = (hash ^ text.len() as u32).wrapping_mul(0x9e37_79b9);
-        let i = ((mixed as u64 * SHORT_SLOTS as u64) >> 32) as usize;
-        let e = &self.entries[i];
-        // The weak reference prevents address reuse. Check the complete
-        // key even when two subjects selected the same slot.
-        let hit = e.program.as_ptr() == ptr && e.mode == mode && e.length as usize == text.len()
-            && &e.text.as_flattened()[..text.len()] == text;
-        Some((i, hit))
+        #[cfg(not(feature = "jit"))]
+        {
+            Some(self.select(ptr, text, mode, hash))
+        }
+        #[cfg(feature = "jit")]
+        {
+            let mixed = (hash ^ text.len() as u32).wrapping_mul(0x9e37_79b9);
+            let i = ((mixed as u64 * SHORT_SLOTS as u64) >> 32) as usize;
+            let e = &self.entries[i];
+            // The weak reference prevents address reuse. Check the complete
+            // key even when two subjects selected the same slot.
+            let hit = e.program.as_ptr() == ptr && e.mode == mode && e.length as usize == text.len()
+                && &e.text.as_flattened()[..text.len()] == text;
+            Some((i, hit))
+        }
     }
 }
 
 impl ShortEntry {
     fn record(
-        &mut self, program: &Arc<CompiledRegExp>, text: &[u8], mode: u8, cost: usize, end: Option<usize>,
+        &mut self, program: &Arc<CompiledRegExp>, text: &[u8], mode: MatchTag, cost: usize, end: Option<usize>,
     ) {
         if self.program.as_ptr() != Arc::as_ptr(program) {
             self.program = Arc::downgrade(program);
@@ -81,6 +99,11 @@ impl ShortEntry {
         self.text.as_flattened_mut()[..text.len()].copy_from_slice(text);
         self.length = text.len() as u8;
         self.mode = mode;
+        #[cfg(not(feature = "jit"))]
+        {
+            // Retain expensive results longer, independently of the step count replay.
+            self.life = 1 + (cost.min(192) / 24) as u8;
+        }
         self.steps = cost as u32;
         self.end = end.map_or(MISSING, |e| e as u8);
     }
@@ -98,6 +121,7 @@ impl ShortEntry {
 impl CompiledRegExp {
     // @ref LLP 0003#2 — compare the entire key. Cached positions refer
     // to the original input. Only the key may be normalized.
+    #[cfg(feature = "jit")]
     #[inline]
     fn short_key<'a>(
         &self, input: RegExpInput<'a>, start: usize, mode: u8, _key: &'a mut [u8; SHORT_LIMIT],
@@ -106,14 +130,10 @@ impl CompiledRegExp {
         if start != 0 || mode == 0 || bytes.len() > SHORT_LIMIT {
             return None;
         }
-        #[cfg(not(feature = "jit"))]
-        if let Some(map) = &self.alphabet {
-            return Some((map.classify(bytes, _key), mode));
-        }
         Some((bytes, mode))
     }
 
-    // Only Latin-1 at offset zero and the two exact step ceilings qualify.
+    // Only the two exact step ceilings qualify.
     // All offsets fit in one byte, including the end of an empty match.
     pub(crate) fn short_exec(
         self: &Arc<Self>, input: RegExpInput<'_>, start: usize, budget: usize, scratch: &mut ExecScratch,
