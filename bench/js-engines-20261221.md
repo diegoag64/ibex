@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Iterator and typed array experiments](#iterator-and-typed-array-experiments) on `b86f89bb` produced **no engine change**. Across 105 application rounds on three M6 minis, the JIT won **4/13** and the interpreter won **3/13**. The interpreter used **15.19% less internal time** than `4e00e064`. The JIT used **0.88% more**.
+
 [Reusing numeric callback results on ARM64](#reusing-numeric-callback-results-on-arm64) on `ece1ce61` cut interpreter CPU **5.15% on MiniSearch** and **0.90% across 13 apps** from the parent. Since `4e00e064`, the interpreter used **12.66% less application CPU**. Both JIT executables matched the parent byte for byte.
 
 [ARM64 arithmetic in visitor loops](#arm64-arithmetic-in-visitor-loops) on `01c7b8d0` cut fixed DeltaBlue CPU by **10.78%** from the parent and **56.92%** from `4e00e064`. Ibex still lost all six upstream DeltaBlue rounds. Across all eight fixed V8 workloads, M6 CPU fell **28.70%** from baseline. Without JIT, the 13 applications took **15.48% less time** than the same baseline on M6.
@@ -1705,3 +1707,90 @@ All four repeat intervals cross zero. The RegExp measurements in particular stil
 ### Verification
 
 The numeric callback test varies seven fuel budgets, including single-step execution. It compares normal dispatch against the optimized path through field changes, signed zero, NaN, coercion, global and method replacement, getters and exceptions. D and E each passed 250 VM library tests, F passed 309 and 450b passed 303. All four passed the bytecode handler check, three memory and fuel tests, seven tests under GC stress and Clippy. The ARM64 dispatch translation unit compiled against iPhoneOS and Android API 24, and both objects contained the new helper. These are build checks. The ARM64 timing results come from the minis.
+
+## Iterator and typed array experiments
+
+[Main at `b86f89bb`](https://github.com/expo/ibex/commit/b86f89bb5bd4522a809e6a4486b85a5172957a45) remains the measured release. We tested the changes in separate builds and kept all of them out of main. Negative changes in time favor Ibex.
+
+### Current standings
+
+Each of the three M6 minis ran 35 rounds of all 13 applications. The Linux x86-64 machine 450b ran 32. We rechecked stable releases on December 21 and used Bun 1.5.0 and Node 26.15.1. Ibex wins a round when its internal time is lower than both peers’ times. It wins the workload with a strict majority of rounds. Medians in milliseconds pool the individual rounds. The totals use the median of the per-round sums.
+
+| Application | M6 JIT | M6 no JIT | M6 Bun | M6 Node | JIT wins / 105 | No JIT wins / 105 | 450b JIT | 450b Bun | 450b Node | JIT wins / 32 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| React TSX | 6.177 | 6.079 | 4.473 | 8.854 | 28 | 27 | 12.955 | 12.918 | 29.507 | 14 |
+| React DOM SSR | 14.863 | 13.863 | 9.761 | 12.324 | 4 | 7 | 42.855 | 30.309 | 37.786 | 0 |
+| Hono | 2.768 | 2.631 | 2.881 | 3.208 | 99 | 104 | 11.288 | 9.523 | 13.570 | 1 |
+| GraphQL | 20.188 | 19.486 | 14.096 | 14.442 | 6 | 9 | 45.874 | 46.039 | 51.170 | 19 |
+| MiniSearch | 17.142 | 18.257 | 14.378 | 19.799 | 17 | 17 | 44.350 | 41.713 | 57.458 | 4 |
+| PostCSS | 12.550 | 11.669 | 7.028 | 7.342 | 0 | 0 | 30.153 | 22.298 | 31.517 | 0 |
+| Prettier | 48.132 | 45.982 | 29.476 | 28.500 | 0 | 0 | 118.956 | 100.611 | 98.827 | 0 |
+| Async SSE | 2.578 | 2.542 | 1.862 | 2.540 | 27 | 27 | 7.928 | 5.918 | 9.221 | 0 |
+| Protocols | 24.573 | 27.932 | 12.666 | 14.601 | 0 | 0 | 53.411 | 39.743 | 53.827 | 0 |
+| Spatial | 14.516 | 22.432 | 8.751 | 10.796 | 1 | 0 | 27.213 | 21.693 | 33.858 | 0 |
+| Exact shop | 0.137 | 0.129 | 0.162 | 0.237 | 92 | 102 | 0.447 | 0.453 | 0.772 | 17 |
+| Access log | 0.315 | 0.316 | 0.330 | 0.541 | 100 | 101 | 0.966 | 1.189 | 1.985 | 32 |
+| Position feed | 0.334 | 0.495 | 0.373 | 0.673 | 100 | 23 | 1.201 | 1.005 | 1.768 | 0 |
+| Total | 164.127 | 171.705 | 106.574 | 123.279 | 0 | 0 | 399.164 | 336.871 | 420.668 | 0 |
+
+The M6 JIT won Hono, Exact shop, access log and position feed. The interpreter won the first three. Without JIT, Exact shop won 102 of 105 rounds and its internal time fell 11.71% from the fixed baseline. MiniSearch fell 48.76% without JIT but still won just 17 of 105 rounds. On 450b, access log won every round. GraphQL won 19 and Exact shop won 17, both narrow leads. React TSX missed Bun by only 0.037 ms on median and won 14 rounds.
+
+Against the fixed baseline [`4e00e064`](https://github.com/expo/ibex/commit/4e00e064809260b5a273c24989a5d0aaaa917743), total internal time changed **−15.19% [−15.30%, −15.14%] without JIT** and **+0.88% [+0.81%, +0.96%] with JIT** on M6. The 450b JIT changed +0.09% [−0.20%, +0.29%]. In a separate comparison of 45 rounds per mini, M6 interpreter process CPU changed −12.74% [−12.86%, −12.49%]. These are Mac timings for the interpreter. Neither iOS nor Android device performance was measured.
+
+### Upstream V8-v7
+
+Minis D and F each ran three rounds with the current release and the same peer binaries. The upstream timer awards higher scores for more work. Here each win means outscoring both peers.
+
+| Workload | Ibex JIT | Bun | Node | Wins / 6 |
+|---|---:|---:|---:|---:|
+| Richards | 17,737.5 | 76,986.5 | 69,345.5 | 0 |
+| DeltaBlue | 23,145 | 114,708 | 158,200.5 | 0 |
+| Crypto | 28,923.5 | 105,031 | 65,279 | 0 |
+| RayTrace | 31,640 | 243,567.5 | 177,042.5 | 0 |
+| EarleyBoyer | 20,472 | 124,195 | 120,021.5 | 0 |
+| RegExp | 38,996.5 | 35,419.5 | 21,751 | 5 |
+| Splay | 47,602.5 | 44,679.5 | 35,247.5 | 2 |
+| NavierStokes | 74,235.5 | 57,863 | 58,813 | 6 |
+| Score | 30,781 | 84,083.5 | 72,207 | 0 |
+
+Only RegExp and NavierStokes won a majority of rounds. RayTrace showed the widest gap, with Bun scoring 7.70× as high as Ibex by pooled median. In a separate three-round rotation on F, the JIT used **26.77% less CPU** than the fixed baseline on the eight fixed workloads. On 450b the change was +0.45%. This is one rotation per machine. Two byte-identical JIT binaries differed by 1.26% on F.
+
+### What the compiler missed
+
+The ARM64 trace on MiniSearch compiled the scoring callback but missed the caller’s iterator loop. A prototype used the callback’s compilation request to find that loop. One diagnostic run reached the arithmetic call 45,688 times after completing the lookups. Another compiled through the call, the multiplies and the fourth lookup. It reached the later branch the same 45,688 times. Both recorded 254 exhausted iterators and spent 1,358,037 fuel. The longer path used private scratch space for callback registers and checked live fields and methods before publishing results.
+
+| MiniSearch experiment on D | Rounds | CPU vs main | CPU vs disabled in the same build | Instructions vs main |
+|---|---:|---:|---:|---:|
+| Iterator and lookups | 60 | −1.29% [−1.46%, −0.85%] | −0.82% [−1.29%, −0.49%] | −0.19% |
+| Plus arithmetic and final lookup | 72 | +2.31% [+2.07%, +2.65%] | +2.71% [+2.41%, +3.19%] | +1.65% |
+| With direct guarded fields | 90 | 0.00% [−0.52%, +0.18%] | +0.57% [+0.34%, +0.81%] | −1.75% |
+
+The lookup prefix by itself beat its disabled control by less than 1%. Extending the prefix eliminated dispatches and still lost time. Getting the loop compiled did little to close the gap on this workload.
+
+### Which x86-64 feature matters for React
+
+Setting `IBEX_JIT_NO_CALLBACKS=1` raised React TSX CPU by 40.24% on 450b in 80 rounds. The switch affects two compiler decisions. The [baseline compiler](../crates/ibex-ssa/src/arch/x86_64_baseline.rs) can reject a whole function containing strict equality or inequality. The [leaf selector](../crates/ibex-ssa/src/arch/x86_64_baseline/leaf.rs) can separately decline an inline callback with work after the call. A diagnostic build put the first decision on its own switch.
+
+| Disabled on 450b, 60 rounds | React TSX CPU | MiniSearch CPU |
+|---|---:|---:|
+| Whole functions with strict comparisons | +38.33% [+36.51%, +39.22%] | +23.75% [+23.12%, +24.68%] |
+| Non-tail callback selection | −0.74% [−1.81%, +0.20%] | −0.06% [−0.33%, +0.44%] |
+| Both | +38.76% [+37.86%, +41.24%] | +23.74% [+23.31%, +24.66%] |
+
+The first switch reduced compiled entries on React TSX from 11 to 6. The baseline bodies for element creation, tree rendering and tree comparison disappeared. The second switch alone retained all three. The slowdown measures the effect of losing those whole functions. The cost of an individual comparison remains unknown.
+
+On mini E, the default JIT produced one 96-byte region in the comparison function and no baseline bodies for those three functions. In 70 rounds, disabling regions raised React TSX CPU by 2.08% and MiniSearch by 11.58%. Disabling ARM64 iterator support raised MiniSearch CPU by 80.88%. Lowering the compilation threshold to eight brought no clear improvement on either workload.
+
+**Recommendation.** Continue with a bounded experiment on ARM64 whole-function compilation. Start with the rendering and comparison functions above. Preserve the interpreter’s state across calls, allocations and failed guards. Compare against both ordinary dispatch and the existing small regions on the same input. A 38% loss when removing a tier from x86 does not predict the size of an ARM64 gain. More isolated lookup and arithmetic shortcuts look unlikely to close the gap.
+
+### Interpreter tradeoffs
+
+On ARM64 without JIT, the first version combined index calculations, checked Float64Array reads and squaring with the native Math.pow function. It reused a validated private backing store within a straight-line run. A diagnostic build recorded 502,963 reuses across 733,492 reads on spatial. We also checked that coercion, getters, subarrays, other element kinds, invalid indices and fuel pauses matched ordinary dispatch.
+
+Across 36 rounds per mini this cut spatial CPU **3.15%**, with React DOM up **0.91%**. In another 144 pairs per mini, spatial changed −2.40%, React DOM +0.87% and React TSX +0.74%. A second version started only after a typed read. It saved 0.87% CPU on spatial and 0.06% over the suite in 45 rounds per mini. React DOM rose 0.44% and Prettier rose 0.41%. The second version also failed the opcode-length consistency test because the GetByVal handler directly referenced the size of LoadI8. Both versions stayed out of main.
+
+### Verification and decision
+
+For the first interpreter build, the VM library tests, GC stress subset, opcode checks, allocation and fuel tests, and Clippy passed on all four hosts. The narrower build passed the same tests except for opcode consistency. Both C dispatchers compiled for arm64 iOS 15 and arm64 Android API 24. The pre-existing [libuv shutdown failure](../issues/20261219-restore-the-linux-libuv-inheritance-and.md) recurred in [main’s Linux job](https://github.com/expo/ibex/actions/runs/50824012910/job/156853667561).
+
+The [raw results](results-js-engines-20261221.json) under `iteratorAndViewTrials` include binary hashes, checked inputs, traces, timing rows, counters and test outcomes. Each fixed run checked its answer and fuel. Intervals use 4,000 bootstrap resamples of complete rotations within each host. Hosts were shared. The application table uses group 1041 on M6 and 1035 on 450b. In the raw data, `plainPrior` is the interpreter on main and `plain` is a discarded experiment.
