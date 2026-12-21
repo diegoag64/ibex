@@ -181,6 +181,7 @@
         uintptr_t *row = dispatch_words(jt, ip);
         unsigned role = predicate_plan(ip, regs, row);
         void *hot = choices[role];
+#ifndef __ANDROID__
         /* The shortest forms carry both destinations in the verified
          * instruction. Use them only when skipping forward jumps does not
          * change either arm. Compare both successors so the narrow path
@@ -195,6 +196,7 @@
                     hot = role == PRED_IMMEDIATE ? &&L_imm_false : &&L_i8_false;
             }
         }
+#endif
         if (!hot) hot = pred_plain[*ip];
         *row = (uintptr_t)hot;
         goto *hot;
@@ -257,6 +259,7 @@
     PRED_BINARY(CMP_LE, 1, 0, ORDERED, u64_to_f64(a) <= u64_to_f64(b))
     PRED_BINARY(CMP_GT, 1, 0, ORDERED, u64_to_f64(a) > u64_to_f64(b))
     PRED_BINARY(CMP_GE, 1, 0, ORDERED, u64_to_f64(a) >= u64_to_f64(b))
+#ifndef __ANDROID__
 #define FAST_BRANCH(name_, guard_, expr_, sense_, size_) \
     L_##name_: { \
         uint64_t a = regs[ip[1]]; \
@@ -269,6 +272,7 @@
     FAST_BRANCH(imm_false, IMMEDIATE_GUARD, IMMEDIATE_TRUTH, 0, 3)
     FAST_BRANCH(i8_false, 1, INT8_MATCH, 0, 4)
 #undef FAST_BRANCH
+#endif
 #undef IMMEDIATE_GUARD
 #undef IMMEDIATE_TRUTH
 #undef INT8_MATCH
