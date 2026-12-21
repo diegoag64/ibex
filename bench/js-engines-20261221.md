@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Forwarding indexed updates](#forwarded-indexed-updates-on-macos-arm64) on `c14c1d19` reduced fixed Richards CPU by **7.56%** from the parent and **35.07%** from the baseline on the M6 minis. Across all eight fixed workloads, CPU fell **24.59%** from baseline. Application CPU with JIT was essentially unchanged.
+
 [Latest full comparison](#full-comparison-after-combining-repeated-copies) on `e315dc41` puts Ibex ahead of both peers by median on **2/8 V8-v7 and 5/13 applications on ARM64** with JIT, and **6/8 and 4/13 on 450b**. The M6 [interpreter build](#what-compiling-out-the-jit-changes) used 11.6% less application CPU than its fixed baseline.
 
 [Combining repeated copies](#combining-repeated-copies-on-macos-arm64) raised the isolated upstream DeltaBlue score by **58.44%** on M6 F from the parent and **103.47%** from the fixed baseline. Ibex still lost all 20 rounds against Bun and Node across two hosts. The gain depends on how long the program runs and where the VM stores its globals.
@@ -733,3 +735,44 @@ On the fixed workload, 44.32% of 48,816 ARM64 samples were inside the compiled s
 On x86-64 at `60df2939`, disabling the path that passes a record between lists inside the compiled loop (`IBEX_JIT_NO_LEAF_TRANSFER`) raised CPU by 239.51% [238.87, 240.18] in 20 rounds. Disabling reuse of the lookup table cost 29.69%, and disabling reuse of the methods cost 27.84%. On ARM64 at `e315dc41`, disabling direct compiled entry increased retired instructions by 73.03% and disabling call forwarding increased them by 39.11%. These switches overlap, and the two architectures measure different quantities.
 
 The next ARM64 experiment should try to keep the scheduler, task selection and record transfer in one compiled loop. The comparison needs to check both time and instruction counts, including cases where a changed method, an alias or a fuel boundary forces ordinary execution.
+
+## Forwarded indexed updates on macOS ARM64
+
+[The scheduler change](https://github.com/expo/ibex/commit/c14c1d19e5686ccfacd24b735a19b8546ab3d291) keeps three nested calls inside an already active wrapper. The compiler checks both branches of a bit test, the selected array element and the live methods before it writes anything. A failed check enters the original wrapper. The first prototype missed the opportunity because an unrelated bytecode instruction on the zero-counter path had lost its specialization. The two backends now share the proof that checks each instruction reached by either optimized path.
+
+### Fixed work
+
+Negative values mean less process CPU. The parent is `7cb6346e` and the baseline is `4e00e064`. We rotated the three builds through one executable path on each host. Each complete round ran identical bytecode and verified the result and fuel. Suite rows sum CPU within each round before comparing builds. The table gives median paired changes and 95% intervals from 4,000 resamples of complete rotations within each host. These intervals describe variation during the run. They exclude differences from rebuilding or relocating an executable.
+
+| Workload | Rounds per host | From parent | From baseline |
+|---|---:|---:|---:|
+| M6 D and F, Richards | 12 | **−7.56%** [−8.68, −7.33] | **−35.07%** [−36.67, −33.99] |
+| M6 D and F, eight V8-v7 workloads | 12 | −1.06% [−2.20, −0.19] | −24.59% [−25.03, −24.37] |
+| M6 D and F, 13 applications | 24 | −0.12% [−0.58, +0.39] | −0.15% [−0.42, +0.26] |
+| 450b, eight V8-v7 workloads | 12 | +0.04% [−0.16, +0.78] | −0.78% [−1.11, +0.10] |
+| 450b, 13 applications | 24 | +0.04% [−0.08, +0.30] | +0.24% [−0.36, +0.84] |
+
+Richards used 7.36% less CPU on D and 7.59% less on F. In a separate four-way comparison on D, the landed build used 8.41% less CPU than the same build with `IBEX_JIT_NO_INDEXED_SELECT=1`. Its instruction count fell 6.62% from the parent and returned within 0.02% with the optimization off. The earlier pilot has identical ARM64 machine code. Its 77 mutation cases agreed with the parent on output and fuel across four JIT settings, and with Bun and Node on output. The release suites passed on both hosts, including the new fuel and fallback test on D, forced collection, out-of-memory and fuel tests, and Clippy.
+
+### Isolated upstream scores
+
+Higher scores are better. Each host ran 15 five-engine rotations of Richards, keeping only that suite in the upstream registration and retaining the scoring and warm-up. All three Ibex builds used the same executable path. The table reports medians and counts the rounds when the new build beat both peers.
+
+| Host | Baseline | Parent | New | Bun 1.5.0 | Node 26.15.1 | Wins |
+|---|---:|---:|---:|---:|---:|---:|
+| M6 F | 14,266 | 19,028 | 19,815 | 94,521 | 76,182 | 0/15 |
+| 450b | 46,337 | 46,207 | 46,401 | 46,083 | 38,048 | 8/15 |
+
+On F the median paired score change was +4.91% [+3.41, +9.40] from the parent and +48.88% [+42.67, +49.96] from the fixed baseline. The new build beat the parent in 12 of 15 rounds and lost to both peers in all 15. The earlier 20-round pilot improved by 9.81% from the parent and the first ten-round repeat improved by 8.49%. Load varied substantially, so the fixed-input measurements and instruction counts carry more weight. On 450b, the new median narrowly exceeded Bun’s, with eight wins in 15 rounds. The paired change from the parent was +0.44% [−0.45, +0.99]. The x86-64 result is too close to count as a reliable win.
+
+Splay on ARM64 remains behind Node. The fixed workload changed by +0.08% on D and −0.54% on F. In a separate ten-round upstream run on D, the score fell 6.55% from the parent. A 15-round run on E found −1.41% [−1.67, +11.14]. Both minis were under varying load. We have no consistent Splay improvement. The largest remaining Richards opportunity is the record transfer between lists that x86-64 already handles inside the scheduler.
+
+### Launch controls and interpreter decision
+
+On 450b, RegExp used 2.33% more CPU and MiniSearch used 2.04% more in the shared-path suite. Two byte-identical copies of the new binary produced different timings. Over 24 rounds on RegExp, one was 2.39% slower than the parent and the other 0.44% faster, even when both were hard-linked to the very same path before launch. The corresponding MiniSearch changes over 72 rounds were +1.34% and −0.16%.
+
+We then wrote a fresh copy at the same path for each launch before starting the timer. The two identical builds measured −0.56% [−0.72, −0.35] and −0.51% [−0.94, −0.42] relative to the parent on RegExp, and −0.29% [−0.78, +0.23] and +0.02% [−0.20, +0.18] on MiniSearch. The repeat removed the apparent regressions. The measurements do not identify the cause. Compare fresh copies as well as persistent executables before attributing changes of this size to the compiler.
+
+The no-JIT experiment grouped arithmetic with typed array reads on M6 E. Across 36 application rounds, spatial indexing used 2.57% less CPU while Prettier, the protocols workload and React DOM each rose about 1%. A second set of 36 rounds under variable load showed a 2.34% aggregate gain. A further 60 rounds gave −2.64% for spatial indexing but +0.06% [−0.38, +0.84] in aggregate. The experiment remains outside main. This JIT change does not affect Exact’s interpreter-only builds.
+
+The [raw results](results-js-engines-20261221.json) under `armIndexedReturn` include binary and input hashes, test counts, mutation scripts, counter runs, every timed rotation and the scripts used for both launch methods. A 96-round follow-up on D found no consistent slowdown for React TSX or async SSE. The main fixed runs using a single path use suffix 805, the upstream repeats use 806 and the fresh copies use 807.

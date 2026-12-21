@@ -53,3 +53,9 @@ Repeat the full suite on both hosts with the parent and revised release, then re
 ## Richards on 450b after sharing method checks on December 21
 
 [Sharing two bytecode checks](../bench/js-engines-20261221.md#full-suites-and-repeats) changed the x86-64 release binary. Fixed Richards used 0.63% more CPU than `85af0311` in six rounds and 0.67% more (+0.28 to +1.44%) in 24 further pairs. RegExp improved by 4.04% in the repeat. Reuse the fixed bytecode, fuel and release settings above and compare both workloads across independent builds before attributing the difference to code placement. See `armChoice.runs.x86RepeatV8` in the [data](../bench/results-js-engines-20261221.json).
+
+## Executable copies on 450b after sharing the indexed update proof on December 21
+
+In the [launch control](../bench/js-engines-20261221.md#launch-controls-and-interpreter-decision) for `c14c1d19`, two files with the same SHA-256 digest measured +2.39% and −0.44% relative to the parent on RegExp. On MiniSearch they measured +1.34% and −0.16%. Each file used the same temporary hard-link path at launch. Writing a fresh file for each launch before starting the timer brought the two RegExp measurements within 0.05 percentage points and removed the apparent MiniSearch regression. The cause remains open.
+
+Repeat the paired runs on 450b with multiple independent copies of each build. Compare variation between copies of one build to variation between revisions. Preserve the bytecode, result, fuel, path and arguments and keep file creation outside the timed interval. The raw `armIndexedReturn.launchControl` entry contains both drivers.
