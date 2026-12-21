@@ -40,10 +40,12 @@ L_load_true_plain:
         regs[ip[1]] = ETAG_TRUE;
 #if defined(__aarch64__) && !defined(IBEX_JIT)
         if (ip[OP_LEN_LOAD_TRUE] == OP_ITER_NEXT || ip[OP_LEN_LOAD_TRUE] == OP_ITER_NEXT8) {
-            vm->fuel_budget_left = budget;
-            const uint8_t *next = ibex_filter_keys_interp(vm, regs, ip);
-            budget = vm->fuel_budget_left;
-            NEXT_AT(next);
+            if (filter_plan.head == ip || prepare_filter(&filter_plan, ip)) {
+                vm->fuel_budget_left = budget;
+                int hit = ibex_filter_keys(vm, regs, filter_plan.inputs, filter_plan.outputs);
+                budget = vm->fuel_budget_left;
+                if (hit) NEXT_AT(filter_plan.accept);
+            }
         }
 #endif
         NEXT_AT(ip + OP_LEN_LOAD_TRUE);
@@ -52,7 +54,7 @@ L_load_true_plain:
     OP_LABEL(OP_LOAD_ZERO, load_zero) { regs[ip[1]] = 0; NEXT_AT(ip + OP_LEN_LOAD_ZERO); }
     OP_LABEL(OP_LOAD_ONE, load_one) {
         regs[ip[1]] = UINT64_C(0x3ff0000000000000);
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
         ip += OP_LEN_LOAD_ONE;
         goto L_add_after_one;
 #else
@@ -167,8 +169,9 @@ L_load_true_plain:
         regs[ip[1]] = r;
         NEXT_AT(ip + OP_LEN_ADD);
     }
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
 L_add_after_one:
+#ifdef IBEX_JIT
     /* @ref LLP 0032.003#2.3 — only the installed forward jump can
      * enter the comparison. A miss resumes at that original jump. */
     if (*ip == OP_JMP8 && vm->jit_loops && fp->fn_id < vm->num_funcs &&
@@ -176,6 +179,16 @@ L_add_after_one:
         sh_u32 = fp->fn_id;
         goto L_try_jit_region;
     }
+#else
+    if (*ip == OP_JMP8 && ip[1] == OP_LEN_JMP8 + OP_LEN_ADD_I8_N &&
+        (prefix_plan.head == ip || prepare_prefix(&prefix_plan, ip))) {
+        vm->fuel_budget_left = budget;
+        if (ibex_compare_prefix(vm, regs, prefix_plan.args)) {
+            budget = vm->fuel_budget_left;
+            NEXT_AT(prefix_plan.exit);
+        }
+    }
+#endif
     /* @ref LLP 0001#3.4 — read the live operands after committing one.
      * Stop before any coercion or other observable operation. */
     for (unsigned count = 0; count < 2 && *ip == OP_ADD; ++count) {

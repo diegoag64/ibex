@@ -314,6 +314,81 @@ fn map_key_scan_preserves_iterators_getters_and_fuel_pauses() {
     }
 }
 
+// @ref LLP 0001#3.4 — a failed numeric addition still owns its coercions.
+#[test]
+fn additions_after_one_preserve_order_and_coercion() {
+    let source = r#"
+    function add(x, y, one) { return x + 1 + y; }
+    let count = 0;
+    const value = {valueOf() { print('read', ++count); return 7; }};
+    const fail = {valueOf() { print('throw', ++count); throw 13; }};
+    for (let i = 0; i < 8; ++i) print(add(i, 2, 1));
+    print(add('x', 2, 1), add(7, 'x', 1), add(-0, -1, 1));
+    print(add(NaN, 0, 1), add(Infinity, -Infinity, 1));
+    print(add(value, value, 1), add(3, value, 1));
+    try { add(fail, value, 1); } catch (e) { print('first', e, count); }
+    try { add(1, fail, 1); } catch (e) { print('second', e, count); }
+"#;
+    let scalar = source.replace("x + 1", "x + one");
+    for step in [1, 2, 5, u64::MAX] {
+        let expected = run(&scalar, step);
+        assert!(expected.0.contains("x12 8x 0"));
+        assert!(expected.0.contains("first 13 4"));
+        assert!(expected.0.contains("second 13 5"));
+        assert_eq!(run(source, step), expected);
+    }
+}
+
+// @ref LLP 0032.003#2.3 — only equal pairs take the prefix backedge.
+#[test]
+fn string_prefix_reloads_both_layouts_and_preserves_every_pause() {
+    let source = r#"
+    function scan(m, src, base, skip) {
+        for (const k of m.keys()) {
+            if (k !== skip && src[base] === k[0]) {
+                let limit = Math.min(src.length - base, k.length);
+                let i = 1;
+                while (i < limit && src[base + i] === k[i]) ++i;
+                return i;
+            }
+        }
+        return -1;
+    }
+    const a = new Map([['q', 1], ['abcde', 2], ['f', 3]]);
+    const b = new Map([['', 0], ['abz', 1], ['éa', 2], ['丼b', 3]]);
+    for (let j = 0; j < 5; j++) {
+        print(scan(a, 'xabcde', 1, ''), scan(a, 'aXX', 0, ''), scan(b, 'abc', 0, ''));
+    }
+    print(scan(a, 'ab', -0, ''), scan(a, 'ff', 0, ''), scan(b, 'éa', 0, ''), scan(b, '丼x', 0, ''));
+    a.delete('abcde');
+    a.set('abzz', 4);
+    print(scan(a, 'abzz', 0, ''), scan(a, 'gg', 0, ''));
+    const obj = {length: 4, 0:'a', get 1() { print('get', scan(b, 'abz', 0, '')); return 'b'; },
+                 get 2() { throw 7; }};
+    try { scan(a, obj, 0, ''); } catch (e) { print('caught', e); }
+"#;
+    let (definition, _) = source.split_once("    const a =").unwrap();
+    let alternating = definition.replace("function scan(", "function second(unused, ")
+        + &source.replace("scan(b,", "second(null, b,");
+    // Make both indexed reads take the ordinary path, preserving the
+    // loop edges and every coercion for these short integer indices.
+    let scalar = source
+        .replace("src[base]", "src[base | 0]")
+        .replace("k[i]", "k[i | 0]");
+    let expected = run(&scalar, u64::MAX).0;
+    assert_eq!(expected.matches("5 1 2").count(), 5);
+    for marker in ["2 1 2 1", "4 -1", "get 3", "caught 7"] {
+        assert!(expected.contains(marker), "{marker}: {expected}");
+    }
+    for step in [1, 2, 3, 5, 11, 37, u64::MAX] {
+        let reference = run(&scalar, step);
+        assert_eq!(reference.0, expected);
+        for src in [source, &alternating] {
+            assert_eq!(run(src, step), reference, "step {step}");
+        }
+    }
+}
+
 #[test]
 fn nullish_rows_preserve_calls_length_changes_and_fuel_pauses() {
     let source = r#"

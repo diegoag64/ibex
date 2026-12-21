@@ -1036,6 +1036,8 @@ int32_t ibex_dispatch_enter(
     const uint8_t *frame_code;
 #elif defined(__aarch64__) && !defined(IBEX_JIT)
     DistancePlan distance_plan = {0};
+    PrefixPlan prefix_plan = {0};
+    KeyFilterPlan filter_plan = {0};
 #endif
     uint32_t slow_fn_id = 0u;
     uint64_t slow_callee = ETAG_UNDEFINED, slow_this = ETAG_UNDEFINED;
