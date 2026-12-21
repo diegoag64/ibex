@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[The warmup experiment](#where-the-gap-opens-after-warmup) found that the ARM64 JIT helped MiniSearch substantially but slowed React DOM and GraphQL on the same hosts. [The DeltaBlue experiments](#two-costs-in-deltablue) separate getting a loop compiled from the cost of the calls inside it. The [latest Richards change](#packed-field-transfers-on-macos-arm64) saved another 1.91% CPU.
+
 [Full results against Bun and Node](#full-comparison-after-inlining-nested-construction) cover all eight V8-v7 workloads and 13 applications. The strongest new lead since baseline was the ARM64 JIT position feed, winning **54 of 64 rounds**.
 
 [Inlining nested construction](#inlining-nested-construction-on-macos-arm64) brought the cumulative fixed V8-v7 CPU reduction to **21.41%** on the two M6 Minis with JIT. Fixed RayTrace used **17.50% less CPU** than `4e00e064`. It still lost all 30 rounds against Bun and Node. Total application CPU was unchanged within measurement uncertainty.
@@ -261,3 +263,65 @@ Upstream Richards scores rose 1.41% [0.96, 1.81] in paired comparisons. Median s
 NavierStokes used 0.46% more CPU than the parent. A repeat measured +0.32% [+0.25, +0.43] against the parent and +0.09% [−0.03, +0.20] against the same binary with `IBEX_JIT_NO_COMPRESSED_COPY=1`. Repeating React DOM, GraphQL and PostCSS together gave −0.03% [−0.12, +0.08] against that switch. The small application change cannot be attributed to this path from these measurements.
 
 The x86-64 release binary on 450b was byte-identical to the parent. Repeating the suites gave +0.20% [−0.09, +0.59] on applications and −0.12% [−0.28, +0.39] on fixed work. All three Minis agreed with Bun and Node on 41 strict-mode mutation cases. Ibex also preserved fuel counts across the interpreter and three JIT thresholds. The compiler and VM suites passed on both architectures, with an additional GC stress run on ARM64. See `armFieldTransfers` in the [raw results](results-js-engines-20261220.json).
+
+## Where the gap opens after warmup
+
+On [`1e537837`](https://github.com/expo/ibex/commit/1e5378377c2afd5a5d5bf86262cc77d39df7568d), only MiniSearch and React TSX got faster with JIT among the five applications we repeated. Bun and Node improved more with repetition on every application. **Ibex led neither peer after warmup on any of the five.** These diagnostics leave the [single-run comparison](#full-comparison-after-inlining-nested-construction) unchanged.
+
+Each cell gives **first call → warm time** in milliseconds. Lower is better. Each process called the application's original `benchRun()` nine times. Warm time is the median of calls seven through nine. The table gives medians across 12 rounds on each of M6 E and F. Each engine took each launch position three times per host. The last column reports median paired changes for the two Ibex builds. Negative means faster with JIT.
+
+| Application | Ibex without JIT | Ibex with JIT | Bun 1.5.0 | Node 26.15.1 | Warm JIT change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| React TSX | 5.86 → 5.22 | 5.91 → 5.05 | 4.31 → 1.83 | 8.69 → 2.33 | −3.43% |
+| Async SSE | 2.42 → 2.12 | 2.48 → 2.12 | 1.77 → 0.99 | 2.47 → 1.59 | −0.20% |
+| MiniSearch | 21.18 → 20.53 | 16.64 → 15.21 | 14.00 → 7.46 | 18.80 → 11.87 | −25.83% |
+| GraphQL | 19.24 → 18.26 | 19.90 → 18.47 | 13.59 → 4.55 | 14.17 → 6.02 | +1.24% |
+| React DOM | 13.65 → 12.71 | 14.56 → 13.06 | 8.95 → 2.63 | 12.20 → 2.92 | +2.84% |
+
+The async result was inconclusive [−0.36%, +0.28%]. GraphQL [+1.19%, +1.31%] and React DOM [+2.55%, +2.92%] were slower with JIT. Intervals use 4,000 resamples of complete launch rotations within each host. These are macOS results. They support keeping the lean interpreter for Exact while measuring each mobile target directly.
+
+A separate eight-round comparison against [`4e00e064`](https://github.com/expo/ibex/commit/4e00e064809260b5a273c24989a5d0aaaa917743) put warm MiniSearch at 33.79 → 20.43 ms without JIT on E and 15.19 → 15.18 ms with JIT on F. On 450b, GraphQL narrowly led on the first call at 45.65 ms versus 45.73 for Bun and 51.13 for Node. Warm times were 42.10, 15.69 and 23.43 ms respectively. Spending a little less time compiling on the first call would leave most of this gap intact.
+
+### How much work stays in the interpreter
+
+Millions of handler entries per additional application call, measured separately. We subtracted the count from a one-call process from a nine-call process and divided by eight. Fused instructions may bypass handler labels. We measured CPU time separately. Checksums and Ibex fuel agreed for every input and repetition count.
+
+| Application | M6 E without JIT | M6 F with JIT | 450b with JIT |
+| --- | ---: | ---: | ---: |
+| React TSX | 2.902 | 2.471 | 0.554 |
+| Async SSE | 0.947 | 0.864 | 0.885 |
+| MiniSearch | 11.335 | 5.901 | 1.485 |
+| GraphQL | 10.039 | 9.427 | 4.095 |
+| React DOM | 6.645 | 6.485 | 4.075 |
+
+Disabling compiled loop regions with `IBEX_JIT_NO_REGIONS=1` increased total process CPU for the original five inputs by **4.90% on M6 D and 17.22% on 450b** over 16 paired rounds per host. GraphQL alone cost 1.61% more on D and 24.00% more on 450b. Both GraphQL's `visit` and `visitInParallel` still account for substantial interpreter work on ARM64. Together those two functions account for about 1.85 million of the 9.43 million entries per call there.
+
+## Two costs in DeltaBlue
+
+On M6 D, one DeltaBlue repetition took about **12.87 million additional instructions** against 1.89 million for Bun and 1.42 million for Node. The fixed baseline took 14.73 million. RayTrace still took 51.80 million against 6.28 million and 9.43 million respectively. These estimates use four rounds of the [two repetition counts](#instruction-counts-explain-part-of-the-gap).
+
+On 450b we changed one JIT option at a time for fixed DeltaBlue. The CPU ratios below use one balanced eight-round rotation. The handler totals come from separate instrumented launches. The switches affect overlapping optimizations, so their costs cannot be added.
+
+| Disabled on 450b | CPU relative to default | Interpreter handler entries |
+| --- | ---: | ---: |
+| Nothing | 1.00× | 3,125,255 |
+| `IBEX_JIT_NO_LOOP_METHODS=1` | 5.26× | 53,296,689 |
+| `IBEX_JIT_NO_DIRECT_METHOD=1` | 3.42× | 3,121,857 |
+| `IBEX_JIT_NO_PARENT_PREFIX=1` | 1.90× | 3,125,255 |
+| `IBEX_JIT_NO_INDEX_METHODS=1` | 1.61× | 3,130,899 |
+
+**Getting the loop compiled.** Disabling loop method selection removed functions 83 and 85 from the x86-64 compilation trace. They then accounted for 45.89 million handler entries between them. The ARM64 JIT already compiled both. A prototype on D that added the x86-64 admission test for short loops with three observed zero-argument methods admitted no extra functions across four fixed workloads. Its total CPU change against the same executable with that test disabled was −0.01% [−0.18%, +0.25%]. We dropped the prototype.
+
+**Handling calls inside compiled code.** Disabling the direct method paths on x86-64 more than tripled CPU time while dispatches stayed within 0.2%. On ARM64 the switches control different groups of optimizations. We ran a six-position rotation on each of D and F. The separate handler counts matched exactly between the two machines.
+
+| Disabled on M6 | CPU relative to default | Interpreter handler entries |
+| --- | ---: | ---: |
+| Nothing | 1.00× | 63,949,864 |
+| `IBEX_JIT_NO_ARM_CALL=1` | 2.76× | 434,051,251 |
+| `IBEX_JIT_NO_ARM_READERS=1` | 1.30× | 159,002,083 |
+| `IBEX_JIT_NO_ARM_METHOD_PIC=1` | 1.06× | 63,949,864 |
+| `IBEX_JIT_NO_ARM_ENTRY=1` | 1.03× | 63,949,864 |
+
+ARM64 already benefits from compiled field readers and compact calls. Its remaining dispatches cluster in different functions. In particular, `projectionTest` and `chainTest` together account for 19.14 million entries on ARM64. The x86-64 compiler handles both. The next experiment worth running is to reuse checked method targets across a loop on ARM64 and measure how often it still needs a guest frame or a helper. Keep checking prototype changes, exceptions, fuel and GC across calls. A decline in interpreter visits alone is insufficient evidence of a speedup.
+
+The [raw results](results-js-engines-20261221.json) include source and binary hashes, launch order, individual calls, CPU and instruction samples, handler counts and the compilation traces summarized by function.
