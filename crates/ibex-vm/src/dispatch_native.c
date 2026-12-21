@@ -61,10 +61,15 @@ static inline void check_native_args(VmState *vm, uint8_t *cage, uint64_t *out_r
  * same matcher and bailout rules for the general native router. */
 #include "dispatch_native_regexp.h"
 
-static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
+#define IBEX_NATIVE_NAME ibex_try_call_native_fast
+#define IBEX_NATIVE_PARAMETERS (VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, \
+                                const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res)
+#define IBEX_NATIVE_ARGUMENTS(id_) (vm, cage, (id_), slow_this, slow_args, slow_argc, out_res)
+#include "dispatch_native_table.h"
 
-/* O(1) switch router: zero stack frame so coll/extra/w16/dataview tail-call without spilling. */
-int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res) {
+IBEX_NATIVE_BODY int ibex_try_call_native_body IBEX_NATIVE_PARAMETERS;
+
+IBEX_NATIVE_ROUTER {
     check_native_args(vm, cage, out_res);
     if (bid >= BID_MATH_ABS && bid <= BID_MATH_CLZ32) {
         switch (bid) {
@@ -215,7 +220,7 @@ int ibex_try_call_native_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t
     }
 }
 
-static __attribute__((noinline)) int ibex_try_call_native_body(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res) {
+IBEX_NATIVE_BODY int ibex_try_call_native_body IBEX_NATIVE_PARAMETERS {
     switch (bid) {
     case BID_FUNCTION_CALL: if ((slow_this & PTAG_MASK) == PTAG_OBJECT) {
         const uint8_t *fn_c = cage + (uint32_t)slow_this;

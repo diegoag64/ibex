@@ -874,14 +874,13 @@ int ibex_try_new_rest_array_fast(
 }
 
 /* Shared out-of-line C fast path for secondary OP_CALL_BUILTIN IDs (568/502/410/170/571). */
-int ibex_try_call_builtin_extra(
-    VmState *vm,
-    uint8_t *cage,
-    uint32_t bid,
-    const uint64_t *args,
-    uint32_t argc,
-    uint64_t *out_val
-) {
+#define IBEX_NATIVE_NAME ibex_try_call_builtin_extra
+#define IBEX_NATIVE_PARAMETERS (VmState *vm, uint8_t *cage, uint32_t bid, const uint64_t *args, \
+                                uint32_t argc, uint64_t *out_val)
+#define IBEX_NATIVE_ARGUMENTS(id_) (vm, cage, (id_), args, argc, out_val)
+#include "dispatch_native_table.h"
+
+IBEX_NATIVE_ROUTER {
     if ((bid == BID_FOR_IN_KEYS || bid == BID_OBJECT_KEYS) && argc >= 1u) {
         if (__builtin_expect(vm->gc_stress != 0u, 0)) return 0;
         uint64_t a0 = args[0];

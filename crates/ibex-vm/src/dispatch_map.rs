@@ -288,6 +288,76 @@ mod active_tests {
         ibex_compile::compile_source(source, &Default::default()).unwrap()
     }
 
+    #[test]
+    fn native_routers_preserve_operands_and_decline_unhandled_ids() {
+        use crate::builtin_ids::BuiltinId;
+        use ibex_value::Value;
+
+        unsafe extern "C" {
+            fn ibex_try_call_native_fast(
+                vm: *mut VmState,
+                cage: *mut u8,
+                bid: u32,
+                this: u64,
+                args: *const u64,
+                argc: u32,
+                out: *mut u64,
+            ) -> i32;
+            fn ibex_try_call_builtin_extra(
+                vm: *mut VmState,
+                cage: *mut u8,
+                bid: u32,
+                args: *const u64,
+                argc: u32,
+                out: *mut u64,
+            ) -> i32;
+        }
+
+        fn probe(vm: &mut Vm, this: Option<Value>, id: u32, args: &[u64]) -> Option<Value> {
+            let state = vm.state.as_ptr();
+            let cage = vm.state.cage_base;
+            let n = args.len() as u32;
+            let mut out = Value::EMPTY.raw();
+            // SAFETY: These zero-safepoint C helpers receive the live VM and
+            // its cage, a complete input slice and a disjoint result slot.
+            let hit = unsafe {
+                match this {
+                    Some(v) => ibex_try_call_native_fast(state, cage, id, v.raw(), args.as_ptr(), n, &mut out),
+                    None => ibex_try_call_builtin_extra(state, cage, id, args.as_ptr(), n, &mut out),
+                }
+            };
+            if hit == 0 {
+                assert_eq!(out, Value::EMPTY.raw());
+                return None;
+            }
+            Some(Value(out))
+        }
+
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        let receiver = Some(Value::UNDEFINED);
+        let zeros = [0.0_f64.to_bits(), (-0.0_f64).to_bits()];
+        for (id, expected) in [(BuiltinId::MathMin, zeros[1]), (BuiltinId::MathMax, zeros[0])] {
+            assert_eq!(probe(&mut vm, receiver, id as u32, &zeros).unwrap().raw(), expected);
+        }
+        let s = Some(Value::from_string(vm.alloc_str("abcdef").unwrap()));
+        let bounds = [1.0_f64.to_bits(), 4.0_f64.to_bits()];
+        let slice = probe(&mut vm, s, BuiltinId::StringSlice as u32, &bounds).unwrap();
+        assert_eq!(vm.format_value(slice), "bcd");
+
+        let nil = [Value::NULL.raw()];
+        let keys = BuiltinId::ForInKeys as u32;
+        assert!(probe(&mut vm, None, keys, &nil).unwrap().is_object());
+        vm.state.gc_stress = 1;
+        assert!(probe(&mut vm, None, keys, &nil).is_none());
+        for id in [0, BuiltinId::MathRandom as u32, u32::MAX] {
+            for this in [receiver, None] {
+                assert!(probe(&mut vm, this, id, &[]).is_none());
+            }
+        }
+    }
+
     fn integer_program(index: usize) -> Vec<u8> {
         let source = r#"
             (() => {
