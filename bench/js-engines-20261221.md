@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Keeping record updates in registers](#keeping-record-updates-in-registers) at `1b109040` cut fixed RayTrace CPU **11.03%** from the parent on the M6 minis. Across all eight fixed workloads, M6 JIT CPU fell **29.73%** from `4e00e064`. In 63 application rounds, internal time fell **16.59%** without JIT and rose **0.90%** with JIT. The M6 JIT won **3/8 V8-v7 workloads and 4/13 applications** against both peers by majority.
+
 [Compiling complete comparison loops on ARM64](#compiling-complete-comparison-loops-on-arm64) at `670a7acf` cut React TSX internal time **4.68%** from its parent. Since `4e00e064`, the 13 applications took **16.17% less time without JIT** and about the same time with JIT. Ibex won a majority against both peers on **3/8 V8-v7 workloads and 5/13 applications** with JIT on M6.
 
 [Compiling complete dashboard functions](#compiling-complete-dashboard-functions) ahead of time reduced React TSX internal time **8.70%** on M6. Full-module AOT reduced it **15.70%**. These experiments used the existing compiler at `892e11cf` and left the JIT and interpreter standings unchanged.
@@ -1956,3 +1958,81 @@ Disabling adjacent record arithmetic in the x86-64 backend raised fixed RayTrace
 The ARM64 experiment on a different caller combined three functions that pass their values directly to the constructor. This reduced retired instructions by 2.60% from the shipped executable. With grouping disabled, the individual calls alone accounted for 2.15%. That small difference led us to prioritize the first caller. Function numbers were used only to attribute costs.
 
 The [raw results](results-js-engines-20261221.json) under `armBaseline` include checks, hashes, timed runs, counters and the rejected experiments.
+
+## Keeping record updates in registers
+
+[1b109040](https://github.com/expo/ibex/commit/1b109040264b84529edc906980d956061b9ce629) handles a common pattern in vector arithmetic. A function creates a record from zeros and then updates three fields. In a chain of up to three such calls, the ARM64 JIT can keep private results in registers and allocate only the final object. It verifies all inputs and the live constructor first. On a miss, the complete sequence starts at the first saved call. [LLP 0032.002 §2.4](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md) describes the checks.
+
+### What changed on RayTrace
+
+Against the JIT parent at `7d5e4296`, fixed RayTrace used **11.03% less CPU** [6.23%, 15.68%] over 24 rounds each on D and F. The reductions were 12.04% and 8.97% respectively. Enabling the feature in the same binary cut CPU by 11.99% [8.59%, 15.22%]. Both minis retired about 9.2% fewer instructions than the parent. Every fixed RayTrace launch consumed 113,424,041 fuel units.
+
+Most of the gain comes from handling individual record updates directly. Grouping them cut retired instructions by about another two percentage points. The CPU change against individual updates was −1.82% [−5.53%, +0.40%]. We cannot assign a reliable timing gain to grouping alone. Removing duplicate fallback code reduced the final hot body of the measured caller from 42,304 bytes in the first experiment to 34,288 bytes in the second.
+
+ARM64 passed 270 SSA library tests and 10 integration tests. On 450b the counts were 888 and 11. Both passed Clippy. The new test compares interpreter and JIT results and pause histories, including short fuel grants, root stack exhaustion, signed zero, throwing getters, replaced methods and an intermediate that stays visible. It also passed separately under GC stress and with each of four optimizations disabled.
+
+### Fixed work and upstream V8-v7
+
+The fixed runs rotated the parent, the current executable and `4e00e064` in the same rounds. Three M6 minis ran six rounds each. 450b ran six. The table gives paired **process CPU** changes. Intervals use 4,000 bootstrap resamples of complete rotations within each host. Each host supplied only two complete rotations, so treat these estimates as descriptive. The fixed suite used 28.36%, 29.18% and 30.89% less CPU on D, E and F respectively than at the baseline. This separate run included all three minis, which accounts for the different RayTrace estimate below.
+
+| Fixed V8 workload | M6 vs. parent | M6 vs. baseline | 450b vs. baseline |
+|---|---:|---:|---:|
+| Crypto | −3.57% | −7.96% | −1.28% |
+| DeltaBlue | +1.20% | −55.94% | +0.17% |
+| EarleyBoyer | −2.75% | −16.62% | −0.26% |
+| NavierStokes | +0.76% | +1.90% | +0.27% |
+| RayTrace | −10.40% | −27.54% | +0.60% |
+| RegExp | +0.36% | −2.12% | −1.25% |
+| Richards | +1.08% | −44.26% | −3.04% |
+| Splay | +0.01% | −7.57% | −2.15% |
+| **All eight** | −6.03% | −29.73% | −1.20% |
+
+The upstream suite uses its own timer. We rotated the three engines once on each machine with Bun 1.5.0 and Node 26.15.1. Higher scores win. A round counts only when Ibex beat both peers in that round. The win columns show how often this happened on M6 and on 450b. The median scores are for M6.
+
+| Workload | Ibex | Bun | Node | M6 wins / 9 | 450b wins / 3 |
+|---|---:|---:|---:|---:|---:|
+| Richards | 18,128 | 89,988 | 72,090 | 0 | 0 |
+| DeltaBlue | 23,617 | 110,113 | 135,879 | 0 | 3 |
+| Crypto | 35,961 | 102,053 | 64,325 | 0 | 3 |
+| RayTrace | 37,406 | 219,111 | 166,498 | 0 | 0 |
+| EarleyBoyer | 25,755 | 116,207 | 116,017 | 0 | 0 |
+| RegExp | 45,868 | 31,307 | 24,845 | 8 | 3 |
+| Splay | 62,495 | 46,828 | 46,588 | 6 | 3 |
+| NavierStokes | 82,214 | 54,798 | 62,922 | 7 | 3 |
+| Score | 36,439 | 87,979 | 72,976 | 0 | 3 |
+
+Ibex won **3/8** workloads by majority on ARM64 and **5/8** on x86-64. The x86-64 overall score beat both peers in all three rounds. Richards lost all three on 450b after winning two of three in the prior comparison. A separate 48-round check against the x86-64 parent put fixed Richards CPU at −0.23% [−0.67%, +0.29%].
+
+### Applications and the interpreter
+
+The three minis ran 21 rounds each and 450b ran 30, rotating engines on each workload. The table counts rounds with a lower **internal time** than both peers. On the shared minis even the one-minute load average changed substantially, reaching 127 on D. The spread between machines makes close standings sensitive to scheduling.
+
+| Application | M6 JIT / 63 | M6 interpreter / 63 | 450b JIT / 30 |
+|---|---:|---:|---:|
+| React TSX | 24 | 29 | 20 |
+| React DOM SSR | 14 | 13 | 0 |
+| Hono | 44 | 46 | 2 |
+| GraphQL | 16 | 25 | 17 |
+| MiniSearch | 28 | 25 | 6 |
+| PostCSS | 12 | 8 | 0 |
+| Prettier | 9 | 11 | 0 |
+| Async SSE | 19 | 19 | 0 |
+| MessagePack, XML and CSV | 4 | 3 | 0 |
+| Delaunay and RBush | 13 | 1 | 0 |
+| Exact shop | 46 | 55 | 16 |
+| Access log | 47 | 49 | 29 |
+| Position feed | 42 | 13 | 0 |
+
+Both JITs won **4/13** applications by majority. The ARM64 interpreter won **3/13**. Against the fixed baseline, total application time changed by +0.90% [+0.03%, +3.90%] with JIT on ARM64, −16.59% [−17.01%, −16.04%] without JIT and −0.08% [−0.36%, +0.27%] with JIT on 450b. The ARM64 JIT changed by −0.38% [−1.06%, +0.86%] against the parent.
+
+MiniSearch won 28 of 63 rounds with the change and 33 with the parent. In 64 separate rounds on F, both builds won 15 times. The paired change in internal time was −0.33% [−1.76%, +1.09%]. We have no clear evidence of a regression or a new win on that line.
+
+Two experiments for the interpreter stayed out of main. Consecutive short named reads accounted for 9.8% of dispatches on Exact shop. Grouping these reads increased retired instructions across all 13 applications. A second trial combined numeric sums with string lengths. Its first 96 Exact shop runs showed a 5.40% CPU reduction, but retired instructions increased 0.88%. In 160 more rounds CPU rose 1.45% and internal time changed by +0.54% [−0.17%, +1.17%]. A second label for the unchanged executable measured +0.53%. These are macOS ARM64 measurements. Mobile hardware remains unmeasured.
+
+### Where to continue
+
+The biggest durable application gain is still in the interpreter. The ARM64 JIT has made substantial progress on fixed work while the fastest peer's median upstream score remains 5.86× ours on RayTrace and 5.75× ours on DeltaBlue. The 450b experiment with individual groups of calls disabled identifies one cause of the gap. These cross-machine comparisons cannot isolate the effect of the processors or identify optimizations inside Bun and Node.
+
+Further work is worthwhile if it expands the set of whole functions and loops that can stay in native code across calls. On ARM64 the next measurement should count how often a hot caller returns to dispatch for a method, allocation or property access. On the interpreter, prioritize verified loops that can amortize those checks across many iterations. The field-read experiments give little reason to keep adding small checks to common opcode handlers.
+
+The [raw results](results-js-engines-20261221.json) under `armRecordUpdates` include hashes, feature controls, test results, diagnostic counts, machine loads and all the rotations above.
