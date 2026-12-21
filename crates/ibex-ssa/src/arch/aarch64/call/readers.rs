@@ -11,14 +11,15 @@ fn enabled() -> bool {
 // Local plan for an object-valued field. No additional VM method tag.
 const OBJECT_FIELD: u8 = 0;
 
-// An ordinary reader publishes its result. The other cases return
-// undefined and can only be selected in a repeated-method caller.
+// Readers publish their value and tests return true on success.
+// Ignore, reset and set return undefined in repeated-method callers.
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Return,
     Ignore,
     Reset,
     Set { shape: u32, slot: u16 },
+    Test { shape: u32, key: u16, flag: u16 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,6 +131,10 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
         return vec![];
     }
     let updates = h.repeated_methods && std::env::var_os("IBEX_JIT_NO_ARM_SETTER").is_none();
+    let tests = ops
+        .iter()
+        .any(|d| d.op.jump_target().is_some_and(|p| p < d.pc))
+        && std::env::var_os("IBEX_JIT_NO_READER_TEST").is_none();
     let mut out = vec![];
     for i in h.insts.iter().filter(|i| !i.dead) {
         let HirOp::CallProp {
@@ -143,8 +148,8 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
         else {
             continue;
         };
-        let setter = updates && args.len() == 1;
-        if (!args.is_empty() && !setter) || bc_pc != h.deopts[deopt as usize].bc_pc {
+        let unary = (updates || tests) && args.len() == 1;
+        if (!args.is_empty() && !unary) || bc_pc != h.deopts[deopt as usize].bc_pc {
             continue;
         }
         if !ops.iter().any(|d| {
@@ -154,12 +159,12 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
                         atom: name,
                         ic: index,
                         ..
-                    } => !setter && name == atom && index == ic,
+                    } => !unary && name == atom && index == ic,
                     DecodedOp::CallProp1 {
                         atom: name,
                         ic: index,
                         ..
-                    } => setter && name == atom && index == ic,
+                    } => unary && name == atom && index == ic,
                     _ => false,
                 }
         }) {
@@ -193,9 +198,12 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
                 continue;
             };
             let plan = |id| Read::plan(vm, module, id, recv_shape_id, proto_mutation_epoch, i.val);
-            let mut selected = (!setter).then(|| plan(fn_id)).flatten();
+            let mut selected = (!unary).then(|| plan(fn_id)).flatten();
             if selected.is_none() && updates {
-                selected = Read::update(vm, module, fn_id, recv_shape_id, i.val, setter);
+                selected = Read::update(vm, module, fn_id, recv_shape_id, i.val, unary);
+            }
+            if selected.is_none() && tests && unary {
+                selected = Read::test(vm, module, fn_id, recv_shape_id, i.val);
             }
             if let Some(p) = selected {
                 if out.len() == 16 {
@@ -221,10 +229,11 @@ impl Arm64Emitter<'_> {
         let slow = self.buf.new_label();
         let done = self.buf.new_label();
         // Reserve for the largest case before testing receiver shapes.
-        // X8 holds the original tagged argument until every check succeeds.
-        let nested = plans
-            .iter()
-            .any(|p| p.result == inst.val && matches!(p.action, Action::Set { .. }));
+        // X8 holds a copy of the argument. A case may consume this
+        // scratch register after matching the receiver shape.
+        let nested = plans.iter().any(|p| {
+            p.result == inst.val && matches!(p.action, Action::Set { .. } | Action::Test { .. })
+        });
         if nested {
             if !self.use_jscvt {
                 return None;
@@ -399,21 +408,7 @@ impl Read {
             if !writable(target) {
                 return None;
             }
-            let mut one = ibex_vm::abi::Pic4::default();
-            one.entries[0] = *caches
-                .get(ic as usize)?
-                .entries
-                .iter()
-                .find(|e| e.shape_id == shape)?;
-            let IcHint::ProtoJsMethod { fn_id, .. } =
-                classify_live_pic(vm, &one, vm.shapes.proto_epoch & 0x00ff_ffff, epoch)?
-            else {
-                return None;
-            };
-            let mut selector = Self::plan(vm, module, fn_id, shape, epoch, result)?;
-            if !matches!(selector.kind, OBJECT_FIELD | Method::FIELD_CHOICE) {
-                return None;
-            }
+            let mut selector = Self::selector(vm, module, id, ic, shape, result)?;
             selector.regs = selector.regs.checked_add(f.num_regs)?;
             selector.action = Action::Set {
                 shape: target,
@@ -455,6 +450,143 @@ impl Read {
         out.global = Some(composition::Global::sample(vm, vm.state.global_obj, key(global)?)?.0);
         (out.owner, out.value) = cached(ic, member)?;
         Some(out)
+    }
+
+    // @ref LLP 0032.003#2.1 — only the two true exits need a
+    // summary. Failing either guard replays the original method.
+    fn test(vm: &Vm, module: u32, id: u32, shape: u32, result: ValId) -> Option<Self> {
+        use DecodedOp::*;
+        let m = &vm.modules[module as usize];
+        let f = m.funcs.get(id as usize)?;
+        if f.aot_fn.is_some() || f.flags != 0 || f.num_params != 1 || f.num_upvalues != 0 {
+            return None;
+        }
+        let (regs, body) = crate::arch::leaf::verified_leaf(vm, module, id)?;
+        let view = m.view();
+        if !distinct_inline_caches(view.function_code(&view.function_meta(id)?)?, &body) {
+            return None;
+        }
+        let [load, select, key, equal, skip, flag, branch, ..] = body.as_slice() else {
+            return None;
+        };
+        let LoadThis(this) = load.op else {
+            return None;
+        };
+        let CallProp0 {
+            obj,
+            dst: record,
+            ic,
+            ..
+        } = select.op
+        else {
+            return None;
+        };
+        let GetById {
+            obj: a,
+            dst: mark,
+            ic: first,
+            ..
+        } = key.op
+        else {
+            return None;
+        };
+        let Eq {
+            dst: value,
+            a: x,
+            b: 0,
+        } = equal.op
+        else {
+            return None;
+        };
+        let GetById {
+            obj: b,
+            dst: out,
+            ic: second,
+            ..
+        } = flag.op
+        else {
+            return None;
+        };
+        let JTrue { cond, target } = branch.op else {
+            return None;
+        };
+        if this == 0
+            || obj != this
+            || record == 0
+            || a != record
+            || mark == 0
+            || mark == record
+            || x != mark
+            || value == record
+            || b != record
+            || out != value
+            || cond != value
+            || skip.op
+                != (JTrue {
+                    cond: value,
+                    target: branch.pc,
+                })
+            || target <= branch.pc
+            || !body.iter().any(|d| d.pc == target && d.op == Ret(value))
+        {
+            return None;
+        }
+        let mut reader = Self::selector(vm, module, id, ic, shape, result)?;
+        let field = |site| Self::slot(vm, module, id, site);
+        let (sh, key) = field(first)?;
+        let (other, flag) = field(second)?;
+        if sh != other {
+            return None;
+        }
+        reader.regs = reader.regs.checked_add(regs)?;
+        reader.action = Action::Test {
+            shape: sh,
+            key,
+            flag,
+        };
+        Some(reader)
+    }
+
+    fn selector(vm: &Vm, module: u32, id: u32, ic: u8, shape: u32, result: ValId) -> Option<Self> {
+        let m = &vm.modules[module as usize];
+        let epoch = vm.shapes.proto_mutation_epoch;
+        let pics = m.ics_storage.get(id as usize)?;
+        let mut one = ibex_vm::abi::Pic4::default();
+        one.entries[0] = *pics
+            .get(ic as usize)?
+            .entries
+            .iter()
+            .find(|e| e.shape_id == shape)?;
+        let IcHint::ProtoJsMethod { fn_id, .. } =
+            classify_live_pic(vm, &one, vm.shapes.proto_epoch & 0x00ff_ffff, epoch)?
+        else {
+            return None;
+        };
+        let reader = Self::plan(vm, module, fn_id, shape, epoch, result)?;
+        if !matches!(reader.kind, OBJECT_FIELD | Method::FIELD_CHOICE) {
+            return None;
+        }
+
+        Some(reader)
+    }
+
+    fn slot(vm: &Vm, module: u32, id: u32, ic: u8) -> Option<(u32, u16)> {
+        let m = &vm.modules[module as usize];
+        let p = m
+            .ics_storage
+            .get(id as usize)?
+            .get(ic as usize)?
+            .entries
+            .first()?;
+        if p.shape_id == 0
+            || p.slot >= 512
+            || (p.kind_epoch & 255) != crate::abi::C_PIC_OWN_INLINE
+            || !vm.shapes.is_valid_id(p.shape_id)
+            || vm.shapes.is_dict(p.shape_id)
+        {
+            return None;
+        }
+        Some((p.shape_id, p.slot as u16))
     }
 
     fn plan(vm: &Vm, module: u32, id: u32, shape: u32, epoch: u32, result: ValId) -> Option<Self> {
@@ -517,18 +649,6 @@ impl Read {
             let p = vm.shapes.lookup(shape, key)?;
             (p.attrs & ibex_vm::shape::PROP_ACCESSOR == 0 && p.slot < 512).then_some(p.slot as u16)
         };
-        let slot = |ic: usize| {
-            let p = m.ics_storage.get(id as usize)?.get(ic)?.entries.first()?;
-            if p.shape_id == 0
-                || p.slot >= 512
-                || (p.kind_epoch & 255) != crate::abi::C_PIC_OWN_INLINE
-                || !vm.shapes.is_valid_id(p.shape_id)
-                || vm.shapes.is_dict(p.shape_id)
-            {
-                return None;
-            }
-            Some((p.shape_id, p.slot as u16))
-        };
         let mut out = Self {
             result,
             regs: f.num_regs,
@@ -556,7 +676,7 @@ impl Read {
                 return None;
             }
             out.global = Some(global);
-            (out.owner, out.value) = slot(2)?;
+            (out.owner, out.value) = Self::slot(vm, module, id, 2)?;
             if f.pad0 == Method::FIELD_CHOICE {
                 out.arms = [own(3)?, own(4)?];
             }
@@ -669,6 +789,28 @@ impl Read {
                 a.orr_x(X_SCR2, X_SCR2, 1);
             }
 
+            if let Action::Test { shape, key, flag } = self.action {
+                #[cfg(test)]
+                TESTED.set(true);
+                a.add_x_uxtw(4, X_CAGE, X_SCR2);
+                object(a, 4, shape, key.max(flag));
+                a.ldr_w(1, 4, field(key));
+                a.and_w_low_three(2, 1);
+                a.cmp_w_imm(2, SV_TAG_SMI);
+                a.b_cond(ArmCond::Ne, slow);
+                a.asr_w_imm(1, 1, 3);
+                a.fmov_d_x(D_SCR0, 8);
+                a.fjcvtzs_w_d(8, D_SCR0);
+                a.b_cond(ArmCond::Ne, slow);
+                let yes = a.buf.new_label();
+                a.cmp_w(1, 8);
+                a.b_cond(ArmCond::Eq, yes);
+                a.ldr_w(1, 4, field(flag));
+                a.cmp_w_imm(1, ibex_value::SmallValue::TRUE.0);
+                a.b_cond(ArmCond::Ne, slow);
+                a.buf.bind(yes);
+                a.mov_imm64(X_SCR2, VAL_ETAG_FALSE | 1);
+            }
             if let Action::Set { shape, slot } = self.action {
                 #[cfg(test)]
                 SETTER.set(true);
@@ -679,13 +821,16 @@ impl Read {
                 Arm64Emitter::store_number(a, field(slot), slow);
             }
         }
-        if !matches!(self.action, Action::Return) {
+        if !matches!(self.action, Action::Return | Action::Test { .. }) {
             a.mov_imm64(X_SCR2, VAL_ETAG_UNDEFINED);
         }
         a.sub_w_imm(
             fuel,
             fuel,
-            1 + u32::from(matches!(self.action, Action::Set { .. })),
+            1 + u32::from(matches!(
+                self.action,
+                Action::Set { .. } | Action::Test { .. }
+            )),
         );
         a.str_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
     }
@@ -694,6 +839,7 @@ impl Read {
 #[cfg(test)]
 thread_local! {
     pub(super) static SAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SETTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -909,5 +1055,61 @@ fn guarded_readers_check_writes_before_committing_or_replaying() {
     {
         assert!(SETTER.get());
         assert!(RESET.get());
+    }
+}
+
+#[test]
+fn guarded_readers_replay_short_circuit_tests_before_effects() {
+    use super::super::packed::tests::run;
+    let src = r#"
+        var Config={on:1}, effects=0;
+        function Node(){
+            this.tag=1; this.left={id:3,ready:true,tail:1};
+            this.right={id:5,ready:true,tail:null}; this.queue=[0,1];
+        }
+        Node.prototype.first=function(){return this.tag==Config.on?this.left:this.right};
+        Node.prototype.last=function(){return this.tag==Config.on?this.right:this.left};
+        Node.prototype.size=function(){return this.queue.length};
+        Node.prototype.check=function(n){
+            var v=this.first();
+            return v.id==n || v.ready || v.tail==null;
+        };
+        function loop(o,n) {
+            var s=0;
+            for(var i=0;i<o.size();i++){
+                var a=o.first(), b=o.last();
+                if(o.check(n))s+=a.id+b.id;
+            }
+            return s;
+        }
+        var a=new Node(),sum=0;
+        for(var i=0;i<28;i++)sum+=loop(a,i%5);
+        a.left.ready=false;
+        print(sum,loop(a,1),loop(a,3),loop(a,"3"),loop(a,3.5));
+        a.left.ready=15;
+        print(loop(a,2),a.check(2));
+        Object.defineProperty(a.left,'ready',{get(){++effects;return false}});
+        print(loop(a,3),loop(a,1),effects);
+        a.tag=0;
+        a.right.ready=false;
+        print(loop(a,{valueOf(){++effects;return 5}}),effects);
+        Node.prototype.first=function(){++effects;return this.left};
+        print(loop(a,4),effects);
+    "#;
+    TESTED.set(false);
+    for step in [2, 7, 19, u64::MAX] {
+        assert_eq!(run(src, step, true), run(src, step, false), "step {step}");
+    }
+    if enabled()
+        && [
+            "IBEX_JIT_NO_READER_TEST",
+            "IBEX_JIT_NO_FIELD_CHOICE",
+            "IBEX_GC_STRESS",
+            "IBEX_JIT_NO_ARM_CALL",
+        ]
+        .iter()
+        .all(|k| std::env::var_os(k).is_none())
+    {
+        assert!(TESTED.get());
     }
 }
