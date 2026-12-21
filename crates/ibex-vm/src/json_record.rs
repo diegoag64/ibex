@@ -32,6 +32,59 @@ pub(super) struct Layout {
     fields: usize,
 }
 
+// @ref LLP 0007.012#2.2 — only an unescaped ASCII value with a closing quote can reuse the layout.
+#[inline(always)]
+fn ascii_value_len(input: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    #[cfg(all(target_feature = "neon", target_endian = "little", not(miri)))]
+    while pos < 64 && input.len() - pos >= 16 {
+        use core::arch::aarch64::*;
+        // SAFETY: this reads one complete block. Each comparison gives
+        // all ones or zero in its lane. Narrow each pair to two nibbles.
+        // Subtracting 0x20 modulo 256 maps the allowed range to 0..=95.
+        let mask = unsafe {
+            let b = vld1q_u8(input.as_ptr().add(pos));
+            let special = vorrq_u8(
+                vceqq_u8(b, vdupq_n_u8(b'"')),
+                vceqq_u8(b, vdupq_n_u8(b'\\')),
+            );
+            let outside = vcgtq_u8(vsubq_u8(b, vdupq_n_u8(32)), vdupq_n_u8(95));
+            let pairs = vreinterpretq_u16_u8(vorrq_u8(special, outside));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(pairs)))
+        };
+        if mask != 0 {
+            let i = (mask.trailing_zeros() / 4) as usize;
+            return (pos + i >= 2 && input[pos + i] == b'"').then_some(pos + i);
+        }
+        pos += 16;
+    }
+    for &b in input[pos..].iter().take(65 - pos) {
+        if !(32..=127).contains(&b) || b == b'\\' || b == b'"' {
+            return (pos >= 2 && b == b'"').then_some(pos);
+        }
+        pos += 1;
+    }
+    None
+}
+
+// SAFETY: dst must have room for the entire input and be disjoint from it.
+#[inline(always)]
+unsafe fn copy_value(input: &[u8], dst: *mut u8) {
+    let n = input.len();
+    let src = input.as_ptr();
+    // Two constant-width stores can overlap each other. Both stay inside the value.
+    let edges = |width| unsafe {
+        core::ptr::copy_nonoverlapping(src, dst, width);
+        core::ptr::copy_nonoverlapping(src.add(n - width), dst.add(n - width), width);
+    };
+    match n {
+        2..=3 => edges(2),
+        4..=7 => edges(4),
+        8..=16 => edges(8),
+        _ => unsafe { core::ptr::copy_nonoverlapping(src, dst, n) },
+    }
+}
+
 impl Layout {
     pub(super) fn begin(&mut self, parent: usize) -> usize {
         let id = self.nodes;
@@ -149,10 +202,7 @@ impl Layout {
             }
             pos += prefix.len();
             let input = &bytes[pos..];
-            let (n, ascii) = scan_json_string_ascii(&input[..input.len().min(65)]);
-            if !ascii || !(2..=64).contains(&n) || *input.get(n)? != b'"' {
-                return None;
-            }
+            let n = ascii_value_len(input)?;
             let off = next;
             next = off.checked_add(ibex_heap::string_inline_size(n) as u32)?;
             if next > vm.state.nursery_end {
@@ -171,7 +221,7 @@ impl Layout {
                     hash: 0,
                     byte_len: n as u32,
                 });
-                core::ptr::copy_nonoverlapping(input.as_ptr(), cell.add(1).cast::<u8>(), n);
+                copy_value(&input[..n], cell.add(1).cast::<u8>());
                 slot(text.slot).write(SmallValue::from_string(HeapPtr32::new(off)));
             }
             pos += n + 1;
@@ -286,5 +336,35 @@ fn record_layout_limits_are_checked_before_reuse() {
             10,
         );
         assert_eq!(cache.nodes, 0);
+    }
+}
+
+#[test]
+fn record_strings_match_the_parser_at_all_block_boundaries() {
+    for n in 0..=66 {
+        let mut bytes = [b'a'; 96];
+        bytes[n] = b'"';
+        let expected = (2..=64).contains(&n).then_some(n);
+        assert_eq!(ascii_value_len(&bytes[..n]), None);
+        assert_eq!(ascii_value_len(&bytes[..=n]), expected);
+        bytes[n + 1] = 0xff;
+        assert_eq!(ascii_value_len(&bytes), expected);
+        for byte in 0..=255 {
+            bytes[n] = byte;
+            bytes[n + 1] = b'"';
+            let (len, ascii) = scan_json_string_ascii(&bytes[..65]);
+            let accepted = ascii && (2..=64).contains(&len) && bytes[len] == b'"';
+            assert_eq!(
+                ascii_value_len(&bytes),
+                accepted.then_some(len),
+                "{byte} at {n}"
+            );
+        }
+        let input = std::array::from_fn::<_, 80, _>(|i| i as u8);
+        let mut dst = [0xff; 80];
+        // SAFETY: the two separate arrays have more than n + 1 bytes.
+        unsafe { copy_value(&input[1..=n], dst.as_mut_ptr().add(1)) };
+        assert_eq!(&dst[1..=n], &input[1..=n]);
+        assert_eq!((dst[0], dst[n + 1]), (0xff, 0xff));
     }
 }
