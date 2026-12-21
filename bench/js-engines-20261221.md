@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Record arithmetic and typed array reads](#record-arithmetic-and-typed-array-reads-on-arm64) on `f14b839e` cut spatial indexing CPU by **2–6%** in four runs without JIT. Cumulative CPU fell **26.71%** on fixed V8-v7 with JIT and **11.46%** on the applications without JIT. The upstream RayTrace score was unchanged from the parent.
+
 [Forwarding indexed updates](#forwarded-indexed-updates-on-macos-arm64) on `c14c1d19` reduced fixed Richards CPU by **7.56%** from the parent and **35.07%** from the baseline on the M6 minis. Across all eight fixed workloads, CPU fell **24.59%** from baseline. Application CPU with JIT was essentially unchanged.
 
 [Latest full comparison](#full-comparison-after-combining-repeated-copies) on `e315dc41` puts Ibex ahead of both peers by median on **2/8 V8-v7 and 5/13 applications on ARM64** with JIT, and **6/8 and 4/13 on 450b**. The M6 [interpreter build](#what-compiling-out-the-jit-changes) used 11.6% less application CPU than its fixed baseline.
@@ -808,3 +810,61 @@ The full-suite run raised concerns about Exact shop (+3.55%), protocols (+1.77%)
 On M6 E, entering capture loads directly increased no-JIT application CPU by 1.84%. Reading JSON rows through checked inline spans reduced position feed CPU by 0.92% but moved the three-app total by just −0.08%. Combining a missing-key record constructor with faster field reads saved 2.09% on GraphQL while costing 1.34% on React SSR and 0.38% across all 13 applications. All three experiments stayed out of main.
 
 The ARM64 and x86-64 release tests passed, including focused GC stress, fuel and allocation tests and Clippy. All 75 mutation cases matched Bun and Node. The parent and new Ibex builds also agreed on fuel with JIT disabled and at three JIT settings. The [raw measurements](./results-js-engines-20261221.json) are under `armPendingCall`.
+
+## Record arithmetic and typed array reads on ARM64
+
+[This change](https://github.com/expo/ibex/commit/f14b839ec53548db005c3f6afbf15c5d2f3fd5e0) combines two independent improvements. The ARM64 interpreter can continue from a saved native square through arithmetic and a checked typed array read. It writes each result before checking the next instruction. The macOS JIT can inline a compiled two-argument function that constructs a record from three numeric expressions.
+
+We compared against [the parent](https://github.com/expo/ibex/commit/e574077bd0d62d76bba4101c1b946c4eccc03b31) and [the same fixed baseline](https://github.com/expo/ibex/commit/4e00e064809260b5a273c24989a5d0aaaa917743). We checked output and fuel on every fixed input and summed process CPU across all inputs before pairing each round. The tables show median paired changes and 95% intervals from 4,000 resamples of complete launch rotations within each host. Negative values mean lower CPU use.
+
+| Suite | Rounds | From parent | From baseline |
+| --- | ---: | ---: | ---: |
+| M6 D and F, JIT, eight V8-v7 inputs | 9 + 6 | −1.13% [−4.52, +0.52] | −26.71% [−28.71, −23.68] |
+| M6 D and F, JIT, 13 applications | 24 + 24 | −0.17% [−1.68, +0.35] | −0.63% [−2.05, +0.42] |
+| M6 E, interpreter, 13 applications | 36 | −0.48% [−1.10, +0.81] | −11.46% [−11.90, −11.19] |
+| 450b, JIT, eight V8-v7 inputs | 6 | −0.44% [−0.55, −0.34] | +0.27% [+0.25, +0.45] |
+| 450b, JIT, 13 applications | 24 | −0.05% [−0.47, +0.14] | +0.21% [−0.42, +0.40] |
+
+The incremental suite results give little evidence of a broad improvement. The x86-64 machine code in the executable's `.text` section was identical to the parent. There were only two complete rotations on 450b for V8-v7, so even the narrow interval there can reflect systematic timing variation.
+
+### What changed without JIT
+
+On M6 E, spatial indexing used **2.03% less CPU** [0.89, 3.99] than the parent during the application suite. Two earlier runs with the same executable saved 3.06% and 4.22%. A further 90 rounds alongside Exact shop saved 5.56% [3.09, 9.15]. Two instruction counts showed 4.16% and 4.14% less work.
+
+Exact shop initially used 9.05% more CPU [1.62, 14.48]. In 360 extra rounds the change was −0.10% [−2.23, +1.50] against the parent and +0.49% [−1.03, +2.22] against a duplicate of the new binary. The 90-round repeat measured +0.67% [−3.05, +4.87]. The initial slowdown did not reproduce.
+
+M6 F also ran 36 rounds of three applications with high-resolution timers inside the program. These are median milliseconds. The last column counts individual rounds won against both peers.
+
+| Application | Ibex without JIT | Ibex with JIT | Bun 1.5.0 | Node 26.15.1 | Wins without / with JIT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Exact shop | 0.1639 | 0.2002 | 0.2139 | 0.3416 | 30 / 27 |
+| MiniSearch | 32.060 | 25.146 | 23.315 | 33.892 | 1 / 16 |
+| Spatial indexing | 31.107 | 20.494 | 13.019 | 16.771 | 0 / 1 |
+
+The paired Exact shop change from disabling JIT was −6.13% [−17.30, +0.20]. The page takes a fraction of a millisecond here. MiniSearch and spatial indexing took 24.05% and 53.67% longer without JIT. These macOS measurements cannot settle the Android choice. We have no device timings for this change.
+
+MiniSearch is close to a lead with JIT. Paired time was 6.21% higher than Bun [−3.34, +7.58]. Excluding function 17 from compilation raised process CPU by 84% on F and 85% on 450b. That includes all downstream effects of the compilation decision. It identifies which code to study, without estimating how much faster it could get.
+
+### Why the RayTrace gap persists
+
+Four functions changed on RayTrace. Generated code grew from 172,348 to 177,900 bytes. The new path avoids calling back into the arithmetic function, but still verifies the constructor and prototype and allocates a record with three number boxes. Retired instructions fell 2.82% on D and 2.81% on F.
+
+The full suite showed 4.88% less RayTrace CPU. In 56 focused rounds at ordinary priority, CPU changed by −1.23% [−4.23, +1.67] from the parent and −19.58% [−21.42, −17.70] from baseline. In 72 separate rounds at background priority (`taskpolicy -b`) it fell 3.64% [3.04, 4.30] from the parent and 3.22% [2.60, 5.10] against the same binary with the new path disabled. Those results depend on scheduling.
+
+The isolated upstream harness kept its own warm-up and scoring. Higher scores are better. Each machine ran 15 rounds.
+
+| Host | Baseline | Parent | New | Bun 1.5.0 | Node 26.15.1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| M6 D | 26,217 | 32,708 | 34,523 | 208,751 | 171,381 |
+| M6 F | 18,058 | 23,508 | 23,139 | 164,648 | 119,508 |
+| 450b | 79,993 | 78,661 | 79,845 | 114,698 | 105,596 |
+
+On ARM64 the paired score changed by −0.16% [−1.54, +1.32] from the parent and +22.96% [+20.22, +28.99] from baseline. Bun still scores **6.6×** as high and Node **4.9×** as high. Ibex lost every round to both peers on all three hosts.
+
+Excluding the subtraction function from compilation raised fixed RayTrace CPU by 230% on 450b and 21% on F. Excluding the intersection function raised it by 192% and 21% respectively. The x86-64 compiler gets considerably more out of those calls. The next question is whether ARM64 can keep intermediate fields in registers across several calls and avoid materializing temporary objects.
+
+### Regression checks
+
+DeltaBlue used 3.40% more CPU in the short suite. Across 84 extra rounds its change was +0.49% [−0.10, +0.97] against the parent and +0.58% [−0.10, +1.32] against the disabled path. All 16 generated DeltaBlue functions matched the parent byte for byte. Richards and EarleyBoyer also matched. Disabling the change reproduced the parent's RayTrace machine code.
+
+Both ARM64 builds reproduced the timed executable hashes. ARM64 and x86-64 release tests, GC stress, stepped fuel, allocation tests and Clippy passed. All 152 mutation cases agreed with Bun and Node, and Ibex preserved fuel. [Raw measurements](./results-js-engines-20261221.json) are under `armRecordArithmetic`.
