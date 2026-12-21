@@ -1267,6 +1267,8 @@ pub struct VmCaches {
     // @ref LLP 0007.011#2.1 — only the numeric bits and compact JSON,
     // never the array or its backing storage. A zero length is empty.
     pub(crate) json_pairs: [core::cell::Cell<JsonPair>; 1024],
+    // @ref LLP 0007.011#2.1 — cleared together with json_pred.
+    pub(crate) json_layout: JsonLayout,
 }
 
 #[repr(C)]
@@ -1292,6 +1294,21 @@ pub struct JsonKeyPredEntry {
     pub raw_len: u8,
     pub pad: u8,
     pub raw_bytes: [u8; 28],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JsonLayout {
+    pub shape: u32,
+    pub count: u8,
+    pub heads: [JsonHead; 8],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JsonHead {
+    pub first: u64,
+    pub last: u64,
+    pub length: u8,
+    pub quoted: u8,
 }
 
 impl VmCaches {

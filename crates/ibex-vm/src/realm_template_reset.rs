@@ -921,6 +921,7 @@ impl crate::abi::VmCaches {
             self.instanceof_cache.fill(crate::abi::InstanceOfEntry::default());
         }
         if dirty & 4096 != 0 {
+            self.json_layout = Default::default();
             self.json_pred.fill(crate::abi::JsonKeyPredEntry::default());
         }
         if dirty & crate::abi::JsonPair::DIRTY != 0 {
