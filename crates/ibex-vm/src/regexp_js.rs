@@ -805,6 +805,12 @@ pub fn string_match_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value
         vm.pop_roots(saved);
         return Ok(Value::NULL);
     }
+    use crate::regexp_es2024::arrays::{Fields, materialize};
+    let source = vm.root_at(saved).as_ptr().unwrap();
+    if let Some(out) = materialize(vm, source, Fields::Global(&flat)) {
+        vm.pop_roots(saved);
+        return Ok(out);
+    }
     let arr = alloc_array(vm, flat.len(), ElementsKind::PackedValues)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
     let arr_root = vm.push_root(Value::from_object(arr));

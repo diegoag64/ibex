@@ -1032,6 +1032,11 @@ pub(crate) fn try_fast_split_latin1(
         return Err(vm.make_range_error("execution budget exceeded"));
     }
     if spans.len() > 4 {
+        use crate::regexp_es2024::arrays::{Fields, materialize};
+        if let Some(arr) = materialize(vm, s_ptr, Fields::Split(&spans)) {
+            vm.set_root(arr_root, arr);
+            return Ok(true);
+        }
         let arr = crate::object::alloc_array(vm, spans.len(), ibex_heap::ElementsKind::PackedValues)
             .map_err(|_| vm.make_range_error("Out of memory"))?;
         vm.set_root(arr_root, ibex_value::Value::from_object(arr));

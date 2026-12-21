@@ -1352,131 +1352,15 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     Some(value)
 }
 
-/// @ref LLP 0003#2 — reserve the array and captures together. Capture bounds
-/// count UTF-16 units. Hash short wide strings as in alloc_utf16_raw_bytes.
+#[path = "regexp_arrays.rs"]
+pub(crate) mod arrays;
+
 pub(crate) fn try_build_match_array_nursery(
     vm: &mut Vm,
     str_ptr: ibex_value::HeapPtr32,
     m: &crate::regexp::RegExpMatch,
 ) -> Option<Value> {
-    use ibex_heap::{ArrayCell, CellHeader, CellKind, ElementsKind, ObjectCell, SmallValueArrayCell, StringInlineCell};
-    use ibex_value::{HeapPtr32, SmallValue};
-    if vm.heap.gc_stress || vm.heap.is_poisoned() || vm.match_props_shape == 0 || vm.roots.empty_str.is_null() {
-        return None;
-    }
-    let idx_sv = SmallValue::from_smi(i32::try_from(m.start).ok()?)?;
-    let (src_ptr_raw, is_two_byte, str_len) = unsafe {
-        let (raw, tb, l, _) = crate::string::string_parts(&vm.heap, str_ptr);
-        (raw.as_ptr(), tb, l as usize)
-    };
-    let width = 1 + usize::from(is_two_byte);
-    let string_flags = if is_two_byte { ibex_heap::FLAG_TWO_BYTE } else { 0 };
-    let n = m.captures.len();
-    let cap = n.max(4);
-    let sva_sz = ibex_heap::sv_array_size(cap as u32);
-    let arr_sz = ibex_heap::align8(core::mem::size_of::<ArrayCell>());
-    let props_sz = ibex_heap::align8(ibex_heap::object_size(4));
-    let mut str_bytes = 0usize;
-    for cap_opt in m.captures.iter() {
-        if let Some((s0, e0)) = *cap_opt {
-            let s = s0.min(str_len);
-            let e = e0.min(str_len).max(s);
-            let ulen = e - s;
-            if ulen == 0 || (s == 0 && e == str_len) {
-                continue;
-            }
-            if !is_two_byte && ulen == 1 {
-                let ch = unsafe { *src_ptr_raw.add(s) };
-                if ch < 128 && !vm.roots.ascii_chars[ch as usize].is_null() {
-                    continue;
-                }
-            }
-            if ulen > 4096 {
-                return None;
-            }
-            str_bytes = str_bytes.checked_add(ibex_heap::string_inline_size(ulen * width))?;
-        }
-    }
-    let total = (sva_sz + arr_sz + props_sz).checked_add(str_bytes)?;
-    let base_off = vm.state.nursery_ptr;
-    let next = base_off.checked_add(u32::try_from(total).ok()?)?;
-    if !vm.can_nursery_bump() || next > vm.state.nursery_end {
-        return None;
-    }
-    vm.heap.nursery_ptr = next;
-    vm.state.nursery_ptr = next;
-    let sva_off = base_off;
-    let arr_off = sva_off + sva_sz as u32;
-    let props_off = arr_off + arr_sz as u32;
-    let mut cur_str_off = props_off + props_sz as u32;
-    let cage = vm.heap.cage_base();
-    unsafe {
-        let sva_raw = cage.add(sva_off as usize);
-        let sv_cell = sva_raw as *mut SmallValueArrayCell;
-        (*sv_cell).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, cap as u32);
-        (*sv_cell).len = n as u32;
-        (*sv_cell).pad = 0;
-        let dst = sva_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue;
-        for (i, cap_opt) in m.captures.iter().enumerate() {
-            let sv = match *cap_opt {
-                None => SmallValue::UNDEFINED,
-                Some((s0, e0)) => {
-                    let s = s0.min(str_len);
-                    let e = e0.min(str_len).max(s);
-                    let ulen = e - s;
-                    if ulen == 0 {
-                        SmallValue::from_string(vm.roots.empty_str)
-                    } else if s == 0 && e == str_len {
-                        SmallValue::from_string(str_ptr)
-                    } else if !is_two_byte && ulen == 1 && {
-                        let ch = *src_ptr_raw.add(s);
-                        ch < 128 && !vm.roots.ascii_chars[ch as usize].is_null()
-                    } {
-                        let ch = *src_ptr_raw.add(s);
-                        SmallValue::from_string(vm.roots.ascii_chars[ch as usize])
-                    } else {
-                        let sp = HeapPtr32::new_unchecked(cur_str_off);
-                        let sraw = cage.add(cur_str_off as usize);
-                        let sc = sraw as *mut StringInlineCell;
-                        let len = ulen * width;
-                        let src = src_ptr_raw.add(s * width);
-                        (*sc).header = CellHeader::new(CellKind::StringInline, string_flags, 0, ulen as u32);
-                        (*sc).hash = if is_two_byte && len <= 256 {
-                            crate::string::fnv1a_bytes(core::slice::from_raw_parts(src, len))
-                        } else {
-                            0
-                        };
-                        (*sc).byte_len = len as u32;
-                        core::ptr::copy_nonoverlapping(src, sraw.add(core::mem::size_of::<StringInlineCell>()), len);
-                        cur_str_off += ibex_heap::string_inline_size(len) as u32;
-                        SmallValue::from_string(sp)
-                    }
-                }
-            };
-            *dst.add(i) = sv;
-        }
-        for i in n..cap {
-            *dst.add(i) = SmallValue::EMPTY;
-        }
-        let props_ptr = HeapPtr32::new_unchecked(props_off);
-        let props_raw = cage.add(props_off as usize) as *mut ObjectCell;
-        (*props_raw).header = CellHeader::new(CellKind::Object, 0, 4, vm.match_props_shape);
-        (*props_raw).overflow = HeapPtr32::NULL;
-        (*props_raw).proto = HeapPtr32::NULL;
-        let slots = crate::object::object_inline_slots_mut(cage, props_ptr);
-        slots[0] = idx_sv;
-        slots[1] = SmallValue::from_string(str_ptr);
-        slots[2] = SmallValue::UNDEFINED;
-        slots[3] = SmallValue::EMPTY;
-        let arr_ptr = HeapPtr32::new_unchecked(arr_off);
-        let ac = cage.add(arr_off as usize) as *mut ArrayCell;
-        (*ac).header = CellHeader::new(CellKind::Array, 0, ElementsKind::PackedValues as u16, n as u32);
-        (*ac).proto = vm.roots.intrinsics.array_proto;
-        (*ac).storage = HeapPtr32::new_unchecked(sva_off);
-        (*ac).props = props_ptr;
-        (*ac).shape_id = vm.state.empty_shape_id;
-        Some(Value::from_object(arr_ptr))
-    }
+    arrays::materialize(vm, str_ptr, arrays::Fields::Captures(m))
 }
 
 #[allow(dead_code)]
