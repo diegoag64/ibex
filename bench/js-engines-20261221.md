@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Inlining nested construction](#inlining-nested-construction-on-macos-arm64) brought the cumulative fixed V8-v7 CPU reduction to **21.41%** on the two M6 Minis with JIT. Fixed RayTrace used **17.50% less CPU** than `4e00e064`. It still lost all 30 rounds against Bun and Node. Total application CPU was unchanged within measurement uncertainty.
+
 [Nested construction on macOS ARM64](#nested-constructors-on-macos-arm64) reduced fixed RayTrace CPU time by **2.65%** from `c92fbc75` and **14.62%** from `4e00e064`. The upstream score improved by **3.41%** from the parent. Ibex still trailed both Bun and Node in the median scores.
 
 The interpreter reduced MiniSearch CPU time by **6.26%** from `530ecd6e` and **37.71%** from the [fixed baseline](https://github.com/expo/ibex/commit/4e00e064). MiniSearch still lost to at least one peer in 99 of 100 rounds. Without JIT, DeltaBlue took **1.92% more CPU** in a two-way repeat. A later three-way repeat was inconclusive.
@@ -100,3 +102,40 @@ On 450b we changed one runtime option at a time, then disabled both optimization
 The x86 backend can keep a previously checked constructor identity and revalidate the live data slots. It can also keep the checked object that owns both constructors when no call, mutation or collection intervenes. The new ARM64 path still walks the property chain again. The 450b results justify testing this reuse on ARM64. The size of any ARM64 gain remains unknown.
 
 See `armNestedForwarding` in the [raw measurements](results-js-engines-20261220.json) for the hashes, samples, fuel, answers and runtime flags.
+
+## Inlining nested construction on macOS ARM64
+
+RayTrace now uses **3.66% less CPU** than [`9fe40944`](https://github.com/expo/ibex/commit/9fe40944c82470d55ef06b4774b56f409c79b472) on fixed work. The previous change combined four guest calls in a C helper. The JIT now emits the checks and both allocations at the caller. It can share the module and epoch checks because no user code or collection can intervene. It still checks each live method, its `apply` property, both prototypes and the path to the child constructor. If anything changes, the helper can retry before either object is visible. See [LLP 0032.002 §2.4](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md).
+
+| Measure | Rounds per Mini | From parent | From `4e00e064` |
+| --- | ---: | ---: | ---: |
+| RayTrace process CPU | 24 | −3.66% [−4.20, −3.27] | −17.50% [−17.65, −16.91] |
+| DeltaBlue process CPU | 24 | −0.30% [−0.60, −0.09] | −39.71% [−40.06, −39.43] |
+| Eight fixed workloads, total CPU | 9 | −1.22% [−1.56, −0.85] | −21.41% [−22.09, −20.48] |
+| 13 applications, total CPU | 30 | +0.14% [+0.00, +0.20] | −0.01% [−0.07, +0.06] |
+| Upstream RayTrace score, higher is better | 15 | +4.78% [+1.67, +13.61] | +22.30% [+18.09, +26.51] |
+
+These are median paired changes on M6 D and F, with 95% intervals from 4,000 resamples of complete rotations within each host. Totals compare sums in each round. The first two rows use a separate two-workload run. Against the same executable with `IBEX_JIT_NO_ARM_NESTED=1`, RayTrace CPU changed by −3.63% [−3.77, −2.90]. Retired instructions fell 4.66% from the parent.
+
+The upstream RayTrace harness rotated five engines. Median scores were 32,728.5 for this build, 32,507 for the parent, 27,634 for the baseline, 242,420 for [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0) and 164,315 for [Node 26.15.1](https://nodejs.org/dist/index.json). Ibex beat both in **0 of 30 rounds**. The one-minute load average on D ranged from 2.9 to 17.6. Paired score changes and ratios of pooled medians differ under this much variation. Use the fixed work to estimate CPU savings.
+
+### Instruction counts explain part of the gap
+
+The following values are millions of additional instructions per benchmark repetition. On F we ran all four engines with two repetition counts, holding setup and teardown fixed. We divided the difference in process instruction counts by the additional repetitions and took the median of four rotations. EarleyBoyer includes both subtests. This diagnostic includes any compilation or collection during the additional work.
+
+| Workload | `4e00e064` | New JIT | Bun | Node |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 8.512 | 6.423 | 1.301 | 1.298 |
+| DeltaBlue | 14.735 | 12.899 | 1.891 | 1.458 |
+| RayTrace | 62.880 | 51.800 | 6.262 | 9.344 |
+| EarleyBoyer | 270.960 | 228.625 | 58.599 | 54.283 |
+
+RayTrace still executes about 8.3 times as many instructions as Bun and 5.5 times as many as Node. Even after removing the C call, each pair needs two method proofs, the child lookup and two heap objects. The [x86 comparison](#nested-constructors-on-macos-arm64) suggests testing reuse of a checked common owner across the two lookups. The instruction counts alone cannot attribute the gap to a particular check.
+
+### Application risk and validation
+
+The application suite showed no cumulative improvement. React DOM CPU rose +0.82% [+0.35, +1.11] from the parent. A three-way repeat with GraphQL and 96 rounds per Mini measured +1.33% [+0.73, +1.80] on React DOM. A second repeat matched the environment for both executables with and without the switch. Over 100 rounds per Mini the default comparison gave +0.09% [−2.50, +2.75], with opposite signs on D and F. The comparison with the switch set on both gave −1.27% [−4.71, +0.85]. Instruction counts changed by less than 0.05% on each Mini. The [possible regression](../issues/20261219-recover-fixed-workload-time-after-streamlining.md) remains open.
+
+The interpreter and JIT matched on output and pause points at seven fuel budgets. Both Minis also passed 36 mutation cases against the parent, the interpreter, Bun and Node, including replaced methods, getters and proxies. On E all 256 compiler and 300 VM tests passed, including a separate focused run under GC stress. On 450b all 887 compiler and 294 VM tests passed. Both platforms passed the three allocation and fuel tests and Clippy. The 450b executable matched the parent byte for byte. Its cumulative CPU changes were +0.22% [−0.71, +0.39] on fixed V8 work and −0.09% [−0.58, +0.30] on applications.
+
+See `armNestedInline` in the [raw measurements](results-js-engines-20261220.json) for the answers, fuel, hashes, launch order, control runs and individual results.

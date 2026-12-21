@@ -37,3 +37,9 @@ The [short-circuit field tests](../bench/js-engines-m6.md#short-circuit-field-te
 ## ARM64 interpreter on December 21
 
 [Reusing edit distance layouts](../bench/js-engines-20261221.md#reusing-verified-edit-distance-rows-on-arm64) increased fixed DeltaBlue CPU time from `530ecd6e` by 2.21% without JIT. A repeat on D and F with 16 pairs each gave +1.92% (+0.93% to +2.72%). In another 18 three-way rounds per Mini, the change was +0.47% (−0.39% to +1.56%). Moving the address check into dispatch saved 0.49% on DeltaBlue relative to the chosen version but cost 0.26% on MiniSearch. Compare the dispatch loop's generated instructions and placement across duplicate builds before assigning a cause. The [data](../bench/results-js-engines-20261220.json) include both repeats under `interpreterRowLayout.armRetest` and `interpreterRowLayout.placementTrials`.
+
+## React DOM on ARM64 with JIT on December 21
+
+[Inlining nested construction](../bench/js-engines-20261221.md#application-risk-and-validation) increased React DOM process CPU by 0.82% compared with `9fe40944` in the full application run. In a three-way repeat on M6 D and F the increase was 1.33% [0.73, 1.81]. A four-way repeat gave 0.09% [−2.50, +2.75]. Neither disabling the new path nor comparing retired instructions isolated a cause.
+
+On an idle M6, repeat the four-way test with the two release executables, both with and without `IBEX_JIT_NO_ARM_NESTED=1`. Rotate launch order as in `armNestedInline.reactControl` in the [raw data](../bench/results-js-engines-20261220.json). Report CPU and instructions alongside timed guest execution. Separate any difference between builds with the optimization disabled from the cost of the new code path.

@@ -492,6 +492,10 @@ fn nested_construction_keeps_live_initializers_and_fuel_pauses() {
         if(!Object.is(next.point.x,0) || next.point===first.point) throw i;
       }
       print(first.point.x, next.value, next.point instanceof Point);
+      var original=Point.prototype.init;
+      original.apply=function(obj,args){ obj.x=41; };
+      print(make(2,score).point.x);
+      delete original.apply;
       Point.prototype.init=function(x,y,z){ this.x=17; };
       print(make(1,score).point.x);
       Point.prototype.init.apply=function(obj,args){ obj.x=23; };
@@ -503,14 +507,23 @@ fn nested_construction_keeps_live_initializers_and_fuel_pauses() {
       Row.prototype.init=function(){ this.point=null; };
       print(make(5,score).point);
     "#;
+    use super::call::composition::NESTED;
+    NESTED.set(false);
     CONSTRUCT_ARITIES.set(0);
     for step in [1, 4, 5, 7, 19, 53, u64::MAX] {
         let expected = run(src, step, false);
         assert!(expected.0.contains("9 51 true") && expected.0.contains("changed"));
+        assert!(expected.0.contains("41"));
         assert_eq!(run(src, step, true), expected, "step {step}");
     }
     if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none() {
         assert_ne!(CONSTRUCT_ARITIES.get() & 1, 0);
+    }
+    if ["IBEX_JIT_NO_ARM_CALL", "IBEX_JIT_NO_COMPOSITE", "IBEX_JIT_NO_ARM_NESTED",
+        "IBEX_JIT_NO_INIT_NESTED", "IBEX_JIT_NO_INIT_FORWARD", "IBEX_GC_STRESS"]
+        .iter().all(|key| std::env::var_os(key).is_none())
+    {
+        assert!(NESTED.get());
     }
 }
 
