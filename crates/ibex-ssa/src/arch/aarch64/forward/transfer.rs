@@ -155,6 +155,8 @@ impl Transfer {
         // x15 is the integer cursor, x16 the initialized limit, x4 the
         // backing, x5 the budget and x17 the first row's prototype.
 
+        let chain =
+            self.ticks.is_power_of_two() && std::env::var_os("IBEX_JIT_NO_COPY_CHAIN").is_none();
         let off = |n: u16| OBJ_OFF_SLOTS as u32 + 4 * u32::from(n);
         let scalar = e.buf.new_label();
         let done = e.buf.new_label();
@@ -283,6 +285,9 @@ impl Transfer {
         a.buf.bind(ready);
         a.cmp_w_imm(5, self.ticks);
         a.b_cond(ArmCond::Ls, done);
+        if chain {
+            a.ldr_x(6, X_SCR2, 0);
+        }
         a.ldr_w(1, X_SCR2, off(sel.test));
         a.ldr_w(7, X_SCR2, off(sel.selected));
         a.ldr_w(8, X_SCR2, off(self.output));
@@ -301,13 +306,72 @@ impl Transfer {
         a.str_w(1, X_SCR2, off(self.slot));
         a.sub_w_imm(5, 5, self.ticks);
         a.add_x_imm(15, 15, 1);
-        a.cmp_w(15, 16);
-        a.b_cond(ArmCond::Cc, next);
+        if chain {
+            self.chain(a, next, done);
+        } else {
+            a.cmp_w(15, 16);
+            a.b_cond(ArmCond::Cc, next);
+        }
         a.buf.bind(done);
         a.str_w(5, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
         a.scvtf_d_w(D_SCR0, 15);
         e.store_fp(walk.index, D_SCR0);
         e.buf.bind(scalar);
+    }
+
+    // @ref LLP 0032.003#2.1 — forward between consecutive field copies.
+    // The verified first copy leaves its receiver header in x6, destination
+    // in w8 and packed value in w1. No guest code runs between stores.
+    fn chain(&self, a: &mut Arm64Asm<'_>, next: Label, done: Label) {
+        let off = |n: u16| OBJ_OFF_SLOTS as u32 + 4 * u32::from(n);
+        #[cfg(test)]
+        CHAIN.set(true);
+        let row = a.buf.new_label();
+        a.ldr_x(7, X_SCR2, 0);
+        // Keep one spare tick. The cursor is at most i32::MAX and each
+        // copy costs at least two ticks, so the unsigned sum fits.
+        a.sub_w_imm(2, 5, 1);
+        a.lsr_w_imm(2, 2, self.ticks.trailing_zeros());
+        a.add_w(2, 2, 15);
+        a.cmp_w(2, 16);
+        a.csel_w(2, 2, 16, ArmCond::Cc);
+        a.cmp_w(15, 2);
+        a.b_cond(ArmCond::Cs, done);
+
+        a.buf.bind(row);
+        a.ldr_w_scaled(9, 4, 15);
+        a.cbz_w(9, next);
+        a.and_w_low_three(0, 9);
+        a.cbnz_w(0, next);
+        a.add_x_uxtw(9, X_CAGE, 9);
+        a.ldr_x(10, 9, 0);
+        a.cmp_x(10, 6);
+        a.b_cond(ArmCond::Ne, next);
+        // The entire header includes kind, flags, capacity and shape.
+        // Match the live prototype and selector before using the source.
+        for (offset, expected) in [
+            (OBJ_OFF_PROTO as u32, 17),
+            (off(self.selector.test), 3),
+            (off(self.selector.selected), 8),
+        ] {
+            a.ldr_w(10, 9, offset);
+            a.cmp_w(10, expected);
+            a.b_cond(ArmCond::Ne, next);
+        }
+        a.ldr_w(8, 9, off(self.output));
+        a.cbz_w(8, next);
+        a.and_w_low_three(0, 8);
+        a.cbnz_w(0, next);
+        a.add_x_uxtw(9, X_CAGE, 8);
+        a.ldr_x(10, 9, 0);
+        a.cmp_x(10, 7);
+        a.b_cond(ArmCond::Ne, next);
+        a.str_w(1, 9, off(self.slot));
+        a.sub_w_imm(5, 5, self.ticks);
+        a.add_x_imm(15, 15, 1);
+        a.cmp_w(15, 2);
+        a.b_cond(ArmCond::Cc, row);
+        a.b(done);
     }
 }
 fn hint(vm: &Vm, pic: &Pic4) -> Option<crate::snapshot::IcHint> {
@@ -329,7 +393,8 @@ impl Arm64Emitter<'_> {
 
 #[cfg(test)]
 thread_local! {
-    static EMITTED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CHAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[test]
@@ -360,6 +425,23 @@ var x={n:1},y={n:2},z={n:3},e=new Edge(x,y),f=new Edge(y,z),log=new Log();
 var a=[log,e,f],g=new Group(a);
 for(var j=0;j<20;j++)e.copy();
 for(var j=0;j<36;j++){x.n=j;g.run();if(z.n!==j)throw 1;}
+// Successful long run, self-copy and a broken chain. On a miss the
+// current source must be read again before forwarding can restart.
+var nodes=[x,y,z],edges=[e,f];
+for(var k=2;k<36;k++){
+  nodes.push({n:-k});
+  edges.push(new Edge(nodes[k],nodes[k+1]));
+}
+var h=new Group(edges);
+x.n=-45;h.run();print(nodes[36].n);
+edges[7].b=nodes[7];nodes[8].n=82;x.n=51;
+h.run();print(nodes[7].n,nodes[8].n,nodes[36].n);
+edges[7].b=nodes[8];edges[19].mode=0;x.n=93;
+h.run();print(nodes[18].n,nodes[19].n,nodes[36].n);
+edges[19].mode=1;edges[25].b=null;x.n=94;
+try{h.run();}catch(err){print(err.name,nodes[25].n,nodes[26].n);}
+edges[25].b=nodes[26];edges[11]=0;x.n=95;
+try{h.run();}catch(err){print(err.name,nodes[11].n,nodes[12].n);}
 function check(){g.run();print(x.n,y.n,z.n,visits);}
 x.n=90;a.push(log);check();
 x.n=92;z.n=94;f.mode=-1;check();
@@ -374,7 +456,8 @@ Pair.prototype.from=function(){visits++;return this.b;};
 check();
 "#;
     EMITTED.set(false);
-    for step in [1, 2, 7, 8, 9, 19, 23, 101, u64::MAX] {
+    CHAIN.set(false);
+    for step in [1, 2, 7, 8, 9, 19, 23, 24, 25, 33, 101, 297, u64::MAX] {
         assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
     }
     if crate::arch::aarch64::fields::enabled()
@@ -388,5 +471,8 @@ check();
         .all(|k| std::env::var_os(k).is_none())
     {
         assert!(EMITTED.get());
+        if std::env::var_os("IBEX_JIT_NO_COPY_CHAIN").is_none() {
+            assert!(CHAIN.get());
+        }
     }
 }

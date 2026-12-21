@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Forwarding between field copies](#forwarding-between-field-copies-on-macos-arm64) cut fixed DeltaBlue CPU by **2.08%** against the parent and **46.68%** against the fixed baseline. The full-suite timings disagreed across hosts. On 450b, Richards beat Node in ten rounds and Bun in three.
+
 [Choosing between two objects on ARM64](#choosing-between-two-objects-on-arm64) brought fixed DeltaBlue CPU down **46.36%** from the baseline. The upstream score still trails Bun by 7.7× and Node by 9.8×. [Disabling individual x86-64 optimizations](#what-makes-the-x86-64-loop-faster) points to a larger opportunity in the surrounding loop.
 
 [Inlining array stack methods](#inlining-array-stack-methods-on-macos-arm64) brought the cumulative fixed V8-v7 CPU reduction to **22.80%** on the M6 minis. Application CPU rose **0.43%** from the parent and was flat against the fixed baseline. [The compiler tier comparison](#comparing-the-jit-tiers) points to a gap in ARM64 support for React TSX.
@@ -470,3 +472,45 @@ The [raw results](results-js-engines-20261221.json) under `armChoice` include al
 
 - On E without JIT, we trained Clang on 26 separate synthetic workloads. Frontend instrumentation increased total CPU across 13 apps by 15.43% and Exact shop by 9.73%. Instrumenting the intermediate representation and retaining the tail-call options still cost 0.66% [0.60, 0.77] across the suite and 0.87% [0.64, 1.29] on Exact. Each trial used 30 pairs.
 - Combining iterator operations on F changed CPU across three apps by −0.03% [−0.28, +0.25] over 32 pairs. On 450b, letting more child calls use the compact helper changed React TSX CPU by −0.47% [−1.72, +1.04] over 93 rounds. Neither result justified keeping the code.
+
+## Forwarding between field copies on macOS ARM64
+
+In a profile of [e2165afa](https://github.com/expo/ibex/commit/e2165afa7e3379e275dcb5fce44e4f2a33cf29cc) on D, the function that runs a plan accounted for 16,648 of 107,975 samples on fixed DeltaBlue. Of these, 7,017 fell in the inner loop that copies fields. The profile used 44 fresh processes and a timer set to 251 microseconds. It includes startup and compilation.
+
+When one row writes a small integer and the next reads the same field of that exact object, the ARM64 JIT can now keep the integer in a register. It compares the full headers, prototype, selector and source link before writing. It also bounds the chain by initialized length and available fuel. A failed check restarts at the first uncommitted row. See the [transfer loop](../crates/ibex-ssa/src/arch/aarch64/forward/transfer.rs).
+
+### DeltaBlue measurements
+
+Two M6 minis each ran 24 four-way rounds with identical fixed inputs, outputs and fuel. Intervals use 4,000 bootstrap samples of complete launch rotations within each host. Lower is better for all three columns. Six separate launches per executable on F supplied instruction counts.
+
+| Comparison | CPU | Wall time | Retired instructions |
+| --- | ---: | ---: | ---: |
+| Parent | −2.08% [−3.29, −1.36] | −2.10% [−3.40, −0.26] | −3.81% |
+| Same build with `IBEX_JIT_NO_COPY_CHAIN=1` | −3.22% [−4.37, −1.82] | −3.33% [−4.42, −1.86] | −3.80% |
+| [Fixed baseline 4e00e064](https://github.com/expo/ibex/commit/4e00e064809260b5a273c24989a5d0aaaa917743) | −46.68% [−47.32, −46.47] | −46.47% [−47.44, −45.84] | −46.56% |
+
+The one-minute load average on D exceeded 500 during the final run. We kept all rounds. The CPU change against the parent on D was −2.15% [−4.19, +0.43] and on E was −1.77% [−2.09, −1.36]. Before the load spike, an 18-round pilot on D using the same executable measured −2.74% [−4.45, −1.05].
+
+On E, ten isolated upstream DeltaBlue rounds gave conflicting signals. The median of paired score changes was +1.58%, but the candidate's median score fell below the parent's. Ibex scores ranged from 12,510 to 21,019 as the machine shared other work. We cannot establish an upstream gain. Higher scores are better.
+
+| Baseline | Parent | Ibex | Bun 1.5.0 | Node 26.15.1 | Ibex wins |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 11,405.5 | 14,625 | **14,265** | 110,212 | 146,434.5 | 0/10 |
+
+### Checking the other workloads
+
+The first full run on F showed **+2.08% [+1.43, +3.40]** in summed CPU for the eight fixed V8 workloads against the parent over nine rounds. All eight point estimates were positive, including DeltaBlue, but each individual interval included zero. The change against baseline was −20.73% [−23.73, −19.88]. In 12 more rounds on E the total went the other way, −1.29% [−2.84, 0.00] against the parent and −1.44% [−4.07, +1.85] against the same executable with forwarding disabled. In four further instruction counts on F, DeltaBlue fell 3.80% and the other seven workloads each changed by less than 0.05% from the parent. The full-suite timing change remains inconclusive.
+
+Across 13 applications, 36 rounds on F measured +1.68% [−1.49, +3.98] against the parent and −0.59% [−3.39, +3.16] against baseline. In a separate 45-round run on E, the change was −0.35% [−0.65, +0.65] against the parent and −0.13% [−0.68, +0.18] against the disabled build. The initial Prettier and React TSX increases did not recur in that full repeat. A further 45 rounds on just those two inputs gave +0.10% [−0.66, +1.21] for Prettier and +0.56% [−1.87, +2.99] for React TSX against the parent.
+
+On 450b the x86-64 build matched the parent byte for byte. Six rounds on the eight fixed workloads gave −0.43% from baseline and −0.79% between identical executables. The 13 applications measured −0.29% against baseline in 18 rounds. These small differences illustrate why we check build identity.
+
+In ten isolated upstream Richards rounds on 450b, Ibex beat Node in all ten and Bun in three. The median scores were 46,346.5 for Ibex, 48,600.5 for Bun and 38,594 for Node. The fixed baseline scored 46,326.5 and `85af0311` scored 46,440. The gap to Bun is still 4.6% of Bun’s score.
+
+### What to pursue next
+
+On 450b, 16 eight-way rotations on fixed DeltaBlue measured +15.08% CPU with `IBEX_JIT_NO_BATCH_CHAIN=1`, +11.50% with `IBEX_JIT_NO_STABLE_SCAN=1` and +0.93% with `IBEX_JIT_NO_COPY_CHAIN=1`. The first two switches affect repeated passes over an entire stable set of objects. Their effects overlap. Together with the [record update measurements](#what-makes-the-x86-64-loop-faster), they suggest prioritizing the checks that let several operations stay in one compiled loop.
+
+On E without JIT, trying a recent Map iterator position in the ordinary lookup helper cut MiniSearch instructions by 0.81% but changed CPU by −1.04% [−3.15, +7.38] across 54 pairs. The four-app total changed by −0.32% [−4.40, +1.86]. The prototype is excluded from this change.
+
+The [raw results](results-js-engines-20261221.json) under `armCopyChain` include the profile counts, load-sensitive results and controls. On F, 55 strict-mode cases matched Node and Bun on output, including broken links, getters, frozen destinations, self-copies and proxy traps. Both Ibex builds matched on fuel and output with JIT off, default settings and thresholds 4 and 8. The unit test checked emission and pause behavior at 13 budgets. All 259 compiler and 300 VM tests on F and 887 compiler and 294 VM tests on 450b passed, as did Clippy, focused GC stress and three allocation and fuel tests on each host.
