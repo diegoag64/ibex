@@ -970,9 +970,15 @@ const timed = timerify(async function task(fail) {if(fail) throw Error('fail'); 
 assert.equal(await timed(false),12)
 await assert.rejects(timed(true),/fail/)
 assert.equal(hist.count,3)
-await new Promise(resolve => setTimeout(resolve,15))
+// A due timer can run without parking if GC or scheduling consumed its delay.
+// Allow a longer turn only when the host recorded no wait.
+for (const delay of [15, 60, 240]) {
+  await new Promise(resolve => setTimeout(resolve,delay))
+  if (performance.nodeTiming.idleTime > base.idle) break
+}
 const delta = eventLoopUtilization(base)
 assert.ok(delta.idle > 0 && delta.active >= 0 && delta.utilization <= 1)
+assert.equal(delta.idle, performance.nodeTiming.idleTime - base.idle)
 console.log('ok')
 "#);
 }
