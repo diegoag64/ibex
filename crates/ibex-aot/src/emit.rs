@@ -1388,9 +1388,13 @@ fn emit_inst(
         }
 
         DecodedOp::NewRestArray { dst, start } => {
-            // Fast path matching `dispatch_call.inc.c`: allocate rest array in nursery directly
-            // from `fp->regs[start..fp->argc]` without spills or Rust FFI. On fallback, do NOT
-            // clear dead slots in `fp->regs`: incoming args in `fp->regs[start..fp->argc]` stay live.
+            // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — both rest
+            // helpers read the current window. Only a single-entry prologue still has it in fp.
+            if !ctx.frame_backed && (pc != 0 || ctx.fa.cfg_label_pcs.contains(&0)) {
+                for r in u16::from(start)..ctx.fa.meta.num_regs {
+                    let _ = write!(out, "    fp->regs[{r}] = r{r}; ");
+                }
+            }
             let _ = writeln!(out, "    {{ uint64_t _r;");
             let _ = write!(out, "      if (__builtin_expect(!ibex_try_new_rest_array_fast(vm, cage, fp, {start}u, &_r), 0)) {{ ");
             if !ctx.frame_backed {

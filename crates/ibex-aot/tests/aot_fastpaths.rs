@@ -1486,3 +1486,5 @@ mod lazy_captures;
 mod deep_calls;
 #[path = "aot_fastpaths/prop_access.rs"]
 mod prop_access;
+#[path = "aot_fastpaths/rest_window.rs"]
+mod rest_window;
