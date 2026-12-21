@@ -251,6 +251,28 @@ fn keep_root_and_spill_stores_and_reload_across_jumps_and_calls() {
 }
 
 impl Arm64Emitter<'_> {
+    pub(super) fn emit_epilogue_return_w0(&mut self) {
+        let nroots = self.lir.num_root_slots as u32;
+        let clobber = self.lir.clobber_dead;
+        let mut a = Arm64Asm::new(&mut self.buf);
+        if nroots > 0 {
+            if clobber {
+                a.mov_imm64(X_SCR1, CLOBBER_DEAD_SENTINEL);
+                for s in 0..nroots {
+                    a.str_x(X_SCR1, X_ROOTS, s * 8);
+                }
+            }
+            a.str_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
+        }
+        self.restore_frame();
+    }
+
+    pub(super) fn restore_frame(&mut self) {
+        let mut a = Arm64Asm::new(&mut self.buf);
+        self.saved.leave(&mut a, self.frame_bytes);
+        a.ret();
+    }
+
     pub(super) fn alloc_deopt_stub(&mut self, deopt_id: u32) -> Label {
         self.exit_stub(deopt_id, ibex_vm::jit_exit::JIT_EXIT_REASON_SPEC_GUARD)
     }

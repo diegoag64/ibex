@@ -100,6 +100,8 @@ struct Arm64Emitter<'a> {
     iterators: bool,
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     boxes_first: bool,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    copy_uses: Option<Vec<u32>>,
 }
 
 /// Emit AArch64 machine code (`use_jscvt = true` emits ARMv8.3 `FJCVTZS` for Apple Silicon).
@@ -128,6 +130,8 @@ pub fn emit_aarch64(
         saved: exit::SavedPairs::new(&lir.val_loc, lir.used_fp_mask),
         forward_loads: std::env::var_os("IBEX_JIT_NO_REG_FORWARD").is_none(),
         last_store: None,
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        copy_uses: None,
         use_jscvt,
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         boxes_first: super::prefer_boxed_fields(hir),
@@ -255,28 +259,6 @@ impl<'a> Arm64Emitter<'a> {
                 a.str_x(X_SCR1, X_ROOTS, s * 8);
             }
         }
-    }
-
-    fn emit_epilogue_return_w0(&mut self) {
-        let nroots = self.lir.num_root_slots as u32;
-        let clobber = self.lir.clobber_dead;
-        let mut a = Arm64Asm::new(&mut self.buf);
-        if nroots > 0 {
-            if clobber {
-                a.mov_imm64(X_SCR1, CLOBBER_DEAD_SENTINEL);
-                for s in 0..nroots {
-                    a.str_x(X_SCR1, X_ROOTS, s * 8);
-                }
-            }
-            a.str_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
-        }
-        self.restore_frame();
-    }
-
-    fn restore_frame(&mut self) {
-        let mut a = Arm64Asm::new(&mut self.buf);
-        self.saved.leave(&mut a, self.frame_bytes);
-        a.ret();
     }
 
     // @ref LLP 0032.002#2.2 — no intervening instruction or label. The store
@@ -643,10 +625,21 @@ impl<'a> Arm64Emitter<'a> {
             self.distance_row(row);
         }
         let inst_ids = self.hir.blocks[bi].insts.clone();
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        let mut copy = None;
         for (at, iid) in inst_ids.iter().enumerate() {
             let inst = self.hir.insts[iid.0 as usize].clone();
             if !inst.dead && Some(inst.val) != nullish {
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if matches!(inst.op, HirOp::LoadObjSlot { .. }) {
+                    copy = self.try_copy_field(&inst, &inst_ids[at + 1..]);
+                }
                 self.emit_inst(&inst, &inst_ids[..at])?;
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if let Some((store, done)) = copy && store == *iid {
+                    self.buf.bind(done);
+                    copy = None;
+                }
                 #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
                 if matches!(inst.op, HirOp::CallProp { .. } | HirOp::Call { .. }) { self.try_cursor(bi, at + 1, inst.val); }
             }

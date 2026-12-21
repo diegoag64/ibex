@@ -243,3 +243,21 @@ This build excludes the JIT. E ran the same interpreter as the parent because th
 | exact3-shop-page | 0.2045 | **0.1825** | 0.2119 | 0.3517 | 27 |
 | server-access-log | 0.4378 | **0.4413** | 0.4717 | 0.7945 | 21 |
 | server-position-feed | 0.7067 | 0.6938 | 0.5134 | 0.8914 | 5 |
+
+## Packed field transfers on macOS ARM64
+
+The ARM64 JIT now keeps a value packed when a field load feeds only the next store and its recovery map. The receiver must be an ordinary young object with a writable inline slot. Boxed doubles still go through the ordinary path because each slot needs its own mutable number box.
+
+| CPU time, M6 D and F | Against parent `844eb663` | Against fixed `4e00e064` |
+| --- | ---: | ---: |
+| Richards, 48 paired rounds | −1.91% [−2.08, −1.81] | −28.08% [−28.31, −28.01] |
+| Eight fixed workloads, 18 rounds | −0.38% [−0.57, −0.16] | −21.33% [−21.47, −21.02] |
+| Thirteen applications, 60 rounds | −0.31% [−0.44, −0.23] | −0.36% [−0.46, −0.26] |
+
+The table shows median paired changes and 95% intervals from 4,000 resamples of complete rotations within each host. Each suite uses the sum of CPU times per round. On Richards, enabling the path in the same binary saved 1.93% [1.67, 2.04] CPU time. Instructions fell 1.27% from the parent.
+
+Upstream Richards scores rose 1.41% [0.96, 1.81] in paired comparisons. Median scores were 15,234.5 for the baseline, 20,953.5 for the parent, 21,274.5 for the new build, 103,182 for Bun 1.5.0 and 87,265 for Node 26.15.1. Ibex beat both in **0 of 30 rounds**.
+
+NavierStokes used 0.46% more CPU than the parent. A repeat measured +0.32% [+0.25, +0.43] against the parent and +0.09% [−0.03, +0.20] against the same binary with `IBEX_JIT_NO_COMPRESSED_COPY=1`. Repeating React DOM, GraphQL and PostCSS together gave −0.03% [−0.12, +0.08] against that switch. The small application change cannot be attributed to this path from these measurements.
+
+The x86-64 release binary on 450b was byte-identical to the parent. Repeating the suites gave +0.20% [−0.09, +0.59] on applications and −0.12% [−0.28, +0.39] on fixed work. All three Minis agreed with Bun and Node on 41 strict-mode mutation cases. Ibex also preserved fuel counts across the interpreter and three JIT thresholds. The compiler and VM suites passed on both architectures, with an additional GC stress run on ARM64. See `armFieldTransfers` in the [raw results](results-js-engines-20261220.json).
