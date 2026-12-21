@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Reusing loop layouts](#reusing-loop-layouts-in-the-arm64-interpreter) on `9aa963d4` reduced MiniSearch CPU by **3.46%** on the ARM64 interpreter. The 13 applications together used **10.98%** less CPU than the fixed baseline. The change from the parent was inconclusive across the suite.
+
 [The latest full comparison](#comparing-both-arm64-builds-in-the-same-rounds) on `f14b839e` puts Ibex ahead of both peers by majority on **3/8 V8-v7 and 4/13 applications** with JIT on ARM64. On 450b the counts are **5/8 and 3/13**. The interpreter ran Exact shop **9.29% faster** than the JIT on the same three minis.
 
 [Record arithmetic and typed array reads](#record-arithmetic-and-typed-array-reads-on-arm64) on `f14b839e` cut spatial indexing CPU by **2–6%** in four runs without JIT. Cumulative CPU fell **26.71%** on fixed V8-v7 with JIT and **11.46%** on the applications without JIT. The upstream RayTrace score was unchanged from the parent.
@@ -1016,3 +1018,59 @@ We then stopped immediately after adding 1,000 documents and checked the count a
 Splay shows a different bottleneck. Its compiled tree operation accounted for 50.51% of 40,619 samples on D and 50.48% of 15,874 on F. On 450b the same function took 39.31% of 20,076 samples. These shares help choose where to investigate. They cannot establish the size of a possible improvement.
 
 The [raw results](./results-js-engines-20261221.json) under `matchedArmBuilds` include all rounds, host summaries, executable hashes, checks and diagnostic samples.
+
+## Reusing loop layouts in the ARM64 interpreter
+
+[9aa963d4](https://github.com/expo/ibex/commit/9aa963d4acf12f49791b241faeaebb392c6c24e1) caches the register layout and exit of a verified Map key filter for one invocation of the interpreter. It can also compare a run of characters without dispatching each indexed read. Both operations check the current frame and heap every time. After loading one, the interpreter can now perform up to two numeric additions directly. It stops before any coercion. Exact can use these paths without a JIT or the Node API.
+
+### Application results
+
+Compare with [60471fae](https://github.com/expo/ibex/commit/60471fae3b3f6be2ce46b00f1e85594a2146f54e) and the [fixed baseline](https://github.com/expo/ibex/commit/4e00e064809260b5a273c24989a5d0aaaa917743). All three releases here disable the JIT. Negative changes mean less time. Brackets show 95% intervals from 4,000 resamples of complete launch rotations within each host. Each run checked the answer and fuel.
+
+| Measurement | Rounds | Change from parent | Change from baseline |
+| --- | ---: | ---: | ---: |
+| 13 apps, total process CPU | 96 | −0.85% [−1.84, +0.89] | −10.98% [−12.16, −10.07] |
+| MiniSearch, process CPU | 220 | −3.46% [−4.05, −3.02] | −39.74% [−40.18, −39.47] |
+| MessagePack, XML and CSV, process CPU | 220 | +0.65% [+0.06, +1.14] | −8.47% [−8.90, −8.11] |
+| MiniSearch, in-app clock | 144 | −2.20% [−4.23, −1.24] | −42.89% [−43.83, −41.77] |
+| MessagePack, XML and CSV, in-app clock | 144 | +0.35% [−1.48, +1.88] | −8.97% [−10.09, −7.49] |
+| Spatial indexing, in-app clock | 144 | +0.81% [−1.44, +3.15] | −4.00% [−5.38, −1.87] |
+| Exact shop, in-app clock | 144 | −0.57% [−2.42, +1.51] | −9.69% [−11.58, −8.44] |
+
+The full suite ran 36 rounds each on D and E and 24 on F. The two-app CPU comparison ran 68 rounds each on D and F and 84 on E. The four-app clock comparison ran 72 rounds each on D and E. Other jobs affected these machines during the tests. MiniSearch retired 3.06–3.15% fewer instructions across all three. MessagePack, XML and CSV retired 0.15–0.19% more. Its small CPU regression remains a cost of the change. Before sharing the numeric addition path the CPU increase was 1.40% [+0.80, +2.25] in the same rounds. Across the full suite, MessagePack, XML and CSV differed by −0.13% [−2.10, +1.70]. In the focused run the two apps combined used 1.29% less CPU [0.68, 1.93] with the final version.
+
+### Races against both peers
+
+Separate comparisons on D and F used Bun 1.5.0 and Node v26.15.1. Each cell counts how often Ibex beat both in the same round, measured inside the application. These are macOS results. They cannot establish a speedup on an iPhone or Android device.
+
+| App | Parent interpreter | New interpreter | JIT |
+| --- | ---: | ---: | ---: |
+| MiniSearch | 7/108 | 8/108 | 33/108 |
+| GraphQL | 22/108 | 18/108 | 9/108 |
+| Async SSE | 34/108 | 37/108 | 31/108 |
+| Exact shop | 88/108 | 89/108 | 76/108 |
+
+No additional majority win. In these rounds MiniSearch without JIT was 29.19% slower than Bun and an inconclusive 3.25% faster than Node. On F, none of five alternative JIT thresholds from 8 to 4,096 reduced median total CPU for MiniSearch, GraphQL, Async SSE and Hono in 48 rounds. A separate JIT experiment that reused the matching Map entry changed MiniSearch CPU by −1.07% [−4.58, +1.84] on D and −1.38% [−1.67, −0.91] on 450b in 48 rounds per host. We left it out because it required additional guards in both backends and the ARM64 effect was uncertain.
+
+### Why Richards still trails on ARM64
+
+The release traces below count distinct functions at each tier, excluding recompilations. The percentages come from separate profiling builds on the same parent. Each host sampled 20 launches per fixed input. Time in C and Rust helpers falls outside generated code.
+
+| Input | Optimized functions D / 450b | Extra baseline functions on 450b | Loop regions on 450b | Samples in generated code D / 450b |
+| --- | ---: | ---: | ---: | ---: |
+| Richards | 17 / 17 | 0 | 0 | 96.9% / 91.3% |
+| DeltaBlue | 16 / 23 | 9 | 0 | 53.0% / 52.9% |
+| EarleyBoyer | 16 / 23 | 1 | 2 | 75.3% / 79.8% |
+| RayTrace | 17 / 22 | 0 | 0 | 63.5% / 20.0% |
+
+On Richards, function 31 alone accounted for 90.2% of samples on 450b. On D it accounted for 56.4% and function 56 for another 25.3%. Both backends compiled the same set of functions. The difference is how much work the caller can finish without entering the next function.
+
+On 450b, disabling the [list transfer](../crates/ibex-ssa/src/arch/x86_64_update/conditional/indexed/leaf/transfer.rs) increased Richards CPU by **240%**. Disabling direct reentry into the loop cost **167%**. Disabling all nested leaf paths cost **400%**. On D, disabling ARM64's inline return paths cost **17%** and disabling forwarding altogether cost **73%**. The first two controls ran for 16 rounds, the others for 12. These controls overlap and can change which code compiles.
+
+An ARM64 experiment tried to finish a chain of calls before creating the wrapper frame. A miss could repeat guards during ordinary entry. In 15 rounds it cost **13.06%** more CPU [12.11, 19.44] than the same binary with the experiment disabled. It retired 13.7% more instructions than the parent. We discarded it. The stronger next experiment is to carry the checked list update through the nested return and back into the loop. The x86 controls show why this is worth testing. They cannot predict the ARM64 gain.
+
+### Verification
+
+The 247 ARM64 and 243 Linux x86-64 VM tests passed. Each host also passed all nine dispatch tests under GC stress, three fuel and out-of-memory tests and Clippy. All 79 mutation cases agreed with both peers on output and with the parent on fuel. The prefix test compares each pause and the output produced up to it, including alternating register layouts and recursive getters.
+
+F also completed all eight fixed V8-v7 inputs in one three-way rotation without a JIT. That checks answers and fuel but gives too little evidence for a speed claim. Rebuilding the final source with the JIT enabled produced byte-identical executables to the parent on D and 450b. On 450b the intermediate JIT rebuild was also identical and completed 16 application rounds and six fixed V8-v7 rounds. See [armFilterPlans in the raw results](./results-js-engines-20261221.json) for the measurements, hashes, controls and sampling details.
