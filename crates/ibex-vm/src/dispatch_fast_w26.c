@@ -728,10 +728,56 @@ IBEX_ALWAYS_INLINE int cached_ascii_offset(const VmState *vm, const uint8_t *cag
     return 1;
 }
 
-#ifdef IBEX_JIT
-int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outputs) {
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+/* @ref LLP 0032.003#2.3 — immediately after a character match, both
+ * strings are inline, the key is nonempty and the offset is in range.
+ * The scan stops at the last committed key on any failed guard. */
+static inline int try_prefix_lookup(
+    VmState *vm, uint64_t *regs, const Pic4 *ics, const PrefixLookup *p,
+    uint32_t map, uint32_t packed
+) {
+    const uint8_t src = p->args, key = p->args >> 8, offset = p->args >> 16;
+    const uint8_t i = p->args >> 24, limit = p->args >> 32;
+    const uint8_t sum = p->args >> 40, x = p->args >> 48, y = p->args >> 56;
+    uint8_t *cage = vm->cage_base;
+    const uint8_t *s = cage + (uint32_t)regs[src], *k = cage + (uint32_t)regs[key];
+    const uint32_t n = rd_u32(s + OFF_HDR_EXTRA), m = rd_u32(k + OFF_HDR_EXTRA);
+    uint32_t base = (uint32_t)u64_to_f64(regs[offset]);
+    if (regs[p->length] != f64_to_u64((double)n) || regs[offset] >> 63 ||
+        n > INT32_MAX || m > n - base || m > vm->fuel_budget_left) return 0;
+    uint64_t owner, min;
+    if (!inline_pic_get_own_props(cage, vm->global_obj, ics + p->binding, &owner) ||
+        (owner & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)owner] != CELL_OBJECT ||
+        !inline_pic_get_own_props(cage, (uint32_t)owner, ics + p->member, &min) ||
+        (min & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *fn = cage + (uint32_t)min;
+    if (*fn != CELL_NATIVE_FN || rd_u32(fn + OFF_HDR_EXTRA) != BID_MATH_MIN ||
+        rd_u32(fn + OFF_NF_BOUND_CAP)) return 0;
+    const uint32_t epoch = rd_u32(cage + map + OFF_COLL_PAD);
+    if (regs[p->map] != (PTAG_OBJECT | map) || (epoch && epoch != vm->obj_hash_epoch) ||
+        cached_map_method(vm, cage, ics[p->get].entries, regs[p->map]) != BID_MAP_GET) return 0;
+
+    uint32_t last = 0;
+    for (uint32_t j = 1; j < m; ++j) {
+        uint8_t c = k[OFF_STR_INLINE_DATA + j];
+        if (c >= 128u || c != s[OFF_STR_INLINE_DATA + base + j] || !vm->ascii_chars[c]) return 0;
+        last = vm->ascii_chars[c];
+    }
+    /* A one-character key executes no comparisons. Preserve the global
+     * owner and subtraction in that case. The length read overwrites y. */
+    regs[x] = last ? PTAG_STRING | last : owner;
+    regs[sum] = f64_to_u64((double)(last ? base + m - 1u : n - base));
+    regs[y] = regs[p->size] = regs[limit] = regs[i] = f64_to_u64((double)m);
+    regs[p->dst] = regs[p->map] = unpack_sv(cage, packed);
+    regs[offset] = f64_to_u64((double)(base + m));
+    vm->fuel_budget_left -= m - 1u;
+    return 1;
+}
+
+int ibex_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outputs,
+                     const Pic4 *ics, const PrefixLookup *lookup) {
 #else
-int ibex_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outputs) {
+int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outputs) {
 #endif
     /* Each byte identifies a verified register. The top two input bytes
      * encode the fixed index, output byte five enables the empty-key test. */
@@ -763,7 +809,7 @@ int ibex_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outp
     memcpy(&ihdr, it, 8);
     if ((uint8_t)nhdr != CELL_NATIVE_FN || (nhdr >> 32) != BID_ITERATOR_NEXT ||
         (uint8_t)ihdr != CELL_OBJECT || (ihdr >> 32) != vm->iter_obj_shape) return 0;
-#ifndef IBEX_JIT
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
     if (rd_u32(cage + (uint32_t)nv + OFF_NF_BOUND_CAP) ||
         (uint16_t)(ihdr >> 16) < 4u || rd_u32(it + 12) != vm->iter_protos[1]) return 0;
 #endif
@@ -818,8 +864,20 @@ int ibex_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outp
     if (value != wanted) return 0;
     regs[done] = ETAG_FALSE;
     vm->map_key_slot = slot;
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+    /* The current pair is still live. The comparison and both method
+     * checks cannot invoke guest code, mutate the map or collect. */
+    if (lookup && lookup->exit && try_prefix_lookup(vm, regs, ics, lookup, sl[0], slots[slot + 1u]))
+        return 2;
+#endif
     return 1;
 }
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outputs) {
+    return ibex_filter_keys(vm, regs, inputs, outputs, NULL, NULL);
+}
+#endif
 
 /* @ref LLP 0032.003#2.3 — compare contiguous indexed characters until
  * mismatch or exhaustion. Defer the whole loop on fuel or guard failure. */

@@ -26,6 +26,23 @@
     OP_LABEL(OP_LOAD_UNDEF, load_undef) { regs[ip[1]] = ETAG_UNDEFINED; NEXT_AT(ip + OP_LEN_LOAD_UNDEF); }
     OP_LABEL(OP_LOAD_NULL, load_null) { regs[ip[1]] = ETAG_NULL; NEXT_AT(ip + OP_LEN_LOAD_NULL); }
     OP_LABEL(OP_LOAD_TRUE, load_true) {
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+        if ((ip[OP_LEN_LOAD_TRUE] == OP_ITER_NEXT || ip[OP_LEN_LOAD_TRUE] == OP_ITER_NEXT8) &&
+            (filter_plan.head == ip || prepare_filter(&filter_plan, ip))
+#ifdef IBEX_JIT
+            && filter_plan.lookup.exit
+#endif
+        ) {
+            regs[ip[1]] = ETAG_TRUE;
+            vm->fuel_budget_left = budget;
+            int hit = ibex_filter_keys(vm, regs, filter_plan.inputs, filter_plan.outputs,
+                                       ics, &filter_plan.lookup);
+            budget = vm->fuel_budget_left;
+            if (hit == 2) NEXT_AT(filter_plan.lookup.exit);
+            if (hit) NEXT_AT(filter_plan.accept);
+            NEXT_AT(ip + OP_LEN_LOAD_TRUE);
+        }
+#endif
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
         /* @ref LLP 0032.003#2.3 — the first iterator step owes no backedge tick. */
         if (__builtin_expect(vm->jit_loops != NULL, 0) && fp->fn_id < vm->num_funcs &&
@@ -38,16 +55,6 @@
 L_load_true_plain:
 #endif
         regs[ip[1]] = ETAG_TRUE;
-#if defined(__aarch64__) && !defined(IBEX_JIT)
-        if (ip[OP_LEN_LOAD_TRUE] == OP_ITER_NEXT || ip[OP_LEN_LOAD_TRUE] == OP_ITER_NEXT8) {
-            if (filter_plan.head == ip || prepare_filter(&filter_plan, ip)) {
-                vm->fuel_budget_left = budget;
-                int hit = ibex_filter_keys(vm, regs, filter_plan.inputs, filter_plan.outputs);
-                budget = vm->fuel_budget_left;
-                if (hit) NEXT_AT(filter_plan.accept);
-            }
-        }
-#endif
         NEXT_AT(ip + OP_LEN_LOAD_TRUE);
     }
     OP_LABEL(OP_LOAD_FALSE, load_false) { regs[ip[1]] = ETAG_FALSE; NEXT_AT(ip + OP_LEN_LOAD_FALSE); }

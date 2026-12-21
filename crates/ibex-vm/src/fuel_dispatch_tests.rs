@@ -704,3 +704,75 @@ fn numeric_callback_rechecks_live_inputs_and_fuel() {
         assert_eq!(actual, run(&scalar, step));
     }
 }
+
+// @ref LLP 0032.003#2.3 — the prefix and lookup consume the accepted
+// key once, even when a method changes between two iterator steps.
+#[test]
+fn matched_key_lookup_preserves_effects_and_fuel_pauses() {
+    let source = r#"
+    function walk(node, text, ignore) {
+        const n = text.length;
+        outer: for (let pos = 0; node && pos < n;) {
+            for (const key of node.keys()) {
+                if (key !== ignore && text[pos] === key[0]) {
+                    const len = Math.min(n - pos, key.length);
+                    let i = 1;
+                    while (i < len && text[pos + i] === key[i]) ++i;
+                    const child = node.get(key);
+                    if (i === key.length) node = child;
+                    else { print('partial', i); node = null; }
+                    pos += i;
+                    continue outer;
+                }
+            }
+            return 'absent';
+        }
+        return node;
+    }
+    const sub = new Map([['xy', 7]]);
+    const m = new Map([['', -1], ['q', -2], ['abc', sub], ['s', sub], ['é', 9]]);
+    m.delete('q');
+    for (let i=0; i<6; ++i) print(walk(m,'abcxy',''), walk(m,'sxy',''));
+    print(walk(m,'ab',''), walk(m,'abz',''), walk(m,'é',''), walk(m,'x',''));
+    sub.set('xy', 10);
+    print(walk(m,'abcxy',''));
+    const min = Math.min;
+    Math.min = (a,b) => { print('minimum'); sub.set('xy', 12); return min(a,b); };
+    print(walk(m,'abcxy',''));
+    Math.min = min;
+    const get = Map.prototype.get;
+    Map.prototype.get = function(k) { print('get', k); return get.call(this,k); };
+    print(walk(m,'sxy',''));
+    Map.prototype.get = get;
+    const other = new Map([['xy', 19]]);
+    sub.get = get.bind(other);
+    print(walk(m,'abcxy',''));
+    Object.defineProperty(sub, 'get', {get() { print('access'); throw 8; }});
+    const proto = Object.getPrototypeOf(m.keys());
+    proto.return = function() { print('close'); return {}; };
+    try { walk(m,'sxy',''); } catch (e) { print('caught', e); }
+"#;
+    let scalar = source
+        .replace("text[pos]", "text[pos | 0]")
+        .replace("key[i]", "key[i | 0]");
+    let expected = run(&scalar, u64::MAX).0;
+    assert_eq!(expected.matches("7 7").count(), 6);
+    for marker in [
+        "partial 2",
+        "absent",
+        "minimum",
+        "12",
+        "get xy",
+        "19",
+        "access",
+        "close",
+        "caught 8",
+    ] {
+        assert!(expected.contains(marker), "{marker}: {expected}");
+    }
+    for step in [1, 2, 3, 5, 11, 37, u64::MAX] {
+        let reference = run(&scalar, step);
+        assert_eq!(reference.0, expected);
+        assert_eq!(run(source, step), reference, "step {step}");
+    }
+}

@@ -1018,16 +1018,14 @@ extern int ibex_begin_proxy_call(VmState *vm, CallFrame *fp, uint64_t *regs, Pic
 extern int ibex_try_coll_foreach_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint32_t nbid, uint64_t col_v, const uint64_t *args, uint32_t argc, uint32_t *io_budget, uint64_t *out_res);
 
 /* @ref LLP 0001#3.4 — stabilize handler placement as JIT helpers change size. */
-#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
-#if defined(IBEX_JIT) && defined(__linux__)
+#if defined(__clang__) || defined(__GNUC__)
+#if defined(IBEX_JIT) && ((defined(__x86_64__) && defined(__linux__)) || (defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)))
 __attribute__((aligned(4096)))
-#else
+#elif defined(__x86_64__)
 __attribute__((aligned(64)))
 #endif
 #endif
-int32_t ibex_dispatch_enter(
-    VmState *vm, const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, uint32_t budget
-) {
+int32_t ibex_dispatch_enter(VmState *vm, const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, uint32_t budget) {
     CallFrame *fp = vm->fp;
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
     FuncExecMeta *frame_meta;
@@ -1038,6 +1036,8 @@ int32_t ibex_dispatch_enter(
     NumericMemo numeric = {0};
     DistancePlan distance_plan = {0};
     PrefixPlan prefix_plan = {0};
+#endif
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
     KeyFilterPlan filter_plan = {0};
 #endif
     uint32_t slow_fn_id = 0u;
