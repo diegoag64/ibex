@@ -115,8 +115,8 @@ pub struct LirFunction {
     pub(crate) indexed_select: Option<Box<crate::arch::x86_64_update::conditional::branch::Plan>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) conditional: Option<Box<crate::arch::x86_64_update::conditional::Plan>>,
-    #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    pub(crate) repeated: Option<Box<crate::arch::x86_64_update::batch::Repeat>>,
+    #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
+    pub(crate) repeated: Option<Box<crate::arch::copy_walk::Repeat>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) update: Option<crate::arch::x86_64_update::Update>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -838,7 +838,7 @@ pub fn allocate_registers_for_target(
         indexed_select: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         conditional: None,
-        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
         repeated: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         update: None,

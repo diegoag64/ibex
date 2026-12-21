@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Combining repeated copies](#combining-repeated-copies-on-macos-arm64) raised the isolated upstream DeltaBlue score by **58.44%** on M6 F from the parent and **103.47%** from the fixed baseline. Ibex still lost all 20 rounds against Bun and Node across two hosts. The gain depends on how long the program runs and where the VM stores its globals.
+
 [Forwarding between field copies](#forwarding-between-field-copies-on-macos-arm64) cut fixed DeltaBlue CPU by **2.08%** against the parent and **46.68%** against the fixed baseline. The full-suite timings disagreed across hosts. On 450b, Richards beat Node in ten rounds and Bun in three.
 
 [Choosing between two objects on ARM64](#choosing-between-two-objects-on-arm64) brought fixed DeltaBlue CPU down **46.36%** from the baseline. The upstream score still trails Bun by 7.7× and Node by 9.8×. [Disabling individual x86-64 optimizations](#what-makes-the-x86-64-loop-faster) points to a larger opportunity in the surrounding loop.
@@ -514,3 +516,62 @@ On 450b, 16 eight-way rotations on fixed DeltaBlue measured +15.08% CPU with `IB
 On E without JIT, trying a recent Map iterator position in the ordinary lookup helper cut MiniSearch instructions by 0.81% but changed CPU by −1.04% [−3.15, +7.38] across 54 pairs. The four-app total changed by −0.32% [−4.40, +1.86]. The prototype is excluded from this change.
 
 The [raw results](results-js-engines-20261221.json) under `armCopyChain` include the profile counts, load-sensitive results and controls. On F, 55 strict-mode cases matched Node and Bun on output, including broken links, getters, frozen destinations, self-copies and proxy traps. Both Ibex builds matched on fuel and output with JIT off, default settings and thresholds 4 and 8. The unit test checked emission and pause behavior at 13 budgets. All 259 compiler and 300 VM tests on F and 887 compiler and 294 VM tests on 450b passed, as did Clippy, focused GC stress and three allocation and fuel tests on each host.
+
+## Combining repeated copies on macOS ARM64
+
+The [parent](https://github.com/expo/ibex/commit/60df2939d282ba856184474716da00950aaafbf6) accelerated one scan. This change lets the ARM64 JIT validate a chain once and combine whole iterations of the caller. In a chain, each copy reads the preceding destination, so every intermediate comparison succeeds. Only the last index of the group has to be written. The loop can still pause at the original fuel boundary. The x86-64 and ARM64 backends now share the checks that identify these loops and their nested methods.
+
+### Upstream DeltaBlue
+
+We kept the full script and selected DeltaBlue at the final suite invocation. Each Mini ran ten fresh rounds with five launch positions in rotation. Higher scores are better. The last two columns give the median paired score changes, which can differ from ratios of column medians.
+
+| M6 | Baseline `4e00e064` | Parent `60df2939` | Candidate | Bun 1.5.0 | Node 26.15.1 | From parent | From baseline |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| E | 8,479.5 | 11,983.5 | 15,402.5 | 87,586.5 | 116,787.5 | +48.62% | +87.75% |
+| F | 14,284.5 | 18,391 | 30,874 | 154,752.5 | 200,354 | +58.44% | +103.47% |
+
+The candidate beat both older Ibex builds in every round. It never caught either peer. The one-minute load average ranged from 15.1 to 18.9 on E and 4.2 to 5.4 on F. E measured the build before the test extension and F measured the final build.
+
+Another 15 rounds per Mini compared the parent, the candidate and the same executable with `IBEX_JIT_NO_BATCH_CHAIN=1`. The candidate won 30/30 against the parent and 29/30 against the disabled build. Its paired score changes were **+53.17% [+47.44, +61.55]** and **+59.10% [+48.06, +68.41]** respectively. Retired instructions per unit of fuel fell 29.65% against the parent. The timer lets the faster engine do more work. For a fixed amount of work we checked fuel and answers exactly.
+
+### Why the fixed test gives a smaller gain
+
+The compiler initially declined the caller. Forcing compilation exposed exits during setup, first on a literal string plus an integer and then on a function's own properties. The compiler can now use its existing string addition helper and leave a global's immediate member read generic. In a three-launch pilot, admission and setup changes alone shifted fixed DeltaBlue instructions by +0.01%. Combining passes cut them by 3.96%.
+
+With only DeltaBlue loaded, the global selector sits in an inline slot. The previous ARM64 scan already optimized that layout. With the full script, the selector moves to overflow slot 22. The new path checks the capacity and the initialized length of the backing store. This lets the optimized loop run in either layout.
+
+On D we replaced the timer with a fixed call count, keeping the original DeltaBlue code. We compared the entire script with just the harness and DeltaBlue declarations. Twelve rounds per layout and length rotated the candidate, parent, disabled build and baseline. The 320-call runs used the build before the test extension. The 3,200-call runs used the final ARM64 build. The table gives paired changes in process CPU and retired instructions. Lower is better. Intervals use 4,000 bootstrap resamples of complete rotations within each host.
+
+| Declarations | Calls | CPU from parent | CPU from disabled | CPU from baseline | Instructions from parent |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All | 320 | −3.29% [−3.29, −2.68] | −1.90% [−4.18, −1.74] | −17.44% [−18.31, −16.38] | <0.01% |
+| DeltaBlue | 320 | +0.32% [+0.25, +0.80] | +0.61% [+0.45, +1.12] | −43.53% [−43.63, −43.52] | <0.01% |
+| All | 3,200 | −22.35% [−26.79, −17.83] | −25.23% [−27.57, −21.24] | −40.45% [−42.81, −32.60] | −25.10% |
+| DeltaBlue | 3,200 | −6.33% [−7.03, −3.81] | −6.57% [−8.53, −4.88] | −49.22% [−50.27, −48.29] | −4.24% |
+
+The shorter runs show little instruction change. The longer runs give the JIT time to compile the caller. With all declarations and 3,200 calls the final build spent exactly 417,183,269 ticks. The build before the test extension measured −23.68% CPU and −25.08% instructions against the parent in the same experiment. On 450b the x86-64 build already had this optimization. With all declarations and 3,200 calls, x86-64 used 13.63% less CPU with batching enabled than with it disabled.
+
+The original fixed DeltaBlue input is unchanged. Across 20 rounds each on E and F, paired CPU moved **−1.63% [−4.63, +1.89]** from the parent and **−47.29% [−49.18, −46.77]** from the baseline. A 36-round repeat on E measured −3.77% [−7.16, −2.35] from the parent and −3.19% [−5.26, −0.63] from the disabled build. The six-launch instruction comparison on F measured −3.95% from the parent.
+
+### Full fixed inputs and application checks
+
+The table uses the final build. Each round sums process CPU for all workloads in that group. The raw results also include earlier builds and each workload separately.
+
+| Host and group | Rounds | From parent | From baseline |
+| --- | ---: | ---: | ---: |
+| D, 13 applications | 30 | +0.30% [−1.63, +2.05] | −0.01% [−2.47, +3.02] |
+| F, 8 fixed V8-v7 | 6 | −0.46% [−0.53, +0.80] | −22.93% [−23.68, −21.17] |
+| 450b, 13 applications | 18 | +0.02% [−0.60, +0.81] | +0.11% [−0.12, +0.39] |
+| 450b, 8 fixed V8-v7 | 6 | +0.10% [−0.15, +0.34] | +0.31% [+0.24, +0.39] |
+
+Before the test extension, F showed increases of 4.07% for EarleyBoyer, 5.51% for RayTrace and 1.98% for GraphQL. A separate 21-round repeat for the two fixed workloads and 45 rounds for GraphQL measured −2.11%, +0.70% and +0.34%. All three intervals included zero. On 450b an initial +1.97% RayTrace change fell to +0.42% [−0.03, +0.96] over 32 more rounds.
+
+In the final full runs GraphQL was 4.34% slower on D and Crypto was 1.92% slower on F. We repeated GraphQL 48 times and Crypto 18 times on each of D and F, rotating the parent, final build and disabled build. Against the parent, combined CPU changes were +0.86% [−1.89, +2.46] for GraphQL and +0.37% [−0.42, +0.83] for Crypto. Against the disabled build they were −0.60% [−1.93, +0.27] and +0.77% [−0.23, +2.01]. These repeats leave both regressions uncertain.
+
+### Near wins and interpreter work
+
+Before the JIT change, 48 high-resolution rounds per host put MiniSearch ahead of both peers 33 times on D and 33 times on F, but only 18 times on E. Hono won 34, 33 and 45 times respectively. React TSX won 18 on each. These comparisons describe a different set of runs from the full-suite census.
+
+Two ARM64 interpreter experiments stayed out of this change. Chaining cached literal comparisons moved summed CPU on four applications by −0.52% [−1.49, +1.03] in 64 pairs. Combining a property cache entry's kind and slot checks increased 13-application CPU by 1.58% [+1.25, +2.00] in 36 pairs. The new optimization requires the macOS ARM64 JIT and gives no direct speedup to the JIT-free Exact builds.
+
+The [raw results](results-js-engines-20261221.json) under `armRepeatedCopies` include all timing series, source and binary hashes and the 66 strict-mode mutation cases. Ibex matched Node and Bun on output, with identical Ibex fuel at default JIT settings, thresholds 4 and 8, and JIT off. A focused test checks inline and overflow selectors, an optional leading no-op and 12 fuel budgets. On ARM64, 260 compiler and 300 VM tests passed. On x86-64, 887 compiler and 294 VM tests passed. Both hosts passed Clippy, focused GC stress and three allocation and fuel tests.

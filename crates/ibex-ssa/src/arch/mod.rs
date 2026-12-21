@@ -38,7 +38,7 @@ mod predicate;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 mod forward;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
-mod copy_walk;
+pub(crate) mod copy_walk;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 pub(crate) mod record;
 #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]

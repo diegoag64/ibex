@@ -120,7 +120,7 @@ pub(super) fn finish(h: &HirFunction, l: &LirFunction, header: usize) -> Option<
 }
 
 impl Sample<'_> {
-    pub(super) fn affine(&self, body: Body, slot: u16) -> Option<(Method, Selector, u16, [u16; 2])> {
+    pub(in crate::arch) fn affine(&self, body: Body, slot: u16) -> Option<(Method, Selector, u16, [u16; 2])> {
         let &[
             LoadThis(me),
             GetById { dst: l, obj, atom: test, .. },

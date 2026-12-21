@@ -20,6 +20,126 @@ pub(crate) struct Transfer {
     ticks: u32,
 }
 
+pub(super) fn off(n: u16) -> u32 {
+    OBJ_OFF_SLOTS as u32 + 4 * u32::from(n)
+}
+pub(super) fn shape(a: &mut Arm64Asm<'_>, obj: u32, id: u32, min: u16, miss: Label) {
+    a.cbz_w(obj, miss);
+    a.and_w_low_three(0, obj);
+    a.cbnz_w(0, miss);
+    a.mov_w(X_SCR0, obj);
+    a.guard_shape(id, min, None, true, miss);
+}
+pub(super) fn room(a: &mut Arm64Asm<'_>, module: u32, epoch: u32, repeated: bool, scalar: Label) {
+    a.ldr_w(0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+    a.cmp_w_const(0, 1, module);
+    a.b_cond(ArmCond::Ne, scalar);
+    a.ldr_w(0, X_VM, VM_OFF_PROTO_MUTATION_EPOCH as u32);
+    a.cmp_w_const(0, 1, epoch);
+    a.b_cond(ArmCond::Ne, scalar);
+    a.ldrb_w(0, X_VM, VM_OFF_GC_STRESS as u32);
+    a.cbnz_w(0, scalar);
+    // @ref LLP 0032.003#2.1 — the shared body proof caps each
+    // inlined method at 24 registers. Leave room for three frames.
+    for o in [VM_OFF_AOT_DEPTH, VM_OFF_JIT_DEPTH] {
+        a.ldr_w(0, X_VM, o as u32);
+        a.cmp_w_imm(0, C_AOT_MAX_DEPTH - 2 - u32::from(repeated));
+        a.b_cond(ArmCond::Cs, scalar);
+    }
+    a.add_x_imm(0, X_FP, 3 * SIZE_CALL_FRAME as u32);
+    a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+    a.cmp_x(0, 1);
+    a.b_cond(ArmCond::Cs, scalar);
+    crate::arch::aarch64::call::check_child_space(a, 3 * 24, scalar);
+    a.ldr_x(0, X_VM, VM_OFF_JIT_ROOT_SP as u32);
+    a.add_x_imm(0, 0, 2048);
+    if repeated {
+        a.add_x_imm(0, 0, 2048);
+    }
+    a.ldr_x(1, X_VM, VM_OFF_JIT_ROOT_END as u32);
+    a.cmp_x(0, 1);
+    a.b_cond(ArmCond::Hi, scalar);
+}
+// w6 holds the compressed array. Return x4 storage, w16 length and
+// the flags from comparing the initialized length to the array length.
+pub(super) fn packed(a: &mut Arm64Asm<'_>, scalar: Label) {
+    a.cbz_w(6, scalar);
+    a.and_w_low_three(0, 6);
+    a.cbnz_w(0, scalar);
+    a.add_x_uxtw(6, X_CAGE, 6);
+    a.ldr_w(0, 6, 0);
+    a.mov_imm64(1, u64::from(0xffff_00ff | C_FLAG_ARRAY_HAS_INDEX_PROPS));
+    a.and_w(0, 0, 1);
+    a.cmp_w_const(
+        0,
+        1,
+        u32::from(CELL_ARRAY) | ((ibex_heap::ElementsKind::PackedValues as u32) << 16),
+    );
+    a.b_cond(ArmCond::Ne, scalar);
+    a.ldr_w(16, 6, 4);
+    a.cmp_w_imm(16, 0);
+    a.b_cond(ArmCond::Lt, scalar);
+    a.ldr_w(4, 6, ARR_OFF_STORAGE as u32);
+    a.cbz_w(4, scalar);
+    a.add_x_uxtw(4, X_CAGE, 4);
+    a.ldr_w(0, 4, SVA_OFF_LEN as u32);
+    a.cmp_w(0, 16);
+}
+fn field(a: &mut Arm64Asm<'_>, r: u32, f: &copy_walk::Field, miss: Label) {
+    if f.overflow {
+        a.cbz_w(r, miss);
+        a.and_w_low_three(0, r);
+        a.cbnz_w(0, miss);
+        a.mov_w(X_SCR0, r);
+        a.guard_shape(f.shape, f.cap, Some(u32::from(f.cap)), true, miss);
+        a.ldr_w(r, X_SCR2, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(r, miss);
+        a.add_x(r, X_CAGE, r);
+        a.ldr_w(0, r, SVA_OFF_LEN as u32);
+        a.cmp_w_imm(0, u32::from(f.slot));
+        a.b_cond(ArmCond::Ls, miss);
+        a.ldr_w(r, r, SVA_OFF_DATA as u32 + 4 * u32::from(f.slot));
+    } else {
+        shape(a, r, f.shape, f.slot + 1, miss);
+        a.ldr_w(r, X_SCR2, off(f.slot));
+    }
+}
+// Validate every method on w6 and return the receiver address in x11.
+pub(super) fn methods(a: &mut Arm64Asm<'_>, paths: &[Method], module: u32, scalar: Label) {
+    for f in paths {
+        a.add_x_uxtw(X_SCR2, X_CAGE, 6);
+        for &hop in &f.prototypes {
+            a.ldr_w(2, X_SCR2, OBJ_OFF_PROTO as u32);
+            shape(a, 2, hop, 0, scalar);
+        }
+        a.ldr_w(2, X_SCR2, OBJ_OFF_PROTO as u32);
+        field(a, 2, &f.field, scalar);
+        a.cbz_w(2, scalar);
+        a.and_w_low_three(0, 2);
+        a.cbnz_w(0, scalar);
+        a.add_x(2, X_CAGE, 2);
+        a.ldrb_w(0, 2, 0);
+        a.cmp_w_imm(0, u32::from(CELL_CLOSURE));
+        a.b_cond(ArmCond::Ne, scalar);
+        a.ldr_w(0, 2, CL_OFF_MOD_ID as u32);
+        a.cmp_w_const(0, 3, module);
+        a.b_cond(ArmCond::Ne, scalar);
+        a.ldr_w(0, 2, 4);
+        a.cmp_w_const(0, 3, f.id);
+        a.b_cond(ArmCond::Ne, scalar);
+    }
+    a.add_x_uxtw(X_SCR2, X_CAGE, 6);
+}
+pub(super) fn selector(a: &mut Arm64Asm<'_>, sel: &Selector, scalar: Label) {
+    a.ldr_w(3, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+    for f in &sel.path {
+        field(a, 3, f, scalar);
+    }
+    a.and_w_low_three(0, 3);
+    a.cmp_w_imm(0, SV_TAG_SMI);
+    a.b_cond(ArmCond::Ne, scalar);
+}
+
 impl Transfer {
     pub(crate) fn select(vm: &Vm, module: u32, h: &HirFunction) -> Option<Self> {
         if h.entry_bc_pc != 0
@@ -157,18 +277,10 @@ impl Transfer {
 
         let chain =
             self.ticks.is_power_of_two() && std::env::var_os("IBEX_JIT_NO_COPY_CHAIN").is_none();
-        let off = |n: u16| OBJ_OFF_SLOTS as u32 + 4 * u32::from(n);
         let scalar = e.buf.new_label();
         let done = e.buf.new_label();
         let next = e.buf.new_label();
         let ready = e.buf.new_label();
-        let shape = |a: &mut Arm64Asm<'_>, obj: u32, id: u32, min: u16, miss: Label| {
-            a.cbz_w(obj, miss);
-            a.and_w_low_three(0, obj);
-            a.cbnz_w(0, miss);
-            a.mov_w(X_SCR0, obj);
-            a.guard_shape(id, min, None, true, miss);
-        };
         e.load_fp(D_SCR0, walk.index);
         e.load_gp(6, walk.receiver);
         let mut enc = Arm64Asm::new(&mut e.buf);
@@ -178,63 +290,19 @@ impl Transfer {
         a.scvtf_d_w(D_SCR1, 15);
         a.fcmp_d(D_SCR1, D_SCR0);
         a.b_cond(ArmCond::Ne, scalar);
-        a.ldr_w(0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
-        a.cmp_w_const(0, 1, self.module);
-        a.b_cond(ArmCond::Ne, scalar);
-        a.ldr_w(0, X_VM, VM_OFF_PROTO_MUTATION_EPOCH as u32);
-        a.cmp_w_const(0, 1, self.epoch);
-        a.b_cond(ArmCond::Ne, scalar);
-        a.ldrb_w(0, X_VM, VM_OFF_GC_STRESS as u32);
-        a.cbnz_w(0, scalar);
-        // @ref LLP 0032.003#2.1 — the shared body proof caps each
-        // inlined method at 24 registers. Leave room for three frames.
-        for o in [VM_OFF_AOT_DEPTH, VM_OFF_JIT_DEPTH] {
-            a.ldr_w(0, X_VM, o as u32);
-            a.cmp_w_imm(0, C_AOT_MAX_DEPTH - 2);
-            a.b_cond(ArmCond::Cs, scalar);
-        }
-        a.add_x_imm(0, X_FP, 3 * SIZE_CALL_FRAME as u32);
-        a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
-        a.cmp_x(0, 1);
-        a.b_cond(ArmCond::Cs, scalar);
-        crate::arch::aarch64::call::check_child_space(a, 3 * 24, scalar);
-        a.ldr_x(0, X_VM, VM_OFF_JIT_ROOT_SP as u32);
-        a.add_x_imm(0, 0, 2048);
-        a.ldr_x(1, X_VM, VM_OFF_JIT_ROOT_END as u32);
-        a.cmp_x(0, 1);
-        a.b_cond(ArmCond::Hi, scalar);
+        room(a, self.module, self.epoch, false, scalar);
         a.cmp_pointer_tag(6, 0, VAL_PTAG_OBJECT);
         a.b_cond(ArmCond::Ne, scalar);
         for f in &walk.fields {
             shape(a, 6, f.shape, f.cap, scalar);
             a.ldr_w(6, X_SCR2, off(f.slot));
         }
-        a.cbz_w(6, scalar);
-        a.and_w_low_three(0, 6);
-        a.cbnz_w(0, scalar);
-        a.add_x_uxtw(6, X_CAGE, 6);
-        a.ldr_w(0, 6, 0);
-        a.mov_imm64(1, u64::from(0xffff_00ff | C_FLAG_ARRAY_HAS_INDEX_PROPS));
-        a.and_w(0, 0, 1);
-        a.cmp_w_const(
-            0,
-            1,
-            u32::from(CELL_ARRAY) | ((ibex_heap::ElementsKind::PackedValues as u32) << 16),
-        );
-        a.b_cond(ArmCond::Ne, scalar);
-        a.ldr_w(16, 6, 4);
-        a.cmp_w_imm(16, 0);
-        a.b_cond(ArmCond::Lt, scalar);
-        a.ldr_w(4, 6, ARR_OFF_STORAGE as u32);
-        a.cbz_w(4, scalar);
-        a.add_x_uxtw(4, X_CAGE, 4);
-        a.ldr_w(0, 4, SVA_OFF_LEN as u32);
-        a.cmp_w(0, 16);
+        packed(a, scalar);
         a.csel_w(16, 0, 16, ArmCond::Cc);
         a.cmp_w(15, 16);
         a.b_cond(ArmCond::Cs, scalar);
         a.add_x_imm(4, 4, SVA_OFF_DATA as u32);
-        let [outer, left, right] = &self.method;
+        let outer = &self.method[0];
         let sel = &self.selector;
         let cap = sel.test.max(sel.selected).max(self.output) + 1;
         // Every later row must have this shape and the same immediate
@@ -242,37 +310,8 @@ impl Transfer {
         a.ldr_w_scaled(6, 4, 15);
         shape(a, 6, outer.recv, cap, scalar);
         a.ldr_w(17, X_SCR2, OBJ_OFF_PROTO as u32);
-        for f in [outer, left, right] {
-            a.add_x_uxtw(X_SCR2, X_CAGE, 6);
-            for &hop in &f.prototypes {
-                a.ldr_w(2, X_SCR2, OBJ_OFF_PROTO as u32);
-                shape(a, 2, hop, 0, scalar);
-            }
-            a.ldr_w(2, X_SCR2, OBJ_OFF_PROTO as u32);
-            shape(a, 2, f.field.shape, f.field.slot + 1, scalar);
-            a.ldr_w(2, X_SCR2, off(f.field.slot));
-            a.cbz_w(2, scalar);
-            a.and_w_low_three(0, 2);
-            a.cbnz_w(0, scalar);
-            a.add_x(2, X_CAGE, 2);
-            a.ldrb_w(0, 2, 0);
-            a.cmp_w_imm(0, u32::from(CELL_CLOSURE));
-            a.b_cond(ArmCond::Ne, scalar);
-            a.ldr_w(0, 2, CL_OFF_MOD_ID as u32);
-            a.cmp_w_const(0, 3, self.module);
-            a.b_cond(ArmCond::Ne, scalar);
-            a.ldr_w(0, 2, 4);
-            a.cmp_w_const(0, 3, f.id);
-            a.b_cond(ArmCond::Ne, scalar);
-        }
-        a.ldr_w(3, X_VM, VM_OFF_GLOBAL_OBJ as u32);
-        for f in &sel.path {
-            shape(a, 3, f.shape, f.slot + 1, scalar);
-            a.ldr_w(3, X_SCR2, off(f.slot));
-        }
-        a.and_w_low_three(0, 3);
-        a.cmp_w_imm(0, SV_TAG_SMI);
-        a.b_cond(ArmCond::Ne, scalar);
+        methods(a, &self.method, self.module, scalar);
+        selector(a, sel, scalar);
         a.ldr_w(5, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
         a.add_x_uxtw(X_SCR2, X_CAGE, 6);
         a.b(ready);
@@ -323,7 +362,6 @@ impl Transfer {
     // The verified first copy leaves its receiver header in x6, destination
     // in w8 and packed value in w1. No guest code runs between stores.
     fn chain(&self, a: &mut Arm64Asm<'_>, next: Label, done: Label) {
-        let off = |n: u16| OBJ_OFF_SLOTS as u32 + 4 * u32::from(n);
         #[cfg(test)]
         CHAIN.set(true);
         let row = a.buf.new_label();
@@ -397,10 +435,8 @@ thread_local! {
     static CHAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[test]
-fn guarded_copy_walk_resumes_at_mixed_rows_and_budget_boundaries() {
-    use crate::arch::aarch64::packed::tests::run;
-    let src = r#"
+#[cfg(test)]
+pub(super) const WALK: &str = r#"
 // Keep the global in an inline slot. Global declarations sort by name.
 var A={forward:1};
 function Edge(a,b){this.a=a;this.b=b;this.mode=1;}
@@ -425,7 +461,13 @@ var x={n:1},y={n:2},z={n:3},e=new Edge(x,y),f=new Edge(y,z),log=new Log();
 var a=[log,e,f],g=new Group(a);
 for(var j=0;j<20;j++)e.copy();
 for(var j=0;j<36;j++){x.n=j;g.run();if(z.n!==j)throw 1;}
-// Successful long run, self-copy and a broken chain. On a miss the
+"#;
+
+#[test]
+fn guarded_copy_walk_resumes_at_mixed_rows_and_budget_boundaries() {
+    use crate::arch::aarch64::packed::tests::run;
+    let src = &(WALK.to_owned()
+        + r#"// Successful long run, self-copy and a broken chain. On a miss the
 // current source must be read again before forwarding can restart.
 var nodes=[x,y,z],edges=[e,f];
 for(var k=2;k<36;k++){
@@ -454,7 +496,7 @@ Object.defineProperty(y,'n',{get(){visits++;return 13;},set(v){visits+=v;}});
 check();
 Pair.prototype.from=function(){visits++;return this.b;};
 check();
-"#;
+"#);
     EMITTED.set(false);
     CHAIN.set(false);
     for step in [1, 2, 7, 8, 9, 19, 23, 24, 25, 33, 101, 297, u64::MAX] {

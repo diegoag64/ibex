@@ -2,7 +2,8 @@
 //! Feedback selects candidate shapes. Generated code must check the live
 //! objects and methods and leave the ordinary loop at the first missed row.
 use super::x86_64_ring::{branch, forward, live, number};
-use crate::hir::{CmpOp, HirFunction, HirInst, NumBinOp, Terminator, ValId};
+use crate::hir::{CmpOp, HirFunction, HirInst, HirOp, IntBinOp, NumBinOp, Terminator, ValId};
+use crate::lir::{LirFunction, Loc};
 
 use ibex_bc::decode::{DecodedInst, DecodedOp, DecodedOp::*, decode_all};
 use ibex_heap::{CellHeader, CellKind, ObjectCell};
@@ -451,5 +452,430 @@ impl Sample<'_> {
             selector,
             other.selected,
         ))
+    }
+}
+
+// @ref LLP 0032.003#2.1 — certify an outer counted loop and all nested
+// methods before either backend tries to combine successive passes.
+pub(super) fn can_write(vm: &Vm, shape: u32) -> bool {
+    vm.shapes.all_own_props_writable(shape)
+        && !vm.shapes.is_immutable_proto(shape)
+        && !vm.shapes.is_frozen(shape)
+        && !vm.shapes.is_proto(shape)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Repeat {
+    pub(super) header: usize,
+    pub(super) index: ValId,
+    pub(super) limit: i32,
+    pub(super) first: ValId,
+    pub(super) last: ValId,
+    pub(super) plan: ValId,
+    pub(super) module: u32,
+    pub(super) epoch: u32,
+    pub(super) written: u32,
+    pub(super) slot: u16,
+    pub(super) walk: [Method; 3],
+    pub(super) wrapper: u16,
+    pub(super) access: [Method; 2],
+    pub(super) elements: u16,
+    pub(super) empty: Option<Method>,
+    pub(super) visits: Vec<Method>,
+    #[cfg(target_arch = "x86_64")]
+    pub(super) coefficients: Option<[u16; 2]>,
+    pub(super) selector: Selector,
+    pub(super) output: u16,
+}
+
+impl Sample<'_> {
+    fn shapes(&self, id: u32, ic: u8) -> Option<impl Iterator<Item = u32>> {
+        let pic = self.vm.modules[self.module as usize]
+            .ics_storage
+            .get(id as usize)?
+            .get(ic as usize)?;
+        Some(
+            pic.entries
+                .iter()
+                .map(|e| e.shape_id)
+                .filter(|s| self.stable(*s)),
+        )
+    }
+
+    // this.field.method(index?) -> this.data[index] or this.data.length
+    fn accessor(&self, outer: &Body, indexed: bool) -> Option<(u16, Method, u16)> {
+        let &[
+            LoadThis(me),
+            GetById {
+                dst: child,
+                obj,
+                atom,
+                ..
+            },
+            call,
+            Ret(result),
+        ] = outer.ops.as_slice()
+        else {
+            return None;
+        };
+        if obj != me || indexed && (me == 0 || child == 0) {
+            return None;
+        }
+        let wrapper = self.field(outer.method.recv, atom)?;
+        let (name, ic) = match call {
+            CallProp0 { dst, obj, atom, ic } if !indexed && dst == result && obj == child => {
+                (atom, ic)
+            }
+            CallProp1 {
+                dst,
+                obj,
+                a0: 0,
+                atom,
+                ic,
+            } if indexed && dst == result && obj == child => (atom, ic),
+            _ => return None,
+        };
+        let recv = self.shapes(outer.method.id, ic)?.next()?;
+        let inner = self.body(recv, name, u16::from(indexed))?;
+        let &[
+            LoadThis(me),
+            GetById {
+                dst: data,
+                obj,
+                atom,
+                ..
+            },
+            get,
+            Ret(result),
+        ] = inner.ops.as_slice()
+        else {
+            return None;
+        };
+        if obj != me || indexed && (me == 0 || data == 0) {
+            return None;
+        }
+        match get {
+            GetLength { dst, obj } if !indexed && dst == result && obj == data => {}
+            GetByVal { dst, obj, key: 0 } if indexed && dst == result && obj == data => {}
+            _ => return None,
+        }
+        Some((wrapper, inner.method, self.field(recv, atom)?))
+    }
+
+    fn walk(&self, caller: u32, ic: u8, atom: u16) -> Option<(Body, Body, Body, u16, u8)> {
+        let recv = self.shapes(caller, ic)?.next()?;
+        let body = self.body(recv, atom, 0)?;
+        let &[
+            LoadThis(me),
+            LoadZero(index),
+            CallProp0 {
+                dst: n,
+                obj,
+                atom: size,
+                ..
+            },
+            JLess { a, b, target },
+            Jmp { target: end },
+            CallProp1 {
+                dst: row,
+                obj: again,
+                a0,
+                atom: get,
+                ..
+            },
+            CallProp0 {
+                dst,
+                obj: base,
+                atom: visit,
+                ic,
+            },
+            AddI8N {
+                dst: next,
+                src,
+                imm: 1,
+            },
+            Jmp { target: back },
+            RetUndef,
+        ] = body.ops.as_slice()
+        else {
+            return None;
+        };
+        if [n, row, dst].iter().any(|r| *r == me || *r == index)
+            || me == index
+            || obj != me
+            || again != me
+            || a != index
+            || b != n
+            || target != body.code[5].pc
+            || end != body.code[9].pc
+            || a0 != index
+            || base != row
+            || next != index
+            || src != index
+            || back != body.code[2].pc
+        {
+            return None;
+        }
+        Some((
+            body,
+            self.body(recv, size, 0)?,
+            self.body(recv, get, 1)?,
+            visit,
+            ic,
+        ))
+    }
+}
+
+pub(super) struct Caller {
+    pub(super) header: usize,
+    pub(super) index: ValId,
+    pub(super) limit: i32,
+    pub(super) first: ValId,
+    pub(super) last: ValId,
+    pub(super) plan: ValId,
+    pub(super) written: u32,
+    pub(super) slot: u16,
+    pub(super) ic: u8,
+    pub(super) atom: u16,
+    pub(super) stable: bool,
+}
+
+pub(super) fn outer(vm: &Vm, h: &HirFunction, l: &LirFunction, header: usize) -> Option<Caller> {
+    use HirOp::*;
+    let head = &h.blocks[header];
+    let &[index] = head.params.as_slice() else {
+        return None;
+    };
+    let mut it = live(h, head);
+    let number = it.next()?;
+    if !matches!(number.op, I32ToF64(v) if v == index) {
+        return None;
+    }
+    let boxed = it.next()?;
+    let cmp = it.next()?;
+    let I32Cmp {
+        op: CmpOp::Lt,
+        a,
+        b,
+    } = cmp.op
+    else {
+        return None;
+    };
+    let ConstI32(limit) = h.inst(b).op else {
+        return None;
+    };
+    if a != index
+        || !(2..=1 << 28).contains(&limit)
+        || !matches!(boxed.op, BoxF64(v) if v == number.val)
+        || it.next().is_some()
+        || !matches!(
+            l.val_loc[index.0 as usize],
+            Loc::GpReg(_) | Loc::IntStack(_)
+        )
+    {
+        return None;
+    }
+    let (body, _) = branch(h, head, cmp)?;
+    let body = &h.blocks[body];
+    let mut it = live(h, body);
+    let source = it.next()?;
+    let GuardObjShape {
+        val: first,
+        shape_id: written,
+        min_inline_cap,
+        ..
+    } = source.op
+    else {
+        return None;
+    };
+    let StoreObjSlot { obj, slot, val, .. } = it.next()?.op else {
+        return None;
+    };
+    let CallProp {
+        obj: plan,
+        atom,
+        ic,
+        ref args,
+        ..
+    } = it.next()?.op
+    else {
+        return None;
+    };
+    let sink = it.next()?;
+    let GuardObjShape {
+        val: last,
+        shape_id,
+        min_inline_cap: cap,
+        ..
+    } = sink.op
+    else {
+        return None;
+    };
+    let read = it.next()?;
+    let test = it.next()?;
+    let same = match (&read.op, &test.op) {
+        (
+            LoadObjSlotF64 { obj, slot: s, .. },
+            F64Cmp {
+                op: CmpOp::Neq,
+                a,
+                b,
+            },
+        ) => *obj == sink.val && *s == slot && *a == read.val && *b == number.val,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        (
+            LoadObjSlotI32 {
+                obj,
+                slot: s,
+                overflow: false,
+                ..
+            },
+            I32Cmp {
+                op: CmpOp::Neq,
+                a,
+                b,
+            },
+        ) => *obj == sink.val && *s == slot && *a == read.val && *b == index,
+        _ => false,
+    };
+    if obj != source.val
+        || val != boxed.val
+        || !args.is_empty()
+        || written != shape_id
+        || slot >= min_inline_cap
+        || slot >= cap
+        || h.overflow_caps.contains_key(&written)
+        || !same
+        || it.next().is_some()
+    {
+        return None;
+    }
+    let (_, latch) = branch(h, body, test)?;
+    let latch = &h.blocks[latch];
+    let mut it = live(h, latch);
+    let step = it.next()?;
+    let I32Bin {
+        op: IntBinOp::Add,
+        a,
+        b,
+    } = step.op
+    else {
+        return None;
+    };
+    if a != index
+        || !matches!(h.inst(b).op, ConstI32(1))
+        || !matches!(it.next()?.op, FuelCheck { .. })
+        || it.next().is_some()
+        || !matches!(&latch.term, Terminator::Jump { target, args, is_backedge: true }
+            if target.0 as usize == header && args.as_slice() == [step.val])
+    {
+        return None;
+    }
+    // Only the integer induction parameter is loop-carried. In particular
+    // no recovery, check or call result can be live through re-entry.
+    let live_in = &l.block_live_in[header];
+    if [first, last, plan].iter().any(|v| {
+        !live_in.contains(v)
+            || !matches!(
+                l.val_loc[v.0 as usize],
+                Loc::RootSlot(_) | Loc::GpReg(_) | Loc::IntStack(_)
+            )
+    }) || [head, body, latch]
+        .iter()
+        .any(|bb| live(h, bb).any(|i| live_in.contains(&i.val)))
+        || !vm.shapes.is_valid_id(written)
+        || vm.shapes.is_dict(written)
+        || !can_write(vm, written)
+        || std::env::var_os("IBEX_JIT_NO_BATCH_CHAIN").is_some()
+    {
+        return None;
+    }
+    Some(Caller {
+        header,
+        index,
+        limit,
+        first,
+        last,
+        plan,
+        written,
+        slot,
+        ic,
+        atom,
+        stable: false,
+    })
+}
+
+impl Sample<'_> {
+    pub(super) fn plan(&self, id: u32, caller: Caller) -> Option<Repeat> {
+        let Caller {
+            header,
+            index,
+            limit,
+            first,
+            last,
+            plan,
+            written,
+            slot,
+            ic,
+            atom,
+            stable,
+        } = caller;
+        let view = self.vm.modules[self.module as usize].view();
+        let code = view.function_code(&view.function_meta(id)?)?;
+        if !ibex_bc::decode::distinct_inline_caches(code, &decode_all(code).ok()?) {
+            return None;
+        }
+        let (scan, size, get, visit, ic) = self.walk(id, ic, atom)?;
+        let (wrapper, len, elements) = self.accessor(&size, false)?;
+        let (container, at, data) = self.accessor(&get, true)?;
+        if wrapper != container || elements != data || len.recv != at.recv {
+            return None;
+        }
+        let mut empty = None;
+        let mut found = None;
+        for shape in self.shapes(scan.method.id, ic)? {
+            let Some(body) = self.short_body(shape, visit, 0, if stable { 160 } else { 96 }) else {
+                continue;
+            };
+            if body.ops == [RetUndef] {
+                empty = Some(body.method);
+            } else if found.is_none() {
+                #[cfg(target_arch = "x86_64")]
+                if stable {
+                    found = self
+                        .affine(body, slot)
+                        .map(|(method, selector, out, coeff)| {
+                            (vec![method], selector, out, Some(coeff))
+                        });
+                    continue;
+                }
+                found = self.copies(body, slot).map(|(methods, selector, out)| {
+                    (methods.into(), selector, out, None::<[u16; 2]>)
+                });
+            }
+        }
+        let (visits, selector, output, _coefficients) = found?;
+        Some(Repeat {
+            header,
+            index,
+            limit,
+            first,
+            last,
+            plan,
+            module: self.module,
+            epoch: self.vm.shapes.proto_mutation_epoch,
+            written,
+            slot,
+            walk: [scan.method, size.method, get.method],
+            wrapper,
+            access: [len, at],
+            elements,
+            empty,
+            visits,
+            selector,
+            output,
+            #[cfg(target_arch = "x86_64")]
+            coefficients: _coefficients,
+        })
     }
 }

@@ -330,6 +330,8 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         let mut length = None;
         let mut static_leaves = None;
         let mut recompile_body = Vec::new();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mut members = Vec::new();
         #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
         let mut method_loop = false;
         #[cfg(all(unix, target_arch = "x86_64"))]
@@ -424,7 +426,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                     vm.modules[mod_id as usize].jit_hotness[fn_id as usize] = if method_loop { 6144 } else if readers { 384 } else { 768 };
                     return None;
                 }
-                force_ssa |= readers || method_loop;
+                force_ssa |= readers || method_loop || eligible && crate::arch::aarch64::forward::repeat::candidate(&insts, &mut members);
             }
             let mut try_ssa = finalized_record || force_ssa || (crate::build_cfg::quick_profitability_precheck(&insts)
                 && !(filter && call_heavy(&insts, probe)));
@@ -600,17 +602,15 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             if !recompiling && meta.exc_count == 0 && static_leaves.is_none() {
                 static_leaves = Some(crate::build_inline::type_predicates(vm, mod_id, &insts));
             }
-            if recompiling {
-                recompile_body = insts;
-            }
+            if recompiling { recompile_body = insts; }
         }
         ibex_vm::jit_rt::ensure_jit_root_stack(vm);
         let mut snap = crate::snapshot::FeedbackSnapshot::capture_with_sites(
             vm, mod_id, fn_id, length, &[], static_leaves.unwrap_or_default(),
         );
-        if !recompile_body.is_empty() {
-            snap.discard_stale_global_reads(vm, &recompile_body);
-        }
+        if !recompile_body.is_empty() { snap.discard_stale_global_reads(vm, &recompile_body); }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        for ic in members { snap.ic_hints.remove(&ic); }
         // @ref LLP 0032.001#2.1 — sample more cases before pruning unexplored arms.
         #[cfg(all(unix, target_arch = "x86_64"))]
         if scanner && crate::build_cfg::cold_scanner_feedback(&snap)

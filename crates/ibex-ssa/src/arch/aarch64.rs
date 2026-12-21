@@ -609,6 +609,7 @@ impl<'a> Arm64Emitter<'a> {
         self.buf.bind(lbl);
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         {
+            self.emit_batch(bi);
             self.emit_copy_walk(bi);
             self.emit_predicate_walk(bi);
         }
@@ -958,6 +959,10 @@ impl<'a> Arm64Emitter<'a> {
                 && (args.is_empty() || args.len() == 1 && iteration::calls()
                     && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc) => {
                 self.iterator_method(dst, *obj, *atom, *ic, args.first().copied(), *deopt);
+            }
+            #[cfg(all(target_os = "macos", feature = "jit", target_arch = "aarch64"))]
+            HirOp::TaggedAdd { a, b, deopt, .. } if self.lir.repeated.is_some() && matches!(self.hir.inst(*a).op, HirOp::LoadStr(_)) => {
+                self.iterator_add(dst, *a, *b, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::TaggedAdd { a, b, deopt, .. } if self.iterators && iteration::calls() => {
