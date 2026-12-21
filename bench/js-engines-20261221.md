@@ -1,8 +1,10 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Paired appends and JSON records](#paired-appends-and-json-records-on-arm64) cut ARM64 DeltaBlue CPU by **2.60%** across two experiments and Exact shop’s timed work by **1.72%** without JIT. Since `4e00e064`, ARM64 fixed V8-v7 CPU fell **27.3%** with JIT and application CPU fell **12.18%** without JIT. Ibex won a majority of rounds against both peers on **3/8 V8 workloads and 4/13 applications** with JIT on ARM64 and **6/8 and 3/13** on 450b.
+
 [Reusing loop layouts](#reusing-loop-layouts-in-the-arm64-interpreter) on `9aa963d4` reduced MiniSearch CPU by **3.46%** on the ARM64 interpreter. The 13 applications together used **10.98%** less CPU than the fixed baseline. The change from the parent was inconclusive across the suite.
 
-[The latest full comparison](#comparing-both-arm64-builds-in-the-same-rounds) on `f14b839e` puts Ibex ahead of both peers by majority on **3/8 V8-v7 and 4/13 applications** with JIT on ARM64. On 450b the counts are **5/8 and 3/13**. The interpreter ran Exact shop **9.29% faster** than the JIT on the same three minis.
+[An earlier full comparison](#comparing-both-arm64-builds-in-the-same-rounds) on `f14b839e` puts Ibex ahead of both peers by majority on **3/8 V8-v7 and 4/13 applications** with JIT on ARM64. On 450b the counts are **5/8 and 3/13**. The interpreter ran Exact shop **9.29% faster** than the JIT on the same three minis.
 
 [Record arithmetic and typed array reads](#record-arithmetic-and-typed-array-reads-on-arm64) on `f14b839e` cut spatial indexing CPU by **2–6%** in four runs without JIT. Cumulative CPU fell **26.71%** on fixed V8-v7 with JIT and **11.46%** on the applications without JIT. The upstream RayTrace score was unchanged from the parent.
 
@@ -1146,3 +1148,97 @@ A separate diagnostic kept the same answers and replaced the asynchronous middle
 All 265 ARM64 and 887 x86-64 compiler tests passed, along with Clippy. The new ARM64 test compares pause sequences and final output across 12 fuel settings, including a getter that observes the cleared field and a replaced method that throws. It also passed under GC stress, as did 24 indexed-update tests on Linux. All 72 mutation cases agreed with Bun and Node on output and with the parent on fuel. The ARM64 interpreter passed the opcode check, 247 VM tests and nine dispatch tests under GC stress. All four Linux Lean differential tests passed.
 
 See [armForwardedClear in the raw results](./results-js-engines-20261221.json) for binary and input hashes, paired timings, upstream scores, instruction counts, diagnostic scripts and checks.
+
+## Paired appends and JSON records on ARM64
+
+The largest remaining ARM64 gap in this run was DeltaBlue. Node scored **7.69 times** as high. On 450b Ibex beat both peers in all three DeltaBlue runs. A count of interpreter handler visits points to a specific difference between the Ibex backends.
+
+### Interpreter dispatch on DeltaBlue
+
+| Fixed input | M6 before | M6 after | 450b before |
+|---|---:|---:|---:|
+| DeltaBlue | 59,247,043 | 52,040,801 | 3,125,255 |
+| Splay | 8,039,829 | 8,039,829 | 2,970,386 |
+
+These are entries into instrumented interpreter handlers. One handler can perform several operations. Timing used separate release builds. The M6 now makes **12.16% fewer** visits on DeltaBlue, still **16.65 times** the x86 count. Splay's count did not change.
+
+On 450b, separately disabling direct method calls, following a returned object through a call chain, and paired appends increased DeltaBlue CPU by 244%, 114% and 144% respectively. These controls on the parent interact. Each ran for one rotation, so they identify dependencies and cannot be added to predict ARM savings.
+
+[`2b2d3fc6`](https://github.com/expo/ibex/commit/2b2d3fc6ba0d61b72507eb4021337922eb3f2e0b) lets macOS ARM64 use the existing guarded path for two adjacent calls that append the receiver to arrays. It also handles a pair after a forwarded call. Both wrappers must pass the same checks as on x86. If the second call needs ordinary dispatch, the first write stands. Checking live lengths before each push matters when both fields refer to the same array and execution can pause for fuel.
+
+* In 24 rounds each on D and F, DeltaBlue CPU fell **3.92%** against the parent (95% interval −6.48% to −1.70%), **2.38%** against the same executable with paired appends disabled and **51.53%** against the fixed baseline. Separate counters measured 2.80% fewer retired instructions and 2.37% fewer cycles against the parent.
+* An independent 48-round repeat on D measured −1.74% (−4.75% to +0.58%). The exploratory estimate across all 96 pairs was **−2.60% [−4.74%, −1.18%]**. D contributes three quarters of those pairs. The short full-suite runs varied from +0.83% on D to −4.87% on F.
+
+The next useful experiment is to keep the caller, constructor and subsequent calls using the result in compiled code, with exits for failed guards. The handler counts show how much interpreter work remains. They do not measure time per visit or explain how JSC and V8 compile this code.
+
+### Exact shop without JIT
+
+[`dcd3e67c`](https://github.com/expo/ibex/commit/dcd3e67c8d69179ce7f824d387880a44168d1f12) uses NEON to check 16 bytes at a time when reusing a JSON record layout on ARM64. Escapes, control bytes and non-ASCII input take the ordinary path. The interpreter copies strings of 2–16 bytes with two fixed-width writes inside the destination.
+
+| Exact shop measurement | Rounds per M6 | Change from parent with 95% interval | Change from fixed baseline |
+|---|---:|---:|---:|
+| Time inside JS, 8 iterations | 90 | −1.72% [−2.90%, −0.53%] | −11.61% |
+| Process CPU, 8 iterations | 90 | −0.07% [−1.52%, +0.76%] | −5.81% |
+| Time inside JS, 192 iterations | 60 | −2.15% [−2.54%, −1.55%] | −11.45% |
+| Retired instructions, 192 iterations | 60 | −2.76% [−2.77%, −2.75%] | −11.62% |
+
+All three minis ran both loop lengths. The longer run changes only the timed repetition count and divisor. The short run shows no clear change in whole-process CPU. This tests the Exact shop JavaScript workload on macOS. Device startup, rendering and native integration on iOS and Android remain unmeasured.
+
+### Cumulative change at fixed work
+
+Compare each build with its corresponding build on [`f0ed3ddc`](https://github.com/expo/ibex/commit/f0ed3ddc9d05c1269ba8649dc4ed391df9880cb3) and the unchanged reference [`4e00e064`](https://github.com/expo/ibex/commit/4e00e064809260b5a273c24989a5d0aaaa917743). Each round sums process CPU across all inputs before taking paired median percentage changes. Negative is faster. Brackets give 95% intervals from 4,000 resamples of complete rotations within each host. The V8 screen has just two rotations per host, so those intervals understate uncertainty across runs.
+
+| Platform | Suite | Rounds per host | From parent | From fixed baseline |
+|---|---|---:|---:|---:|
+| M6 JIT, D and F | V8-v7 | 6 | −2.26% [−3.83%, −1.58%] | −27.34% [−27.87%, −26.51%] |
+| M6 JIT, D and F | Applications | 24 | +0.20% [−1.92%, +3.64%] | −0.89% [−2.65%, +0.36%] |
+| M6 interpreter, E | V8-v7 | 6 | −2.24% [−2.47%, −2.00%] | −2.05% [−4.41%, −1.76%] |
+| M6 interpreter, E | Applications | 30 | −0.36% [−0.72%, −0.28%] | −12.18% [−12.31%, −12.10%] |
+| 450b JIT | V8-v7 | 6 | −0.69% [−0.95%, −0.29%] | −0.44% [−0.50%, +0.40%] |
+| 450b JIT | Applications | 24 | −0.67% [−1.26%, +0.26%] | −0.39% [−0.73%, +0.09%] |
+
+On F the first sweep retained the DeltaBlue filter. The table uses the complete rerun for V8-v7 and keeps the extra six DeltaBlue samples separately in the data. Across all applications the interpreter's internal time fell 14.51% from baseline on E. A possible Hono slowdown of 0.86% in the CPU screen was inconclusive in 96 more rounds on D (+0.74%, −3.40% to +4.09%). In 42 additional pairs on 450b, DeltaBlue was flat (−0.23% to +0.24%). RegExp used 3.39% less CPU there. Neither change targeted RegExp, so the cause is uncertain.
+
+### Head to head with Bun 1.5.0 and Node 26.15.1
+
+Each win requires beating both stable releases in the same round. A majority requires more than half of all rounds. Runtimes rotated through each launch position. The upstream V8-v7 scores below are medians, higher is better. D and F each ran three rounds. 450b ran three. The overall score is excluded from item counts.
+
+| V8-v7 | M6 Ibex | Bun | Node | Wins / 6 | 450b Ibex | Bun | Node | Wins / 3 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Richards | 16,650.5 | 69,379.5 | 71,709 | 0 | 46,136 | 44,456 | 36,707 | **2** |
+| DeltaBlue | 22,186 | 99,557 | 170,614 | 0 | 97,491 | 65,708 | 89,160 | **3** |
+| Crypto | 31,515.5 | 91,762 | 72,239 | 0 | 57,629 | 53,973 | 47,578 | **3** |
+| RayTrace | 33,155 | 224,328 | 178,707 | 0 | 76,219 | 108,778 | 104,708 | 0 |
+| EarleyBoyer | 22,124 | 111,741 | 124,254 | 0 | 56,112 | 71,901 | 71,846 | 0 |
+| RegExp | 41,663.5 | 27,334.5 | 18,120 | **5** | 18,930 | 18,183 | 10,494 | **3** |
+| Splay | 50,447 | 44,551.5 | 34,899 | **4** | 44,347 | 25,861 | 43,753 | **2** |
+| NavierStokes | 76,723 | 53,519 | 58,143.5 | **6** | 68,196 | 42,993 | 48,282 | **3** |
+| Score | 32,763.5 | 73,426.5 | 73,371.5 | 0 | 53,023 | 47,439 | 46,896 | **3** |
+
+Ibex won **3/8** items on ARM64 and **6/8** on x86. Both Splay on ARM64 and Richards on x86 were one round away from losing their majority. These are small samples.
+
+The application table reports median milliseconds inside the timed code, lower is better. Peer columns show the lower of Bun's and Node's medians on that host. E ran Bun, Node, both Ibex configurations and both fixed references in the same 30 rounds. 450b ran 32 rounds with the JIT, the fixed JIT reference and both peers.
+
+| Application | M6 JIT | Wins / 30 | M6 interpreter | Wins / 30 | M6 best peer | 450b JIT | Wins / 32 | 450b best peer |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 8.687 | 6 | 8.470 | 9 | 7.114 | 12.751 | **21** | 13.008 |
+| react-dom-ssr | 21.514 | 3 | 19.337 | 5 | 13.616 | 42.444 | 0 | 30.702 |
+| edge-api-hono | 4.282 | **21** | 3.901 | **23** | 4.542 | 11.204 | 1 | 9.535 |
+| graphql-engine | 30.646 | 4 | 28.083 | 9 | 24.240 | 45.847 | **22** | 48.281 |
+| search-etl-minisearch | 24.302 | 14 | 29.480 | 4 | 24.490 | 45.050 | 8 | 42.182 |
+| css-linter-postcss | 17.688 | 4 | 17.010 | 5 | 10.273 | 30.291 | 0 | 21.683 |
+| prettier-format-js | 72.845 | 2 | 66.344 | 2 | 45.050 | 118.878 | 0 | 99.092 |
+| async-sse-pipeline | 3.762 | 8 | 3.650 | 9 | 2.900 | 7.901 | 0 | 5.880 |
+| protocols-msgpack-xml-csv | 36.063 | 2 | 39.213 | 3 | 20.063 | 53.013 | 0 | 40.550 |
+| spatial-delaunay-rbush | 21.348 | 5 | 31.369 | 2 | 14.721 | 26.649 | 0 | 21.593 |
+| exact3-shop-page | 0.207 | **20** | 0.181 | **26** | 0.209 | 0.435 | 14 | 0.449 |
+| server-access-log | 0.430 | **26** | 0.410 | **22** | 0.498 | 0.977 | **29** | 1.198 |
+| server-position-feed | 0.475 | **26** | 0.697 | 3 | 0.532 | 1.214 | 1 | 0.999 |
+
+The M6 JIT won **4/13** applications and the interpreter won **3/13**. The x86 JIT won **3/13**. MiniSearch on the M6 JIT and Exact shop on 450b both edged ahead on standalone medians but missed a majority of paired wins. Across all 13 applications on E the M6 JIT's timed total **increased 1.79%** from the fixed baseline (+0.09% to +3.60%). The large cumulative gain on fixed V8-v7 has yet to carry over to applications with JIT.
+
+### Verification
+
+The JIT builds passed 304 ARM64 and 298 x86 VM tests plus handler width checks. The ARM64 interpreter passed 248 VM tests. All three builds passed Clippy, three out-of-memory and fuel fuzz tests each, and focused GC stress tests. On D, 70 variants agreed with the parent on output and fuel and with Bun and Node on output. The JSON tests cover all byte values at each position through offset 66 and check copy boundaries.
+
+See [armAppendAndRecord in the raw results](./results-js-engines-20261221.json) for input and binary hashes, commands, samples in launch order, handler counts and validation details.
