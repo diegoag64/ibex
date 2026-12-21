@@ -280,9 +280,7 @@ L_jtrue_body:
         /* @ref LLP 0032.003#2.3 — charge the fast for-of edge before entering a region. */
         if (sh_rel <= 0 && vm->jit_loops) goto L_jmp_body;
 #endif
-        if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
-            REFILL_BUDGET_AT(ip + sh_rel);
-        }
+        if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + sh_rel); }
         NEXT_AT(ip + sh_rel);
     }
     NEXT_AT(sh_next);
@@ -399,12 +397,15 @@ L_jstrict_eq_body: {
         if (sh_rel <= 0 && __builtin_expect(--budget == 0u, 0)) {
             REFILL_BUDGET_AT(ip + sh_rel);
         }
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
-        /* @ref LLP 0032.003#2.3 — forward entry before a pair of key scans. */
-        if (sh_rel > 0 && ip[sh_rel] == OP_GET_GLOBAL_BY_ID8 && vm->jit_loops) {
-            ip += sh_rel;
-            sh_u32 = fp->fn_id;
-            goto L_try_jit_region;
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS)
+        /* @ref LLP 0004#enumerable-record-comparisons — forward entry before a pair of key scans. */
+        if (sh_rel > 0 && ip[sh_rel] == OP_GET_GLOBAL_BY_ID8) {
+#ifdef IBEX_JIT
+            if (vm->jit_loops) { ip += sh_rel; sh_u32 = fp->fn_id; goto L_try_jit_region; }
+#else
+            const uint8_t *exit = ibex_compare_records(vm, fp, ip + sh_rel, &budget);
+            if (exit) NEXT_AT(exit);
+#endif
         }
 #endif
         NEXT_AT(ip + sh_rel);

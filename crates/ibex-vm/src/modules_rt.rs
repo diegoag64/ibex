@@ -523,10 +523,7 @@ impl Vm {
         if m.verified[idx] {
             return Ok(m.funcs[idx].code);
         }
-        let view = ModuleView {
-            bytes: &m.bytes,
-            header: m.header,
-        };
+        let view = ModuleView { bytes: &m.bytes, header: m.header };
         // @ref LLP 0007.012#2.3 — reuse the complete child proof in this
         // module only. First entry still installs caches and classifies code.
         #[cfg(feature = "jit")]
@@ -556,7 +553,12 @@ impl Vm {
             }
         }
         #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
-        crate::rest_index::classify(&mut m.funcs[idx], code, m.func_metas[idx].exc_count);
+        {
+            let f = &mut m.funcs[idx];
+            let handlers = m.func_metas[idx].exc_count;
+            crate::rest_index::classify(f, code, handlers);
+            crate::record_diff::classify(f, code, handlers);
+        }
         m.funcs[idx].code = ptr;
         m.verified[idx] = true;
         Ok(ptr)
@@ -576,10 +578,7 @@ impl Vm {
         if idx >= m.funcs.len() {
             return Err(format!("fn_id {fn_id} out of bounds"));
         }
-        let view = ModuleView {
-            bytes: &m.bytes,
-            header: m.header,
-        };
+        let view = ModuleView { bytes: &m.bytes, header: m.header };
         let code = view
             .function_code(&m.func_metas[idx])
             .ok_or_else(|| format!("fn#{fn_id} code out of bounds"))?;

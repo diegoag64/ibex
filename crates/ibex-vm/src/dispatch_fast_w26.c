@@ -1320,3 +1320,27 @@ uint32_t ibex_write_rows(VmState *vm, CallFrame *fp, const uint8_t *test, uint32
     return vm->fuel_budget_left - 2u;
 }
 #endif
+
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+#include "dispatch_record_diff.h"
+/* @ref LLP 0004#enumerable-record-comparisons — read only the two verified
+ * compact calls. A miss leaves all guest registers and fuel unchanged. */
+const uint8_t *ibex_compare_records(VmState *vm, CallFrame *fp, const uint8_t *ip, uint32_t *budget) {
+    enum { COMPARE_RECORDS = 36 }; /* record_diff.rs */
+    if (fp->mod_id != vm->cur_module_id || fp->fn_id >= vm->num_funcs) return NULL;
+    const FuncExecMeta *f = &vm->funcs[fp->fn_id];
+    uint32_t data = f->init_data;
+    uint32_t fused = (uint32_t)f->init_kind - COMPARE_RECORDS;
+    if (fused > 2u || ip != f->code + (uint8_t)data) return NULL;
+    const uint8_t *method = ip + OP_LEN_GET_GLOBAL_BY_ID8;
+    const uint8_t *left = method + OP_LEN_GET_BY_ID8;
+    const uint8_t *right = left + OP_LEN_GET_BY_ID8 + OP_LEN_CALL_THIS1 + OP_LEN_GET_GLOBAL_BY_ID8 + OP_LEN_GET_BY_ID8;
+    const Pic4 *ics = f->ics;
+    uint64_t *regs = fp->regs;
+    uint32_t skip = data >> 24;
+    if (!ibex_aot_record_differences(vm, vm->cage_base, &ics[ip[3]], &ics[method[4]], method[3],
+            regs[left[2]], &ics[left[4]], regs[right[2]], &ics[right[4]], skip ? vm->mod_strings[skip - 1] : 0u,
+            skip != 0, fused, &regs[(uint8_t)(data >> 16)], budget)) return NULL;
+    return ip + (uint8_t)(data >> 8);
+}
+#endif

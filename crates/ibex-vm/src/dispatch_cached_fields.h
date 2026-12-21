@@ -1102,6 +1102,7 @@ enum {
                  OP_LEN_CALL_THIS1 + OP_LEN_INC_DEC + OP_LEN_JMP8
 };
 uint32_t ibex_write_rows(VmState *, CallFrame *, const uint8_t *, uint32_t);
+const uint8_t *ibex_compare_records(VmState *, CallFrame *, const uint8_t *, uint32_t *);
 
 enum {
     ROW_ENTER = OP_LEN_JLESS8 + OP_LEN_JMP8,

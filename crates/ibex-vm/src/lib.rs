@@ -67,6 +67,8 @@ pub mod modules_rt;
 #[cfg(all(target_arch = "aarch64", any(not(feature = "jit"), target_os = "macos")))]
 #[doc(hidden)]
 pub mod rest_index;
+#[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+mod record_diff;
 pub mod object;
 pub mod object_es2024;
 mod object_fast;
