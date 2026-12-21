@@ -643,3 +643,64 @@ fn map_lookup_rechecks_live_keys_values_and_methods() {
         assert_eq!(run(source, step), run(&reference, step), "step {step}");
     }
 }
+
+#[test]
+fn numeric_callback_rechecks_live_inputs_and_fuel() {
+    // @ref LLP 0032.003#2.3 — a forward branch forces ordinary dispatch
+    // without adding a guest call or a backedge.
+    let src = r#"
+        const evaluate = (a, b, c, d, {weight, scale, extra}) => {
+            return Math.abs(a - b) * scale + weight / c + extra * d;
+        };
+        const cfg = {weight: 1.25, scale: 2, extra: 1};
+        function show(o, c) { print(evaluate(1, 3, c, 2, o)); }
+        for (let i = 0; i < 24; i++) show(cfg, 2);
+        cfg.weight = 2.5;
+        show(cfg, 2);
+        show({weight: 1, scale: 2, extra: 0}, 2);
+        show(cfg, 0); show(cfg, -0); show(cfg, NaN);
+        cfg.scale = {valueOf() { print('coerce'); return 3; }};
+        show(cfg, 2);
+        cfg.scale = 4;
+        show(cfg, 2);
+        const abs = Math.abs;
+        Math.abs = Math.sqrt;
+        show(cfg, 2);
+        Math.abs = function(x) { print('custom'); return x; };
+        show(cfg, 2);
+        Math.abs = abs;
+        show(cfg, 2);
+        const original = Math;
+        Math = {abs: Math.sqrt};
+        show(cfg, 2);
+        Math = original;
+        show(cfg, 2);
+        const alternate = {scale: 4, extra: 1, weight: 5};
+        show(alternate, 2); show(cfg, 2);
+        Object.defineProperty(Math, 'abs', {get() { print('method'); return abs; }});
+        show(cfg, 2);
+        Object.defineProperty(cfg, 'weight', {get() { throw 37; }});
+        try { show(cfg, 2); } catch (x) { print('caught', x); }
+        try { show(null, 2); } catch (x) { print('null input'); }
+    "#;
+    let scalar = src.replace(
+        "return Math.abs",
+        "if (a === 744) return c; return Math.abs",
+    );
+    let expected = run(&scalar, u64::MAX);
+    for marker in [
+        "coerce",
+        "custom",
+        "method",
+        "caught 37",
+        "null input",
+        "-Infinity",
+    ] {
+        assert_eq!(expected.0.matches(marker).count(), 1, "{marker}");
+    }
+    for step in [1, 2, 3, 7, 17, 101, u64::MAX] {
+        let actual = run(src, step);
+        assert_eq!(actual.0, expected.0);
+        assert_eq!(actual, run(&scalar, step));
+    }
+}

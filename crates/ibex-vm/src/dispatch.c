@@ -25,7 +25,6 @@
 #ifdef IBEX_LASER_ARITH_DISPATCH
 #include "dispatch_arith_laser.h"
 #endif
-
 #include "dispatch_mega.h"
 
 #if defined(IBEX_ARM64_INTERP_FAST_PATHS)
@@ -98,6 +97,7 @@ static __attribute__((noinline)) int ibex_try_getter_entry(
 }
 
 #include "dispatch_cached_fields.h"
+#include "dispatch_numeric.h"
 
 static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     const VmState *vm,
@@ -1035,6 +1035,7 @@ int32_t ibex_dispatch_enter(
     uint64_t *frame_regs;
     const uint8_t *frame_code;
 #elif defined(__aarch64__) && !defined(IBEX_JIT)
+    NumericMemo numeric = {0};
     DistancePlan distance_plan = {0};
     PrefixPlan prefix_plan = {0};
     KeyFilterPlan filter_plan = {0};

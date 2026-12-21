@@ -557,6 +557,10 @@
         if (__builtin_expect(v != ETAG_UNDEFINED && v != ETAG_NULL, 1)) {
             const uint8_t *next = ip + OP_LEN_REQUIRE_OBJECT;
             if (*next == OP_GET_BY_ID8 && next[2] == ip[1]) {
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+                const uint8_t *ret = numeric_return(vm, fp, ip, regs, &numeric);
+                if (ret) NEXT_AT(ret);
+#endif
                 next = unpack_fields(cage, ics, regs, next, ip[1]);
             }
             NEXT_AT(next);
