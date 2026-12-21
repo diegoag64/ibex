@@ -345,6 +345,12 @@ typedef struct {
     uint64_t args;
 } PrefixPlan;
 
+/* @ref LLP 0032.003#2.3 — the jump skips one increment. Keep these
+ * widths with the loop decoder, separate from the preceding addition. */
+IBEX_ALWAYS_INLINE int starts_prefix_loop(const uint8_t *jump) {
+    return *jump == OP_JMP8 && jump[1] == OP_LEN_JMP8 + OP_LEN_ADD_I8_N;
+}
+
 /* @ref LLP 0032.003#2.3 — the first jump targets the test. Prove the
  * entire body before caching its register layout for this dispatch. */
 static __attribute__((noinline)) int prepare_prefix(PrefixPlan *plan, const uint8_t *jump) {

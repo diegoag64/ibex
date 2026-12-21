@@ -180,7 +180,7 @@ L_add_after_one:
         goto L_try_jit_region;
     }
 #else
-    if (*ip == OP_JMP8 && ip[1] == OP_LEN_JMP8 + OP_LEN_ADD_I8_N &&
+    if (starts_prefix_loop(ip) &&
         (prefix_plan.head == ip || prepare_prefix(&prefix_plan, ip))) {
         vm->fuel_budget_left = budget;
         if (ibex_compare_prefix(vm, regs, prefix_plan.args)) {
