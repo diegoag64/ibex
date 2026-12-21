@@ -137,6 +137,7 @@ The value crate keeps an independent conversion for `toExponential()` without a 
   - Inline slot capacity fixed by root shape (object literal count, constructor instance shape, or 4 inline slots for `{}`), with an overflow `SmallValue` array beyond inline capacity.
   - Hermes-style lazy property map + map stealing on transition; dictionary mode past 64 properties or non-tail deletion.
   - Class flags pack `dictionary_mode`, `has_index_like_props`, `may_have_accessor`, `frozen`, and `immutable_prototype` into one byte.
+- **Own enumerable attributes.** For an ordinary object, `Object.prototype.propertyIsEnumerable` converts the key first and then reads the rooted receiver's current shape. A key conversion may run guest code, mutate the descriptor or move the object. Read the enumerable bit directly, including for accessors and dictionary entries, without building a temporary descriptor object. On a missing entry, check for a boxed string's virtual UTF-16 index. Proxies and other exotic receivers retain their existing descriptor lookup.
 - **Polymorphic inline caches (PICs):**
   - Per-function side table (`IcSlot`): inline **4-entry polymorphic cache** (`[(ShapeId, u32 slot_or_proto_info); 4]`), falling back to a small realm-wide megamorphic cache before slow lookup.
   - **Prototype-chain hits ALWAYS validate `proto_epoch`** (one load + compare): even when the cached holder is an immutable intrinsic, an intermediate mutable prototype could acquire a shadowing property, so holder immutability never skips the epoch check.

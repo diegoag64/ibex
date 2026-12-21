@@ -235,6 +235,64 @@ fn typed_array_array_buffer_and_iterator_es2024_edge_cases() {
 }
 
 #[test]
+fn enumerable_queries_read_the_live_descriptor_after_key_coercion() {
+    let out = eval_str(r#"
+        const enumerable = (o, k) => Object.prototype.propertyIsEnumerable.call(o, k);
+        const o = Object.create({inherited: 1});
+        const sym = Symbol();
+        o[sym] = 1;
+        let gets = 0;
+        Object.defineProperty(o, "x", {
+            get() { ++gets; return 42; }, configurable: true, enumerable: true
+        });
+        if (!enumerable(o, "x") || !enumerable(o, sym) || enumerable(o, "inherited"))
+            throw "own";
+        const key = { [Symbol.toPrimitive](hint) {
+            if (hint !== "string") throw "hint";
+            Object.defineProperty(o, "x", {enumerable: false});
+            return "x";
+        }};
+        if (enumerable(o, key) || gets !== 0) throw "coercion";
+        delete o.x;
+        if (enumerable(o, "x")) throw "deleted";
+        o.x = 3;
+        Object.freeze(o);
+        if (!enumerable(o, "x") || !enumerable(o, sym)) throw "frozen";
+        const d = {};
+        for (let i = 0; i < 272; ++i) d["k" + i] = i;
+        if (!enumerable(d, "k200")) throw "dictionary";
+        delete d.k200;
+        if (enumerable(d, "k200")) throw "deleted dictionary entry";
+        Object.defineProperty(d, "k200", {value: 7});
+        if (enumerable(d, "k200")) throw "added dictionary entry";
+        return "ok";
+    "#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn enumerable_queries_preserve_exotic_keys_traps_and_throw_order() {
+    let out = eval_str(r#"
+        const enumerable = (o, k) => Object.prototype.propertyIsEnumerable.call(o, k);
+        const boxed = new String("abc");
+        if (!enumerable(boxed, 2) || enumerable(boxed, "length") || enumerable(boxed, "3"))
+            throw "boxed";
+        if (!enumerable([1], 0) || enumerable([], "length")) throw "array";
+        let calls = 0;
+        const proxy = new Proxy({}, { getOwnPropertyDescriptor(target, key) {
+            ++calls;
+            if (key === "x") return {configurable: true, enumerable: true, value: 5};
+        }});
+        if (!enumerable(proxy, "x") || enumerable(proxy, "z") || calls !== 2) throw "proxy";
+        const badKey = { toString() { throw 17; } };
+        try { enumerable(null, badKey); throw "accepted"; }
+        catch (e) { if (e !== 17) throw e; }
+        return "ok";
+    "#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
 fn object_proto_legacy_accessors_and_function_subclasses() {
     let out = eval_str(
         r#"
