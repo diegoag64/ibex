@@ -533,8 +533,13 @@ pub fn alloc_rust_string(
     if is_all_ascii(s.as_bytes()) {
         return alloc_ascii_string(heap, s.as_bytes(), roots);
     }
-    let units: Vec<u16> = s.encode_utf16().collect();
-    alloc_utf16_string(heap, &units, roots)
+    // Count surrogate pairs as two units to avoid resizing when boxing the payload.
+    let units = s.chars().count() + s.bytes().filter(|&b| b >= 0xf0).count();
+    let mut bytes = Vec::with_capacity(units * 2);
+    for unit in s.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    alloc_utf16_raw_bytes(heap, bytes, roots)
 }
 
 /// Allocate a 2-byte UTF-16 string on the heap from owned little-endian UTF-16 bytes.
@@ -551,8 +556,7 @@ pub fn alloc_utf16_raw_bytes(
         0
     };
     if byte_len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
-        let sz = string_inline_size(byte_len);
-        let ptr = heap.alloc_gc(sz, roots)?;
+        let ptr = heap.alloc_gc(string_inline_size(byte_len), roots)?;
         unsafe {
             let raw = heap.ptr_to_raw(ptr);
             let cell = raw as *mut StringInlineCell;
@@ -560,11 +564,8 @@ pub fn alloc_utf16_raw_bytes(
                 CellHeader::new(CellKind::StringInline, FLAG_TWO_BYTE, 0, unit_len as u32);
             (*cell).hash = hash;
             (*cell).byte_len = byte_len as u32;
-            core::ptr::copy_nonoverlapping(
-                raw_bytes.as_ptr(),
-                raw.add(core::mem::size_of::<StringInlineCell>()),
-                byte_len,
-            );
+            let dst = raw.add(core::mem::size_of::<StringInlineCell>());
+            core::ptr::copy_nonoverlapping(raw_bytes.as_ptr(), dst, byte_len);
         }
         Ok(ptr)
     } else {
