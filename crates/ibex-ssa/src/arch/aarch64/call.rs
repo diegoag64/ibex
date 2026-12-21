@@ -348,6 +348,37 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(&mut self.buf);
         // Keep X5 (callee) and X6 (receiver) live for the compact helper.
         a.ldr_w(FID, X_SCR2, 4);
+        #[cfg(target_os = "macos")]
+        let indexed = if let [item] = args && let Some(p) = self.lir.indexed_updates.iter().find(|p| p.pc == pc) {
+            // @ref LLP 0032.003#2.1 — include both nested calls in the
+            // preflight. X5 stays live and X13 saves the outer receiver.
+            let ready = a.buf.new_label();
+            let basic = a.buf.new_label();
+            a.mov_x(13, 6);
+            a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+            for depth in [2, X_SCR1] {
+                a.cmp_w_imm(depth, C_AOT_MAX_DEPTH - 2);
+                a.b_cond(ArmCond::Cs, basic);
+            }
+            a.add_x_imm(0, X_FP, 3 * SIZE_CALL_FRAME as u32);
+            a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+            a.cmp_x(0, 1);
+            a.b_cond(ArmCond::Cs, basic);
+            check_child_space(&mut a, p.regs, basic);
+            self.load_gp(7, *item);
+            a = Arm64Asm::new(&mut self.buf);
+            p.emit(&mut a, basic);
+            a.b(ready);
+            a.buf.bind(basic);
+            a.mov_x(6, 13);
+            a.ldr_w(X_SCR0, X_VM, VM_OFF_CUR_MODULE_ID as u32);
+            a.ldr_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
+            a.add_x_uxtw(X_SCR2, X_CAGE, 5);
+            a.ldr_w(FID, X_SCR2, 4);
+            Some(ready)
+        } else {
+            None
+        };
         // @ref LLP 0032.003#2.1 — closure_from_object checked X5 and the
         // caller checked JIT depth. Preserve X5 and X6 for the compact helper.
         #[cfg(target_os = "macos")]
@@ -409,7 +440,7 @@ impl Arm64Emitter<'_> {
         #[cfg(not(target_os = "macos"))]
         let selected = None;
         #[cfg(target_os = "macos")]
-        let mut selected = None;
+        let mut selected = indexed;
         #[cfg(target_os = "macos")]
         if let [lhs, rhs] = args && let Some(p) = self.lir.mismatch.as_deref().copied().filter(|p| p.pc == pc) {
             let ready = a.buf.new_label();

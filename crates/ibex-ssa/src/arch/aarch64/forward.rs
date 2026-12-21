@@ -1,5 +1,6 @@
 //! @ref LLP 0032.002#2.2 — keep both frames but enter the child directly.
 use super::*;
+pub(crate) mod indexed;
 pub(crate) mod transfer;
 mod returned;
 pub(crate) mod roots;
@@ -526,6 +527,42 @@ pub(crate) struct Append {
 }
 
 impl Append {
+    // X4 is the first node, X6 the item and X8 the global object.
+    // Return the destination in X10 and the backedge count in W12.
+    fn tail(self, a: &mut Arm64Asm<'_>, miss: Label) {
+        use ibex_value::SmallValue;
+        let last = a.buf.new_label();
+        let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.slot);
+        let node = a.buf.new_label();
+        a.mov_w(12, X_ZR);
+        a.buf.bind(node);
+        a.cmp_w(4, 6);
+        a.b_cond(ArmCond::Eq, miss);
+        self.header(a, 4, 10, miss);
+        a.ldr_w(2, 10, offset);
+        a.cmp_w_imm(2, SmallValue::NULL.0);
+        a.b_cond(ArmCond::Eq, last);
+        a.cmp_w_imm(2, SV_UNDEFINED_BITS);
+        if self.pair {
+            a.b_cond(ArmCond::Eq, last);
+            a.cbnz_w(12, miss);
+            a.mov_imm64(12, 1);
+            a.mov_w(4, 2);
+            a.b(node);
+        } else {
+            a.b_cond(ArmCond::Ne, miss);
+        }
+        a.buf.bind(last);
+        // No write on a guard miss, including the old-to-young case.
+        a.ldr_w(0, X_VM, VM_OFF_NURSERY_START as u32);
+        a.ldr_w(1, X_VM, VM_OFF_NURSERY_SIZE as u32);
+        a.sub_w(2, 4, 0);
+        a.sub_w(3, 6, 0);
+        a.cmp_w(2, 1);
+        a.ccmp_w(3, 1, 2, ArmCond::Cs);
+        a.b_cond(ArmCond::Cc, miss);
+    }
+
     pub(crate) fn select(
         vm: &ibex_vm::Vm,
         module: u32,
@@ -637,7 +674,6 @@ impl Append {
         use ibex_value::SmallValue;
         let done = a.buf.new_label();
         let empty = a.buf.new_label();
-        let last = a.buf.new_label();
         let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.slot);
         #[cfg(test)]
         APPEND_EMITTED.set(true);
@@ -658,34 +694,7 @@ impl Append {
         a.cmp_pointer_tag(7, 0, VAL_PTAG_OBJECT);
         a.b_cond(ArmCond::Ne, miss);
         a.mov_w(4, 7);
-        let node = a.buf.new_label();
-        a.mov_w(12, X_ZR);
-        a.buf.bind(node);
-        a.cmp_w(4, 6);
-        a.b_cond(ArmCond::Eq, miss);
-        self.header(a, 4, 10, miss);
-        a.ldr_w(2, 10, offset);
-        a.cmp_w_imm(2, SmallValue::NULL.0);
-        a.b_cond(ArmCond::Eq, last);
-        a.cmp_w_imm(2, SV_UNDEFINED_BITS);
-        if self.pair {
-            a.b_cond(ArmCond::Eq, last);
-            a.cbnz_w(12, miss);
-            a.mov_imm64(12, 1);
-            a.mov_w(4, 2);
-            a.b(node);
-        } else {
-            a.b_cond(ArmCond::Ne, miss);
-        }
-        a.buf.bind(last);
-        // No write on a guard miss, including the old-to-young case.
-        a.ldr_w(0, X_VM, VM_OFF_NURSERY_START as u32);
-        a.ldr_w(1, X_VM, VM_OFF_NURSERY_SIZE as u32);
-        a.sub_w(2, 4, 0);
-        a.sub_w(3, 6, 0);
-        a.cmp_w(2, 1);
-        a.ccmp_w(3, 1, 2, ArmCond::Cs);
-        a.b_cond(ArmCond::Cc, miss);
+        self.tail(a, miss);
         a.sub_w(fuel, fuel, 12);
         a.mov_imm64(0, u64::from(SmallValue::NULL.0));
         a.str_w(0, 9, offset);
@@ -911,6 +920,18 @@ impl Selection {
         })
     }
     pub(super) fn emit(self, a: &mut Arm64Asm<'_>, fid: u32, fuel: u32, miss: Label) {
+        self.emit_charged(a, fid, fuel, 2, None, miss);
+    }
+
+    fn emit_charged(
+        self,
+        a: &mut Arm64Asm<'_>,
+        fid: u32,
+        fuel: u32,
+        ticks: u32,
+        append: Option<indexed::Link>,
+        miss: Label,
+    ) {
         use ibex_value::SmallValue;
         #[cfg(test)]
         SELECTION_EMITTED.set(true);
@@ -936,7 +957,16 @@ impl Selection {
         a.cmp_w_imm(0, SmallValue::NULL.0);
         a.b_cond(ArmCond::Eq, empty);
         a.cmp_w_imm(0, SV_UNDEFINED_BITS);
-        a.b_cond(ArmCond::Ne, miss);
+        let done = append.map(|link| {
+            a.b_cond(ArmCond::Eq, empty);
+            let done = a.buf.new_label();
+            link.emit(a, miss);
+            a.b(done);
+            done
+        });
+        if done.is_none() {
+            a.b_cond(ArmCond::Ne, miss);
+        }
         a.buf.bind(empty);
         a.ldr_w(0, X_VM, VM_OFF_GLOBAL_OBJ as u32);
         a.cmp_w(0, 6);
@@ -945,7 +975,7 @@ impl Selection {
         a.cmp_w_const(0, 1, self.epoch);
         a.b_cond(ArmCond::Ne, miss);
         a.ldr_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
-        a.cmp_w_imm(fuel, 2);
+        a.cmp_w_imm(fuel, ticks);
         a.b_cond(ArmCond::Ls, miss);
         a.cmp_pointer_tag(7, 0, VAL_PTAG_OBJECT);
         a.b_cond(ArmCond::Ne, miss);
@@ -959,37 +989,13 @@ impl Selection {
         a.cmp_w(2, 1);
         a.ccmp_w(3, 1, 2, ArmCond::Cs);
         a.b_cond(ArmCond::Cc, miss);
-        // Reload the direct holder's method before committing the receiver write.
-        a.ldr_w(0, X_SCR2, OBJ_OFF_PROTO as u32);
-        a.cbz_w(0, miss);
-        a.add_x(0, X_CAGE, 0);
-        a.ldrb_w(1, 0, 0);
-        a.cmp_w_imm(1, CELL_OBJECT as u32);
-        a.b_cond(ArmCond::Ne, miss);
-        let base = if self.holder_is_overflow {
-            a.ldr_w(0, 0, OBJ_OFF_OVERFLOW as u32);
-            a.cbz_w(0, miss);
-            a.add_x(0, X_CAGE, 0);
-            a.ldr_w(1, 0, SVA_OFF_LEN as u32);
-            SVA_OFF_DATA
-        } else {
-            a.ldrh_w(1, 0, 2);
-            OBJ_OFF_SLOTS
-        };
-        a.cmp_w_imm(1, self.holder_slot as u32);
-        a.b_cond(ArmCond::Ls, miss);
-        a.ldr_w(0, 0, base as u32 + 4 * self.holder_slot as u32);
-        a.cbz_w(0, miss);
-        a.and_w_low_three(1, 0);
-        a.cbnz_w(1, miss);
-        a.add_x(0, X_CAGE, 0);
-        a.ldrb_w(1, 0, 0);
-        a.cmp_w_imm(1, CELL_CLOSURE as u32);
-        a.b_cond(ArmCond::Ne, miss);
-        a.ldr_w(1, 0, CL_OFF_MOD_ID as u32);
-        a.cmp_w_const(1, 2, self.module);
-        a.b_cond(ArmCond::Ne, miss);
-        a.ldr_w(3, 0, 4);
+        load_child(
+            a,
+            self.holder_is_overflow,
+            self.holder_slot,
+            self.module,
+            miss,
+        );
         a.ldr_w(1, X_SCR2, offset(self.left));
         a.mov_x(X_SCR0, 8);
         a.cbz_w(8, miss);
@@ -1008,12 +1014,15 @@ impl Selection {
         a.buf.bind(yes);
         a.mov_x(8, 6);
         a.buf.bind(chosen);
-        // Spend the wrapper tick locally. The child publishes both ticks
+        // Reserve the outer ticks locally. The child publishes all ticks
         // only after its own target and operand guards succeed.
-        a.sub_w_imm(fuel, fuel, 1);
+        a.sub_w_imm(fuel, fuel, ticks - 1);
         self.update.emit(a, 3, fuel, miss);
         a.str_w(7, 0, offset(self.store));
         a.mov_x(X_SCR2, 8);
+        if let Some(done) = done {
+            a.buf.bind(done);
+        }
     }
 }
 
@@ -1090,4 +1099,38 @@ print(bag.send(item)===null,calls,node.flags);
     {
         assert!(SELECTION_EMITTED.get());
     }
+}
+
+fn load_child(a: &mut Arm64Asm<'_>, overflow: bool, slot: u16, module: u32, miss: Label) {
+    // Reload the direct holder's method before committing the receiver write.
+    a.ldr_w(0, X_SCR2, OBJ_OFF_PROTO as u32);
+    a.cbz_w(0, miss);
+    a.add_x(0, X_CAGE, 0);
+    a.ldrb_w(1, 0, 0);
+    a.cmp_w_imm(1, CELL_OBJECT as u32);
+    a.b_cond(ArmCond::Ne, miss);
+    let base = if overflow {
+        a.ldr_w(0, 0, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(0, miss);
+        a.add_x(0, X_CAGE, 0);
+        a.ldr_w(1, 0, SVA_OFF_LEN as u32);
+        SVA_OFF_DATA
+    } else {
+        a.ldrh_w(1, 0, 2);
+        OBJ_OFF_SLOTS
+    };
+    a.cmp_w_imm(1, slot as u32);
+    a.b_cond(ArmCond::Ls, miss);
+    a.ldr_w(0, 0, base as u32 + 4 * slot as u32);
+    a.cbz_w(0, miss);
+    a.and_w_low_three(1, 0);
+    a.cbnz_w(1, miss);
+    a.add_x(0, X_CAGE, 0);
+    a.ldrb_w(1, 0, 0);
+    a.cmp_w_imm(1, CELL_CLOSURE as u32);
+    a.b_cond(ArmCond::Ne, miss);
+    a.ldr_w(1, 0, CL_OFF_MOD_ID as u32);
+    a.cmp_w_const(1, 2, module);
+    a.b_cond(ArmCond::Ne, miss);
+    a.ldr_w(3, 0, 4);
 }

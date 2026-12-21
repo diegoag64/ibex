@@ -17,129 +17,28 @@ pub(super) fn select(
     stores: &[(Field, Write)],
     regs: u16,
 ) -> Option<Chain> {
-    let m = vm.modules.get(p.module as usize)?;
-    let v = m.view();
-    let meta = v.function_meta(p.wrapper)?;
-    let body = decode_all(v.function_code(&meta)?).ok()?;
-    let Op::LoadThis(this) = body[0].op else {
-        return None;
+    use crate::arch::forward::indexed::{Nonempty, chain};
+    let edge = Nonempty {
+        module: p.module,
+        wrapper: p.wrapper,
+        input: p.input,
+        peer: p.peer,
+        shape: p.shape,
+        test: p.test,
+        epoch: p.update.epoch,
     };
-    let Op::JNotNullish { target, .. } = body[2].op else {
-        return None;
-    };
-    let [get, read, invoke, save, ret, ..] = &body[body.iter().position(|i| i.pc == target)?..]
-    else {
-        return None;
-    };
-    let Op::GetById {
-        obj,
-        dst: method,
-        ic,
-        ..
-    } = get.op
-    else {
-        return None;
-    };
-    let Op::GetById {
-        obj: base,
-        dst: head,
-        ic: load,
-        ..
-    } = read.op
-    else {
-        return None;
-    };
-    let Op::CallThis1 {
-        dst: result,
-        callee,
-        this_r,
-        a0,
-    } = invoke.op
-    else {
-        return None;
-    };
-    let Op::PutById {
-        obj: receiver,
-        val,
-        ic: write,
-        ..
-    } = save.op
-    else {
-        return None;
-    };
-    if (obj, base, this_r, callee, a0, receiver, val)
-        != (p.input, this, p.input, method, head, this, result)
-        || target <= body[2].pc
-        || p.input == p.peer
-        || [method, head, result].iter().any(|&r| r < 2 || r == this)
-        || method == head
-        || returns(&body, ret.pc)? != p.peer
-    {
-        return None;
-    }
-    let lookup = |ic: u8| {
-        classify_live_pic(
-            vm,
-            m.ics_storage.get(p.wrapper as usize)?.get(ic as usize)?,
-            vm.shapes.proto_epoch & 0x00ff_ffff,
-            vm.shapes.proto_mutation_epoch,
-        )
-    };
-    for ic in [load, write] {
-        if !matches!(lookup(ic)?, IcHint::MonoOwnInline { shape_id, slot }
-            if shape_id == p.shape && slot == p.test)
-        {
-            return None;
-        }
-    }
-    let IcHint::ProtoJsMethod {
-        recv_shape_id,
-        fn_id,
-        proto_mutation_epoch,
-        proto_hops: 1,
-        holder_slot,
-        holder_is_overflow,
-    } = lookup(ic)?
-    else {
-        return None;
-    };
-    let child = v.function_meta(fn_id)?;
-    if recv_shape_id != shape
-        || proto_mutation_epoch != p.update.epoch
-        || m.funcs.get(fn_id as usize)?.code.is_null()
-        || !m.jit_despec_pcs[fn_id as usize].is_empty()
-        || child.flags != 0
-        || child.num_upvalues != 0
-        || child.exc_count != 0
-        || child.num_params != 1
-        || child.code_len > 96
-    {
-        return None;
-    }
-    let bytes = v.function_code(&child)?;
-    let code = decode_all(bytes).ok()?;
-    if !distinct_inline_caches(bytes, &code) {
-        return None;
-    }
-    let feedback = FeedbackSnapshot::capture_with_body(vm, p.module, fn_id, None, &code);
-    let link = walk(&code, &feedback, shape, 1)?;
-    // The parent has already proved that it clears this same field.
-    if !stores.iter().any(|&(f, w)| {
-        f == Field(ARG, link) && matches!(w, Write::Literal(n) if n == SmallValue::NULL.0)
-    }) {
-        return None;
-    }
+    let c = chain(vm, edge, shape, regs, |link| {
+        stores.iter().any(|&(f, w)| {
+            f == Field(ARG, link) && matches!(w, Write::Literal(n) if n == SmallValue::NULL.0)
+        })
+    })?;
     Some(Chain {
-        regs: regs
-            .checked_add(meta.num_regs)?
-            .checked_add(child.num_regs)?,
-        link,
-        method: Method(fn_id, p.module, holder_slot, holder_is_overflow),
-        pair: walk(&code, &feedback, shape, 2) == Some(link),
+        regs: c.regs,
+        link: c.link,
+        pair: c.pair,
+        method: Method(c.fn_id, p.module, c.holder_slot, c.holder_is_overflow),
     })
 }
-
-use crate::arch::forward::walk;
 
 impl Chain {
     pub(super) fn emit(

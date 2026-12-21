@@ -600,3 +600,572 @@ pub(super) fn conditional(
         regs: meta.num_regs,
     })
 }
+
+// @ref LLP 0032.003#2.1 — prove a single indexed receiver before
+// assigning machine registers to the two sources and the pending writes.
+pub(super) mod indexed {
+    use super::*;
+    use crate::{
+        CompileConfig,
+        hir::{BlockId, HirFunction, HirOp, IntBinOp, Terminator, ValId},
+        snapshot::FeedbackSnapshot,
+    };
+    use ibex_bc::decode::{decode_all, distinct_inline_caches};
+    use ibex_value::SmallValue;
+    use ibex_vm::Vm;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Base {
+        Receiver,
+        Argument,
+    }
+    use Base::{Argument as ARG, Receiver as THIS};
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Field(pub Base, pub u16);
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum Write {
+        Literal(u32),
+        Number(Field, i32, usize),
+    }
+
+    // Each backend proves the nested conditional method independently.
+    // These are the only facts the outer data flow needs about its result.
+    pub struct Choice<T> {
+        pub body: T,
+        pub shape: u32,
+        pub peer_shape: u32,
+        pub input: u8,
+        pub peer: u8,
+        pub epoch: u32,
+    }
+    #[derive(Clone, Debug)]
+    pub struct Prefix<T> {
+        pub body: T,
+        pub id: u32,
+        pub shapes: [u32; 2],
+        pub cap: [u16; 2],
+        pub array: Field,
+        pub index: Field,
+        pub peer: Field,
+        pub stores: Vec<(Field, Write)>,
+        pub holder_slot: u16,
+        pub holder_is_overflow: bool,
+        pub regs: u16,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Input {
+        Unknown,
+        Raw(Base),
+        Checked(Base),
+        Slot(Field),
+        Integer(Field),
+        Constant(i32),
+        Add(Field, i32),
+        Literal(u32),
+        Element(Field, Field),
+        Nullish,
+        Method(ValId, u8),
+        Result,
+    }
+
+    pub fn select<T>(
+        vm: &Vm,
+        module: u32,
+        id: u32,
+        shape: u32,
+        cfg: &CompileConfig,
+        prove: impl Fn(&HirFunction, ValId, u32, u32) -> Option<Choice<T>>,
+    ) -> Option<Prefix<T>> {
+        let m = vm.modules.get(module as usize)?;
+        let v = m.view();
+        let meta = v.function_meta(id)?;
+        if meta.num_params != 1
+            || meta.flags != 0
+            || meta.exc_count != 0
+            || meta.num_upvalues != 0
+            || meta.code_len > 128
+            || !m.jit_despec_pcs.get(id as usize)?.is_empty()
+        {
+            return None;
+        }
+        let bytes = v.function_code(&meta)?;
+        let body = decode_all(bytes).ok()?;
+        if !body.iter().any(|d| matches!(d.op, Op::GetByVal { .. }))
+            || !body.iter().any(|d| matches!(d.op, Op::CallThis2 { .. }))
+            || !distinct_inline_caches(bytes, &body)
+            || std::env::var_os("IBEX_JIT_NO_INDEXED_UPDATE").is_some()
+        {
+            return None;
+        }
+        let feedback = FeedbackSnapshot::capture_with_body(vm, module, id, None, &body);
+        let mut options = cfg.clone();
+        options.build.skip_profitability = true;
+        let (h, _) = crate::build_and_opt_lir(&v, id, &feedback, &options).ok()?;
+        // Only the checked method lookup and indexed read may be effectful.
+        for predicate in [
+            (|op: &HirOp| matches!(op, HirOp::GetById { .. })) as fn(&HirOp) -> bool,
+            |op: &HirOp| {
+                matches!(op, HirOp::LoadArrayRef { .. })
+                    || cfg!(target_arch = "aarch64") && matches!(op, HirOp::GetByVal { .. })
+            },
+        ] {
+            if h.insts
+                .iter()
+                .filter(|i| !i.dead && predicate(&i.op))
+                .count()
+                != 1
+            {
+                return None;
+            }
+        }
+        let mut inputs = vec![Input::Unknown; h.val_to_inst.len()];
+        let mut shapes = [shape, 0];
+        let mut cap = [0; 2];
+        let mut stores: Vec<(Field, Write)> = vec![];
+        let mut temps = 0..2;
+        let mut block = BlockId(0);
+        let mut plan = None;
+        for _ in 0..4 {
+            let b = h.blocks.get(block.0 as usize)?;
+            if !b.params.is_empty() {
+                return None;
+            }
+            for inst in b
+                .insts
+                .iter()
+                .map(|i| &h.insts[i.0 as usize])
+                .filter(|i| !i.dead)
+            {
+                use HirOp::*;
+                if plan.is_some() {
+                    return None;
+                }
+                let get = |v: ValId| inputs[v.0 as usize];
+                let field = |obj, slot| {
+                    let Input::Checked(r) = get(obj) else {
+                        return None;
+                    };
+                    let f = Field(r, slot);
+                    (slot < cap[usize::from(r == ARG)] && !stores.iter().any(|s| s.0 == f))
+                        .then_some(f)
+                };
+                let value = match inst.op {
+                    EntryReg(0) => Input::Raw(ARG),
+                    LoadThis => Input::Raw(THIS),
+                    GuardObjShape {
+                        val,
+                        shape_id,
+                        min_inline_cap,
+                        ..
+                    } => {
+                        let Input::Raw(r) = get(val) else { return None };
+                        let i = usize::from(r == ARG);
+                        if shapes[i] != 0 && shapes[i] != shape_id {
+                            return None;
+                        }
+                        shapes[i] = shape_id;
+                        cap[i] = cap[i].max(min_inline_cap);
+                        Input::Checked(r)
+                    }
+                    LoadObjSlot { obj, slot } => Input::Slot(field(obj, slot)?),
+                    LoadObjSlotI32 {
+                        obj,
+                        slot,
+                        overflow: false,
+                        ..
+                    } => Input::Integer(field(obj, slot)?),
+                    // ARM64 can leave the access generic and the increment
+                    // boxed. The emitter still checks an integer index and
+                    // signed small integers for all arithmetic and copies.
+                    #[cfg(target_arch = "aarch64")]
+                    GetByVal { obj, key, .. } => {
+                        let (Input::Slot(array), Input::Slot(index) | Input::Integer(index)) =
+                            (get(obj), get(key))
+                        else {
+                            return None;
+                        };
+                        Input::Element(array, index)
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    LoadObjSlotF64 { obj, slot, .. } => Input::Integer(field(obj, slot)?),
+                    #[cfg(target_arch = "aarch64")]
+                    ConstF64(bits) if f64::from_bits(bits).abs() == 1.0 => {
+                        Input::Constant(f64::from_bits(bits) as i32)
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    F64Bin {
+                        op: crate::hir::NumBinOp::Add,
+                        a,
+                        b,
+                    } => {
+                        let (Input::Integer(src), Input::Constant(by)) = (get(a), get(b)) else {
+                            return None;
+                        };
+                        Input::Add(src, by.checked_mul(8)?)
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    BoxF64(v) if matches!(get(v), Input::Add(..)) => get(v),
+                    LoadArrayRef { arr, idx, .. } => {
+                        let (Input::Slot(array), Input::Integer(index)) = (get(arr), get(idx))
+                        else {
+                            return None;
+                        };
+                        Input::Element(array, index)
+                    }
+                    TaggedIsNullish(v) if matches!(get(v), Input::Element(..)) => Input::Nullish,
+                    ConstTagged(VAL_ETAG_NULL) => Input::Literal(SmallValue::NULL.0),
+                    ConstTagged(VAL_ETAG_UNDEFINED) => Input::Literal(SV_UNDEFINED_BITS),
+                    ConstI32(n) => Input::Constant(n),
+                    I32Bin {
+                        op: IntBinOp::Add,
+                        a,
+                        b,
+                    } => {
+                        let (Input::Integer(src), Input::Constant(by)) = (get(a), get(b)) else {
+                            return None;
+                        };
+                        Input::Add(src, by.checked_mul(8)?)
+                    }
+                    StoreObjSlotI32 { obj, slot, val, .. }
+                    | StoreObjSlot { obj, slot, val, .. } => {
+                        let dst = field(obj, slot)?;
+                        if stores.len() == 4 {
+                            return None;
+                        }
+                        let action = match get(val) {
+                            Input::Literal(n) => Write::Literal(n),
+                            Input::Slot(src) => Write::Number(src, 0, temps.next()?),
+                            Input::Add(src, by) => Write::Number(src, by, temps.next()?),
+                            _ => return None,
+                        };
+                        stores.push((dst, action));
+                        Input::Unknown
+                    }
+                    GetById { obj, ic, .. } if matches!(get(obj), Input::Element(..)) => {
+                        Input::Method(obj, ic)
+                    }
+                    Call {
+                        callee,
+                        this_val,
+                        ref args,
+                        ..
+                    } if args.len() == 2 => {
+                        let Input::Method(receiver, ic) = get(callee) else {
+                            return None;
+                        };
+                        let Input::Element(array, index) = get(receiver) else {
+                            return None;
+                        };
+                        let IcHint::ProtoJsMethod {
+                            recv_shape_id,
+                            fn_id,
+                            proto_hops: 1,
+                            proto_mutation_epoch,
+                            holder_slot,
+                            holder_is_overflow,
+                        } = *feedback.ic_hints.get(&ic)?
+                        else {
+                            return None;
+                        };
+                        if receiver != this_val || m.funcs.get(fn_id as usize)?.code.is_null() {
+                            return None;
+                        }
+                        let p = prove(&h, inst.val, fn_id, recv_shape_id)?;
+                        let Input::Slot(peer) = get(args[p.peer as usize]) else {
+                            return None;
+                        };
+                        // Distinct shapes keep the prefix stores disjoint from the
+                        // comparison, the nested update, and each other.
+                        if !matches!(get(args[p.input as usize]), Input::Raw(ARG))
+                            || p.epoch != proto_mutation_epoch
+                            || shapes[0] == shapes[1]
+                            || shapes.iter().any(|&s| {
+                                s == 0
+                                    || !vm.shapes.is_valid_id(s)
+                                    || !vm.shapes.all_own_props_writable(s)
+                                    || vm.shapes.is_immutable_proto(s)
+                                    || vm.shapes.is_frozen(s)
+                                    || vm.shapes.is_proto(s)
+                            })
+                            || shapes.contains(&p.shape)
+                            || shapes.contains(&p.peer_shape)
+                        {
+                            return None;
+                        }
+                        for input in &inputs {
+                            if let Input::Integer(field) = *input
+                                && field != index
+                                && !stores.iter().any(
+                                    |&(_, w)| matches!(w, Write::Number(src, ..) if src == field),
+                                )
+                            {
+                                return None;
+                            }
+                        }
+                        plan = Some(Prefix {
+                            body: p.body,
+                            id,
+                            shapes,
+                            holder_slot,
+                            holder_is_overflow,
+                            cap,
+                            array,
+                            index,
+                            peer,
+                            stores: std::mem::take(&mut stores),
+                            regs: meta.num_regs,
+                        });
+                        Input::Result
+                    }
+                    _ => return None,
+                };
+                inputs[inst.val.0 as usize] = value;
+            }
+            match b.term {
+                Terminator::Branch {
+                    cond,
+                    else_bb,
+                    else_backedge: false,
+                    ..
+                } if matches!(inputs[cond.0 as usize], Input::Nullish) => {
+                    // The single indexed read must yield an object.
+                    block = else_bb;
+                }
+                Terminator::Return(v) if matches!(inputs[v.0 as usize], Input::Result) => {
+                    return plan;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+    // @ref LLP 0032.003#2.1 — the nonempty path appends the
+    // argument and returns the peer. The caller must clear the same link.
+    pub struct Nonempty {
+        pub module: u32,
+        pub wrapper: u32,
+        pub input: u8,
+        pub peer: u8,
+        pub shape: u32,
+        pub test: u16,
+        pub epoch: u32,
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub struct Chain {
+        pub regs: u16,
+        pub link: u16,
+        pub pair: bool,
+        pub fn_id: u32,
+        pub holder_slot: u16,
+        pub holder_is_overflow: bool,
+    }
+    pub fn chain(
+        vm: &Vm,
+        p: Nonempty,
+        shape: u32,
+        regs: u16,
+        cleared: impl FnOnce(u16) -> bool,
+    ) -> Option<Chain> {
+        use crate::snapshot::classify_live_pic;
+        let m = vm.modules.get(p.module as usize)?;
+        let v = m.view();
+        let meta = v.function_meta(p.wrapper)?;
+        let body = decode_all(v.function_code(&meta)?).ok()?;
+        let Op::LoadThis(this) = body.first()?.op else {
+            return None;
+        };
+        let Op::JNotNullish { target, .. } = body.get(2)?.op else {
+            return None;
+        };
+        let [get, read, invoke, save, ret, ..] =
+            &body[body.iter().position(|i| i.pc == target)?..]
+        else {
+            return None;
+        };
+        let Op::GetById {
+            obj,
+            dst: method,
+            ic,
+            ..
+        } = get.op
+        else {
+            return None;
+        };
+        let Op::GetById {
+            obj: base,
+            dst: head,
+            ic: load,
+            ..
+        } = read.op
+        else {
+            return None;
+        };
+        let Op::CallThis1 {
+            dst: result,
+            callee,
+            this_r,
+            a0,
+        } = invoke.op
+        else {
+            return None;
+        };
+        let Op::PutById {
+            obj: receiver,
+            val,
+            ic: write,
+            ..
+        } = save.op
+        else {
+            return None;
+        };
+        if (obj, base, this_r, callee, a0, receiver, val)
+            != (p.input, this, p.input, method, head, this, result)
+            || target <= body[2].pc
+            || p.input == p.peer
+            || [method, head, result].iter().any(|&r| r < 2 || r == this)
+            || method == head
+            || returns(&body, ret.pc)? != p.peer
+        {
+            return None;
+        }
+        let lookup = |ic: u8| {
+            classify_live_pic(
+                vm,
+                m.ics_storage.get(p.wrapper as usize)?.get(ic as usize)?,
+                vm.shapes.proto_epoch & 0x00ff_ffff,
+                vm.shapes.proto_mutation_epoch,
+            )
+        };
+        for ic in [load, write] {
+            if !matches!(lookup(ic)?, IcHint::MonoOwnInline { shape_id, slot }
+            if shape_id == p.shape && slot == p.test)
+            {
+                return None;
+            }
+        }
+        let IcHint::ProtoJsMethod {
+            recv_shape_id,
+            fn_id,
+            proto_mutation_epoch,
+            proto_hops: 1,
+            holder_slot,
+            holder_is_overflow,
+        } = lookup(ic)?
+        else {
+            return None;
+        };
+        let child = v.function_meta(fn_id)?;
+        if recv_shape_id != shape
+            || proto_mutation_epoch != p.epoch
+            || m.funcs.get(fn_id as usize)?.code.is_null()
+            || !m.jit_despec_pcs.get(fn_id as usize)?.is_empty()
+            || child.flags != 0
+            || child.num_upvalues != 0
+            || child.exc_count != 0
+            || child.num_params != 1
+            || child.code_len > 96
+        {
+            return None;
+        }
+        let bytes = v.function_code(&child)?;
+        let code = decode_all(bytes).ok()?;
+        if !distinct_inline_caches(bytes, &code) {
+            return None;
+        }
+        let feedback = FeedbackSnapshot::capture_with_body(vm, p.module, fn_id, None, &code);
+        let link = walk(&code, &feedback, shape, 1)?;
+        // The parent has already proved that it clears this same field.
+        if !cleared(link) {
+            return None;
+        }
+        Some(Chain {
+            regs: regs
+                .checked_add(meta.num_regs)?
+                .checked_add(child.num_regs)?,
+            link,
+            fn_id,
+            holder_slot,
+            holder_is_overflow,
+            pair: walk(&code, &feedback, shape, 2) == Some(link),
+        })
+    }
+
+    #[cfg(test)]
+    pub const EXAMPLE: &str = r#"
+var mask=4;
+function Entry(k){this.next=null;this.key=k;}
+Entry.prototype.join=function(list){
+    this.next=null;
+    if(list==null)return this;
+    var n,cur=list;
+    while((n=cur.next)!=null)cur=n;
+    cur.next=this;
+    return list;
+};
+function Group(rank){this.first=null;this.rank=rank;this.flags=0;}
+Group.prototype.toggle=function(){this.flags=this.flags^mask;};
+Group.prototype.insert=function(other,item){
+    if(this.first==null){
+        this.first=item;
+        this.toggle();
+        if(this.rank>other.rank)return this;
+    }else{
+        this.first=item.join(this.first);
+    }
+    return other;
+};
+function Store(group,other){this.count=0;this.slots=[group];this.other=other;this.key=0;}
+Store.prototype.put=function(item){
+    var group=this.slots[item.key];
+    if(group==null)return group;
+    this.count++;
+    item.next=null;
+    item.key=this.key;
+    return group.insert(this.other,item);
+};
+function Client(store){this.store=store;this.count=0;}
+Client.prototype.step=function(item){
+    for(let i=0;i<2;++i)this.count+=item.key+1;
+    item.key=0;
+    return this.store.put(item);
+};
+var g=new Group(3),other=new Group(1),store=new Store(g,other),client=new Client(store);
+var a=new Entry(0),b=new Entry(0),c=new Entry(0),d=new Entry(0);
+store.put(a);
+store.put(b);
+store.put(c);
+for(let k=0;k<23;k++){
+    g.first=null;
+    if(client.step(a)!==g || g.first!==a || a.next!==null)throw 1;
+    if(client.step(b)!==other || a.next!==b) throw 2;
+    if(client.step(c)!==other || b.next!==c) throw 3;
+    if(client.step(d)!==other || c.next!==d) throw 4;
+}
+print(g.flags,store.count,client.count);
+// A layout miss at the second link must replay the prefix exactly once.
+var tail=new Entry(0), reads=0, writes=0, before=store.count;
+Object.defineProperty(tail,"next",{
+    get(){if(store.count!==before+1 || d.next!==null)throw 5; ++reads; return null;},
+    set(v){if(v!==d)throw 6; ++writes;}
+});
+g.first=a;
+a.next=tail;
+d.next=a;
+if(client.step(d)!==other || reads!==1 || writes!==1 || store.count!==before+1)throw 7;
+g.first=a;
+client.step(a);
+print(a.next===a);
+g.first=undefined;
+store.count=268435455;
+client.step(a);
+print(store.count,g.flags,a.next===null);
+store.slots.length=0;
+print(client.step(b)===undefined,store.count);
+store.slots=[g];
+store.count=0;
+Entry.prototype.join=function(x){return this;};
+print(client.step(c)===other,g.first===c,store.count);
+"#;
+}

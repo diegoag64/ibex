@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 21, 2026, [inlining indexed method calls on macOS ARM64](#indexed-method-calls-on-macos-arm64) cut isolated Richards CPU time by 12.22% and raised its upstream score by 12.22% in separate runs. Across the eight fixed V8-v7 workloads, CPU time fell 19.75% from `4e00e064`. The 13 applications showed no clear aggregate change.
+
 On December 21, 2026, [inlining setters on macOS ARM64](#inlining-setters-on-macos-arm64) cut isolated DeltaBlue CPU time by 4.26% and raised its upstream score by 3.23%. A separate repeat measured a 0.53% CPU cost on NavierStokes. The JIT-free ARM64 and Linux x86-64 executables matched their parents byte for byte.
 
 On December 21, 2026, [compiling repeated method calls](#repeated-method-calls-on-macos-arm64) reduced isolated DeltaBlue CPU time by 2.67% on two M6 Minis. The [x86-64 comparison](#what-keeps-arm64-behind) shows how much DeltaBlue benefits from inlining methods in loops and reducing call overhead.
@@ -14590,3 +14592,36 @@ On Linux x86-64, 120 four-engine rotations used high-resolution in-application t
 | MiniSearch | 44.173 | 44.118 | 41.971 | 56.655 | 24/120 |
 
 Against Bun, median paired time changed by −0.33% (−1.47 to +0.05%) on React TSX, −3.10% (−4.50 to −1.50%) on GraphQL and +5.47% (+4.51 to +6.04%) on MiniSearch. None of the three changed clearly from `4e00e064`. In a separate 40-round comparison, fixed compilation thresholds from 4 to 512 did not consistently improve these three applications over the adaptive policy.
+
+## Indexed method calls on macOS ARM64
+
+The Richards scheduler repeatedly looks up a receiver in an array, updates fields and calls a second method that can append to a list. A [shared analysis](../crates/ibex-ssa/src/arch/forward.rs) now checks which fields these calls can read and write on both architectures. The [ARM64 emitter](../crates/ibex-ssa/src/arch/aarch64/forward/indexed.rs) can complete all three calls in the caller, including a one- or two-node append. If a method changes, a number overflows or the list is longer, it resumes the ordinary call before any write. See [LLP 0032.003 §2.1](../llp/0032.003-method-getter-inlining-loop-precision-and-osr.rfc.md).
+
+On December 21, 2026, Minis D and F ran 20 balanced rounds each on fixed Richards. Each round included baseline `4e00e064`, parent `e4c7def5`, the candidate and the candidate with `IBEX_JIT_NO_INDEXED_UPDATE=1`. All executions returned the expected answer and consumed 104,262,006 fuel units. The table shows paired changes in process CPU time, with 95% intervals from 4,000 resamples of complete rotations within each host. For totals we sum CPU time in each round before comparing binaries.
+
+| ARM64 JIT workload | Rounds per Mini | From parent | From baseline |
+| --- | ---: | ---: | ---: |
+| Richards alone | 20 | −12.22% (−14.93 to −9.91%) | −30.50% (−30.82 to −29.05%) |
+| Richards in the fixed set | 9 | −9.68% (−12.75 to −6.26%) | −28.68% (−29.19 to −27.65%) |
+| All eight fixed V8-v7 workloads | 9 | −0.68% (−1.49 to +0.20%) | −19.75% (−20.48 to −18.84%) |
+| All 13 applications | 36 | −0.09% (−1.41 to +0.90%) | −0.64% (−1.29 to +0.42%) |
+
+Against the disabled path, isolated Richards used 11.21% less CPU (10.43 to 13.39%) and retired 10.86% fewer instructions. Twelve separate profiling runs per mode on F found 3,575 of 21,762 samples inside the two separately compiled methods (functions 35 and 44) with the path disabled, and only 4 of 19,266 with it enabled. Generated code still accounted for 97% of samples. The scheduler itself and the handler task together accounted for 66% of the new samples.
+
+### Richards against both peers
+
+We loaded the upstream V8-v7 suite and selected only Richards. Each host ran 25 balanced rounds using the upstream timer. Higher scores are better. Each cell gives the median for that engine. Wins count rounds beating both peers. Shared-machine load varied across runs.
+
+| Host | Baseline | Parent | Candidate | Bun 1.5.0 | Node 26.15.1 | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| M6 D | 14,364 | 17,379 | 19,518 | 96,519 | 84,446 | 0/25 |
+| M6 E | 13,694 | 16,564 | 18,816 | 97,098 | 81,318 | 0/25 |
+| 450b | 46,256 | 46,327 | 46,362 | 46,023 | 38,317 | 12/25 |
+
+Across D and E, the median paired score rose 12.22% (11.81 to 13.06%) from the parent and 37.73% (36.52 to 39.58%) from the baseline. Bun still scored about 5.1 times as high and Node 4.2 times as high. On 450b the change from the parent was +0.08% (−0.15 to +0.35%). Ibex beat Node, while the paired difference from Bun was −0.12% (−3.18 to +1.49%).
+
+On 450b, 24 application rounds gave +0.24% CPU (−0.12 to +0.66%) against the parent. Six rounds of the eight fixed workloads gave +0.11% (+0.05 to +0.90%), including +1.23% on Splay. In a separate 56-round comparison using two copies of each build, Splay measured +0.12% (−0.37 to +0.38%) and Richards −0.15% (−0.44 to +0.08%).
+
+On Mini E, 80 additional rounds measured +1.73% (+0.35 to +3.66%) against the parent for the MessagePack, XML and CSV application. In 120 rounds each on D and F it measured −0.17% (−0.33 to −0.01%) against the parent and 0.00% (−0.18 to +0.29%) against the disabled path. The earlier NavierStokes increase from baseline also failed to repeat on E, at −0.11% (−0.40 to +0.24%).
+
+The macOS ARM64 executable built without JIT support was byte-identical to the previous interpreter build. These results apply to the opt-in JIT. The [raw data](results-js-engines-20261220.json) under `armIndexedCalls` include binary hashes, launch order, per-process times, instruction counts, profile samples by function, scores and workload checks.

@@ -58,6 +58,8 @@ pub struct LirFunction {
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) mismatch: Option<Box<crate::arch::aarch64::call::mismatch::Mismatch>>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) indexed_updates: Vec<crate::arch::aarch64::forward::indexed::Call>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) selection: Option<Box<crate::arch::aarch64::forward::Selection>>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) links: Vec<crate::arch::aarch64::forward::Append>,
@@ -782,6 +784,8 @@ pub fn allocate_registers_for_target(
         compositions: Vec::new(),
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
         mismatch: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        indexed_updates: Vec::new(),
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
         selection: None,
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]

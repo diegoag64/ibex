@@ -52,8 +52,6 @@ pub(super) fn packed_bits(a: &mut X64Asm<'_>, op: IntBinOp) {
     }
 }
 
-use crate::arch::forward::returns;
-
 pub(crate) fn select(
     vm: &Vm,
     module: u32,

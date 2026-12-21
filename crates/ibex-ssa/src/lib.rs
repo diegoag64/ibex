@@ -185,6 +185,9 @@ fn compile_with_layout(
                 lir.links = arch::aarch64::forward::Append::select(vm, module, &hir, snap);
             }
             if std::env::var_os("IBEX_JIT_NO_CONDITIONAL_UPDATE").is_none() {
+                if std::env::var_os("IBEX_JIT_NO_INDEXED_UPDATE").is_none() {
+                    lir.indexed_updates = arch::aarch64::forward::indexed::plans(vm, module, &hir, snap, &cfg);
+                }
                 lir.selection = arch::aarch64::forward::Selection::select(vm, module, &hir, snap).map(Box::new);
             }
             if std::env::var_os("IBEX_JIT_NO_ARM_RELAY").is_none() && std::env::var_os("IBEX_JIT_NO_ARM_BIT_UPDATE").is_none() {
