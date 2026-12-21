@@ -776,3 +776,35 @@ We then wrote a fresh copy at the same path for each launch before starting the 
 The no-JIT experiment grouped arithmetic with typed array reads on M6 E. Across 36 application rounds, spatial indexing used 2.57% less CPU while Prettier, the protocols workload and React DOM each rose about 1%. A second set of 36 rounds under variable load showed a 2.34% aggregate gain. A further 60 rounds gave −2.64% for spatial indexing but +0.06% [−0.38, +0.84] in aggregate. The experiment remains outside main. This JIT change does not affect Exact’s interpreter-only builds.
 
 The [raw results](results-js-engines-20261221.json) under `armIndexedReturn` include binary and input hashes, test counts, mutation scripts, counter runs, every timed rotation and the scripts used for both launch methods. A 96-round follow-up on D found no consistent slowdown for React TSX or async SSE. The main fixed runs using a single path use suffix 805, the upstream repeats use 806 and the fresh copies use 807.
+
+## Forwarding a pending value through three calls on macOS ARM64
+
+[The change](https://github.com/expo/ibex/commit/edf152aff374cb71afeb6f6d1a48c05b98f6cafb) lets a child method save its object argument, update a counter and perform a bitwise operation on a field the caller is about to write. Both backends now share the bytecode checks. ARM64 checks the exact receiver before using the pending integer. It keeps the wrapper frame available until all three nested calls can finish without a callback, collection or pause.
+
+**Richards improved on both minis.** M6 D used 4.98% less CPU [4.62, 5.25] over 32 fixed-work rounds against [the parent](https://github.com/expo/ibex/commit/b4f09c2d9aa1111c14346b2c3fbdd1a8ff17b927), 4.89% less [4.60, 5.11] against the same executable with `IBEX_JIT_NO_PENDING_LEAVES=1`, and 37.15% less [37.00, 37.37] against [the original baseline](https://github.com/expo/ibex/commit/4e00e064). Four separate counter runs showed 5.07% fewer retired instructions on D and 5.10% fewer on F against the parent.
+
+We also selected Richards alone in the upstream V8-v7 harness, preserving its warm-up and scoring. Higher scores are better. Each mini ran 15 matched rounds, rotating five engines.
+
+| M6 | Baseline | Parent | New | Bun 1.5.0 | Node 26.15.1 | New beats parent |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| D | 14,954 | 23,013 | 24,327 | 102,517 | 84,375 | 12/15 |
+| F | 14,717 | 23,617 | 23,109 | 99,290 | 82,981 | 13/15 |
+
+Paired scores rose **4.99%** [4.53, 5.69] against the parent and **62.18%** [60.66, 64.23] against baseline. F's standalone medians reverse the paired result. The host varied enough that a ratio of two independent medians is misleading. Ibex lost all 30 rounds to both peers. Node still scored about 3.5 times as high and Bun about 4.2 times as high.
+
+### Full-suite checks
+
+For each round, sum process CPU across all inputs before taking the paired ratio. Each host ran 12 rounds of the eight fixed V8-v7 inputs and 30 rounds of the 13 applications. Values are median percentage changes with 95% intervals from 4,000 resamples of complete rotations within each host. Negative values mean lower CPU use. Every launch checked the output and fuel against the same fixed input.
+
+| Host and suite | Change from parent | Cumulative change from baseline |
+| --- | ---: | ---: |
+| M6 D and F, V8-v7 | −0.23% [−0.67, +0.67] | −25.14% [−26.88, −24.17] |
+| M6 D and F, applications | −0.18% [−1.19, +0.87] | −0.04% [−1.99, +0.61] |
+| 450b, V8-v7 | +0.34% [−0.47, +1.47] | +0.27% [−0.49, +2.23] |
+| 450b, applications | +0.02% [−0.67, +0.38] | +0.02% [−0.37, +0.57] |
+
+The full-suite run raised concerns about Exact shop (+3.55%), protocols (+1.77%) and EarleyBoyer (+0.93%). Longer repeats on both minis did not reproduce the slowdowns. Exact shop moved −0.05% [−0.57, +1.37] in 144 rounds per host. A four-way comparison including the disabled path measured protocols at −0.17% [−0.58, +0.10] over 72 rounds and EarleyBoyer at +0.08% [−0.23, +0.40] over 36 rounds against the parent.
+
+On M6 E, entering capture loads directly increased no-JIT application CPU by 1.84%. Reading JSON rows through checked inline spans reduced position feed CPU by 0.92% but moved the three-app total by just −0.08%. Combining a missing-key record constructor with faster field reads saved 2.09% on GraphQL while costing 1.34% on React SSR and 0.38% across all 13 applications. All three experiments stayed out of main.
+
+The ARM64 and x86-64 release tests passed, including focused GC stress, fuel and allocation tests and Clippy. All 75 mutation cases matched Bun and Node. The parent and new Ibex builds also agreed on fuel with JIT disabled and at three JIT settings. The [raw measurements](./results-js-engines-20261221.json) are under `armPendingCall`.
