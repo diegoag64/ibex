@@ -45,7 +45,11 @@ IBEX_ALWAYS_INLINE uint32_t inline_ctor_proto(const VmState *vm, const uint8_t *
 }
 #if defined(__clang__) && (defined(__aarch64__) || defined(__x86_64__))
 #  define TY_COLD __attribute__((cold, noinline, preserve_most))
-#  define TY_FASTCC static __attribute__((preserve_none))
+#  if __has_attribute(preserve_none)
+#    define TY_FASTCC static __attribute__((preserve_none))
+#  else
+#    define TY_FASTCC static
+#  endif
 #elif defined(__GNUC__) || defined(__clang__)
 #  define TY_COLD __attribute__((cold, noinline))
 #  define TY_FASTCC static
