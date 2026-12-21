@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Reusing numeric callback results on ARM64](#reusing-numeric-callback-results-on-arm64) on `ece1ce61` cut interpreter CPU **5.15% on MiniSearch** and **0.90% across 13 apps** from the parent. Since `4e00e064`, the interpreter used **12.66% less application CPU**. Both JIT executables matched the parent byte for byte.
+
 [ARM64 arithmetic in visitor loops](#arm64-arithmetic-in-visitor-loops) on `01c7b8d0` cut fixed DeltaBlue CPU by **10.78%** from the parent and **56.92%** from `4e00e064`. Ibex still lost all six upstream DeltaBlue rounds. Across all eight fixed V8 workloads, M6 CPU fell **28.70%** from baseline. Without JIT, the 13 applications took **15.48% less time** than the same baseline on M6.
 
 [ARM64 method returns and adjacent fields](#arm64-method-returns-and-adjacent-fields) on `d7e751ca` cut fixed Richards CPU by **5.10%** and Splay by **5.79%** against the parent. Since `4e00e064`, M6 fixed V8 CPU fell **29.30%** with JIT and application time fell **16.14%** without JIT. Splay won four of six full-suite rounds and only two of 16 isolated rounds.
@@ -1639,3 +1641,67 @@ Removing the middle `output` plan in `makePlan` left an unbound label in the exp
 The interpreter spent roughly half the samples in dispatch on both Exact shop and React TSX. Combining closure and register setup raised interpreter CPU 2.29% on E. With JIT on F it first saved 2.57% but a 44-round repeat was inconclusive and GraphQL rose 3.13%. Single-pass literal initialization changed interpreter CPU by +0.12%. Combining a key lookup, type test and two-field projection changed CPU by +1.27% across GraphQL, Exact shop and React DOM. We dropped all three experiments. MiniSearch is still close to Bun with JIT. Before this change dispatch accounted for 44.1% of its samples on F and 16.0% on 450b. One optimized loop took 8.6% of the x86 samples and had no corresponding saved ARM64 buffer.
 
 The [raw results](results-js-engines-20261221.json) under `armAffineWalk` contain the measurements, input and binary checks, profile counts and diagnostic flags. All fixed comparisons checked answers and fuel. The ARM64 walk test matched the interpreter across 14 fuel budgets, including method replacement, aliasing, getters, frozen objects and overflow. E and F each passed 268 library and 10 integration tests, with 13 forward tests repeated under GC stress and with each path disabled separately. On 450b, 888 library and 11 integration tests passed. Clippy passed on all three test hosts. The [Linux workspace job on the parent](https://github.com/expo/ibex/actions/runs/50809356244/job/156803179188) failed in the standalone test `brands::addon_libuv_inheritance_and_shutdown`.
+
+## Reusing numeric callback results on ARM64
+
+[The interpreter change](https://github.com/expo/ibex/commit/ece1ce61225beb6abbf3d439736caae956624290) saves the last result of a small arithmetic function that unpacks numeric fields from an object. It checks the current arguments, properties and any native math method before reusing a result. In an instrumented MiniSearch run, 45,941 calls reused a result and 258 produced a new entry. One call used ordinary dispatch. The optimization has no workload names, function IDs or benchmark constants.
+
+### Where to put the check
+
+Testing at call entry saved 5.85% on MiniSearch but cost 2.01% on the protocols workload in 180 paired rounds on D and E. Checking only larger calls still cost 2.48% on protocols in F’s 36-round suite. The final implementation runs when the callee starts unpacking the object. Ordinary dispatch creates the frame, charges fuel and executes the original return instruction.
+
+All three M6 minis ran 90 focused rounds each. MiniSearch CPU changed **−4.56% [−5.43%, −3.94%]** and protocols changed +0.15% [−0.63%, +0.87%] against the [parent](https://github.com/expo/ibex/commit/310ad08cac55d32bdbf3490d5ebf547ed71cc8fe). Retired instructions on MiniSearch fell about 3.8% on every mini. The 36 full-suite rounds per mini gave **−0.90% [−1.60%, −0.47%]** across 13 apps. An early PostCSS slowdown prompted 120 more rounds each on E and F. PostCSS changed +0.15% [−0.09%, +0.40%] and Exact shop changed −0.14% [−0.85%, +0.41%] in those repeats.
+
+### Progress against the fixed baseline and peers
+
+CPU columns give the median paired change for the ARM64 interpreter, with lower values better. They include process startup. Wins use internal workload time in a separate run. A win requires beating Bun 1.5.0 and Node 26.15.1 in the same round. E and F ran 35 balanced rounds each and 450b ran 32. The arrow shows the parent and current interpreter wins. All executable, bytecode, answer and fuel checks are in the [raw results](results-js-engines-20261221.json) under `numericInputs`.
+
+| Application | CPU vs parent | CPU vs `4e00e064` | M6 interpreter /70 | M6 JIT /70 | 450b JIT /32 |
+|---|---:|---:|---:|---:|---:|
+| `react-tsx-native` | +0.01% | −1.45% | 17 → 19 | 20 | 20 |
+| `react-dom-ssr` | −0.08% | −9.31% | 6 → 9 | 7 | 0 |
+| `edge-api-hono` | −0.52% | −4.66% | 60 → 61 | 59 | 1 |
+| `graphql-engine` | −0.34% | −6.67% | 12 → 16 | 10 | 23 |
+| `search-etl-minisearch` | −5.15% | −45.53% | 13 → 17 | 18 | 3 |
+| `css-linter-postcss` | +0.30% | −11.36% | 4 → 2 | 3 | 0 |
+| `prettier-format-js` | −1.50% | −7.56% | 5 → 5 | 3 | 0 |
+| `async-sse-pipeline` | +0.60% | +1.45% | 20 → 21 | 21 | 0 |
+| `protocols-msgpack-xml-csv` | +0.42% | −8.66% | 1 → 2 | 5 | 0 |
+| `spatial-delaunay-rbush` | −0.40% | −3.31% | 0 → 0 | 6 | 0 |
+| `exact3-shop-page` | −1.11% | −5.96% | 62 → 63 | 59 | 15 |
+| `server-access-log` | +0.09% | +0.07% | 55 → 53 | 57 | 30 |
+| `server-position-feed` | +1.08% | −0.94% | 17 → 14 | 55 | 0 |
+
+The interpreter won a majority on **3/13** apps, compared with 3/13 on the parent. The JIT won **4/13** on M6 and **3/13** on 450b. Both JIT release executables have the same SHA-256 as their parents. Their win counts vary with host conditions. The interpreter’s total internal time changed −1.08% [−1.39%, −0.63%] against the parent and −15.76% [−16.71%, −15.50%] since `4e00e064`.
+
+MiniSearch’s internal time fell **5.87%** against the parent and **49.06%** against the fixed baseline. The new interpreter beat both peers in 17 of 70 rounds. The position feed took 2.35% longer in the peer run. Another 320 pairs on each mini gave −0.01% [−0.15%, +0.11%]. MiniSearch median milliseconds show why shared host load matters. E started at a one-minute load average of 5.34 and F at 47.95.
+
+| Mini | Parent interpreter | Current interpreter | JIT | Bun | Node |
+|---|---:|---:|---:|---:|---:|
+| E | 20.77 | 19.59 | 18.24 | 15.07 | 21.40 |
+| F | 35.52 | 32.91 | 30.96 | 32.55 | 44.13 |
+
+### What the compiler still misses
+
+On 450b, Exact shop came closest to another win. Its median of 0.453 ms trailed Bun at 0.450 ms and beat Node at 0.747 ms. Ibex won 15 of 32 rounds. On M6, MiniSearch had the smallest gap among the remaining JIT losses by pooled median, 3.65% behind Bun.
+
+The JIT’s total internal application time changed +0.69% [+0.10%, +0.93%] against the fixed baseline on M6 and −0.02% [−0.26%, +0.64%] on 450b. Both JITs compiled the arithmetic callback. Only the x86 trace showed the caller’s iterator loop incorporating the callback and its conditional update. In 54 MiniSearch rounds across six balanced rotations on 450b, switching off iterator lookups added **19.75%** CPU. Switching off numeric callback compilation inside that loop added **10.51%**, and removing the update added **6.07%**. These effects overlap. The next ARM64 experiment should compile the lookup, arithmetic and update together, resuming after each completed iterator step on a failed guard.
+
+On ARM64, inlining a boolean predicate and a conditional assignment in DeltaBlue reduced instructions by 2.20%. The CPU change was −1.48% [−8.45%, +1.86%] over 15 rounds. We left that experiment out. The [previous upstream V8-v7 comparison](#arm64-arithmetic-in-visitor-loops) still applies to the unchanged JIT binaries.
+
+### V8-v7 interpreter checks
+
+Each of the eight fixed workloads ran four times per interpreter build on one of the three minis. Retired instructions changed by at most 0.05% from the parent. We repeated all four workloads whose initial CPU medians rose by more than 2%, using a different mini and alternating run order. The first column of changes compares medians. Repeats use median paired changes with 95% bootstrap intervals. These fixed inputs measure CPU for equal work and do not produce upstream scores.
+
+| Workload | First mini | First CPU change | Repeat mini | Pairs | Repeat CPU change | Repeat instructions |
+|---|---|---:|---|---:|---:|---:|
+| Crypto | E | +2.16% | F | 10 | +0.53% [−7.15%, +3.22%] | −0.01% |
+| DeltaBlue | F | +2.59% | D | 14 | −1.16% [−2.65%, +2.36%] | −0.03% |
+| RayTrace | D | +5.88% | E | 16 | +0.86% [−0.85%, +3.74%] | +0.01% |
+| RegExp | D | +8.14% | E | 16 | +3.04% [−1.07%, +9.96%] | 0.00% |
+
+All four repeat intervals cross zero. The RegExp measurements in particular still allow a material slowdown.
+
+### Verification
+
+The numeric callback test varies seven fuel budgets, including single-step execution. It compares normal dispatch against the optimized path through field changes, signed zero, NaN, coercion, global and method replacement, getters and exceptions. D and E each passed 250 VM library tests, F passed 309 and 450b passed 303. All four passed the bytecode handler check, three memory and fuel tests, seven tests under GC stress and Clippy. The ARM64 dispatch translation unit compiled against iPhoneOS and Android API 24, and both objects contained the new helper. These are build checks. The ARM64 timing results come from the minis.
