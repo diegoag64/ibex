@@ -127,6 +127,127 @@ fn method_loops_preserve_aliases_and_pause_boundaries() {
     super::check_stepped_scan(src, 1.0);
 }
 
+// @ref LLP 0001#8 — method streams stop before a failed row.
+// Each write feeds the next row. Check a same-shape closure change, a hole, a getter, a setter
+// and a frozen destination.
+#[test]
+fn method_streams_preserve_aliases_and_early_exits() {
+    let src = r#"
+        "use strict";
+        function Box(value) { this.value = value; }
+        function pull() { this.out.value = this.source.value; }
+        function Step(source, out) { this.source = source; this.out = out; this.run = pull; }
+        function Batch(rows) { this.rows = rows; }
+        Batch.prototype.count = function () { return this.rows.length; };
+        Batch.prototype.item = function (i) { return this.rows[i]; };
+        function Plan(batch) { this.batch = batch; }
+        Plan.prototype.start = function () {
+            let i = 0;
+            for (; i < this.batch.count(); ++i) {
+                this.batch.item(i).run();
+            }
+            return i;
+        };
+        const rows = [], boxes = [new Box(31)];
+        for (let i = 0; i < 45; ++i) {
+            boxes.push(new Box(-i));
+            rows.push(new Step(boxes[i], boxes[i+1]));
+        }
+        const plan = new Plan(new Batch(rows));
+        if (plan.start() !== 45 || boxes[45].value !== 31) throw 1;
+        let changes = 0;
+        rows[24].run = function () { ++changes; this.out.value = 71; };
+        boxes[0].value = 9;
+        if (plan.start() !== 45 || changes !== 1 || boxes[24].value !== 9 || boxes[45].value !== 71)
+            throw 2;
+        rows[24].run = pull;
+        const saved = rows[17];
+        delete rows[17];
+        let caught = false;
+        boxes[0].value = 19;
+        try { plan.start(); } catch (e) { caught = true; }
+        if (!caught || boxes[17].value !== 19 || boxes[18].value !== 9) throw 3;
+        rows[17] = saved;
+        let setters = 0;
+        rows[29].out = { set value(n) { setters += n; } };
+        boxes[0].value = 7;
+        if (plan.start() !== 45 || setters !== 7 || boxes[45].value !== 71) throw 4;
+        let get = 0;
+        rows[9].source = { get value() { ++get; return -0; } };
+        if (plan.start() !== 45 || get !== 1 || !Object.is(boxes[29].value, -0)) throw 5;
+        rows[9].source = boxes[9];
+        rows[29].out = boxes[30];
+        const ref = { label: "live" };
+        boxes[0].value = ref;
+        if (plan.start() !== 45 || boxes[45].value !== ref) throw 6;
+        rows[33].out = Object.freeze(new Box(84));
+        boxes[0].value = "ready";
+        caught = false;
+        try { plan.start(); } catch (e) { caught = true; }
+        if (!caught || boxes[33].value !== "ready" || boxes[34].value !== ref) throw 7;
+        globalThis.answer = 1;
+    "#;
+    super::check_stepped_scan(src, 1.0);
+}
+
+// @ref LLP 0001#8 — method streams stop before a failed row.
+// Two independent inputs, a descending cursor, a read-only projection and a failed equality
+// guard.
+#[test]
+fn method_streams_keep_array_guards_and_final_registers() {
+    let src = r#"
+        "use strict";
+        function Input(items) { this.items = items; }
+        Input.prototype.end = function () { return this.items.length; };
+        Input.prototype.low = function () { return -1; };
+        Input.prototype.at = function (index) { return this.items[index]; };
+        function Copier(a, b) { this.a = a; this.b = b; }
+        Copier.prototype.run = function () {
+            let i = 0;
+            for (; i < this.a.end(); ++i) {
+                const cell = this.a.at(i);
+                if (cell.active !== 5) break;
+                this.b.at(i).v = cell.v;
+            }
+            return i;
+        };
+        Copier.prototype.reverse = function (i) {
+            for (; this.a.low() < i; --i) {
+                this.b.at(i).v = this.a.at(i).v;
+            }
+            return i;
+        };
+        Copier.prototype.last = function () {
+            let i = 0, result = 0;
+            for (; i < this.b.end(); ++i) result = this.b.at(i).v;
+            return result;
+        };
+        const a = [], b = [];
+        for (let i = 0; i < 51; ++i) {
+            a.push({v:i, active:5});
+            b.push({v:true});
+        }
+        const copier = new Copier(new Input(a), new Input(b));
+        a[35].active = 6;
+        if (copier.run() !== 35 || b[34].v !== 34 || b[35].v !== true) throw 1;
+        if (copier.reverse(50) !== -1 || b[50].v !== 50 || copier.last() !== 50) throw 2;
+        a[35].active = 5;
+        a[16].v = 3.5;
+        a[18].v = NaN;
+        a[25].v = "ok";
+        a[29].v = -0;
+        a[39].v = null;
+        a[41].v = undefined;
+        if (copier.run() !== 51 || b[16].v !== 3.5 || !Number.isNaN(b[18].v) ||
+            b[25].v !== "ok" || !Object.is(b[29].v, -0) || b[39].v !== null || b[41].v !== undefined) throw 3;
+        let shadow = 0;
+        Object.defineProperty(a, 27, {get() { ++shadow; return {v:101, active:5}; }});
+        if (copier.run() !== 51 || shadow !== 1 || b[27].v !== 101) throw 4;
+        globalThis.answer = 1;
+    "#;
+    super::check_stepped_scan(src, 1.0);
+}
+
 // @ref LLP 0001#8 — all stream addresses are proved before the first store.
 // Overlap preserves source order, even for two views of the same buffer.
 #[test]

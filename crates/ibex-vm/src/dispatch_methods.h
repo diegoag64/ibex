@@ -121,6 +121,27 @@ IBEX_ALWAYS_INLINE int method_eq(const uint8_t *cage, uint64_t a, uint64_t b) {
     return 0;
 }
 
+/* @ref LLP 0001#8 — both evaluators have a packed value in put->sv.
+ * Check the same target and barrier immediately before either store. */
+IBEX_ALWAYS_INLINE int method_write(const VmState *vm, uint8_t *cage, const MethodAccess *k,
+                                   uint64_t a, MethodWrite *put) {
+    uint32_t meta;
+    if (!method_object(cage, a, k->shape, &meta) || k->off >= (meta >> 16) || (meta & FLAG_FROZEN) ||
+        (uint32_t)a == vm->function_proto)
+        return 0;
+    // @ref LLP 0001#3.4 — keep the probe free of VM calls, including
+    // the slow path that could overflow the remembered set.
+    if ((meta & FLAG_REMEMBERED) == 0 && (uint32_t)a - vm->nursery_start >= vm->nursery_size) {
+        uint32_t packed_tag = put->sv & STAG_MASK;
+        uint32_t target = put->sv & ~STAG_MASK;
+        if ((packed_tag <= STAG_BOXED_DOUBLE || packed_tag == STAG_CELL) && target &&
+            target - vm->nursery_start < vm->nursery_size)
+            return 0;
+    }
+    put->slot = cage + (uint32_t)a + OFF_OBJ_SLOTS + k->off * 4u;
+    return 1;
+}
+
 IBEX_ALWAYS_INLINE int method_eval(VmState *vm, uint8_t *cage, const MethodAccess *k, uint64_t *v,
                                    MethodWrite *put) {
     uint64_t a = v[k->a], b = v[k->b], y;
@@ -194,21 +215,7 @@ IBEX_ALWAYS_INLINE int method_eval(VmState *vm, uint8_t *cage, const MethodAcces
     case ML_CLOSURE:
         return a == (PTAG_OBJECT | k->off);
     case ML_EFFECT:
-        if (!put) return 0;
-        if (!method_object(cage, a, k->shape, &meta) || k->off >= (meta >> 16) || (meta & FLAG_FROZEN) ||
-            (uint32_t)a == vm->function_proto || !pack_sv_noalloc(b, &put->sv))
-            return 0;
-        // @ref LLP 0001#3.4 — keep the probe free of VM calls, including
-        // the slow path that could overflow the remembered set.
-        if ((meta & FLAG_REMEMBERED) == 0 && (uint32_t)a - vm->nursery_start >= vm->nursery_size) {
-            uint32_t packed_tag = put->sv & STAG_MASK;
-            uint32_t target = put->sv & ~STAG_MASK;
-            if ((packed_tag <= STAG_BOXED_DOUBLE || packed_tag == STAG_CELL) && target &&
-                target - vm->nursery_start < vm->nursery_size)
-                return 0;
-        }
-        put->slot = cage + (uint32_t)a + OFF_OBJ_SLOTS + k->off * 4u;
-        return 1;
+        return put && pack_sv_noalloc(b, &put->sv) && method_write(vm, cage, k, a, put);
     default:
         return 0;
     }
@@ -803,6 +810,252 @@ static __attribute__((noinline)) uint32_t method_span(MethodLoop *s, uint64_t *r
     return count * cost;
 }
 
+/* @ref LLP 0001#8 — narrow a proven method walk to a stream of live
+ * SmallValues. The induction cursor and its range are checked once. An
+ * ordinary object field may change between rows, so only its slot number
+ * is kept. All addresses and values die before returning to the VM. */
+enum { STREAM_FIXED, STREAM_VALUE, STREAM_INDEX };
+_Static_assert(ML_MAX <= UINT8_MAX && ML_VALUES <= UINT8_MAX, "compact method operand indices");
+typedef struct {
+    const uint8_t *slots;
+    uint8_t dst;
+} StreamInput;
+typedef struct {
+    uint32_t shape;
+    uint16_t required;
+    uint8_t input, head;
+} StreamObject;
+typedef struct {
+    uint16_t slot;
+    uint8_t dst, previous;
+} StreamField;
+typedef struct {
+    uint32_t value[ML_VALUES], expected[ML_VALUES];
+    uint8_t type[ML_VALUES];
+    StreamObject objects[ML_MAX];
+    StreamField fields[ML_MAX];
+    StreamInput inputs[ML_MAX];
+    unsigned ninputs, nobjects, nfields;
+} MethodStream;
+
+/* The generic evaluator proves the first row. An invariant packed key
+ * must also round-trip bit-for-bit. In particular this excludes -0, all
+ * nonintegers and NaN, which have no such unboxed representation. */
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(IBEX_JIT)
+#define IBEX_PROJECT_SECTION __attribute__((section("__TEXT,__ibex_project,regular,pure_instructions")))
+#else
+#define IBEX_PROJECT_SECTION
+#endif
+static IBEX_PROJECT_SECTION int stream_operand(MethodStream *p, const MethodLoop *s, const uint8_t *cage, unsigned id) {
+    if (p->type[id] != STREAM_FIXED) return p->type[id] == STREAM_VALUE;
+    return pack_sv_noalloc(s->v[id], p->value + id) && p->value[id] != SV_EMPTY &&
+           unpack_sv(cage, p->value[id]) == s->v[id];
+}
+/* Require one exact representation for a varying result. Pointer
+ * identity proves equality for strings and BigInts. Different pointers
+ * may compare equal, so a mismatch always returns to the evaluator. */
+static int stream_guard(MethodStream *p, unsigned id, uint32_t expected) {
+    if (p->type[id] != STREAM_VALUE || expected == SV_EMPTY) return 0;
+    if (p->expected[id] != SV_EMPTY && p->expected[id] != expected) return 0;
+    p->expected[id] = expected;
+    return 1;
+}
+
+/* Group all loads from the same SSA source. Its definition precedes
+ * the group's first read, so gathering later fields here needs no new
+ * dependencies. Shape and capacity checks still run for every row. */
+static int stream_read(MethodStream *p, const MethodLoop *s, uint8_t *cage, const MethodAccess *k) {
+    if (k->off >= UINT16_MAX || !stream_operand(p, s, cage, k->a)) return 0;
+    unsigned i = 0;
+    while (i < p->nobjects && p->objects[i].input != k->a) ++i;
+    if (i == p->nobjects) {
+        p->objects[p->nobjects++] = (StreamObject){.shape = k->shape, .input = k->a};
+    }
+    StreamObject *q = p->objects + i;
+    if (q->shape != k->shape) return 0;
+    if (k->kind == ML_SHAPE) return 1;
+    if (q->required <= k->off) q->required = (uint16_t)(k->off + 1u);
+    p->fields[p->nfields] = (StreamField){(uint16_t)k->off, k->d, q->head};
+    q->head = (uint8_t)++p->nfields;
+    p->type[k->d] = STREAM_VALUE;
+    return 1;
+}
+
+/* Only indexed reads of an invariant array use this cursor. The one
+ * allowed store targets an ObjectCell and cannot alter array storage. */
+static int stream_input(MethodStream *p, const MethodLoop *s, const uint8_t *cage, const MethodAccess *k,
+                        uint32_t index, int delta, unsigned *count) {
+    uint64_t arr = s->v[k->a];
+    if (p->type[k->a] || (arr & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *obj = cage + (uint32_t)arr;
+    uint32_t meta = rd_u32(obj), length = rd_u32(obj + 4);
+    if ((uint8_t)meta != CELL_ARRAY || (meta & FLAG_ARRAY_HAS_INDEX_PROPS)) return 0;
+    if ((meta >> 16) != 1 && (meta >> 16) != 2) return 0;
+    uint32_t off = rd_u32(obj + OFF_ARR_STORAGE);
+    if (!off) return 0;
+    const uint8_t *storage = cage + off;
+    uint32_t initialized = rd_u32(storage + OFF_SVA_LEN);
+    if (initialized < length) length = initialized;
+    if (length > INT32_MAX) length = INT32_MAX;
+    if (index >= length) return 0;
+    uint32_t last = delta > 0 ? (length - 1u - index) / (unsigned)delta : index / (unsigned)-delta;
+    if (last < *count) *count = last + 1u;
+    p->inputs[p->ninputs++] = (StreamInput){storage + OFF_SVA_SLOTS, k->d};
+    p->type[k->d] = STREAM_VALUE;
+    return 1;
+}
+
+/* A branch which compares the induction register with an invariant
+ * integer cannot change direction before the first crossing. Stop before
+ * equality even for a non-strict comparison. Other retained comparisons
+ * require exact packed equality. A miss always resumes the original PC. */
+static int stream_relation(MethodStream *p, const MethodLoop *s, const uint8_t *cage,
+                           const MethodAccess *k, unsigned index, int delta, unsigned *count) {
+    if (!k->expected) return 0;
+    unsigned a = k->a, b = k->b;
+    if (p->type[b]) { unsigned tmp = b; b = a; a = tmp; }
+    if (p->type[b]) return 0;
+    if (a == index) {
+        int32_t x, y;
+        if (!exact_method_int(s->v[a], &x) || !exact_method_int(s->v[b], &y)) return 0;
+        int64_t diff = (int64_t)x - y;
+        if (!diff) return 0;
+        if ((diff < 0) != (delta < 0)) {
+            uint32_t d = (uint32_t)(diff < 0 ? -diff : diff);
+            unsigned first = (d - 1u) / (unsigned)(delta < 0 ? -delta : delta) + 1u;
+            if (first < *count) *count = first;
+        }
+        return 1;
+    }
+    if (!(k->kind == ML_EQ && k->expected == 2) && !(k->kind == ML_NE && k->expected == 1)) return 0;
+    return stream_operand(p, s, cage, b) && stream_guard(p, a, p->value[b]);
+}
+
+IBEX_ALWAYS_INLINE int stream_value(MethodStream *p, unsigned slot, uint32_t sv) {
+    if (sv == SV_EMPTY || (p->expected[slot] != SV_EMPTY && p->expected[slot] != sv)) return 0;
+    p->value[slot] = sv;
+    return 1;
+}
+
+/* No effects until every mutable dependency has been checked. Distinct
+ * objects can alias, including across rows. Re-read each row after the
+ * previous row's store; never vectorize across that possible dependence. */
+static IBEX_PROJECT_SECTION __attribute__((noinline)) uint32_t method_stream(
+    const MethodLoop *s, VmState *vm, uint8_t *cage, uint64_t *regs, uint32_t budget
+) {
+    if (s->carry_count != 1 || (s->effect.kind && s->effect.kind != ML_EFFECT)) return 0;
+    unsigned cost = s->calls + 1u, count = (budget - 1u) / cost;
+    if (count > 65536u / cost) count = 65536u / cost;
+    /* Amortize planning across at least four possible iterations. */
+    if (count < 4) return 0;
+    unsigned index = s->carry[0] + 1, next = 0;
+    int32_t x;
+    if (!exact_method_int(s->v[index], &x) || x < 0 || (s->v[index] >> 63)) return 0;
+    for (unsigned i = 0; i < s->write_count; ++i)
+        if (s->writes[i] + 1u == index) next = s->sources[i];
+    int delta = 0;
+    for (unsigned i = 0; i < s->n; ++i) {
+        const MethodAccess *k = s->accesses + i;
+        if (k->kind == ML_INC && k->a == index && k->d == next) delta = (int32_t)k->off;
+    }
+    if (!delta || delta < INT16_MIN || delta > INT16_MAX) return 0;
+    /* The only loop-carried register is the induction variable.
+     * Its final value and every intermediate are exactly representable:
+     * each indexed access is bounded to [0, INT32_MAX) and only one
+     * signed 16-bit step can follow the final access. */
+    MethodStream plan;
+    MethodStream *p = &plan;
+    p->ninputs = p->nobjects = p->nfields = 0;
+    memset(p->type, STREAM_FIXED, sizeof(p->type));
+    for (unsigned i = 0; i < s->ids; ++i) p->expected[i] = SV_EMPTY;
+    p->type[index] = p->type[next] = STREAM_INDEX;
+    for (unsigned i = 0; i < s->n; ++i) {
+        const MethodAccess *k = s->accesses + i;
+        switch (k->kind) {
+        case ML_INC:
+            if (k->a != index || k->d != next) return 0;
+            break;
+        case ML_LT: case ML_LE: case ML_GT: case ML_GE: case ML_EQ: case ML_NE:
+            if (!stream_relation(p, s, cage, k, index, delta, &count)) return 0;
+            break;
+        case ML_ARRAY:
+            if (k->b != index || !stream_input(p, s, cage, k, (uint32_t)x, delta, &count)) return 0;
+            break;
+        case ML_FIELD: case ML_SHAPE:
+            if (!stream_read(p, s, cage, k)) return 0;
+            break;
+        case ML_CLOSURE:
+            if (!stream_guard(p, k->a, k->off)) return 0;
+            break;
+        default:
+            return 0;
+        }
+    }
+    if (!p->ninputs || count < 4) return 0;
+    const MethodAccess *effect = &s->effect;
+    if (effect->kind && (!stream_operand(p, s, cage, effect->a) || !stream_operand(p, s, cage, effect->b)))
+        return 0;
+    /* Save the dynamic outputs of the last complete iteration. A failed
+     * row can overwrite the scratch values but never these saved outputs. */
+    uint8_t destinations[ML_REG], sources[ML_REG];
+    uint32_t staged[ML_REG];
+    unsigned n = 0;
+    for (unsigned i = 0; i < s->write_count; ++i) {
+        unsigned src = s->sources[i];
+        if (p->type[src] != STREAM_VALUE) continue;
+        destinations[n] = s->writes[i];
+        sources[n++] = (uint8_t)src;
+    }
+    unsigned done = 0;
+    int64_t cursor = x;
+    for (; done < count; ++done, cursor += delta) {
+        for (unsigned i = 0; i < p->ninputs; ++i) {
+            const StreamInput *input = p->inputs + i;
+            uint32_t sv = rd_u32(input->slots + (size_t)cursor * 4);
+            if (!stream_value(p, input->dst, sv)) goto finish;
+        }
+        for (unsigned i = 0; i < p->nobjects; ++i) {
+            const StreamObject *obj = p->objects + i;
+            uint32_t ptr = p->value[obj->input];
+            if (!ptr || (ptr & STAG_MASK) != STAG_OBJECT) goto finish;
+            const uint8_t *raw = cage + ptr;
+            uint32_t meta = rd_u32(raw);
+            if ((uint8_t)meta != CELL_OBJECT || rd_u32(raw + 4) != obj->shape || (meta >> 16) < obj->required)
+                goto finish;
+            for (unsigned j = obj->head; j; ) {
+                const StreamField *f = p->fields + j - 1;
+                if (!stream_value(p, f->dst, rd_u32(raw + OFF_OBJ_SLOTS + 4u * f->slot))) goto finish;
+                j = f->previous;
+            }
+        }
+        if (effect->kind) {
+            MethodWrite put;
+            uint32_t target = p->value[effect->a];
+            put.sv = p->value[effect->b];
+            /* A boxed number might need allocation to repack. All other
+             * accepted values already have the ordinary slot encoding. */
+            if (!target || (target & STAG_MASK) != STAG_OBJECT || (put.sv & STAG_MASK) == STAG_BOXED_DOUBLE ||
+                !method_write(vm, cage, effect, PTAG_OBJECT | target, &put))
+                break;
+            memcpy(put.slot, &put.sv, 4);
+        }
+        for (unsigned i = 0; i < n; ++i) staged[i] = p->value[sources[i]];
+    }
+finish:
+    if (done) {
+        for (unsigned i = 0; i < n; ++i) regs[destinations[i]] = unpack_sv(cage, staged[i]);
+        for (unsigned i = 0; i < s->write_count; ++i) {
+            unsigned src = s->sources[i];
+            if (p->type[src] == STREAM_INDEX)
+                regs[s->writes[i]] = f64_to_u64((double)(src == next ? cursor : cursor - delta));
+            else if (p->type[src] == STREAM_FIXED)
+                regs[s->writes[i]] = s->v[src];
+        }
+    }
+    return done * cost;
+}
+
+#undef IBEX_PROJECT_SECTION
 static __attribute__((noinline)) uint32_t method_laps(MethodLoop *s, VmState *vm, uint8_t *cage,
                                                       uint64_t *regs, uint32_t budget) {
     unsigned cost = s->calls + 1, used = 0;
@@ -937,6 +1190,8 @@ static __attribute__((noinline)) uint32_t method_loop(VmState *vm, uint8_t *cage
         uint32_t n = method_span(&s, regs, budget);
         if (n) return n;
     }
+    uint32_t used = method_stream(&s, vm, cage, regs, budget);
+    if (used) return used;
     return method_laps(&s, vm, cage, regs, budget);
 }
 #endif
