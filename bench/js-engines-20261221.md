@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Reusing JSON layouts, decimal strings and Map positions](#reusing-json-layouts-decimal-strings-and-map-positions) on `43d2f7cf` cut Exact shop’s timed work **9.33% on 450b and 5.78% on M6** with JIT. MiniSearch CPU fell **6.11%** on the ARM64 interpreter. The JIT won **3/8 V8-v7 and 4/13 applications** on ARM64 and **6/8 and 3/13** on 450b by majority against both peers.
+
 [Paired appends and JSON records](#paired-appends-and-json-records-on-arm64) cut ARM64 DeltaBlue CPU by **2.60%** across two experiments and Exact shop’s timed work by **1.72%** without JIT. Since `4e00e064`, ARM64 fixed V8-v7 CPU fell **27.3%** with JIT and application CPU fell **12.18%** without JIT. Ibex won a majority of rounds against both peers on **3/8 V8 workloads and 4/13 applications** with JIT on ARM64 and **6/8 and 3/13** on 450b.
 
 [Reusing loop layouts](#reusing-loop-layouts-in-the-arm64-interpreter) on `9aa963d4` reduced MiniSearch CPU by **3.46%** on the ARM64 interpreter. The 13 applications together used **10.98%** less CPU than the fixed baseline. The change from the parent was inconclusive across the suite.
@@ -1242,3 +1244,122 @@ The M6 JIT won **4/13** applications and the interpreter won **3/13**. The x86 J
 The JIT builds passed 304 ARM64 and 298 x86 VM tests plus handler width checks. The ARM64 interpreter passed 248 VM tests. All three builds passed Clippy, three out-of-memory and fuel fuzz tests each, and focused GC stress tests. On D, 70 variants agreed with the parent on output and fuel and with Bun and Node on output. The JSON tests cover all byte values at each position through offset 66 and check copy boundaries.
 
 See [armAppendAndRecord in the raw results](./results-js-engines-20261221.json) for input and binary hashes, commands, samples in launch order, handler counts and validation details.
+
+## Reusing JSON layouts, decimal strings and Map positions
+
+[`43d2f7cf`](https://github.com/expo/ibex/commit/43d2f7cf0492a626b0c626a7abd0b280b11d0a1e) extends two interpreter optimizations to builds with JIT support. They also run when compiled code returns to the interpreter. A separate change extends checked Map lookup to ARM64 builds without JIT.
+
+### What changed for Exact
+
+When an array contains similar objects, the JSON parser now reuses a description of their nested fields across all builds. Each row still has to match the syntax byte for byte outside string values. The parser scans each new string, using SSE2 on x86-64 or NEON on little-endian ARM64 when available. It publishes the objects only after the row passes. Separately, a call to `Number` on a canonical decimal string can supply the answer to a later native `toFixed(2)`. The VM matches exact number bits, rechecks the method and clears the two weak offsets when it synchronizes with the heap.
+
+We ran the eight-iteration Exact shop workload in 90 rounds on each machine. Each round compared the new JIT build with the previous JIT and a variant with a different field order. The table shows paired changes from the previous JIT. Negative means faster.
+
+| Host | Internal time per iteration | Whole-process CPU |
+|---|---:|---:|
+| M6 F | −5.78% [−6.68%, −5.31%] | −3.02% [−3.70%, −2.51%] |
+| 450b | −9.33% [−10.80%, −6.37%] | −6.24% [−9.67%, −2.31%] |
+
+We measured the contributions separately. With 192 iterations on 450b, JSON reuse alone saved 2.04% of internal time. Adding the decimal cache saved another 5.03% relative to the JSON build. These were separate trials on the earlier field layout. The 192-iteration run also cut retired instructions on F by 7.95% relative to the parent.
+
+Placement mattered on 450b. Putting the 24 bytes before the JIT caches moved their offsets. React server rendering and spatial indexing used 1.66% and 1.93% more CPU in a 48-round follow-up. We placed the decimal pairs after those caches. In 27 rounds with both variants, all 13 applications together used 0.38% less CPU than with the first placement and 0.08% more than the parent [−0.42%, +0.62%]. React server rendering was within 0.1% of the parent. Spatial indexing remained uncertain at +1.48% [−1.44%, +2.49%]. The comparison measures the layout change including any code placement effects.
+
+### Map lookup without JIT
+
+On M6 E, the collection lookup helper accounted for 8.0% of the MiniSearch profile samples. The ARM64 interpreter now remembers one even entry index from key iteration. A later `get` or `has` verifies the live method, storage, epoch, bounds and key. It reloads the value on every hit. No key, object pointer or value survives in the hint.
+
+In 120 three-way rounds on each of D and E, MiniSearch CPU fell **6.11%** [−6.58%, −5.45%] from the parent and **43.16%** from the fixed baseline. The new build retired 6.84% fewer instructions on D and 6.93% fewer on E. Across 30 rounds per host over all 13 apps, internal time fell 1.57% [−2.51%, −0.49%] from the parent. The CPU change for all 13 was inconclusive.
+
+Position feed warranted a second look. In 180 more rounds per host, internal time rose 1.05% [+0.63%, +1.75%] from the parent. CPU changed by +0.54% [−0.07%, +1.41%]. Extending the loop to 192 iterations on E gave −0.49% [−2.64%, +1.17%] for internal time. The short test suggests a small cost that did not persist in the longer loop. An earlier interpreter trial flagged NavierStokes. Fifteen rounds per host on the final interpreter gave +1.44% [−1.68%, +3.52%] against the parent.
+
+### Where the ARM64 JIT spends time on Richards and DeltaBlue
+
+On D, 62.1% of 30,667 samples for fixed Richards were inside the compiled scheduler and 25.8% in a separate task method. Only 2.8% were in interpreter dispatch. The scheduler's intermediate code still contains a property call at bytecode offset 64. On DeltaBlue, 20.1% of 88,882 samples were in dispatch. In contrast, the application profiles on F put 41.5% of MiniSearch, 48.9% of React TSX, 62.2% of GraphQL and 65.5% of Prettier in interpreter dispatch. The profiles used the previous revision and separate instrumented launches.
+
+We traced Bun and Node on E using the same two upstream programs. The V8 TurboFan trace shows all four task implementations inlined into the scheduler. JavaScriptCore's FTL graph switches on four function identities and contains inline frames for the device and idle task bodies. The V8 trace for DeltaBlue shows both equality and scale constraint execution inlined into the propagation loop. The JSC graph contains both implementations too. We disabled concurrent JSC compilation to read each graph separately.
+
+To test whether those decisions matter, D and E each ran 16 more four-way rounds. Each process warmed up with 160 calls and timed 240. The two switches cover different operations. We compare each engine only with its own defaults here.
+
+| Diagnostic setting | Richards time | DeltaBlue time |
+|---|---:|---:|
+| Bun with polymorphic call inlining disabled | +25.94% | +46.09% |
+| Node with Maglev and TurboFan inlining disabled | +133.39% | +432.12% |
+
+These are separate diagnostic runs. All competitive scores use normal settings. The changes above include interactions with later compiler passes and cannot predict an Ibex speedup. An Ibex experiment specializing call frame sizes and argument filling reduced Richards instructions by just 0.24% and increased DeltaBlue instructions by 0.03%. We dropped it. That leaves a more promising experiment. Inline several observed method implementations inside a hot loop so the receiver and its fields can stay in registers across calls. The [x86-64 controls](#what-makes-the-x86-64-loop-faster) point in the same direction. Test failures of the method and receiver guards, mutations and fuel stops alongside performance.
+
+### Fixed work against the same starting revision
+
+All runs check the input hash, result and fuel. Sum process CPU within each round, then take the median paired ratio. Brackets give 95% resampling intervals over complete rotations within each host. The baseline is `4e00e064` and the parent is `b984474c`. Six rounds give just two rotations per machine. Load on the shared minis varied during the measurements.
+
+| Host | Work | Rounds per host | From parent | From baseline |
+|---|---|---:|---:|---:|
+| M6 JIT, D and F | V8-v7 | 6 | +1.70% [−1.37%, +2.90%] | −26.04% [−27.55%, −25.33%] |
+| M6 JIT, D and F | Applications | 24 | +0.09% [−0.44%, +1.21%] | +0.43% [−1.00%, +1.51%] |
+| M6 interpreter, D and E | Applications | 30 | −0.65% [−1.77%, +0.19%] | −12.25% [−12.83%, −11.59%] |
+| 450b JIT | V8-v7 | 6 | −0.07% [−0.72%, +0.24%] | −0.40% [−0.57%, +0.12%] |
+| 450b JIT | Applications | 24 | −0.18% [−0.50%, +0.07%] | −0.52% [−0.79%, −0.10%] |
+
+On E, we repeated three workloads whose CPU times rose in the shorter run on D and F. The table compares 30 rounds against the parent. Instruction counts come from four separate launches per engine for each input.
+
+| Workload | CPU | Retired instructions |
+|---|---:|---:|
+| fixed-deltablue | +0.63% [−1.17%, +1.87%] | +0.00% |
+| fixed-richards | +0.58% [−1.52%, +1.66%] | −0.02% |
+| fixed-splay | −0.41% [−2.79%, +2.85%] | +0.01% |
+
+On 450b the final 24-round test put spatial indexing at +2.17% [+1.02%, +2.53%] versus the parent. In 90 additional rounds it measured +1.32% [+1.00%, +1.81%] versus the parent and +1.46% [+1.05%, +2.32%] versus the baseline. React server rendering measured +0.40% [−0.01%, +1.01%] versus the parent in those rounds.
+
+### Competition with Bun 1.5.0 and Node 26.15.1
+
+We rechecked the stable releases on December 21 and verified the runtime and input hashes. A win requires beating both peers in the same round. A majority requires more than half. The upstream V8-v7 table gives median scores, higher is better. D and F ran three balanced rounds each and 450b ran three. The overall score is excluded from item counts.
+
+| V8-v7 | M6 Ibex | Bun | Node | Wins / 6 | 450b Ibex | Bun | Node | Wins / 3 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Richards | 18,593.5 | 77,971.5 | 65,095 | 0 | 46,401 | 45,705 | 37,247 | **2** |
+| DeltaBlue | 24,658.5 | 114,437.5 | 153,784 | 0 | 97,908 | 63,453 | 89,147 | **3** |
+| Crypto | 34,755.5 | 112,368 | 67,799.5 | 0 | 59,277 | 53,188 | 47,133 | **3** |
+| RayTrace | 38,571.5 | 263,880 | 186,181 | 0 | 76,663 | 108,926 | 103,820 | 0 |
+| EarleyBoyer | 24,426.5 | 128,455 | 121,553.5 | 0 | 56,004 | 72,397 | 71,649 | 0 |
+| RegExp | 44,365 | 33,858 | 20,223.5 | **5** | 18,820 | 18,402 | 10,365 | **3** |
+| Splay | 56,889 | 48,301 | 31,501.5 | **4** | 46,246 | 26,028 | 43,141 | **3** |
+| NavierStokes | 84,959 | 59,405 | 63,081 | **6** | 68,789 | 43,036 | 48,282 | **3** |
+| Score | 36,148 | 85,930.5 | 72,589 | 0 | 53,636 | 47,280 | 46,987 | **3** |
+
+The application table gives median milliseconds inside the timed code, lower is better. Best peer means the faster of the two peer medians for that workload. E ran all six configurations together. 450b ran the current and baseline JIT builds alongside Bun and Node. High-resolution timers, input files, expected outputs and fuel checks match the previous comparison.
+
+| Application | M6 JIT | Wins / 30 | M6 interpreter | Wins / 30 | M6 best peer | 450b JIT | Wins / 32 | 450b best peer |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 6.942 | 7 | 7.318 | 5 | 6.124 | 12.749 | **23** | 12.926 |
+| react-dom-ssr | 19.915 | 1 | 19.077 | 1 | 13.078 | 42.777 | 0 | 30.827 |
+| edge-api-hono | 3.112 | **23** | 2.873 | **25** | 4.147 | 11.302 | 1 | 9.524 |
+| graphql-engine | 26.789 | 0 | 24.974 | 2 | 19.882 | 45.917 | **20** | 46.824 |
+| search-etl-minisearch | 23.367 | 5 | 25.916 | 1 | 20.125 | 44.671 | 7 | 42.021 |
+| css-linter-postcss | 17.082 | 0 | 15.309 | 0 | 9.407 | 30.158 | 0 | 21.860 |
+| prettier-format-js | 63.436 | 0 | 60.390 | 0 | 39.593 | 118.906 | 0 | 99.646 |
+| async-sse-pipeline | 3.024 | 2 | 3.032 | 1 | 2.447 | 7.917 | 0 | 5.984 |
+| protocols-msgpack-xml-csv | 32.220 | 1 | 36.244 | 0 | 17.237 | 53.293 | 0 | 39.727 |
+| spatial-delaunay-rbush | 18.896 | 1 | 29.037 | 0 | 11.881 | 27.180 | 0 | 21.934 |
+| exact3-shop-page | 0.146 | **27** | 0.140 | **25** | 0.200 | 0.471 | 11 | 0.457 |
+| server-access-log | 0.383 | **21** | 0.375 | **22** | 0.458 | 0.969 | **32** | 1.185 |
+| server-position-feed | 0.412 | **23** | 0.613 | 4 | 0.500 | 1.202 | 0 | 0.996 |
+
+The M6 JIT won **3/8 V8-v7 and 4/13 applications**, the M6 interpreter won **3/13 applications**, and the 450b JIT won **6/8 and 3/13**. The earlier field layout won three of six ARM64 rounds on Splay. A single round changed the majority. These counts can move with machine load and which tier the workload reaches.
+
+We also rotated the two peers and three JIT builds in **140 additional rounds** on each architecture for Exact shop. The table gives wins over both peers and changes in internal time. These rounds are separate from the 13-application runs.
+
+| Host | Baseline wins | Parent wins | Current wins | Time vs parent | Time vs baseline |
+|---|---:|---:|---:|---:|---:|
+| M6 F | 113 | 109 | 120 | −6.87% [−8.65%, −5.34%] | −5.52% [−6.76%, −4.41%] |
+| 450b | 70 | 62 | 83 | −9.26% [−10.51%, −7.71%] | −8.22% [−8.79%, −4.66%] |
+
+Exact shop on 450b won only 11/32 rounds when mixed with the full application suite, versus 83/140 in the separate five-engine test. To check the discrepancy, we repeated the isolated workload with the same four engines as the full suite. Ibex won 186/320, with a paired time change of −3.18% [−5.49%, −0.98%] against Bun. We keep all three results separate and use only the full-suite result for the 13-item count.
+
+Across all 13 applications using high-resolution timers on E, internal time changed +0.49% [−1.84%, +1.40%] from baseline with JIT and −14.83% [−15.31%, −13.97%] without. The interpreter used 4.65% more time than the current JIT [+2.93%, +5.40%] overall but had a lower median on Exact shop. These are macOS ARM64 proxies. No phone or tablet was measured.
+
+### Verification and decision
+
+The final ARM64 interpreter passed 249 VM tests. JIT builds passed 308 on ARM64 and 302 on x86-64. All three passed seven focused GC stress tests, three out-of-memory and fuel fuzz tests, the dispatch width check and Clippy. The rebuild on E reproduced the interpreter measured on D byte for byte. With 162 mixed JSON inputs, 76 decimal strings and Map mutations, output agreed with Bun and Node. Fuel agreed across Ibex variants on each host, including with collection stress. The test suite also compares computed and cached lookups through fuel pauses and method replacement.
+
+Continuing is worthwhile for the interpreter and for one specific JIT experiment. On ARM64 Node still scored 6.24× as high as Ibex on DeltaBlue and Bun scored 6.84× as high on RayTrace. The JIT's cumulative improvement on fixed V8 work has yet to produce a broad application gain. Prioritize a guarded loop with several call targets and measure its effect on Richards, DeltaBlue and real application callers. Require a reduction in elapsed time before shipping it.
+
+See [sharedRecordsAndMap in the raw results](./results-js-engines-20261221.json) for the individual times, scores, build hashes, rejected trials, compiler observations and checking scripts.
