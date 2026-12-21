@@ -1141,6 +1141,9 @@ pub struct VmState {
     pub factory_owners: [[u32; 4]; 4],
     #[cfg(feature = "host-async-context")]
     pub async_context_atom: u32,
+    /// @ref LLP 0001#3.4 — active code range and interpreter table bias.
+    #[cfg(ibex_direct_dispatch)]
+    pub(crate) dispatch_window: [usize; 3],
 }
 
 impl VmState {

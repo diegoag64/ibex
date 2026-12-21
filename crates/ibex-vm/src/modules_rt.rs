@@ -213,6 +213,12 @@ mod execution;
 impl Vm {
     /// Bind `VmState` execution pointers to module `mod_id`.
     pub fn activate_module(&mut self, mod_id: u32) {
+        // @ref LLP 0001#3.4 — rebind after any module change, including
+        // suffix collection, even if the numeric ID is reused.
+        #[cfg(ibex_direct_dispatch)]
+        {
+            self.state.dispatch_window = [0; 3];
+        }
         self.active_module = mod_id;
         self.state.cur_module_id = mod_id;
         let idx = mod_id as usize;

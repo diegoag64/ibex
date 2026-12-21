@@ -307,6 +307,9 @@ struct VmState {
 #ifdef IBEX_HOST_ASYNC_CONTEXT
     uint32_t async_context_atom;
 #endif
+#ifdef IBEX_WANT_DIRECT_DISPATCH
+    struct { uintptr_t start, len, bias; } dispatch_window;
+#endif
 };
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
 _Static_assert(offsetof(VmState, forward_proofs) == offsetof(VmState, forward_proof_generation) + 4, "ForwardProof table alignment");
@@ -365,11 +368,8 @@ extern int ibex_try_iter_close_closure_fast(VmState *vm, uint8_t *cage, CallFram
 extern int ibex_try_array_append_iterable_w24(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t dst_v, uint64_t src_v, uint32_t *io_budget);
 extern int ibex_try_fn_apply_hof_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t target, const uint64_t *call_args, uint32_t call_argc, uint32_t *io_budget, uint64_t *out_res);
 extern int ibex_rt_instanceof_fast(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint64_t lhs,
-    uint64_t rhs,
-    uint32_t *out_res
+    const VmState *vm, const uint8_t *cage,
+    uint64_t lhs, uint64_t rhs, uint32_t *out_res
 );
 /* Shared module-independent AOT runtime helpers (`dispatch_aot_helpers.c`, LLP 0024.003 §2.1). */
 extern IBEX_PRESERVE uint32_t ibex_aot_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v);

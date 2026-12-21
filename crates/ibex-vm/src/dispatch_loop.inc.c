@@ -44,7 +44,12 @@
         FOREACH_FIXED_ACTION(FIXED_TARGET)
 #undef FIXED_TARGET
     };
-    Arm64Table jt = { dispatch_bias(vm, records, &&L_observe, targets, ip), 1 };
+    /* @ref LLP 0001#3.4 — nested calls may reuse this module's binding.
+     * Keep checking the entry span. Stress entries retain the Rust check. */
+    uintptr_t bias = (uintptr_t)ip - vm->dispatch_window.start < vm->dispatch_window.len
+            && !vm->gc_stress ? vm->dispatch_window.bias
+            : dispatch_bias(vm, records, &&L_observe, targets, ip);
+    Arm64Table jt = { bias, 1 };
     if (!jt.base) return ibex_dispatch_ordinary(vm, ip, regs, cage, ics, budget);
     goto *hot_target(jt, ip);
 #elif defined(IBEX_ORDINARY_ENTRY)

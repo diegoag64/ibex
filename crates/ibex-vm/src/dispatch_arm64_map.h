@@ -28,7 +28,11 @@ static __attribute__((noinline)) uintptr_t dispatch_bias(
         for (size_t i = 0; i < len; i++) table[i] = (uintptr_t)initial[code[i]];
         *anchor = (uintptr_t)targets;
     }
-    return (uintptr_t)table - sizeof(uintptr_t) * (uintptr_t)code;
+    uintptr_t bias = (uintptr_t)table - sizeof(uintptr_t) * (uintptr_t)code;
+    vm->dispatch_window.start = (uintptr_t)code;
+    vm->dispatch_window.len = len;
+    vm->dispatch_window.bias = bias;
+    return bias;
 }
 
 IBEX_ALWAYS_INLINE void *hot_target(Arm64Table jt, const uint8_t *ip) {

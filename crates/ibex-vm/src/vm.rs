@@ -440,6 +440,8 @@ impl Vm {
             float64_array_proto: HeapPtr32::NULL,
             #[cfg(feature = "host-async-context")]
             async_context_atom: 0,
+            #[cfg(ibex_direct_dispatch)]
+            dispatch_window: [0; 3],
             proto_mutation_epoch: 1,
             match_props_shape: 0,
             obj_hash_epoch: 1,

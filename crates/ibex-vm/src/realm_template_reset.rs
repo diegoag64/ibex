@@ -202,6 +202,7 @@ impl Vm {
         // Reconcile all auxiliary bytes below against the restored heap.
         #[cfg(ibex_direct_dispatch)]
         {
+            self.state.dispatch_window = [0; 3];
             self.dispatch_map_bytes = 0;
         }
         if can_reuse_modules {

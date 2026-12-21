@@ -257,6 +257,40 @@ mod active_tests {
     }
 
     #[test]
+    fn entry_window_follows_the_active_module_and_reused_ids() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let first = vm.load_module_id(compile("globalThis.answer = 11;")).unwrap();
+        vm.activate_module(first);
+        let template = vm.capture_realm_template().unwrap();
+        let second = vm.load_module_id(compile("globalThis.answer = 23;")).unwrap();
+        for (id, expected) in [(first, 11.0), (second, 23.0), (first, 11.0)] {
+            vm.activate_module(id);
+            assert_eq!(vm.state.dispatch_window, [0; 3]);
+            for _ in 0..2 {
+                let result = vm.run_loaded_module_stepped().unwrap();
+                assert!(matches!(result, RunOutcome::Completed(_)));
+                assert_eq!(vm.get_global("answer").as_f64(), Some(expected));
+                let (anchor, start, len) = vm.map_dispatch().unwrap();
+                let [lo, bytes, bias] = vm.state.dispatch_window;
+                assert_eq!((lo, bytes), (start as usize, len));
+                assert_eq!(bias.wrapping_add(lo.wrapping_mul(size_of::<usize>())), anchor.wrapping_add(1) as usize);
+            }
+        }
+        assert_eq!(vm.collect_unused_modules(second as usize).unwrap(), 1);
+        assert_eq!(vm.state.dispatch_window, [0; 3]);
+        let new = vm.load_module_id(compile("globalThis.answer = 37;")).unwrap();
+        assert_eq!(new, second);
+        vm.activate_module(new);
+        assert!(matches!(vm.run_loaded_module_stepped().unwrap(), RunOutcome::Completed(_)));
+        assert_eq!(vm.get_global("answer").as_f64(), Some(37.0));
+        vm.reset_from_template(&template).unwrap();
+        assert_eq!(vm.state.dispatch_window, [0; 3]);
+        vm.activate_module(first);
+        assert!(matches!(vm.run_loaded_module_stepped().unwrap(), RunOutcome::Completed(_)));
+        assert_eq!(vm.get_global("answer").as_f64(), Some(11.0));
+    }
+
+    #[test]
     fn admission_and_reentry_charge_once_then_release_on_rewind() {
         let mut vm = Vm::new(VmConfig::default()).unwrap();
         let bytes = compile("globalThis.a = { x: 3 };");
