@@ -494,6 +494,59 @@ fn numeric_strings_trim_ecmascript_whitespace() {
 }
 
 #[test]
+fn string_numeric_operands_preserve_rounding_signs_and_ecmascript_grammar() {
+    let out = eval_str(r#"
+        function subtract(a, b) { return a - b; }
+        const cases = [
+            ["-0", -0], ["-000", -0], ["+000", 0], ["", 0], [" \t\n", 0],
+            ["+42", 42], ["999999999999999", 999999999999999],
+            ["-999999999999999", -999999999999999],
+            ["9007199254740993", 9007199254740992],
+            ["9007199254740995", 9007199254740996],
+            ["-1e-999", -0], ["0.125", 0.125], [".25e1", 2.5],
+            ["0x2a", 42], ["0b101", 5], ["0o10", 8], ["-0x1", NaN],
+            ["+Infinity", Infinity], ["-Infinity", -Infinity],
+            ["+", NaN], ["-", NaN], ["1,23", NaN], ["1_000", NaN],
+            ["\u00a0+17\u00a0", 17], ["\ufeff-4\u2028", -4], ["\u0085", NaN],
+            ["\ud800", NaN], ["\u0661", NaN], ["\u00c2\u00a01", NaN],
+            [("prefix".repeat(200) + "-023").slice(-4), -23]
+        ];
+        for (const [s, expected] of cases) {
+            if (!Object.is(subtract(s, 0), expected)) throw "left " + s;
+            if (!Object.is(subtract(3, s), 3 - expected)) throw "right " + s;
+        }
+        if (subtract("8", "2") !== 6 || "6" * "7" !== 42 || ("7" << "2") !== 28)
+            throw "numeric pair";
+        if ("6" + 7 !== "67" || 6 + "7" !== "67" || "6" + "7" !== "67")
+            throw "concatenation";
+        return "ok";
+    "#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn numeric_operand_coercion_still_observes_objects_symbols_and_bigints() {
+    let out = eval_str(r#"
+        function subtract(a, b) { return a - b; }
+        let seen = "";
+        const left = { [Symbol.toPrimitive](hint) { seen += hint; return "20"; } };
+        const right = { valueOf() { seen += "!"; return "3"; } };
+        if (subtract(left, right) !== 17 || seen !== "number!") throw "order";
+        if (subtract("8", right) !== 5 || seen !== "number!!") throw "mixed";
+        const bad = { valueOf() { throw 42; } };
+        try { subtract(bad, right); throw "accepted"; } catch (e) { if (e !== 42) throw e; }
+        if (seen !== "number!!") throw "right operand observed after throw";
+        for (const x of [Symbol("n"), 1n]) {
+            try { subtract("5", x); throw "accepted"; }
+            catch (e) { if (!(e instanceof TypeError)) throw e; }
+        }
+        if (subtract(5n, 2n) !== 3n) throw "bigint";
+        return "ok";
+    "#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
 fn nan_payloads_stay_numbers_in_arithmetic_and_comparisons() {
     let result = eval_str(r#"
         const bytes = new ArrayBuffer(8);
