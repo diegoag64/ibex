@@ -1370,3 +1370,59 @@ fn enumerable_record_differences_preserve_hooks_and_charge_exact_backedges() {
     assert_eq!(run_metered(&src, true, None), normal);
     assert_eq!(run_metered(&src, false, Some(1)), normal);
 }
+
+#[test]
+fn single_class_exec_finishes_with_small_grants() {
+    // @ref LLP 0003#2 — a 65-byte miss inspects three blocks but costs two ticks.
+    for n in [32, 33, 63, 64, 65, 97] {
+        let prefix = "x".repeat(n);
+        let src = format!(
+            r#"
+            const re = /[<>&]/;
+            const miss = re.exec("{prefix}");
+            const hit = re.exec("{prefix}&");
+            globalThis.__out = [miss === null, hit.index, re.lastIndex].join("/");
+            "#
+        );
+        let reference = run_metered(&src, false, None);
+        assert_eq!(reference.0, format!("true/{n}/0"));
+        for step in [1, 2, 3, 4] {
+            assert_eq!(run_metered(&src, false, Some(step)), reference);
+            assert_eq!(run_metered(&src, true, Some(step)), reference);
+        }
+    }
+}
+
+#[test]
+fn single_class_exec_does_not_extend_strict_grants() {
+    let src = format!(
+        r#"globalThis.__out = /[<>&]/.exec("{}") === null;"#,
+        "x".repeat(65)
+    );
+    let bytes = compile_source(&src, &CompileOptions::default()).unwrap();
+    let mut vm = Vm::new(VmConfig {
+        fuel_budget: 1,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    assert!(matches!(
+        vm.run_module(bytes.clone()),
+        Err(ibex_vm::VmError::BudgetExceeded)
+    ));
+    assert_eq!(vm.fuel_spent(), 1);
+    for cap in [0, 2] {
+        let mut vm = Vm::new(VmConfig {
+            fuel_budget: 1,
+            nested_overdraw_cap: cap,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            vm.run_module_stepped(bytes.clone()),
+            Ok(RunOutcome::OutOfFuel)
+        ));
+        assert!(vm.get_global("__out").is_undefined());
+        assert_eq!(vm.fuel_spent(), 1);
+        assert_eq!(vm.nested_overdraw_used, 0);
+    }
+}

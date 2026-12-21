@@ -327,7 +327,7 @@ fn repeated_class_misses_preserve_multi_tick_charges() {
     let probe = std::env::var_os("IBEX_JIT_NO_TEXT_TEST")
         .is_none()
         .then_some(search as fn(Op) -> bool);
-    for step in [7, 17, u64::MAX] {
+    for step in [1, 2, 3, 7, 17, u64::MAX] {
         let expected = run_probing(src, step, false, false, None);
         assert_eq!(expected.0.len(), 24 * 65);
         for stress in [false, true] {
