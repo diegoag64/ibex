@@ -16,6 +16,35 @@ fn empty(bits: Registers) -> bool {
     bits == Registers::default()
 }
 
+// @ref LLP 0032.003#2.3 — keep shared bindings together at entry.
+// Adjacent undefined cells can share a reservation. An imported environment
+// and its fresh cells also form a single prefix for a nested closure.
+// A binding that never escapes remains eligible for complete removal.
+fn entry_group(ir: &Ir, captured: Registers) -> Registers {
+    let mut group = Registers::default();
+    let mut size = 0;
+    let mut undef = None;
+    for inst in &ir.instructions {
+        let Instruction::Bytes(b) = inst else { break };
+        match b.as_slice() {
+            [op, ..] if *op == GetUpval as u8 && undef.is_none() => size = 1,
+            [op, r] if *op == LoadUndef as u8 && undef.is_none() => undef = Some(*r),
+            [op, r, src] if *op == NewCell as u8 && Some(*src) == undef => {
+                if captured.contains(*r) {
+                    group.insert(*r);
+                    size += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    if size > 1 {
+        group
+    } else {
+        Registers::default()
+    }
+}
+
 struct Cells {
     // Keep the source allocation order at each materialization point.
     allocations: Vec<(u8, usize)>,
@@ -124,6 +153,11 @@ impl Cells {
                 }
             }
         }
+        let mut captured = Registers::default();
+        for &bits in &boxed {
+            captured.union(bits);
+        }
+        candidates = candidates.diff(entry_group(ir, captured));
         if empty(candidates) {
             return None;
         }
@@ -367,6 +401,47 @@ mod tests {
         );
         assert_eq!(ir.instructions.len(), ir.spans.len());
         assert!(matches!(&ir.instructions[5],Instruction::Bytes(b) if b[1..]==[1,1]));
+    }
+
+    #[test]
+    fn entry_group_preserves_only_the_shared_cells() {
+        let mut ir = Ir::default();
+        ir.emit(LoadUndef, &[4]);
+        for r in 1..=3 {
+            ir.emit(NewCell, &[r, 4]);
+        }
+        for r in 1..=3 {
+            ir.emit(StoreCell, &[r, 0]);
+        }
+        ir.emit(NewClosure1, &[5, 1, 0, 1]);
+        ir.emit(NewClosure1, &[6, 2, 0, 2]);
+        ir.emit(Ret, &[6]);
+        ir.materialize_cells(1, 4);
+        assert_eq!(
+            &codes(&ir)[..7],
+            &[LoadUndef, NewCell, NewCell, Mov, StoreCell, StoreCell, Mov]
+        );
+    }
+
+    #[test]
+    fn a_single_shared_cell_joins_an_imported_environment() {
+        for imported in [true, false] {
+            let mut ir = Ir::default();
+            if imported {
+                ir.emit(GetUpval, &[2, 0]);
+            }
+            ir.emit(LoadUndef, &[3]);
+            ir.emit(NewCell, &[1, 3]);
+            ir.emit(StoreCell, &[1, 0]);
+            ir.emit(NewClosure1, &[4, 1, 0, 1]);
+            ir.emit(Ret, &[4]);
+            ir.materialize_cells(1, 3);
+            let ops = codes(&ir);
+            assert_eq!(
+                ops.iter().position(|&op| op == NewCell),
+                Some(if imported { 2 } else { 3 })
+            );
+        }
     }
 
     #[test]

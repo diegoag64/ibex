@@ -401,9 +401,11 @@ fn parse(vm: &Vm, module: u32, id: u32, body: &[DecodedInst], choice: Choice) ->
         mid = rest;
     }
     let (d, mut rest) = mid.split_first()?;
-    let Op::GetById { obj, dst, ic, .. } = d.op else {
-        return None;
+    let read_field = |d: &DecodedInst| match d.op {
+        Op::GetById { obj, dst, ic, .. } => Some((obj, dst, ic)),
+        _ => None,
     };
+    let (obj, dst, ic) = read_field(d)?;
     if cond != dst {
         return None;
     }
@@ -411,23 +413,15 @@ fn parse(vm: &Vm, module: u32, id: u32, body: &[DecodedInst], choice: Choice) ->
     bases[dst as usize] = None;
     let mut extra = Vec::new();
     while let [test, base, prop, left @ ..] = rest {
-        let Op::GetById {
-            obj, dst: tmp, ic, ..
-        } = base.op
-        else {
-            return None;
-        };
-        let Op::GetById {
-            obj: receiver,
-            dst: out,
-            ic: pi,
-            ..
-        } = prop.op
-        else {
-            return None;
-        };
+        let (obj, tmp, ic) = read_field(base)?;
+        let (receiver, out, pi) = read_field(prop)?;
         let next = left.first().unwrap_or(put).pc;
-        if test.op != (Op::JFalse { cond, target: next }) || (receiver, out) != (tmp, cond) {
+        // A false value either reaches the next test of the same register
+        // or the store directly after predicate threading.
+        if !matches!(test.op, Op::JFalse { cond: r, target }
+            if r == cond && (target == next || target == put.pc))
+            || (receiver, out) != (tmp, cond)
+        {
             return None;
         }
         extra.push((
@@ -441,9 +435,7 @@ fn parse(vm: &Vm, module: u32, id: u32, body: &[DecodedInst], choice: Choice) ->
         return None;
     }
     let copy = field(target, ci, &bases)?;
-    let Op::GetById { obj, dst, ic, .. } = read.op else {
-        return None;
-    };
+    let (obj, dst, ic) = read_field(read)?;
     let reread = field(obj, ic, &bases)?;
     if copy.base != result.base
         || copy.field.shape != result.field.shape

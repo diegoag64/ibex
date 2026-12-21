@@ -245,6 +245,7 @@ pub(super) fn regexp_return(
         let slow = a.buf.new_label();
         a.mov_rm32(SCR0, R_FP, FP_OFF_CLOSURE as i32);
         plan.emit(&mut a, 0, slow, slow);
+        no_match::charge_miss(&mut a, 0);
         a.mov_rm64(SCR0, REGS, offset(0));
         a.jmp(b.done);
         a.buf.bind(slow);
