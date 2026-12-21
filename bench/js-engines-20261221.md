@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Compiling complete comparison loops on ARM64](#compiling-complete-comparison-loops-on-arm64) at `670a7acf` cut React TSX internal time **4.68%** from its parent. Since `4e00e064`, the 13 applications took **16.17% less time without JIT** and about the same time with JIT. Ibex won a majority against both peers on **3/8 V8-v7 workloads and 5/13 applications** with JIT on M6.
+
 [Compiling complete dashboard functions](#compiling-complete-dashboard-functions) ahead of time reduced React TSX internal time **8.70%** on M6. Full-module AOT reduced it **15.70%**. These experiments used the existing compiler at `892e11cf` and left the JIT and interpreter standings unchanged.
 
 [Sharing record comparisons with the interpreter](#sharing-record-comparisons-with-the-interpreter) on `484c6a2a` cut React TSX CPU **4.94%** without JIT on three M6 minis. Across 13 apps, interpreter CPU was essentially unchanged from the parent. Since `4e00e064`, internal time fell **15.38%** without JIT and rose **1.20%** with JIT. The M6 JIT won **4/13 applications** and **2/8 upstream V8-v7 workloads**.
@@ -1916,3 +1918,41 @@ On MiniSearch, selecting just the index builder on M6 F **increased CPU 29.42%**
 We excluded full AOT for MiniSearch before timing because it used 1,358,038 fuel units instead of 1,358,037. Bisection on ARM64 and x86-64 isolated the callback passed to `flatMap`. The [minimal reproducer and runtime diagnosis](../issues/20261221-keep-flatmap-and-filter-fuel-consistent.md) show how array representation affects a subsequent inlined filter. An experimental allocation change preserved the answers on all 21 fixed workloads and changed only MiniSearch fuel. It also left a difference across pause intervals. We retained the original engine, checks and baseline.
 
 The [raw results](results-js-engines-20261221.json) under `selectiveCompilation` include the compiler selections, executable and input hashes, timings, deoptimization counts and separate fuel experiments.
+
+## Compiling complete comparison loops on ARM64
+
+The [first ARM64 baseline compiler](https://github.com/expo/ibex/commit/670a7acf664fc00131d1e096674caac370bed1ad) keeps bytecode register locations through a whole comparison loop, including recursive calls. This targets a part of React TSX where the earlier AOT experiment showed a benefit. The JIT pays for compilation in each process. The interpreter and x86-64 code paths are unchanged.
+
+### React TSX
+
+The parent was `7e20e3aa`. In 160 paired launches on M6 D and E, process CPU fell **3.55%** [2.75%, 4.19%] from the parent and **2.71%** [1.63%, 3.83%] from the same binary with this compiler disabled. On D, retired instructions fell 2.73%. All single-dashboard runs checked the answer and fuel. Intervals use 4,000 bootstrap resamples of complete rotations within each host. The minis were shared.
+
+| Test | Internal time change from parent | Wins against both peers, parent → new |
+|---|---:|---:|
+| 42 rounds with all 13 apps | −4.68% [−5.10%, −3.22%] | 11 → 15 |
+| 120 separate dashboard rounds | −4.21% [−4.56%, −3.71%] | 41 → 44 |
+| Last eight of 16 visits in each of 24 processes | −5.97% [−6.48%, −5.54%] | Peers omitted |
+
+In the separate rounds the interpreter won 60 of 120, with a median of 6.10 ms, followed by Bun at 6.17 ms and the new JIT at 6.39 ms. Even over the last eight visits in a process the new JIT took 0.42% more time than the interpreter. An experiment extending the compiler to an updating Splay method increased retired instructions by 5.29% and CPU by 4.00% against the disabled build. We dropped that extension.
+
+### Cumulative results
+
+We rotated Bun 1.5.0 and Node 26.15.1 with the same high-resolution clocks and checked inputs as the earlier runs. A win requires beating both peers in the same round and a majority for the line. V8-v7 uses upstream scores, where higher is better. The applications use internal time, where lower is better.
+
+| Machine and build | Application wins | Application time vs. `4e00e064` | V8-v7 wins |
+|---|---:|---:|---:|
+| M6 JIT | 5/13 | +0.12% [−1.05%, +1.41%] | 3/8 |
+| M6 interpreter | 3/13 | −16.17% [−17.76%, −15.23%] | — |
+| 450b JIT | 3/13 | +0.01% [−0.14%, +0.30%] | 6/8 |
+
+D and E ran 21 application rounds each. The new JIT changed the 13-app total by −0.27% [−1.33%, +0.99%] from its parent. Hono, MiniSearch, Exact shop, access log and position feed also won on the parent and the fixed JIT baseline. On 450b we repeated the unchanged x86-64 executable under two labels in 30 rounds. Their totals differed by 0.08%.
+
+Each machine ran three upstream rounds. On the two minis RegExp and NavierStokes won all six and Splay won five. The best peer's median score still exceeded ours by 7.45× on DeltaBlue, 6.68× on RayTrace, 5.75× on EarleyBoyer, 4.34× on Richards and 3.13× on Crypto. On D, one rotation of the eight fixed workloads used 27.79% less CPU than `4e00e064`. That small fixed sample measures cumulative progress only.
+
+### Which record operations matter on RayTrace
+
+Disabling adjacent record arithmetic in the x86-64 backend raised fixed RayTrace CPU by 33.68% [32.92%, 35.46%] over 16 rounds. Disabling only the groups in one caller, function 82 in this input, cost 33.42% [31.21%, 33.61%] in a separate build against its own control. That caller constructs records from zeros and then overwrites their fields. It executes groups of one, two and three calls.
+
+The ARM64 experiment on a different caller combined three functions that pass their values directly to the constructor. This reduced retired instructions by 2.60% from the shipped executable. With grouping disabled, the individual calls alone accounted for 2.15%. That small difference led us to prioritize the first caller. Function numbers were used only to attribute costs.
+
+The [raw results](results-js-engines-20261221.json) under `armBaseline` include checks, hashes, timed runs, counters and the rejected experiments.
