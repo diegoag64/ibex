@@ -873,6 +873,11 @@ impl Vm {
         self.state.proto_mutation_epoch = self.shapes.proto_mutation_epoch;
     }
 
+    pub(crate) fn clear_proxy_handlers(&mut self) {
+        self.state.proxy_get_shapes = [0; 4];
+        self.state.proxy_set_shapes = [0; 4];
+    }
+
     /// Clear only the dynamic caches dirtied since the last clear (`LLP 0007.003` §2.3).
     #[inline]
     pub(crate) fn clear_dirty_caches(&mut self) {
@@ -880,8 +885,7 @@ impl Vm {
         if dirty != 0 {
             self.caches.clear_dirty_tables(dirty);
             if dirty & 64 != 0 {
-                self.state.proxy_get_shapes = [0; 4];
-                self.state.proxy_set_shapes = [0; 4];
+                self.clear_proxy_handlers();
             }
         }
         self.has_nursery_pic_holders.set(false);
