@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Compiling complete dashboard functions](#compiling-complete-dashboard-functions) ahead of time reduced React TSX internal time **8.70%** on M6. Full-module AOT reduced it **15.70%**. These experiments used the existing compiler at `892e11cf` and left the JIT and interpreter standings unchanged.
+
 [Sharing record comparisons with the interpreter](#sharing-record-comparisons-with-the-interpreter) on `484c6a2a` cut React TSX CPU **4.94%** without JIT on three M6 minis. Across 13 apps, interpreter CPU was essentially unchanged from the parent. Since `4e00e064`, internal time fell **15.38%** without JIT and rose **1.20%** with JIT. The M6 JIT won **4/13 applications** and **2/8 upstream V8-v7 workloads**.
 
 [Iterator and typed array experiments](#iterator-and-typed-array-experiments) on `b86f89bb` produced **no engine change**. Across 105 application rounds on three M6 minis, the JIT won **4/13** and the interpreter won **3/13**. The interpreter used **15.19% less internal time** than `4e00e064`. The JIT used **0.88% more**.
@@ -1875,3 +1877,42 @@ Two minis produced identical answers to Bun and Node on eight source variants wi
 Both iOS and Android ARM64 release VM libraries built with default features disabled. The dependency trees excluded AOT, SSA, the JS compiler, the Node API and libuv. These measurements came from Macs and Linux. Mobile device performance remains unmeasured.
 
 **Decision.** Keep the interpreter improvement for React workloads and monitor the small JIT costs. Prioritize whole-function ARM64 execution over additional isolated loop extensions. The [raw results](results-js-engines-20261221.json) under `recordComparisons` include hashes, per-round values, diagnostic traces, discarded trials and the separate warm runs.
+
+## Compiling complete dashboard functions
+
+**There is enough work in the three React functions to justify an ARM64 baseline compiler experiment.** On [892e11cf](https://github.com/expo/ibex/commit/892e11cf930415c06d7c432e66736d9ec58be7ea) we used the existing ahead-of-time (AOT) compiler to measure the cost of running complete native functions on the same VM. AOT pays its compilation cost before launch. The result estimates what that particular compiler can deliver. A runtime compiler still has to recover its compilation cost.
+
+For the control we embedded the exact bytecode in the AOT executable with no functions selected. For the next build we selected only `createElement`, `renderTree` and `diffTrees`. The last build used ordinary full-module AOT selection. On M6, the three functions added 96 KiB to the executable’s `__TEXT` segment. Full AOT added 1,248 KiB. Only the diagnostic used function numbers.
+
+The first run gave the following paired changes in process CPU from the control. The repeated dashboard checks all 16 answers in each process. Brackets give 95% bootstrap intervals over complete rotations.
+
+| Workload | Rounds | Three functions | Full AOT |
+|---|---:|---:|---:|
+| M6 D, one dashboard | 64 | −7.77% [−11.65%, −5.64%] | −14.14% [−17.09%, −6.22%] |
+| M6 E, 16 dashboards | 30 | −10.14% [−13.94%, −5.92%] | −20.84% [−23.87%, −19.70%] |
+| 450b, one dashboard | 56 | −10.92% [−11.67%, −9.18%] | −16.39% [−16.90%, −15.69%] |
+
+### React TSX against Bun and Node
+
+We repeated the single dashboard on two M6 minis with identical ARM64 executables and on 450b. Each round included Bun 1.5.0 and Node 26.15.1. All Ibex runs returned the expected answer and consumed 221,192 fuel units. The table shows median changes in internal time from the embedded control within each round. Each win required beating both peers. Times on the shared minis varied with load.
+
+| Engine | M6 time change | M6 wins / 160 | 450b time change | 450b wins / 70 |
+|---|---:|---:|---:|---:|
+| Embedded control | 0 | 57 | 0 | 0 |
+| Three functions | −8.70% [−11.55%, −5.49%] | 63 | −13.67% [−14.58%, −12.85%] | 0 |
+| Full AOT | −15.70% [−17.76%, −11.36%] | 75 | −20.30% [−20.85%, −19.63%] | 0 |
+| Interpreter CLI | +2.94% | 58 | — | — |
+| JIT CLI | +9.48% | 39 | −40.85% | 52 |
+| Fixed JIT CLI at `4e00e064` | +12.36% | 42 | −39.88% | 38 |
+| Bun | −12.74% | — | −39.93% | — |
+| Node | +83.72% | — | +36.18% | — |
+
+The M6 full AOT build took 22.44% less internal time than the normal JIT. On x86-64, full AOT took 34.33% more. On 450b the JIT beat both peers more often in this focused test than in the 13-app rotation above. The difference is small enough relative to Bun that the win count moved across the majority threshold. We keep the original standings.
+
+### Where AOT lost ground
+
+On MiniSearch, selecting just the index builder on M6 F **increased CPU 29.42%** [22.69%, 30.87%] versus the embedded control over 40 rounds. Adding three related functions still cost 19.66% [12.31%, 21.64%]. This workload benefits from the x86 baseline compiler. Its response to C code generation was quite different. A blanket AOT switch would be a poor choice for Exact.
+
+We excluded full AOT for MiniSearch before timing because it used 1,358,038 fuel units instead of 1,358,037. Bisection on ARM64 and x86-64 isolated the callback passed to `flatMap`. The [minimal reproducer and runtime diagnosis](../issues/20261221-keep-flatmap-and-filter-fuel-consistent.md) show how array representation affects a subsequent inlined filter. An experimental allocation change preserved the answers on all 21 fixed workloads and changed only MiniSearch fuel. It also left a difference across pause intervals. We retained the original engine, checks and baseline.
+
+The [raw results](results-js-engines-20261221.json) under `selectiveCompilation` include the compiler selections, executable and input hashes, timings, deoptimization counts and separate fuel experiments.
