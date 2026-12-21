@@ -716,6 +716,12 @@
             new_regs[1] = regs[ip[4]];
             TRY_RECORD_FACTORY(ip + OP_LEN_CALL2);
         });
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
+        if ((callee_v & PTAG_MASK) == PTAG_OBJECT && regs[ip[4]] == f64_to_u64(2.0)) {
+            const uint8_t *next = numeric_run(vm, cage, regs, ip);
+            if (next != ip) NEXT_AT(next);
+        }
+#endif
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
         slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]];
         slow_args = slow_abuf; slow_argc = 2u;

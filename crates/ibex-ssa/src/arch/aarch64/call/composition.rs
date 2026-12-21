@@ -1,6 +1,7 @@
 //! @ref LLP 0032.002#2.4 — construct three-field records or compose their arithmetic factories.
 use super::*;
 pub(crate) mod linked;
+mod numeric;
 pub(crate) mod choice;
 
 use crate::arch::composition::{Method, Operation};
@@ -39,6 +40,7 @@ enum Allocation {
     Triple,
     Nested(Nested),
     Composite(Composite),
+    Binary(numeric::Binary),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -233,7 +235,15 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Plan> {
                 })
             })
         });
-    plan.into_iter().collect()
+    // Bound code growth to one extra two-argument call site. Existing
+    // composites and direct constructions are disjoint from these calls.
+    let mut out: Vec<_> = plan.into_iter().collect();
+    if let Some(p) = h.insts.iter().find_map(|i| numeric::select(vm, module, h, i))
+        && std::env::var_os("IBEX_JIT_NO_ARM_BINARY").is_none()
+    {
+        out.push(p);
+    }
+    out
 }
 
 fn select(vm: &Vm, module: u32, h: &HirFunction, callee: ValId, result: ValId) -> Option<Plan> {
@@ -554,6 +564,7 @@ impl Arm64Emitter<'_> {
         #[cfg(test)]
         match p.allocation {
             Allocation::Composite(_) => EMITTED.set(true),
+            Allocation::Binary(b) => b.mark_emitted(),
             Allocation::Triple => TRIPLE.set(true),
             Allocation::Nested(_) => NESTED.set(true),
         }
@@ -609,6 +620,25 @@ fn target(a: &mut Arm64Asm<'_>, id: u32, miss: Label) {
     check_target(a, id, miss);
 }
 
+fn load_number(a: &mut Arm64Asm<'_>, reg: u32, slot: u32, miss: Label) {
+    let number = a.buf.new_label();
+    let smi = a.buf.new_label();
+    a.ldr_w(9, reg, OBJ_OFF_SLOTS as u32 + slot * 4);
+    a.and_w_low_three(10, 9);
+    a.cmp_w_imm(10, SV_TAG_SMI);
+    a.b_cond(ArmCond::Eq, smi);
+    a.cmp_w_imm(10, SV_TAG_BOXED_DOUBLE);
+    a.b_cond(ArmCond::Ne, miss);
+    a.sub_x_imm(9, 9, SV_TAG_BOXED_DOUBLE);
+    a.add_x(9, X_CAGE, 9);
+    a.ldr_d(reg, 9, 8);
+    a.b(number);
+    a.buf.bind(smi);
+    a.asr_w_imm(9, 9, 3);
+    a.scvtf_d_w(reg, 9);
+    a.buf.bind(number);
+}
+
 fn checked_box(a: &mut Arm64Asm<'_>, d: u32, miss: Label) {
     // Reject non-finite results. They include every non-finite intermediate.
     a.fabs_d(7, d);
@@ -625,6 +655,10 @@ fn checked_box(a: &mut Arm64Asm<'_>, d: u32, miss: Label) {
 impl Plan {
     fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label) {
         let w = self.wrapper;
+        let binary = match self.allocation {
+            Allocation::Binary(b) => Some(b),
+            _ => None,
+        };
         let (c, nested, frames, cost, reserve) = match self.allocation {
             Allocation::Composite(c) => (
                 Some(c),
@@ -633,10 +667,12 @@ impl Plan {
                 10 + 2 * u32::from(c.blank),
                 336 + 64 * u32::from(c.blank),
             ),
+            Allocation::Binary(_) => (None, None, 3, 3, 112),
             Allocation::Triple => (None, None, 2, 2, 112),
             Allocation::Nested(n) => (None, Some(n), 4, 4, 128),
         };
-        check_target(a, c.map_or(w.id, |x| x.id), miss);
+        let callee = binary.map(|b| b.id).or_else(|| c.map(|c| c.id)).unwrap_or(w.id);
+        check_target(a, callee, miss);
         check(a, X_VM, VM_OFF_CUR_MODULE_ID as u32, self.module, miss);
         a.ldr_w(9, X_VM, VM_OFF_GC_STRESS as u32);
         a.cbnz_w(9, miss);
@@ -666,6 +702,13 @@ impl Plan {
         a.ldr_x(1, X_VM, VM_OFF_JIT_HOTNESS as u32);
         a.cbz_x(1, miss);
         a.ldr_x(2, X_VM, VM_OFF_FUNCS as u32);
+        if let Some(b) = binary {
+            // Inline only while the arithmetic callee itself is compiled.
+            // A retired entry must keep its ordinary call and warmup policy.
+            a.add_x_offset(3, 0, 9, b.id * 8);
+            a.ldr_x(9, 3, 0);
+            a.cbz_x(9, miss);
+        }
         let mut ids = [w.id, w.target, 0, 0, 0, 0];
         let count = if let Some(c) = c {
             ids[2..].copy_from_slice(&[
@@ -701,9 +744,9 @@ impl Plan {
             a.ldr_x(9, 3, FM_OFF_CODE as u32);
             a.cbz_x(9, miss);
         }
-        if let Some(c) = c {
+        if let Some(path) = c.map(|c| c.path).or_else(|| binary.map(|b| b.path)) {
             a.ldr_w(5, X_VM, VM_OFF_GLOBAL_OBJ as u32);
-            for step in c.path.into_iter().flatten() {
+            for step in path.into_iter().flatten() {
                 header_guard(a, 5, step, miss);
                 field(a, 5, 5, step.slot, miss);
             }
@@ -751,6 +794,8 @@ impl Plan {
         } else {
             if let Some(c) = c {
                 self.calculate(c, a, miss);
+            } else if let Some(b) = binary {
+                b.calculate(self.shape, a, miss);
             } else {
                 // @ref LLP 0007.019#2.2 — three non-integral doubles with no default needed.
                 for (i, reg) in ARG.into_iter().enumerate() {
@@ -886,22 +931,7 @@ impl Plan {
         }
         for slot in 0..3 {
             for i in 0..2 {
-                let number = a.buf.new_label();
-                let smi = a.buf.new_label();
-                a.ldr_w(9, 2 + i, OBJ_OFF_SLOTS as u32 + slot * 4);
-                a.and_w_low_three(10, 9);
-                a.cmp_w_imm(10, SV_TAG_SMI);
-                a.b_cond(ArmCond::Eq, smi);
-                a.cmp_w_imm(10, SV_TAG_BOXED_DOUBLE);
-                a.b_cond(ArmCond::Ne, miss);
-                a.sub_x_imm(9, 9, SV_TAG_BOXED_DOUBLE);
-                a.add_x(9, X_CAGE, 9);
-                a.ldr_d(2 + i, 9, 8);
-                a.b(number);
-                a.buf.bind(smi);
-                a.asr_w_imm(9, 9, 3);
-                a.scvtf_d_w(2 + i, 9);
-                a.buf.bind(number);
+                load_number(a, 2 + i, slot, miss);
                 op(a, c.leaves[i as usize].method, 2 + i, 2 + i, i);
             }
             let d = 4 + slot;

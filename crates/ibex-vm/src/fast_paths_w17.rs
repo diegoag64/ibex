@@ -142,6 +142,35 @@ mod wave17_tests {
     }
 
     #[test]
+    fn arithmetic_after_a_square_preserves_effects_and_numeric_edges() {
+        let src = r#"
+            function sum(pow, x, y, a, i) {
+                return pow(x, 2) + pow(y - a[2 * i + 1], 2);
+            }
+            const a = new Float64Array([1, 2, 3, 5]);
+            const pow = Math.pow;
+            let ok = true;
+            for (let i = 0; i < 80; ++i) ok = ok && sum(pow, 3, 9, a, 1) === 25;
+            ok = ok && sum(pow, 0, 0, a, 0.5) === 9 && Number.isNaN(sum(pow, 2, 0, a, 0.25));
+            ok = ok && sum(pow, Infinity, 4, a, 0) === Infinity && Number.isNaN(sum(pow, NaN, 0, a, 1));
+            ok = ok && 1 / sum(pow, -0, 5, a, 1) === Infinity && Number.isNaN(sum(pow, 3, 4, a, 9));
+            let calls = 0;
+            const r = sum(pow, 2, 7, {get 1(){ ++calls; return 4; }}, 0);
+            const s = sum(pow, 3, {valueOf(){ ++calls; return 8; }}, a, 1);
+            const t = sum((x,y) => { ++calls; return x+y; }, 2, 4, a, 0);
+            ok = ok && r === 13 && s === 18 && t === 8 && calls === 4;
+            const index = {valueOf(){ ++calls; a[1] = 3; return 0; }};
+            ok = ok && sum(pow, 4, 8, a, index) === 41 && calls === 5;
+            try { sum(pow, 1, 3, {get 1(){ ++calls; throw 17; }}, 0); ok = false; }
+            catch (e) { ok = ok && e === 17; }
+            globalThis.__out = ok && calls === 6 ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            assert_eq!(run_vm(src, stress).as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
     fn two_decimal_places_preserve_width_rounding_and_dispatch() {
         let src = r#"
             function format(x, digits) { return x.toFixed(digits); }

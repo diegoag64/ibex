@@ -1263,3 +1263,63 @@ static __attribute__((noinline)) const uint8_t *ascii_rows(
     return test;
 }
 #endif
+
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
+/* @ref LLP 0007.019#2.5 — publish each instruction separately and return
+ * the first PC needing coercion, a guest operation or another dispatch. */
+static __attribute__((noinline)) const uint8_t *numeric_run(
+    VmState *vm, uint8_t *cage, uint64_t *regs, const uint8_t *p
+) {
+    for (;;) {
+        uint64_t callee = regs[p[2]], value = regs[p[3]];
+        if ((callee & PTAG_MASK) != PTAG_OBJECT || value >= FIRST_TAG_BITS || regs[p[4]] != f64_to_u64(2.0)) return p;
+        const uint8_t *fn = cage + (uint32_t)callee;
+        if (*fn != CELL_NATIVE_FN || rd_u32(fn + OFF_HDR_EXTRA) != BID_MATH_POW || rd_u32(fn + OFF_NF_BOUND_CAP)) return p;
+        double d = u64_to_f64(value);
+        regs[p[1]] = f64_to_u64(d * d);
+        p += OP_LEN_CALL2;
+        if (*p == OP_ADD) {
+            uint64_t x = regs[p[2]], y = regs[p[3]];
+            if (x >= FIRST_TAG_BITS || y >= FIRST_TAG_BITS) return p;
+            regs[p[1]] = f64_to_u64(u64_to_f64(x) + u64_to_f64(y));
+            p += OP_LEN_ADD;
+        }
+        if (*p != OP_LOAD_I8) return p;
+        regs[p[1]] = f64_to_u64((double)(int8_t)p[2]);
+        p += OP_LEN_LOAD_I8;
+        if (*p != OP_MUL) return p;
+        uint64_t x = regs[p[2]], y = regs[p[3]];
+        if (x >= FIRST_TAG_BITS || y >= FIRST_TAG_BITS) return p;
+        regs[p[1]] = f64_to_u64(u64_to_f64(x) * u64_to_f64(y));
+        p += OP_LEN_MUL;
+        if (*p == OP_ADD_I8_N) {
+            uint64_t v = regs[p[2]];
+            if (v >= FIRST_TAG_BITS) return p;
+            regs[p[1]] = f64_to_u64(u64_to_f64(v) + (double)(int8_t)p[3]);
+            p += OP_LEN_ADD_I8_N;
+        }
+        if (*p != OP_GET_BY_VAL) return p;
+        uint64_t base = regs[p[2]], index = regs[p[3]];
+        uint32_t i;
+        if ((base & PTAG_MASK) != PTAG_OBJECT || index >= UINT64_C(0x41e0000000000000) ||
+            !decode_nonnegative_index(u64_to_f64(index), &i)) return p;
+        uint8_t *obj = cage + (uint32_t)base;
+        uint64_t header;
+        memcpy(&header, obj, 8);
+        if ((uint8_t)header != CELL_TYPED_ARRAY || i >= (uint32_t)(header >> 32) ||
+            !inline_ta_get(vm, cage, obj, (uint32_t)header, i, &value)) return p;
+        regs[p[1]] = value;
+        p += OP_LEN_GET_BY_VAL;
+        if (*p != OP_SUB) return p;
+        x = regs[p[2]];
+        y = regs[p[3]];
+        if (x >= FIRST_TAG_BITS || y >= FIRST_TAG_BITS) return p;
+        regs[p[1]] = f64_to_u64(u64_to_f64(x) - u64_to_f64(y));
+        p += OP_LEN_SUB;
+        if (*p != OP_LOAD_I8) return p;
+        regs[p[1]] = f64_to_u64((double)(int8_t)p[2]);
+        p += OP_LEN_LOAD_I8;
+        if (*p != OP_CALL2) return p;
+    }
+}
+#endif
