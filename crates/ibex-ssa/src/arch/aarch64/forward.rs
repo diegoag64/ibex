@@ -5,6 +5,7 @@ pub(crate) mod transfer;
 pub(crate) mod repeat;
 mod choice;
 mod returned;
+mod take;
 mod pending;
 pub(crate) mod roots;
 use crate::arch::forward::{Branch, Fields, Source};
@@ -45,6 +46,7 @@ impl Forward {
         module: u32,
         hir: &HirFunction,
         snap: &crate::snapshot::FeedbackSnapshot,
+        cfg: &crate::CompileConfig,
     ) -> Option<Self> {
         use crate::snapshot::{IcHint::*, classify_live_pic};
         use ibex_bc::decode::{decode_all, distinct_inline_caches};
@@ -195,11 +197,11 @@ impl Forward {
                     let Some(ProtoJsMethod { recv_shape_id, fn_id, .. }) = classify_live_pic(
                         vm, &p, vm.shapes.proto_epoch & 0x00ff_ffff, vm.state.proto_epoch,
                     ) else { continue };
-                    if let Some(leaf) = Leaf::select(vm, module, fn_id, recv_shape_id, None) {
+                    if let Some(leaf) = Leaf::select(vm, module, fn_id, recv_shape_id, cfg, None) {
                         plan.leaves.push(leaf);
                     }
                     if plan.saved.is_none() && plan.fields.is_some() {
-                        plan.saved = Leaf::select(vm, module, fn_id, recv_shape_id, Some(&plan));
+                        plan.saved = Leaf::select(vm, module, fn_id, recv_shape_id, cfg, Some(&plan));
                     }
                 }
             }
@@ -287,7 +289,7 @@ impl Forward {
         // A staged object must never enter a literal return path.
         if !self.leaves.is_empty() || self.saved.is_some() {
             let skip = a.buf.new_label();
-            let object = self.saved.map(|_| a.buf.new_label());
+            let object = self.saved.as_ref().map(|_| a.buf.new_label());
             if self.fields.is_some() {
                 a.ldr_x(1, X_SP, 0);
                 a.mov_imm64(2, self.arg);
@@ -310,13 +312,18 @@ impl Forward {
                     a.cmp_w_const(0, 1, SV_UNDEFINED_BITS);
                     a.b_cond(ArmCond::Eq, ok);
                     a.cmp_w_const(0, 1, ibex_value::SmallValue::NULL.0);
-                    a.b_cond(ArmCond::Ne, skip);
+                    if let Some(take) = &leaf.take {
+                        a.b_cond(ArmCond::Eq, ok);
+                        take.emit(a, miss, returned);
+                    } else {
+                        a.b_cond(ArmCond::Ne, skip);
+                    }
                     a.buf.bind(ok);
                 }
                 leaf.emit(a, miss, returned);
                 a.buf.bind(next);
             }
-            if let (Some(label), Some(leaf)) = (object, self.saved) {
+            if let (Some(label), Some(leaf)) = (object, &self.saved) {
                 a.b(skip);
                 a.buf.bind(label);
                 a.cmp_w_const(3, 0, leaf.id);
@@ -961,7 +968,7 @@ impl Selection {
         let done = append.map(|link| {
             a.b_cond(ArmCond::Eq, empty);
             let done = a.buf.new_label();
-            link.emit(a, miss);
+            link.emit(a, miss, ticks);
             a.b(done);
             done
         });

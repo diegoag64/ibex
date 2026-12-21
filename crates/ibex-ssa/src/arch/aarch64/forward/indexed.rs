@@ -35,51 +35,62 @@ pub(crate) fn plans(
             if args.len() != 1 {
                 return None;
             }
-            let IcHint::ProtoJsMethod {
-                recv_shape_id: shape,
-                fn_id: id,
-                ..
-            } = *snap.ic_hints.get(ic)?
-            else {
-                return None;
-            };
-            let m = vm.modules.get(module as usize)?;
-            let entry = m.funcs.get(id as usize)?;
-            if entry.aot_fn.is_some() || entry.code.is_null() {
-                return None;
-            }
-            let prefix = shared::select(vm, module, id, shape, cfg, |_, _, target, receiver| {
-                let p = Selection::prove(vm, module, target, receiver, *bc_pc)?;
-                Some(shared::Choice {
-                    shape: p.shape,
-                    peer_shape: p.peer_shape,
-                    input: p.input,
-                    peer: p.peer,
-                    epoch: p.epoch,
-                    body: p,
-                })
-            })?;
-            let mut regs = prefix.regs.checked_add(prefix.body.regs)?;
-            let link = Link::prove(vm, &prefix);
-            if let Some(c) = link {
-                regs = regs.max(c.append.regs);
-            }
-            if regs > 511
-                || prefix.holder_slot >= INLINE_SLOTS.min(OVERFLOW_SLOTS)
-                || prefix.cap.iter().any(|&cap| cap > INLINE_SLOTS)
-                || prefix.shapes.iter().any(|&s| vm.shapes.is_dict(s))
-            {
-                return None;
-            }
-            Some(Call {
-                pc: *bc_pc,
-                regs,
-                prefix,
-                link,
-            })
+            select(vm, module, snap, *ic, *bc_pc, cfg)
         })
         .take(4)
         .collect()
+}
+
+pub(super) fn select(
+    vm: &Vm,
+    module: u32,
+    snap: &FeedbackSnapshot,
+    ic: u8,
+    bc_pc: u32,
+    cfg: &crate::CompileConfig,
+) -> Option<Call> {
+    let IcHint::ProtoJsMethod {
+        recv_shape_id: shape,
+        fn_id: id,
+        ..
+    } = *snap.ic_hints.get(&ic)?
+    else {
+        return None;
+    };
+    let m = vm.modules.get(module as usize)?;
+    let entry = m.funcs.get(id as usize)?;
+    if entry.aot_fn.is_some() || entry.code.is_null() {
+        return None;
+    }
+    let prefix = shared::select(vm, module, id, shape, cfg, |_, _, target, receiver| {
+        let p = Selection::prove(vm, module, target, receiver, bc_pc)?;
+        Some(shared::Choice {
+            shape: p.shape,
+            peer_shape: p.peer_shape,
+            input: p.input,
+            peer: p.peer,
+            epoch: p.epoch,
+            body: p,
+        })
+    })?;
+    let mut regs = prefix.regs.checked_add(prefix.body.regs)?;
+    let link = Link::prove(vm, &prefix);
+    if let Some(c) = link {
+        regs = regs.max(c.append.regs);
+    }
+    if regs > 511
+        || prefix.holder_slot >= INLINE_SLOTS.min(OVERFLOW_SLOTS)
+        || prefix.cap.iter().any(|&cap| cap > INLINE_SLOTS)
+        || prefix.shapes.iter().any(|&s| vm.shapes.is_dict(s))
+    {
+        return None;
+    }
+    Some(Call {
+        pc: bc_pc,
+        regs,
+        prefix,
+        link,
+    })
 }
 
 const fn offset(slot: u16) -> u32 {
@@ -165,6 +176,15 @@ pub(super) fn checked_element(a: &mut Arm64Asm<'_>, miss: Label) {
 
 impl Call {
     pub(in crate::arch::aarch64) fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label) {
+        self.emit_charged(a, miss, 3);
+    }
+
+    pub(super) fn independent(&self, shape: u32) -> bool {
+        let p = &self.prefix;
+        !p.shapes.contains(&shape) && p.body.shape != shape && p.body.peer_shape != shape
+    }
+
+    pub(super) fn emit_charged(&self, a: &mut Arm64Asm<'_>, miss: Label, ticks: u32) {
         #[cfg(test)]
         EMITTED.set(true);
         let p = &self.prefix;
@@ -216,7 +236,7 @@ impl Call {
                 }
             }
         }
-        inner.emit_charged(a, 3, 15, 3, self.link, miss);
+        inner.emit_charged(a, 3, 15, ticks, self.link, miss);
         // After the child commits only immediate or tagged integer
         // writes remain. No helper, interruption or barrier is needed.
         for &(dst, action) in &p.stores {
@@ -287,7 +307,7 @@ impl Link {
             overflow: c.holder_is_overflow,
         })
     }
-    pub(super) fn emit(self, a: &mut Arm64Asm<'_>, miss: Label) {
+    pub(super) fn emit(self, a: &mut Arm64Asm<'_>, miss: Label, ticks: u32) {
         #[cfg(test)]
         LINKED.set(true);
         // W0 holds the head. X6 was checked by Selection and X7 by the
@@ -305,7 +325,7 @@ impl Link {
         a.mov_x(6, 7);
         self.append.tail(a, miss);
         a.ldr_w(0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
-        a.mov_imm64(1, 3);
+        a.mov_imm64(1, u64::from(ticks));
         a.add_w(1, 1, 12);
         a.cmp_w(0, 1);
         a.b_cond(ArmCond::Ls, miss);

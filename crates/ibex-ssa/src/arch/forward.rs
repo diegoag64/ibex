@@ -615,6 +615,94 @@ pub(super) mod indexed {
     use ibex_value::SmallValue;
     use ibex_vm::Vm;
 
+    pub fn inline(s: &FeedbackSnapshot, shape: u32, ic: u8) -> Option<u16> {
+        let IcHint::MonoOwnInline { shape_id, slot } = *s.ic_hints.get(&ic)? else {
+            return None;
+        };
+        (shape == shape_id && slot != u16::MAX).then_some(slot)
+    }
+
+    pub fn null_path(body: &[DecodedInst], value: u8) -> Option<(&[DecodedInst], &[DecodedInst])> {
+        let (branch, rest) = body.split_first()?;
+        let (cond, target, jump) = match branch.op {
+            Op::JNullish { cond, target } => (cond, target, true),
+            Op::JNotNullish { cond, target } => (cond, target, false),
+            _ => return None,
+        };
+        if cond != value {
+            return None;
+        }
+        let taken = &rest[rest.iter().position(|i| i.pc == target)?..];
+        Some(if jump { (taken, rest) } else { (rest, taken) })
+    }
+
+    // @ref LLP 0032.002#2.2 — prove the nonempty arm before deferring
+    // its null store past a disjoint, call-free indexed update.
+    pub fn clear_literal(
+        code: &[DecodedInst],
+        feedback: &FeedbackSnapshot,
+        this: u8,
+        shape: u32,
+        test: u16,
+    ) -> Option<(u16, u8)> {
+        let [read, null, write, base, call, ret, ..] = code else {
+            return None;
+        };
+        let Op::GetById {
+            obj, dst: item, ic, ..
+        } = read.op
+        else {
+            return None;
+        };
+        let Op::LoadNull(literal) = null.op else {
+            return None;
+        };
+        let Op::PutById {
+            obj: target,
+            val,
+            ic: store,
+            ..
+        } = write.op
+        else {
+            return None;
+        };
+        let Op::GetById {
+            obj: owner,
+            dst,
+            ic: field,
+            ..
+        } = base.op
+        else {
+            return None;
+        };
+        let Op::CallProp1 {
+            obj: recv,
+            dst: out,
+            a0,
+            ic: site,
+            ..
+        } = call.op
+        else {
+            return None;
+        };
+        let base = inline(feedback, shape, field)?;
+        if [obj, target, owner] != [this; 3]
+            || item == this
+            || item == dst
+            || [this, item].contains(&literal)
+            || val != literal
+            || recv != dst
+            || a0 != item
+            || ret.op != Op::Ret(out)
+            || inline(feedback, shape, ic)? != test
+            || inline(feedback, shape, store)? != test
+            || base == test
+        {
+            return None;
+        }
+        Some((base, site))
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Base {
         Receiver,

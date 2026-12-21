@@ -192,12 +192,13 @@ impl Relay {
         a.buf.set_section(Section::Hot);
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Leaf {
     pub(super) id: u32,
-    shape: u32,
+    pub(super) shape: u32,
     pub(super) test: Option<u16>,
     regs: u16,
+    pub(super) take: Option<Box<super::take::Take>>,
     end: End,
 }
 
@@ -213,23 +214,12 @@ impl Leaf {
         module: u32,
         id: u32,
         shape: u32,
+        cfg: &crate::CompileConfig,
         staged: Option<&Forward>,
     ) -> Option<Self> {
         use crate::snapshot::{FeedbackSnapshot, IcHint::*};
-        use ibex_bc::decode::{DecodedInst, DecodedOp::*, decode_all, distinct_inline_caches};
-        fn nullish(body: &[DecodedInst], value: u8) -> Option<&[DecodedInst]> {
-            let (first, rest) = body.split_first()?;
-            let (cond, target, jump) = match first.op {
-                JNullish { cond, target } => (cond, target, true),
-                JNotNullish { cond, target } => (cond, target, false),
-                _ => return None,
-            };
-            if cond != value {
-                return None;
-            }
-            let taken = &rest[rest.iter().position(|i| i.pc == target)?..];
-            Some(if jump { taken } else { rest })
-        }
+        use crate::arch::forward::indexed::null_path;
+        use ibex_bc::decode::{DecodedOp::*, decode_all, distinct_inline_caches};
         let m = vm.modules.get(module as usize)?;
         let v = m.view();
         let meta = v.function_meta(id)?;
@@ -270,6 +260,7 @@ impl Leaf {
                 id,
                 shape,
                 test: None,
+                take: None,
                 regs: meta.num_regs.checked_add(save.regs)?,
                 end: End::Saved(save),
             });
@@ -280,6 +271,7 @@ impl Leaf {
                 id,
                 shape,
                 test: None,
+                take: None,
                 regs: meta.num_regs.checked_add(plan.regs)?,
                 end: End::Indexed(plan),
             });
@@ -297,8 +289,9 @@ impl Leaf {
             }
             _ => None,
         };
-        let mut path = nullish(rest, 0)?;
+        let (mut path, _) = null_path(rest, 0)?;
         let mut test = None;
+        let mut other = None;
         if let [read, branch, ..] = path
             && matches!(branch.op, JNullish { .. } | JNotNullish { .. })
         {
@@ -309,7 +302,9 @@ impl Leaf {
                 return None;
             }
             test = Some(inline(ic)?);
-            path = nullish(&path[1..], dst)?;
+            let (empty, nonempty) = null_path(&path[1..], dst)?;
+            path = empty;
+            other = Some(nonempty);
         }
         let [get, call, ret, ..] = path else {
             return None;
@@ -347,38 +342,28 @@ impl Leaf {
         };
         let relay = Relay::prove(vm, module, 0, fn_id, recv_shape_id)?;
         let regs = meta.num_regs.checked_add(relay.regs)?;
-        Some(Self {
+        let mut leaf = Self {
             id,
             shape,
             test,
+            take: None,
             regs,
             end: End::Relay { slot, ic, relay },
-        })
+        };
+        if let Some(path) = other {
+            leaf.take = super::take::Take::select(vm, module, &leaf, &feedback, this, path, cfg)
+                .map(Box::new);
+        }
+        Some(leaf)
     }
-    pub(super) fn emit(self, a: &mut Arm64Asm<'_>, miss: Label, returned: Label) {
+    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label, returned: Label) {
         // X7 and X8 save the installed wrapper entry and its published frame.
         // The shallow update and the two live method lookups never use them.
 
         let restore = a.buf.new_label();
         a.mov_x(7, 11);
         a.mov_x(8, 14);
-        a.ldr_w(0, X_VM, VM_OFF_AOT_DEPTH as u32);
-        a.cmp_w_imm(0, C_AOT_MAX_DEPTH - 3);
-        a.b_cond(ArmCond::Cs, restore);
-        a.ldr_w(0, X_VM, VM_OFF_JIT_DEPTH as u32);
-        a.cmp_w_imm(0, C_AOT_MAX_DEPTH - 2);
-        a.b_cond(ArmCond::Cs, restore);
-        a.add_x_imm(0, 14, 3 * SIZE_CALL_FRAME as u32);
-        a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
-        a.cmp_x(0, 1);
-        a.b_cond(ArmCond::Cs, restore);
-        a.ldr_x(0, 14, FP_OFF_REGS as u32);
-        a.ldrh_w(1, 14, FP_OFF_NUM_REGS as u32);
-        a.add_x_lsl(0, 0, 1, 3);
-        a.add_x_offset(0, 0, 1, 8 * u32::from(self.regs));
-        a.ldr_x(1, X_VM, VM_OFF_REG_STACK_END as u32);
-        a.cmp_x(0, 1);
-        a.b_cond(ArmCond::Hi, restore);
+        reserve(a, 3, self.regs, restore);
         match self.end {
             End::Indexed(plan) => plan.emit(a, restore),
             End::Saved(save) => save.emit(a, restore),
@@ -417,8 +402,28 @@ impl Leaf {
     }
 }
 
+pub(super) fn reserve(a: &mut Arm64Asm<'_>, frames: u32, regs: u16, restore: Label) {
+    a.ldr_w(0, X_VM, VM_OFF_AOT_DEPTH as u32);
+    a.cmp_w_imm(0, C_AOT_MAX_DEPTH - frames);
+    a.b_cond(ArmCond::Cs, restore);
+    a.ldr_w(0, X_VM, VM_OFF_JIT_DEPTH as u32);
+    a.cmp_w_imm(0, C_AOT_MAX_DEPTH - (frames - 1));
+    a.b_cond(ArmCond::Cs, restore);
+    a.add_x_imm(0, 14, frames * SIZE_CALL_FRAME as u32);
+    a.ldr_x(1, X_VM, VM_OFF_FRAMES_END as u32);
+    a.cmp_x(0, 1);
+    a.b_cond(ArmCond::Cs, restore);
+    a.ldr_x(0, 14, FP_OFF_REGS as u32);
+    a.ldrh_w(1, 14, FP_OFF_NUM_REGS as u32);
+    a.add_x_lsl(0, 0, 1, 3);
+    a.add_x_offset(0, 0, 1, 8 * u32::from(regs));
+    a.ldr_x(1, X_VM, VM_OFF_REG_STACK_END as u32);
+    a.cmp_x(0, 1);
+    a.b_cond(ArmCond::Hi, restore);
+}
+
 // X4 is the live cache and X6 the receiver. Return the checked id in W3.
-fn live_target(a: &mut Arm64Asm<'_>, module: u32, restore: Label) {
+pub(super) fn live_target(a: &mut Arm64Asm<'_>, module: u32, restore: Label) {
     fields::method_hit(a, restore);
     a.cbz_w(5, restore);
     a.add_x_uxtw(0, X_CAGE, 5);
