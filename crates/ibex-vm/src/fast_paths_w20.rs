@@ -29,6 +29,103 @@ mod tests {
     }
 
     #[test]
+    fn signed_by_val_keys_keep_full_identity_in_the_protocol_bucket() {
+        use crate::abi::PIC_ABSENT;
+        use crate::fast_paths::by_val_i16_key;
+        use crate::pic_cache::record_by_val_get_raw;
+
+        // The expected signed interval starts immediately after the last positive key.
+        for i in i16::MIN..0 {
+            assert_eq!(by_val_i16_key(i), 0xffff_0000 + (i32::from(i) + 32768) as u32);
+        }
+        for i in 0..=i16::MAX {
+            assert_eq!(by_val_i16_key(i), 0x8000_0000 | i as u32);
+        }
+        // The hash ignores bit 15. An entry with the same shape and bucket still has
+        // to match the full key. Exercise the entire upper tail in both fill orders.
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let sh = 23;
+        for i in -10i16..0 {
+            let name = by_val_i16_key(i);
+            let reserved = i as u32;
+            for keys in [[name, reserved], [reserved, name]] {
+                vm.clear_dirty_caches();
+                for key in keys {
+                    record_by_val_get_raw(&mut vm, sh, key, PIC_ABSENT << 24, 0);
+                }
+                for key in keys {
+                    assert!(vm.caches.by_val_get.iter().any(|e| e.shape_id == sh && e.key_str == key));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_by_val_names_and_protocols_coexist() {
+        let src = r#"
+            function get(o,k) { return o[k]; }
+            function put(o,k,v) { o[k]=v; }
+            function tag(o) { return Object.prototype.toString.call(o); }
+            function checks() {
+              const ordinary = {"-2":42};
+              const custom = {[Symbol.toStringTag]:"XX"};
+              if (tag(ordinary)!=="[object Object]" || get(ordinary,-2)!==42) return 1;
+              if (get(custom,-2)!==undefined || tag(custom)!=="[object XX]") return 2;
+
+              let reads=0;
+              const plain = {"-3":12};
+              const thenable = {get then() { ++reads; return undefined; }};
+              for (let i=0;i<3;++i) {
+                Promise.resolve(plain);
+                if (get(plain,-3)!==12 || get(thenable,-3)!==undefined) return 3;
+                Promise.resolve(thenable);
+                if (reads!==i+1) return 4;
+              }
+
+              const proto = {x:9};
+              const handler = {apply(t, r, args) { return args[0]+1; }};
+              const wrapped = new Proxy(x=>x,handler);
+              let close=0;
+              const it = {
+                [Symbol.iterator]() { return this; },
+                next() { return {value:11,done:false}; },
+                return() { ++close; return {}; }
+              };
+              for (let i=0;i<3;++i) {
+                const child = Object.create(proto);
+                if (get(child,-6)!==undefined || child.x!==9) return 5;
+                if (get(proto,-7)!==undefined || Symbol.for("key")!==Symbol.for("key")) return 6;
+                if (get(handler,-5)!==undefined || wrapped(i)!==i+1) return 7;
+                for (const key of [-4,-8,-9,-10]) if (get(it,key)!==undefined) return 8;
+                for (const val of it) { if (val!==11) return 9; break; }
+                if (close!==i+1 || get(it,-10)!==undefined) return 10;
+              }
+
+              const keys = [-32769,-32768,-10,-9,-8,-7,-6,-5,-4,-3,-2,-1,0,32767,32768,65534,65535,0x7ffeffff,0x7fff0000,0x7ffffffe];
+              for (const o of [{}, []]) {
+                const count = Array.isArray(o) ? 12 : keys.length;
+                for (let i=0;i<count;++i) put(o,keys[i],i+1);
+                for (let t=0;t<3;++t) {
+                  for (let i=0;i<count;++i) {
+                    const k = keys[i];
+                    if (get(o,k)!==i+1+t || o[String(k)]!==i+1+t) return 11;
+                    put(o,k,i+2+t);
+                  }
+                }
+                o["-0"]=87;
+                if (get(o,-0)!==get(o,0) || get(o,-0)===87) return 12;
+              }
+              return 0;
+            }
+            globalThis.__out = checks();
+        "#;
+        for stress in [false, true] {
+            let (_, val) = run_vm(src, stress);
+            assert_eq!(val.as_f64(), Some(0.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
     fn promise_resolution_rechecks_class_prototypes_and_observes_then_accessors() {
         let src = r#"
             class Box { constructor(x) { this.x = x; } }

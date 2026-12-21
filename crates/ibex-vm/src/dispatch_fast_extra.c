@@ -1165,6 +1165,13 @@ static inline const ByValEntry *by_val_lookup_raw_2way(
     return NULL;
 }
 
+/* @ref LLP 0007.017#2.3 — same signed-key partition as Rust by_val_i16_key.
+ * Both callers first verify that the numeric key is an exact signed 16-bit integer. */
+static inline uint32_t by_val_i16_key(int32_t i) {
+    if (i >= 0) return 0x80000000u | (uint32_t)i;
+    return 0xffff0000u | ((uint32_t)i & 0x7fffu);
+}
+
 int ibex_try_get_by_val_int_fast(
     const VmState *vm,
     const uint8_t *cage,
@@ -1179,7 +1186,7 @@ int ibex_try_get_by_val_int_fast(
     const uint8_t *obj = cage + (uint32_t)ov;
     uint64_t hdr; memcpy(&hdr, obj, 8);
     uint32_t meta = (uint32_t)hdr, kind = meta & 0xffu;
-    uint32_t raw_key = (si >= 0) ? (0x80000000u | (uint32_t)si) : (0xffff0000u | (uint32_t)(uint16_t)(int16_t)si);
+    uint32_t raw_key = by_val_i16_key(si);
     if (kind == CELL_ARRAY) {
         if (si >= 0) return 0;
         uint32_t props; memcpy(&props, obj + 16, 4);
@@ -1244,7 +1251,7 @@ int ibex_try_put_by_val_int_fast(
     }
     if (__builtin_expect((meta & FLAG_FROZEN) != 0u, 0)) return 0;
     uint32_t sh = (uint32_t)(hdr >> 32);
-    uint32_t raw_key = (si >= 0) ? (0x80000000u | (uint32_t)si) : (0xffff0000u | (uint32_t)(uint16_t)(int16_t)si);
+    uint32_t raw_key = by_val_i16_key(si);
     const ByValEntry *be = by_val_lookup_raw_2way(vm->by_val_put, sh, raw_key);
     if (__builtin_expect(be == NULL, 0)) return 0;
     uint32_t sk = be->slot_kind, slot = sk & 0x007fffffu, bkind = sk >> 24, icap = meta >> 16;

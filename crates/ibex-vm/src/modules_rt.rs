@@ -1300,7 +1300,7 @@ fn extract_exact_i16(key: Value) -> Option<i16> {
 }
 
 /// Fast zero-String-alloc integer-key `GetByVal` for `ObjectCell` (any `i16`) and `ArrayCell`
-/// (negative `i16`), populating `vm.by_val_get` with sentinel raw key `0x8000_0000 | (i as u16)`.
+/// (negative `i16`), populating `vm.by_val_get` with the signed key from `by_val_i16_key`.
 pub(crate) fn fast_get_by_val_i16(
     vm: &mut Vm,
     obj: Value,
@@ -1319,7 +1319,7 @@ pub(crate) fn fast_get_by_val_i16(
         vm.state.status = crate::abi::DISPATCH_OOM;
         return Some(Value::UNDEFINED.raw());
     }
-    let raw_key = if i >= 0 { 0x8000_0000u32 | (i as u32) } else { 0xFFFF_0000u32 | (i as u16 as u32) };
+    let raw_key = crate::fast_paths::by_val_i16_key(i);
     if kind == CellKind::Object {
         let (sh, epoch_before) = (hdr.extra, vm.shapes.proto_epoch);
         let mut tmp = crate::abi::Pic4::default();
@@ -1376,8 +1376,7 @@ pub(crate) fn fast_get_by_val_i16(
 }
 
 /// Fast zero-String-alloc integer-key `PutByVal` for `ObjectCell` (any `i16`) and `ArrayCell`
-/// (negative `i16`), populating `vm.by_val_put` with disjoint sentinel raw keys
-/// (`0x8000_0000 | i` for `i >= 0`, `0xFFFF_0000 | (i as u16)` for `i < 0`).
+/// (negative `i16`), populating `vm.by_val_put` with the signed key from `by_val_i16_key`.
 pub(crate) fn fast_put_by_val_i16(
     vm: &mut Vm,
     obj: Value,
@@ -1396,7 +1395,7 @@ pub(crate) fn fast_put_by_val_i16(
         vm.state.status = crate::abi::DISPATCH_OOM;
         return Some(1);
     }
-    let raw_key = if i >= 0 { 0x8000_0000u32 | (i as u32) } else { 0xFFFF_0000u32 | (i as u16 as u32) };
+    let raw_key = crate::fast_paths::by_val_i16_key(i);
     let epoch_before = vm.shapes.proto_epoch;
     if kind == CellKind::Object {
         let sh = hdr.extra;
