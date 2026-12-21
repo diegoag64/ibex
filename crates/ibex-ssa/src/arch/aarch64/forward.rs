@@ -3,6 +3,7 @@ use super::*;
 pub(crate) mod indexed;
 pub(crate) mod transfer;
 pub(crate) mod repeat;
+mod choice;
 mod returned;
 pub(crate) mod roots;
 use crate::arch::forward::{Branch, Fields, Source};

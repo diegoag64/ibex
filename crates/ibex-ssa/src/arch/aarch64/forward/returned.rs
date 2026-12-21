@@ -197,10 +197,14 @@ pub(super) struct Leaf {
     pub(super) id: u32,
     shape: u32,
     pub(super) test: Option<u16>,
-    slot: u16,
-    ic: u8,
     regs: u16,
-    relay: Relay,
+    end: End,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum End {
+    Relay { slot: u16, ic: u8, relay: Relay },
+    Indexed(super::choice::Plan),
 }
 impl Leaf {
     pub(super) fn select(vm: &ibex_vm::Vm, module: u32, id: u32, shape: u32) -> Option<Self> {
@@ -231,7 +235,6 @@ impl Leaf {
             || meta.num_regs > 255
             || !vm.shapes.is_valid_id(shape)
             || vm.shapes.is_dict(shape)
-            || !m.jit_despec_pcs.get(id as usize)?.is_empty()
             || entry.code.is_null()
             || entry.aot_fn.is_some()
         {
@@ -249,6 +252,21 @@ impl Leaf {
             return None;
         }
         let feedback = FeedbackSnapshot::capture_live(vm, module, id);
+        if !matches!(rest.first()?.op, JNullish { .. } | JNotNullish { .. }) {
+            let plan = super::choice::Plan::select(vm, module, id, shape, &feedback)?;
+            return Some(Self {
+                id,
+                shape,
+                test: None,
+                regs: meta.num_regs.checked_add(plan.regs)?,
+                end: End::Indexed(plan),
+            });
+        }
+        // The indexed selector checks every visited PC on both paths.
+        // The nullish relay requires an entirely enabled method.
+        if !m.jit_despec_pcs.get(id as usize)?.is_empty() {
+            return None;
+        }
         let inline = |ic| match feedback.ic_hints.get(&ic) {
             Some(MonoOwnInline { shape_id, slot })
                 if *shape_id == shape && *slot < INLINE_SLOTS =>
@@ -311,10 +329,8 @@ impl Leaf {
             id,
             shape,
             test,
-            slot,
-            ic,
             regs,
-            relay,
+            end: End::Relay { slot, ic, relay },
         })
     }
     pub(super) fn emit(self, a: &mut Arm64Asm<'_>, miss: Label, returned: Label) {
@@ -341,26 +357,31 @@ impl Leaf {
         a.ldr_x(1, X_VM, VM_OFF_REG_STACK_END as u32);
         a.cmp_x(0, 1);
         a.b_cond(ArmCond::Hi, restore);
-        a.mov_x(X_SCR0, 6);
-        a.guard_shape(
-            self.shape,
-            self.slot.max(self.test.unwrap_or_default()) + 1,
-            None,
-            false,
-            restore,
-        );
-        a.ldr_w(6, X_SCR2, OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.slot));
-        a.cbz_w(6, restore);
-        a.and_w_low_three(1, 6);
-        a.cbnz_w(1, restore);
-        a.movk_x(6, (VAL_PTAG_OBJECT >> 48) as u16, 48);
-        a.ldr_x(4, X_VM, VM_OFF_FUNCS as u32);
-        a.add_x_offset(4, 4, 0, self.id * SIZE_FUNC_EXEC_META as u32);
-        a.ldr_x(4, 4, FM_OFF_ICS as u32);
-        a.cbz_x(4, restore);
-        a.add_x_imm(4, 4, u32::from(self.ic) * SIZE_PIC4 as u32);
-        live_target(a, self.relay.module, restore);
-        self.relay.emit(a, restore, 1);
+        match self.end {
+            End::Indexed(plan) => plan.emit(a, restore),
+            End::Relay { slot, ic, relay } => {
+                a.mov_x(X_SCR0, 6);
+                a.guard_shape(
+                    self.shape,
+                    slot.max(self.test.unwrap_or_default()) + 1,
+                    None,
+                    false,
+                    restore,
+                );
+                a.ldr_w(6, X_SCR2, OBJ_OFF_SLOTS as u32 + 4 * u32::from(slot));
+                a.cbz_w(6, restore);
+                a.and_w_low_three(1, 6);
+                a.cbnz_w(1, restore);
+                a.movk_x(6, (VAL_PTAG_OBJECT >> 48) as u16, 48);
+                a.ldr_x(4, X_VM, VM_OFF_FUNCS as u32);
+                a.add_x_offset(4, 4, 0, self.id * SIZE_FUNC_EXEC_META as u32);
+                a.ldr_x(4, 4, FM_OFF_ICS as u32);
+                a.cbz_x(4, restore);
+                a.add_x_imm(4, 4, u32::from(ic) * SIZE_PIC4 as u32);
+                live_target(a, relay.module, restore);
+                relay.emit(a, restore, 1);
+            }
+        }
         a.str_x(X_SCR2, X_SP, 24);
         a.mov_w(0, X_ZR);
         a.b(returned);

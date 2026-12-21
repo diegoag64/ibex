@@ -130,6 +130,13 @@ fn element(a: &mut Arm64Asm<'_>, array: Field, index: Field, miss: Label) {
     a.cmp_w_imm(2, 0);
     a.b_cond(ArmCond::Lt, miss);
     read(a, array, 1);
+    checked_element(a, miss);
+}
+
+// W1 is the array slot and W2 is the decoded index. Return the tagged
+// object in X6. The unsigned length check also rejects negative indices.
+pub(super) fn checked_element(a: &mut Arm64Asm<'_>, miss: Label) {
+    use ibex_heap::ElementsKind;
     object(a, 1, miss);
     a.add_x(1, X_CAGE, 1);
     a.ldr_w(3, 1, 0);
