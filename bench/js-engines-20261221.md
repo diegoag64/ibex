@@ -1074,3 +1074,75 @@ An ARM64 experiment tried to finish a chain of calls before creating the wrapper
 The 247 ARM64 and 243 Linux x86-64 VM tests passed. Each host also passed all nine dispatch tests under GC stress, three fuel and out-of-memory tests and Clippy. All 79 mutation cases agreed with both peers on output and with the parent on fuel. The prefix test compares each pause and the output produced up to it, including alternating register layouts and recursive getters.
 
 F also completed all eight fixed V8-v7 inputs in one three-way rotation without a JIT. That checks answers and fuel but gives too little evidence for a speed claim. Rebuilding the final source with the JIT enabled produced byte-identical executables to the parent on D and 450b. On 450b the intermediate JIT rebuild was also identical and completed 16 application rounds and six fixed V8-v7 rounds. See [armFilterPlans in the raw results](./results-js-engines-20261221.json) for the measurements, hashes, controls and sampling details.
+
+## Clearing a field during a forwarded call on ARM64
+
+[3acbdc89](https://github.com/expo/ibex/commit/3acbdc8915ca87a94164efe5ad9655339f0f589f) lets a compiled caller finish both branches of a common method. The method tests an own field. On the nonempty branch it takes the value, clears the field and hands the old value to an indexed update. The two backends now share the checks for that branch. The Mac JIT can delay the clear until all guards have passed when it proves the update cannot observe that field. Any miss resumes the original wrapper before either write.
+
+### Fixed work
+
+Richards took **2.03% less CPU** [−2.68, −0.88] than [875edd32](https://github.com/expo/ibex/commit/875edd3273ee0d843af86bd263fc5e28cbe2aa65) across 84 rounds on Minis E and F. The same binary ran 1.15% faster [−1.60, −0.51] with the new path enabled. The follow-up on D and E took **3.15% less CPU** [−4.56, −1.69] across 48 rounds, or 2.19% less [−3.51, −0.57] against the disabled path. Retired instructions fell 1.97% in both counter runs. The difference between the two controls matters because a rebuild can also change code layout.
+
+| JIT process CPU, paired median | Rounds | Against parent | Against fixed 4e00e064 |
+| --- | ---: | ---: | ---: |
+| M6 D, eight V8 inputs | 6 | +0.22% [−1.09, +0.83] | −26.49% [−26.73, −26.24] |
+| M6 D, thirteen applications | 24 | +0.33% [−1.45, +2.24] | −1.09% [−1.77, +1.07] |
+| 450b, eight V8 inputs | 6 | +0.94% [+0.05, +1.51] | +1.02% [+0.25, +1.29] |
+| 450b, thirteen applications | 24 | −0.53% [−1.22, −0.24] | +0.01% [−0.45, +0.56] |
+
+Summed per round, with 95% intervals from resampling complete rotations within each host. Six rounds give just two blocks. The first sweep flagged ARM64 Crypto (+5.34%) and x86 RayTrace (+3.46%). In longer repeats Crypto moved −1.06% [−4.02, +0.38] across 48 rounds and RayTrace −0.57% [−1.59, +0.03] across 30. A short Linux GC stress run overlapped part of the latter. The x86 repeat covered three inputs. The full x86 sweep still shows a small regression. On F, 60 more rounds put React DOM at −0.83% [−3.03, +1.92] and MiniSearch at +0.73% [−0.65, +2.33].
+
+### Full V8-v7 against Bun 1.5.0 and Node 26.15.1
+
+Each host ran one five-way rotation with both peers, the fixed baseline, parent and candidate. Higher scores win. Each wins column counts rounds where Ibex beat both peers. D and F ran under changing load, with one-minute load averages ranging from 7.9 to 170.6. Use the fixed-work comparisons above to estimate the patch's effect. Upstream scores under this load are much more variable.
+
+| Workload | M6 JIT | Bun | Node | Wins | 450b JIT | Bun | Node | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Richards | 17,840 | 67,907 | 63,430.5 | 0/10 | 46,380 | 46,006 | 38,723 | 3/5 |
+| DeltaBlue | 23,131 | 103,177 | 153,430.5 | 0/10 | 98,403 | 67,123 | 88,466 | 5/5 |
+| Crypto | 32,082.5 | 87,670 | 56,304.5 | 0/10 | 58,236 | 53,704 | 48,000 | 5/5 |
+| RayTrace | 35,852 | 209,639 | 164,906.5 | 0/10 | 76,367 | 108,482 | 104,338 | 0/5 |
+| EarleyBoyer | 25,762 | 120,655 | 117,839 | 0/10 | 56,409 | 72,743 | 72,778 | 0/5 |
+| RegExp | 46,369.5 | 29,728.5 | 18,965 | 8/10 | 18,402 | 18,510 | 10,435 | 2/5 |
+| Splay | 51,498.5 | 39,541.5 | 40,437 | 5/10 | 45,611 | 25,580 | 43,524 | 5/5 |
+| NavierStokes | 88,891.5 | 49,936.5 | 58,041 | 9/10 | 69,006 | 42,993 | 48,230 | 5/5 |
+| Score | 35,013 | 76,709.5 | 69,063.5 | 0/10 | 53,370 | 47,890 | 47,279 | 5/5 |
+
+ARM64 won a majority on **2 of 8**. Splay split 5/10. On 450b Ibex won **5 of 8**, including a narrow 3/5 on Richards. RegExp remains close at 2/5. Against 4e00e064 the paired overall score change was +32.12% on the Minis and +0.22% on 450b. ARM64 still needs much more of the caller to stay compiled across method returns, especially on the branch that updates two lists. A 2–3% reduction on one branch leaves a large gap.
+
+### Applications on the final interpreter and JIT builds
+
+[a122ed18](https://github.com/expo/ibex/commit/a122ed183a9d433867a963d65ea0b97ecf9b83fa) moved the prefix jump check into the loop decoder. The unchanged opcode inventory test had attributed its two instruction widths to the preceding addition. Both JIT binaries matched the measured builds byte for byte after the fix. The interpreter binary changed, so we measured it again. Its process CPU on E moved −0.08% [−0.14, −0.01] against the preceding interpreter and **−11.58%** [−11.71, −11.51] against the fixed baseline across 30 rounds. A single additional pass checked all eight V8 inputs for output and fuel.
+
+F measured each app in 30 six-way rounds. The table shows median in-app milliseconds with high-resolution clocks. Lower is faster. Both Ibex builds omit the Node API. The interpreter also omits the JIT. Each wins column counts rounds beating both peers. These are Mac measurements. They do not establish device performance on iOS or Android.
+
+| Application | JIT | Interpreter | Bun | Node | JIT wins | Interpreter wins |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 6.2202 | 6.1556 | 4.5281 | 8.8302 | 0/30 | 0/30 |
+| react-dom-ssr | 15.0911 | 14.0561 | 9.9798 | 12.5576 | 0/30 | 0/30 |
+| edge-api-hono | 2.7545 | 2.6364 | 2.9379 | 3.1860 | 28/30 | 28/30 |
+| graphql-engine | 20.8294 | 20.1356 | 15.2157 | 14.6500 | 0/30 | 0/30 |
+| search-etl-minisearch | 17.5210 | 21.6683 | 15.1152 | 20.6777 | 3/30 | 0/30 |
+| css-linter-postcss | 12.8592 | 12.0839 | 7.3590 | 7.8661 | 0/30 | 0/30 |
+| prettier-format-js | 48.9102 | 47.4584 | 30.1430 | 29.2880 | 0/30 | 0/30 |
+| async-sse-pipeline | 2.5940 | 2.5480 | 1.8946 | 2.6291 | 0/30 | 0/30 |
+| protocols-msgpack-xml-csv | 25.1829 | 28.2783 | 13.0096 | 15.6434 | 0/30 | 0/30 |
+| spatial-delaunay-rbush | 14.6909 | 23.0056 | 8.9870 | 11.1317 | 0/30 | 0/30 |
+| exact3-shop-page | 0.1436 | 0.1309 | 0.1655 | 0.2370 | 28/30 | 30/30 |
+| server-access-log | 0.3145 | 0.3142 | 0.3294 | 0.5364 | 29/30 | 30/30 |
+| server-position-feed | 0.3349 | 0.4951 | 0.3759 | 0.6752 | 29/30 | 1/30 |
+| Total | 168.0041 | 178.0747 | 109.3448 | 127.0768 | 0/30 | 0/30 |
+
+The JIT won **4 of 13** and the interpreter **3 of 13**. Against 4e00e064 the interpreter cut total in-app time **14.12%** [−14.34, −13.85] and Exact shop time **10.63%** [−11.21, −9.76]. The JIT moved +0.93% [+0.59, +2.11] on the sum and +0.27% [−1.52, +2.04] on Exact. These cumulative interpreter gains predate the JIT change. A separate 30-round comparison on E with the preceding interpreter gave the same win counts.
+
+### Where the async gap comes from
+
+The async stream benchmark compiled zero functions on the parent. On F, disabling batched jobs raised CPU 9.90% [7.38, 12.60] across 80 rounds. Disabling the handoff alone cost 5.95% [3.38, 9.94]. Those paths overlap. In 11,329 samples on E across 840 fresh interpreter processes, 42.0% landed in bytecode dispatch and 6.2% in the verified job loop. Sampling includes startup.
+
+A separate diagnostic kept the same answers and replaced the asynchronous middleware calls with the same two context updates. The interpreter median on E fell from 2.49 ms to 1.70 ms. Bun also dropped from 1.79 ms to 1.24 ms. Removing just the per-chunk promise resolution took the interpreter to 2.35 ms. The synchronous version changes scheduling and is excluded from all win counts. A useful next test would measure the full sequence of driver calls, closure creation and resumption. The job loop alone accounts for too little time to close this gap.
+
+### Checks and data
+
+All 265 ARM64 and 887 x86-64 compiler tests passed, along with Clippy. The new ARM64 test compares pause sequences and final output across 12 fuel settings, including a getter that observes the cleared field and a replaced method that throws. It also passed under GC stress, as did 24 indexed-update tests on Linux. All 72 mutation cases agreed with Bun and Node on output and with the parent on fuel. The ARM64 interpreter passed the opcode check, 247 VM tests and nine dispatch tests under GC stress. All four Linux Lean differential tests passed.
+
+See [armForwardedClear in the raw results](./results-js-engines-20261221.json) for binary and input hashes, paired timings, upstream scores, instruction counts, diagnostic scripts and checks.
