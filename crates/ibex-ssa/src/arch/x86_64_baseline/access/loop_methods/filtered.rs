@@ -90,11 +90,8 @@ fn predicate(
         || a != val
         || dst == val
         || dst == cond
-        || first.op
-            != (Op::JTrue {
-                cond,
-                target: second.pc,
-            })
+        || !matches!(first.op, Op::JTrue { cond: r, target }
+            if r == cond && (target == second.pc || target == ret.pc))
         || again != dst
         || alt != cond
         || second.op

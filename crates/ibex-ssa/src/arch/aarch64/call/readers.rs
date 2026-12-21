@@ -565,6 +565,14 @@ impl Read {
         else {
             return None;
         };
+        // Threading may bypass the second test of the unchanged true value.
+        let JTrue {
+            cond: first_cond,
+            target: first_target,
+        } = skip.op
+        else {
+            return None;
+        };
         let JTrue { cond, target } = branch.op else {
             return None;
         };
@@ -579,11 +587,8 @@ impl Read {
             || b != record
             || out != value
             || cond != value
-            || skip.op
-                != (JTrue {
-                    cond: value,
-                    target: branch.pc,
-                })
+            || first_cond != value
+            || (first_target != branch.pc && first_target != target)
             || target <= branch.pc
             || !body.iter().any(|d| d.pc == target && d.op == Ret(value))
         {
