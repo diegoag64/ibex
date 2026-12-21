@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Sharing record comparisons with the interpreter](#sharing-record-comparisons-with-the-interpreter) on `484c6a2a` cut React TSX CPU **4.94%** without JIT on three M6 minis. Across 13 apps, interpreter CPU was essentially unchanged from the parent. Since `4e00e064`, internal time fell **15.38%** without JIT and rose **1.20%** with JIT. The M6 JIT won **4/13 applications** and **2/8 upstream V8-v7 workloads**.
+
 [Iterator and typed array experiments](#iterator-and-typed-array-experiments) on `b86f89bb` produced **no engine change**. Across 105 application rounds on three M6 minis, the JIT won **4/13** and the interpreter won **3/13**. The interpreter used **15.19% less internal time** than `4e00e064`. The JIT used **0.88% more**.
 
 [Reusing numeric callback results on ARM64](#reusing-numeric-callback-results-on-arm64) on `ece1ce61` cut interpreter CPU **5.15% on MiniSearch** and **0.90% across 13 apps** from the parent. Since `4e00e064`, the interpreter used **12.66% less application CPU**. Both JIT executables matched the parent byte for byte.
@@ -1794,3 +1796,82 @@ Across 36 rounds per mini this cut spatial CPU **3.15%**, with React DOM up **0.
 For the first interpreter build, the VM library tests, GC stress subset, opcode checks, allocation and fuel tests, and Clippy passed on all four hosts. The narrower build passed the same tests except for opcode consistency. Both C dispatchers compiled for arm64 iOS 15 and arm64 Android API 24. The pre-existing [libuv shutdown failure](../issues/20261219-restore-the-linux-libuv-inheritance-and.md) recurred in [main’s Linux job](https://github.com/expo/ibex/actions/runs/50824012910/job/156853667561).
 
 The [raw results](results-js-engines-20261221.json) under `iteratorAndViewTrials` include binary hashes, checked inputs, traces, timing rows, counters and test outcomes. Each fixed run checked its answer and fuel. Intervals use 4,000 bootstrap resamples of complete rotations within each host. Hosts were shared. The application table uses group 1041 on M6 and 1035 on 450b. In the raw data, `plainPrior` is the interpreter on main and `plain` is a discarded experiment.
+
+## Sharing record comparisons with the interpreter
+
+[Engine change `484c6a2a`](https://github.com/expo/ibex/commit/484c6a2a594628f8f579c0af5468f60b14603e3b) moves register liveness and the proof for paired key scans into the bytecode library. The ARM64 interpreter can now compare eligible plain records without constructing either temporary array of keys. It checks the current builtins, fields, shapes and fuel before committing a result. The interpreter, AOT compiler and JIT share the analysis. The [design](../llp/0004-aot-native-compilation.rfc.md#enumerable-record-comparisons) describes the fallback.
+
+### What changed from the parent
+
+All changes in this section compare against [`2dba7b43`](https://github.com/expo/ibex/commit/2dba7b43e290f3cdeaca135e1e7d8af55b7cbd9d). Negative time changes favor the new build. Brackets give 95% bootstrap intervals, resampling whole rotations within each host. Each pair uses the same workload and round. All hosts were shared.
+
+* **React TSX without JIT** used 4.94% less process CPU (95% interval, 4.16% to 5.38% less) across 132 complete application rounds, 36 each on minis E and F and 60 on D. Internal time in a separate 96-round comparison changed −7.04% [−7.42%, −6.29%]. Retired instructions fell from about 189 million to 177 million on both E and F.
+* **Across all 13 applications without JIT**, process CPU changed by −0.14% [−0.32%, +0.04%]. The initial 192 focused rounds showed React DOM up 0.54% and MiniSearch up 0.30%. Neither increase held across all three minis in the full CPU runs. The Mac interpreter executable's `__TEXT` grew 32 KiB.
+* **JIT builds** showed small costs. M6 internal time changed by +0.28% [+0.17%, +0.36%]. On 450b the initial 30 rounds showed a CPU change of +0.63% [+0.16%, +0.82%]. A 60-round repeat showed +0.30% [−0.04%, +0.69%] CPU and +0.50% [+0.27%, +0.76%] internal time. Mac JIT `__TEXT` was unchanged in size. Linux executable text grew 176 bytes. These builds include the shared analysis but skip the new interpreter path.
+
+### Where whole-function compilation helps
+
+We isolated three React TSX functions on the parent. On 450b a diagnostic switch disabled x86 baseline compilation of one function at a time. On M6 we forced just that function through the optimizing compiler and compared it with an absent function number. The interventions go in opposite directions and measure different compilers. The results cannot be added.
+
+| Function | 450b skip, CPU | M6 force, CPU | 450b skip, warm time | M6 force, warm time |
+|---|---:|---:|---:|---:|
+| `createElement` | +10.07% [+8.39%, +12.60%] | +3.04% [+2.75%, +3.45%] | +19.44% [+19.19%, +19.49%] | +1.16% [−0.11%, +2.87%] |
+| `renderTree` | +13.84% [+12.56%, +17.08%] | +3.94% [+3.59%, +4.57%] | +25.46% [+25.42%, +25.57%] | +2.50% [−0.34%, +4.37%] |
+| `diffTrees` | +14.26% [+13.02%, +17.18%] | +6.22% [+5.76%, +6.58%] | +27.71% [+27.11%, +28.06%] | −3.02% [−5.40%, −2.03%] |
+
+The CPU columns cover 56 single-run rounds on each machine. The warm columns use 24 rounds per host and average calls 9–16 of the same dashboard in each process. The ARM64 trace compiled each forced function twice. The second compilation backed off assumptions at bytecode offsets 0, 26/46/13 and 126 respectively. Only `diffTrees` showed a clear warm benefit on ARM64. Even that benefit was smaller than the cost of disabling the x86 baseline path on 450b.
+
+In a separate 72-round comparison across three minis, the normal JIT took **2.11× Bun's time** and **2.01× Node's** on calls 9–16. Load exceeded 100 on F. D and E alone gave 2.49× and 2.12×. All 16 return strings were checked and Ibex fuel matched. This longer run is excluded from the standings.
+
+The next experiment worth running is a low-cost ARM64 baseline compiler for complete functions with dynamic property access, calls and branches. The warm gap survives compilation startup. Forcing more functions through the existing optimizing compiler did little for rendering. On MiniSearch, removing x86 baseline compilation of the index builder cost 23.82% CPU. On ARM64, disabling the existing key filter cost 12.23%, but extending it through prefix comparison and lookup changed CPU −0.18% [−1.95%, +1.77%] over 96 rounds. That extension stayed out of main.
+
+### Standings after the change
+
+The comparison used Bun 1.5.0 and Node 26.15.1, the latest stable versions checked on December 21. For applications, each of the three M6 minis ran 32 rounds. The x86-64 machine 450b ran 30. A win requires beating both peers in the same round. A workload requires a strict majority. Application times are medians in milliseconds. Totals are medians of round sums. The paired percentage changes use individual rounds and can differ from ratios of the pooled medians.
+
+| Application | M6 JIT | M6 no JIT | M6 Bun | M6 Node | JIT wins / 96 | No JIT wins / 96 | 450b JIT | 450b Bun | 450b Node | JIT wins / 30 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| React TSX | 7.243 | 6.335 | 5.952 | 11.961 | 18 | 30 | 12.888 | 13.039 | 29.563 | 14 |
+| React DOM SSR | 19.971 | 17.684 | 12.507 | 19.961 | 10 | 13 | 43.156 | 31.568 | 38.376 | 0 |
+| Hono | 2.994 | 2.806 | 4.144 | 4.474 | 70 | 78 | 11.280 | 9.455 | 13.680 | 2 |
+| GraphQL | 27.675 | 27.366 | 20.219 | 22.327 | 17 | 21 | 46.316 | 48.578 | 51.029 | 20 |
+| MiniSearch | 24.530 | 25.562 | 20.965 | 31.716 | 27 | 24 | 44.482 | 42.426 | 56.480 | 5 |
+| PostCSS | 17.485 | 15.573 | 9.153 | 10.612 | 9 | 9 | 30.147 | 22.151 | 31.467 | 0 |
+| Prettier | 67.961 | 65.237 | 41.832 | 42.777 | 6 | 5 | 119.466 | 102.462 | 100.078 | 0 |
+| Async SSE | 2.883 | 2.874 | 2.485 | 4.362 | 23 | 19 | 7.988 | 5.905 | 9.128 | 0 |
+| Protocols | 34.750 | 37.838 | 17.481 | 21.795 | 2 | 2 | 53.574 | 40.115 | 52.672 | 0 |
+| Spatial | 19.572 | 30.750 | 12.172 | 15.000 | 4 | 0 | 27.086 | 21.818 | 34.465 | 0 |
+| Exact shop | 0.142 | 0.137 | 0.207 | 0.321 | 88 | 87 | 0.401 | 0.449 | 0.755 | 22 |
+| Access log | 0.360 | 0.347 | 0.450 | 0.760 | 80 | 85 | 0.963 | 1.193 | 1.971 | 28 |
+| Position feed | 0.374 | 0.564 | 0.511 | 0.836 | 82 | 23 | 1.202 | 1.000 | 1.748 | 0 |
+| Total | 239.522 | 247.938 | 158.951 | 195.807 | 11 | 7 | 399.584 | 341.156 | 421.082 | 0 |
+
+The M6 JIT won **4/13** and the interpreter **3/13**, unchanged from the parent. Both won Hono, Exact shop and access log. JIT also won position feed. React TSX without JIT won 30 rounds, up from 24. On 450b, GraphQL, Exact shop and access log won. React TSX narrowly missed at 14/30, down from 18/30 for the parent.
+
+Against the fixed baseline [`4e00e064`](https://github.com/expo/ibex/commit/4e00e064809260b5a273c24989a5d0aaaa917743), total M6 application time changed **−15.38% [−15.62%, −15.20%] without JIT** and **+1.20% [+1.03%, +1.35%] with JIT**. Without JIT, MiniSearch fell 48.44% and Exact shop fell 10.76%. The independent CPU comparison on E and F showed −12.88% [−13.11%, −12.68%] across the 13 apps. On 450b, total JIT application time changed +0.23% [−0.41%, +0.47%].
+
+The upstream V8-v7 timer rewards higher scores. D and F ran three rounds each and 450b ran three. Host load varied substantially, especially on the minis. With so few rounds, close results can change places.
+
+| Workload | M6 JIT | M6 Bun | M6 Node | Wins / 6 | 450b JIT | 450b Bun | 450b Node | Wins / 3 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Richards | 16,662.5 | 60,629.5 | 61,508 | 0 | 46,408 | 46,592 | 36,576 | 1 |
+| DeltaBlue | 21,121.5 | 85,831 | 136,731.5 | 0 | 98,000 | 68,875 | 90,972 | 3 |
+| Crypto | 29,355.5 | 94,664 | 61,437 | 0 | 58,876 | 52,742 | 47,695 | 3 |
+| RayTrace | 26,106.5 | 209,269 | 153,695.5 | 0 | 76,515 | 110,184 | 104,338 | 0 |
+| EarleyBoyer | 17,373.5 | 106,554.5 | 104,532 | 0 | 55,963 | 71,942 | 73,879 | 0 |
+| RegExp | 31,702.5 | 29,835 | 19,402.5 | 5 | 18,638 | 18,129 | 10,574 | 3 |
+| Splay | 44,054 | 38,861 | 35,490 | 3 | 45,676 | 26,074 | 17,767 | 3 |
+| NavierStokes | 65,897.5 | 51,082 | 60,594 | 5 | 69,154 | 42,888 | 48,182 | 3 |
+| Score | 28,360 | 71,265 | 64,906.5 | 0 | 53,299 | 47,799 | 42,571 | 3 |
+
+The M6 JIT won **2/8** workloads, RegExp and NavierStokes. Splay split 3–3. Bun scored 8.02× as high on RayTrace and Node scored 6.47× as high on DeltaBlue. On 450b Ibex won **5/8** and the overall score in all three rounds. Richards was closest, with Bun leading by 184 median points.
+
+For a separate fixed amount of V8 work in six paired rounds, total JIT CPU changed −28.44% [−30.09%, −22.06%] on D and −0.28% [−3.02%, −0.18%] on 450b against the original baseline. The parent comparison on D was −1.04% [−4.57%, +5.33%]. We found no clear JIT gain from the interpreter change.
+
+### Verification and decision
+
+Two minis produced identical answers to Bun and Node on eight source variants with 5,121 results each. The increment spellings compiled identically. Tests included proxies, getters, deleted properties, hidden keys, NaN and replaced builtins. Ibex fuel agreed with and without GC stress, and the VM test compared every pause at seven fuel budgets. The VM library passed 251 tests. Bytecode and AOT passed 28 each plus the AOT comparison test. SSA passed 268 library and 10 integration tests on M6, and 888 and 11 on 450b. Clippy passed for the tested configurations.
+
+Both iOS and Android ARM64 release VM libraries built with default features disabled. The dependency trees excluded AOT, SSA, the JS compiler, the Node API and libuv. These measurements came from Macs and Linux. Mobile device performance remains unmeasured.
+
+**Decision.** Keep the interpreter improvement for React workloads and monitor the small JIT costs. Prioritize whole-function ARM64 execution over additional isolated loop extensions. The [raw results](results-js-engines-20261221.json) under `recordComparisons` include hashes, per-round values, diagnostic traces, discarded trials and the separate warm runs.
