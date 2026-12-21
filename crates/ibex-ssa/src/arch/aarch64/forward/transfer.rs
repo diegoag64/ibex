@@ -12,7 +12,8 @@ pub(crate) struct Transfer {
     walk: Walk,
     module: u32,
     epoch: u32,
-    method: [Method; 3],
+    method: Vec<Method>,
+    coefficients: Option<[u16; 2]>,
     selector: Selector,
     output: u16,
     shape: u32,
@@ -140,31 +141,61 @@ pub(super) fn selector(a: &mut Arm64Asm<'_>, sel: &Selector, scalar: Label) {
     a.b_cond(ArmCond::Ne, scalar);
 }
 
+fn affine_walks() -> bool {
+    std::env::var_os("IBEX_JIT_NO_AFFINE_WALK").is_none()
+}
+
+// @ref LLP 0032.003#2.1 — the first rows can all use one visitor.
+// This is only a sampling hint. A fixed threshold always takes priority.
+pub(crate) fn sample_visitors(ops: &[ibex_bc::decode::DecodedInst]) -> bool {
+    let [start, init, size, _, _, get, visit, _, back, end] = ops else {
+        return false;
+    };
+    matches!(
+        (start.op, init.op, size.op, get.op, visit.op, back.op, end.op),
+        (
+            LoadThis(me), LoadZero(index), CallProp0 { obj, .. },
+            CallProp1 { obj: again, a0, dst, .. }, CallProp0 { obj: base, .. },
+            Jmp { target }, RetUndef,
+        ) if me == obj && me == again && index == a0 && dst == base && target == size.pc
+    ) && affine_walks()
+        && std::env::var_os("IBEX_JIT_NO_COPY_WALK").is_none()
+}
+
 impl Transfer {
-    pub(crate) fn select(vm: &Vm, module: u32, h: &HirFunction) -> Option<Self> {
+    pub(crate) fn select(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Self> {
         if h.entry_bc_pc != 0
             || module != vm.state.cur_module_id
             || h.blocks.len() < 4
             || !matches!(
-                crate::arch::x86_64_ring::live(h, &h.blocks[0]).next()?.op,
-                HirOp::LoadThis
+                crate::arch::x86_64_ring::live(h, &h.blocks[0])
+                    .next()
+                    .map(|i| &i.op),
+                Some(HirOp::LoadThis)
             )
             || std::env::var_os("IBEX_JIT_NO_COPY_WALK").is_some()
         {
-            return None;
+            return vec![];
         }
-        let m = vm.modules.get(module as usize)?;
-        // A different row type (including the first row) can use a
-        // different method. Pick one candidate from a polymorphic site.
-        h.insts.iter().filter(|i| !i.dead).find_map(|i| {
+        let m = &vm.modules[module as usize];
+        // Each candidate proves the complete loop. Keep at most one
+        // copy and one affine update, even with a polymorphic visit.
+        let mut cases: Vec<Self> = Vec::new();
+        for i in h.insts.iter().filter(|i| !i.dead) {
             let HirOp::CallProp { ic, atom, args, .. } = &i.op else {
-                return None;
+                continue;
             };
             if !args.is_empty() {
-                return None;
+                continue;
             }
-            let pics = m.ics_storage.get(h.fn_id as usize)?.get(*ic as usize)?;
-            pics.entries.iter().find_map(|e| {
+            let Some(pics) = m
+                .ics_storage
+                .get(h.fn_id as usize)
+                .and_then(|row| row.get(*ic as usize))
+            else {
+                continue;
+            };
+            for plan in pics.entries.iter().filter_map(|e| {
                 let mut pic = Pic4::default();
                 pic.entries[0] = *e;
                 let ProtoJsMethod {
@@ -181,12 +212,18 @@ impl Transfer {
                 }
                 let v = m.view();
                 let meta = v.function_meta(id)?;
-                if meta.code_len > 60 || meta.num_ics < 4 {
+                if meta.code_len > 160 || meta.num_ics < 4 {
                     return None;
                 }
                 let code = decode_all(v.function_code(&meta)?).ok()?;
-                let [_, _, _, read, write, _] = code.as_slice() else {
-                    return None;
+                // Feedback supplies only the candidate layout. Sample
+                // verifies the entire method and the slot identities below.
+                let (read, write, inverse) = match code.as_slice() {
+                    [_, _, _, read, write, _] => (read, write, None),
+                    ops if ops.len() == 28 && affine_walks() => {
+                        (&ops[8], &ops[15], Some(ops[17].pc..ops[27].pc))
+                    }
+                    _ => return None,
                 };
                 let GetById { ic: load, .. } = read.op else {
                     return None;
@@ -209,11 +246,8 @@ impl Transfer {
                     })
                     || shape == recv
                     || !vm.shapes.is_valid_id(shape)
-                    || !vm.shapes.all_own_props_writable(shape)
                     || vm.shapes.is_dict(shape)
-                    || vm.shapes.is_immutable_proto(shape)
-                    || vm.shapes.is_proto(shape)
-                    || vm.shapes.is_frozen(shape)
+                    || !copy_walk::can_write(vm, shape)
                     || slot >= INLINE_SLOTS
                 {
                     return None;
@@ -226,11 +260,20 @@ impl Transfer {
                     module,
                     written: shape,
                 };
-                let body = sample.body(recv, *atom, 0)?;
+                let body = sample.short_body(recv, *atom, 0, 160)?;
                 if body.method.id != id {
                     return None;
                 }
-                let (method, selector, output) = sample.copies(body, slot)?;
+                let (method, selector, output, coefficients) = if inverse.is_some() {
+                    let (method, selector, output, coeff) = sample.affine(body, slot)?;
+                    if coeff.iter().any(|&s| s >= INLINE_SLOTS) {
+                        return None;
+                    }
+                    (vec![method], selector, output, Some(coeff))
+                } else {
+                    let (method, selector, output) = sample.copies(body, slot)?;
+                    (method.into(), selector, output, None)
+                };
                 if walk.fields.iter().any(|f| f.slot >= INLINE_SLOTS)
                     || selector
                         .path
@@ -242,14 +285,20 @@ impl Transfer {
                     || method.iter().any(|f| {
                         f.field.overflow
                             || f.field.slot >= INLINE_SLOTS
-                            || !m.jit_despec_pcs[f.id as usize].is_empty()
+                            // Only the forward arm runs here. A prior guard
+                            // failure in the inverse arm is independent.
+                            || m.jit_despec_pcs[f.id as usize].iter().any(|&pc| {
+                                !inverse.as_ref().is_some_and(|arm| arm.contains(&(pc as usize)))
+                            })
                     })
                 {
                     return None;
                 }
                 // The walk includes both accessors and the backedge. The
-                // copy adds the outer visit and two selector calls.
-                let ticks = u32::try_from(walk.overhead).ok()?.checked_add(3)?;
+                // visit adds its own entry and any nested selector calls.
+                let ticks = u32::try_from(walk.overhead)
+                    .ok()?
+                    .checked_add(method.len() as u32)?;
                 if ticks >= 4096 {
                     return None;
                 }
@@ -258,14 +307,23 @@ impl Transfer {
                     module,
                     epoch,
                     method,
+                    coefficients,
                     selector,
                     output,
                     shape,
                     slot,
                     ticks,
                 })
-            })
-        })
+            }) {
+                if !cases
+                    .iter()
+                    .any(|p| p.coefficients.is_some() == plan.coefficients.is_some())
+                {
+                    cases.push(plan);
+                }
+            }
+        }
+        cases
     }
     fn emit(&self, e: &mut Arm64Emitter<'_>) {
         #[cfg(test)]
@@ -275,8 +333,9 @@ impl Transfer {
         // x15 is the integer cursor, x16 the initialized limit, x4 the
         // backing, x5 the budget and x17 the first row's prototype.
 
-        let chain =
-            self.ticks.is_power_of_two() && std::env::var_os("IBEX_JIT_NO_COPY_CHAIN").is_none();
+        let chain = self.coefficients.is_none()
+            && self.ticks.is_power_of_two()
+            && std::env::var_os("IBEX_JIT_NO_COPY_CHAIN").is_none();
         let scalar = e.buf.new_label();
         let done = e.buf.new_label();
         let next = e.buf.new_label();
@@ -304,7 +363,13 @@ impl Transfer {
         a.add_x_imm(4, 4, SVA_OFF_DATA as u32);
         let outer = &self.method[0];
         let sel = &self.selector;
-        let cap = sel.test.max(sel.selected).max(self.output) + 1;
+        let cap = self
+            .coefficients
+            .iter()
+            .flatten()
+            .copied()
+            .fold(sel.test.max(sel.selected).max(self.output), u16::max)
+            + 1;
         // Every later row must have this shape and the same immediate
         // prototype. No called method can mutate the path we validate.
         a.ldr_w_scaled(6, 4, 15);
@@ -332,15 +397,40 @@ impl Transfer {
         a.ldr_w(8, X_SCR2, off(self.output));
         a.cmp_w(1, 3);
         a.b_cond(ArmCond::Ne, done);
+        if let Some([factor, bias]) = self.coefficients {
+            a.ldr_w(2, X_SCR2, off(factor));
+            a.ldr_w(6, X_SCR2, off(bias));
+        }
         shape(a, 7, self.shape, self.slot + 1, done);
         a.ldr_w(1, X_SCR2, off(self.slot));
         a.and_w_low_three(0, 1);
         a.cmp_w_imm(0, SV_TAG_SMI);
         a.b_cond(ArmCond::Ne, done);
+        if self.coefficients.is_some() {
+            #[cfg(test)]
+            ARITHMETIC.set(true);
+            for r in [2, 6] {
+                shape(a, r, self.shape, self.slot + 1, done);
+                a.ldr_w(r, X_SCR2, off(self.slot));
+                a.and_w_low_three(0, r);
+                a.cmp_w_imm(0, SV_TAG_SMI);
+                a.b_cond(ArmCond::Ne, done);
+            }
+            // Keep the product scaled by eight and leave the bias tagged.
+            // Whenever the sum fits, the product fits within 32 magnitude
+            // bits, so both operations are exact in binary64. A negative
+            // zero product plus a packed zero bias gives positive zero.
+            a.sub_w_imm(1, 1, SV_TAG_SMI);
+            a.asr_w_imm(2, 2, 3);
+            a.smull(1, 1, 2);
+            a.add_x_sxtw(1, 1, 6);
+            a.cmp_x_sxtw(1, 1);
+            a.b_cond(ArmCond::Ne, done);
+        }
         shape(a, 8, self.shape, self.slot + 1, done);
         a.tst_write_flags(X_SCR1);
         a.b_cond(ArmCond::Ne, done);
-        // Commit one SMI copy, then advance. A guard failure below
+        // Commit one SMI store, then advance. A guard failure below
         // always resumes with the first unprocessed row.
         a.str_w(1, X_SCR2, off(self.slot));
         a.sub_w_imm(5, 5, self.ticks);
@@ -423,7 +513,7 @@ fn hint(vm: &Vm, pic: &Pic4) -> Option<crate::snapshot::IcHint> {
 
 impl Arm64Emitter<'_> {
     pub(in crate::arch::aarch64) fn emit_copy_walk(&mut self, bi: usize) {
-        if let Some(p) = self.lir.transfer.as_deref().filter(|p| p.walk.header == bi) {
+        for p in self.lir.transfers.iter().filter(|p| p.walk.header == bi) {
             p.emit(self);
         }
     }
@@ -432,6 +522,7 @@ impl Arm64Emitter<'_> {
 #[cfg(test)]
 thread_local! {
     static EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ARITHMETIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CHAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -516,5 +607,58 @@ check();
         if std::env::var_os("IBEX_JIT_NO_COPY_CHAIN").is_none() {
             assert!(CHAIN.get());
         }
+    }
+}
+
+#[test]
+fn affine_visit_restarts_at_the_first_uncommitted_row() {
+    use crate::arch::aarch64::packed::tests::run;
+    let src = &(WALK.to_owned()
+        + r#"
+function Scale(a,b,k,t){this.mode=1;this.k=k;this.t=t;this.a=a;this.b=b;}
+Scale.prototype.copy=function(){
+  if(this.mode==A.forward) this.b.n=this.a.n*this.k.n+this.t.n;
+  else this.a.n=(this.b.n-this.t.n)/this.k.n;
+};
+Group.prototype.transform=function(){
+  for(var i=0;i<this.size();i=i+1)this.at(i).copy();
+};
+var k={n:-3},t={n:4},u=new Scale(x,y,k,t),v=new Scale(y,z,k,t);
+var rows=[u,v,log],plan=new Group(rows);
+function show(){plan.transform();print(x.n,y.n,z.n,visits);}
+for(var i=0;i<36;i++){x.n=i-20;show();}
+rows.push(e,f);show();rows.pop();rows.pop();
+v.mode=-1;show();v.mode=1;
+x.n=0;t.n=0;show();print(1/y.n,1/z.n);
+k.n=2;x.n=134217728;t.n=-1;show();
+x.n=268435455;show();x.n=-268435456;show();
+x.n=12;t.n=-4;v.k=y;v.t=z;show();v.k=k;v.t=t;
+u.b=k;show();u.b=y;show();
+k.n=0.25;show();k.n=2;t.n=-0;show();
+t.n=-6;v.b=null;
+try{show();}catch(err){print(err.name,y.n,visits);}
+v.b=z;Object.freeze(z);
+try{show();}catch(err){print(err.name,y.n,visits);}
+v.b=z={n:2};Object.defineProperty(t,'n',{get(){visits++;return 71;}});
+show();
+Scale.prototype.copy=function(){visits++;this.b.n=99;};
+show();
+"#);
+    ARITHMETIC.set(false);
+    for step in [1, 5, 6, 7, 11, 12, 13, 19, 23, 24, 25, 101, 297, u64::MAX] {
+        assert_eq!(run(src, step, false), run(src, step, true), "step {step}");
+    }
+    if crate::arch::aarch64::fields::enabled()
+        && affine_walks()
+        && [
+            "IBEX_JIT_NO_COPY_WALK",
+            "IBEX_JIT_NO_UPDATE_SCAN",
+            "IBEX_JIT_NO_FORWARD_CALL",
+            "IBEX_GC_STRESS",
+        ]
+        .iter()
+        .all(|k| std::env::var_os(k).is_none())
+    {
+        assert!(ARITHMETIC.get());
     }
 }

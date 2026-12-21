@@ -176,6 +176,18 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x1ac0_0800 | (rm << 16) | (rn << 5) | rd);
     }
 
+    pub fn smull(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x9B20_7C00 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn add_x_sxtw(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x8B20_C000 | (rm << 16) | (rn << 5) | rd);
+    }
+
+    pub fn cmp_x_sxtw(&mut self, rn: u32, rm: u32) {
+        self.ins(0xEB20_C01F | (rm << 16) | (rn << 5));
+    }
+
     pub fn mul_w(&mut self, rd: u32, rn: u32, rm: u32) {
         // MADD Wd, Wn, Wm, WZR
         self.ins(0x1B00_7C00 | (rm << 16) | (rn << 5) | rd);

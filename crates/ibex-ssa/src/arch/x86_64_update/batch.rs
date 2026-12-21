@@ -11,7 +11,7 @@ use crate::lir::{LirFunction, Loc};
 use DecodedOp::*;
 use Gpr::*;
 use crate::arch::copy_walk::Repeat;
-use crate::arch::copy_walk::{Body, Caller, Field, Method, Sample, Selector, outer};
+use crate::arch::copy_walk::{Caller, Field, Method, Sample, outer};
 
 pub(crate) fn select(
     vm: &Vm,

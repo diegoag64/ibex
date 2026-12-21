@@ -200,7 +200,7 @@ fn compile_with_layout(
             lir.delegate = arch::aarch64::forward::Forward::select(vm, module, &hir, snap, &cfg).map(Box::new);
             arch::aarch64::forward::roots::select(vm, module, &hir, snap, &mut lir);
             lir.repeated = arch::aarch64::forward::repeat::select(vm, module, &hir, &lir, &cfg);
-            lir.transfer = arch::aarch64::forward::transfer::Transfer::select(vm, module, &hir).map(Box::new);
+            lir.transfers = arch::aarch64::forward::transfer::Transfer::select(vm, module, &hir);
         }
         lir
     };

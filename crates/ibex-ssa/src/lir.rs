@@ -48,7 +48,7 @@ pub struct LirFunction {
     #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
     pub(crate) instance_row: Option<u8>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
-    pub(crate) transfer: Option<Box<crate::arch::aarch64::forward::transfer::Transfer>>,
+    pub(crate) transfers: Vec<crate::arch::aarch64::forward::transfer::Transfer>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) relay: Option<Box<crate::arch::aarch64::forward::Relay>>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
@@ -777,7 +777,7 @@ pub fn allocate_registers_for_target(
         #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
         instance_row: None,
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
-        transfer: None,
+        transfers: Vec::new(),
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
         relay: None,
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]

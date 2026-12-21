@@ -27,6 +27,9 @@ pub(crate) fn partly_sampled_loop(
     {
         return false;
     }
+    if crate::arch::aarch64::forward::transfer::sample_visitors(ops) {
+        return true;
+    }
     let Some(pics) = vm.modules[module as usize].ics_storage.get(id as usize) else {
         return false;
     };
