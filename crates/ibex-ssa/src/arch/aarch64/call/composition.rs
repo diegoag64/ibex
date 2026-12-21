@@ -17,7 +17,7 @@ use ibex_vm::{
 type Sample<'a> = crate::arch::composition::Sample<'a, Global>;
 type Composite = crate::arch::composition::Composite<Global>;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Global {
     pub(super) overflow: Option<u16>,
     shape: u32,
@@ -27,7 +27,7 @@ pub(super) struct Global {
 struct Layout {
     props: Global,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Wrapper {
     shape: u32,
     keys: u32,
@@ -242,6 +242,12 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Plan> {
         && std::env::var_os("IBEX_JIT_NO_ARM_BINARY").is_none()
     {
         out.push(p);
+    }
+    // @ref LLP 0032.002#2.4 — bound the extra sites to two triples.
+    if crate::build_calls::nested_calls(h)
+        && std::env::var_os("IBEX_JIT_NO_ARM_OVERWRITE").is_none()
+    {
+        out.extend(h.insts.iter().filter_map(|i| numeric::overwrite(vm, module, h, i)).take(6));
     }
     out
 }
@@ -545,6 +551,10 @@ impl Arm64Emitter<'_> {
             .compositions
             .iter()
             .find(|p| p.result == inst.val)?;
+        // try_record_updates already emitted the fast path for this site.
+        if matches!(p.allocation, Allocation::Binary(b) if b.overwrite) {
+            return None;
+        }
         let (HirOp::Call {
             callee, ref args, ..
         }
@@ -568,7 +578,7 @@ impl Arm64Emitter<'_> {
             Allocation::Triple => TRIPLE.set(true),
             Allocation::Nested(_) => NESTED.set(true),
         }
-        p.emit(&mut a, miss);
+        p.emit(&mut a, miss, &[]);
         self.store_gp(inst.val, 0);
         let mut a = Arm64Asm::new(&mut self.buf);
         a.b(done);
@@ -639,13 +649,17 @@ fn load_number(a: &mut Arm64Asm<'_>, reg: u32, slot: u32, miss: Label) {
     a.buf.bind(number);
 }
 
-fn checked_box(a: &mut Arm64Asm<'_>, d: u32, miss: Label) {
+fn finite(a: &mut Arm64Asm<'_>, d: u32, miss: Label) {
     // Reject non-finite results. They include every non-finite intermediate.
     a.fabs_d(7, d);
     a.fmov_x_d(9, 7);
     a.mov_imm64(10, f64::INFINITY.to_bits());
     a.cmp_x(9, 10);
     a.b_cond(ArmCond::Cs, miss);
+}
+
+fn checked_box(a: &mut Arm64Asm<'_>, d: u32, miss: Label) {
+    finite(a, d, miss);
     // @ref LLP 0032.002#2.4 — publish three independent boxes.
     // Every signed 29-bit integer has its low 24 fraction bits
     // clear. Leave those, either zero and other ties to dispatch.
@@ -653,7 +667,8 @@ fn checked_box(a: &mut Arm64Asm<'_>, d: u32, miss: Label) {
     a.cbz_w(9, miss);
 }
 impl Plan {
-    fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label) {
+    fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label, tail: &[numeric::Step]) {
+        let calls = 1 + tail.len() as u32;
         let w = self.wrapper;
         let binary = match self.allocation {
             Allocation::Binary(b) => Some(b),
@@ -667,7 +682,7 @@ impl Plan {
                 10 + 2 * u32::from(c.blank),
                 336 + 64 * u32::from(c.blank),
             ),
-            Allocation::Binary(_) => (None, None, 3, 3, 112),
+            Allocation::Binary(_) => (None, None, 3, 3 * calls, 112 * calls),
             Allocation::Triple => (None, None, 2, 2, 112),
             Allocation::Nested(n) => (None, Some(n), 4, 4, 128),
         };
@@ -703,11 +718,21 @@ impl Plan {
         a.cbz_x(1, miss);
         a.ldr_x(2, X_VM, VM_OFF_FUNCS as u32);
         if let Some(b) = binary {
-            // Inline only while the arithmetic callee itself is compiled.
-            // A retired entry must keep its ordinary call and warmup policy.
-            a.add_x_offset(3, 0, 9, b.id * 8);
-            a.ldr_x(9, 3, 0);
-            a.cbz_x(9, miss);
+            // Direct-return arithmetic uses compiled factories. Verified
+            // overwrites require exhausted warmup and no compiled entry.
+            for id in std::iter::once(b.id).chain(tail.iter().map(|step| step.binary.id)) {
+                a.add_x_offset(3, 0, 9, id * 8);
+                a.ldr_x(9, 3, 0);
+                if b.overwrite {
+                    a.cbnz_x(9, miss);
+                    a.add_x_offset(3, 1, 9, id * 2);
+                    a.ldrh_w(9, 3, 0);
+                    a.cmp_w_const(9, 10, 65535);
+                    a.b_cond(ArmCond::Ne, miss);
+                } else {
+                    a.cbz_x(9, miss);
+                }
+            }
         }
         let mut ids = [w.id, w.target, 0, 0, 0, 0];
         let count = if let Some(c) = c {
@@ -791,11 +816,15 @@ impl Plan {
         self.forward(a, miss);
         if let Some(n) = nested {
             n.emit(self, a, miss);
+            a.add_x_imm(3, 16, 128);
         } else {
             if let Some(c) = c {
                 self.calculate(c, a, miss);
             } else if let Some(b) = binary {
                 b.calculate(self.shape, a, miss);
+                for (i, step) in tail.iter().enumerate() {
+                    step.combine(self.shape, i as u32, a, miss);
+                }
             } else {
                 // @ref LLP 0007.019#2.2 — three non-integral doubles with no default needed.
                 for (i, reg) in ARG.into_iter().enumerate() {
@@ -803,9 +832,13 @@ impl Plan {
                     checked_box(a, 4 + i as u32, miss);
                 }
             }
-            self.publish_triple(a);
+            if binary.is_some_and(|b| b.overwrite) {
+                numeric::publish(self.shape, a);
+            } else {
+                self.publish_triple(a);
+                a.add_x_imm(3, 16, 112);
+            }
         }
-        a.add_x_imm(3, 16, if nested.is_some() { 128 } else { 112 });
         a.str_w(3, X_VM, VM_OFF_NURSERY_PTR as u32);
         a.sub_w_imm(15, 15, cost);
         a.str_w(15, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);

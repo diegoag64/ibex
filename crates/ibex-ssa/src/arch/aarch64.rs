@@ -528,6 +528,8 @@ impl<'a> Arm64Emitter<'a> {
         let inst_ids = self.hir.blocks[bi].insts.clone();
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         let mut copy = None;
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        let mut chain = None;
         for (at, iid) in inst_ids.iter().enumerate() {
             let inst = self.hir.insts[iid.0 as usize].clone();
             if !inst.dead && Some(inst.val) != nullish {
@@ -535,7 +537,17 @@ impl<'a> Arm64Emitter<'a> {
                 if matches!(inst.op, HirOp::LoadObjSlot { .. }) {
                     copy = self.try_copy_field(&inst, &inst_ids[at + 1..]);
                 }
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if chain.is_none() && matches!(inst.op, HirOp::Call { .. }) {
+                    chain = self.try_record_updates(*iid, &inst, &inst_ids[at + 1..]);
+                }
                 self.emit_inst(&inst, &inst_ids[..at])?;
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if let Some((end, done)) = chain && *iid == end {
+                    self.buf.bind(done);
+                    self.last_store = None;
+                    chain = None;
+                }
                 #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
                 if let Some((store, done)) = copy && store == *iid {
                     self.buf.bind(done);

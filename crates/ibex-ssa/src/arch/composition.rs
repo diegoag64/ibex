@@ -98,7 +98,6 @@ impl<G: Copy> Sample<'_, G> {
     fn method(&self, atom: u16) -> Option<(Method, u16)> {
         let (vm, module) = (self.vm, self.module);
         let m = vm.modules.get(module as usize)?;
-        let view = m.view();
         let key = *m.mod_str_atoms.get(atom as usize)?;
         let prop = vm.shapes.lookup(self.proto_shape, key)?;
         if key == u32::MAX
@@ -109,6 +108,22 @@ impl<G: Copy> Sample<'_, G> {
         }
         let v = ibex_vm::object::read_own_slot(vm, self.prototype, prop.slot);
         let target = forward::closure(vm, module, v)?.header.extra;
+        let (op, pair, regs) = self.overwrite(target)?;
+        Some((
+            Method {
+                id: target,
+                slot: prop.slot as u16,
+                pair,
+                op,
+            },
+            regs,
+        ))
+    }
+
+    pub(super) fn overwrite(&self, target: u32) -> Option<(Operation, bool, u16)> {
+        let (vm, module) = (self.vm, self.module);
+        let m = vm.modules.get(module as usize)?;
+        let view = m.view();
         let f = m.funcs.get(target as usize)?;
         // @ref LLP 0007.019#2.2 — verified zero prefix and field updates.
         if f.pad0 != 7
@@ -143,12 +158,8 @@ impl<G: Copy> Sample<'_, G> {
         }
         let pair = f.pad1 & (1 << 16) != 0;
         Some((
-            Method {
-                id: target,
-                slot: prop.slot as u16,
-                pair,
-                op: operation(vm, module, self.shape, tail, pair)?,
-            },
+            operation(vm, module, self.shape, tail, pair)?,
+            pair,
             f.num_regs,
         ))
     }
