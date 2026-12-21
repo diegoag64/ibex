@@ -1,10 +1,50 @@
+/* @ref LLP 0001#3.4 — an action is a precompiled, effect-free attempt.
+ * One list defines its table, selector and handlers. The argument layout
+ * comes from the opcode. Only the live callee can authorize the operation. */
+#define FOREACH_NATIVE_ACTION(X) \
+    X(CALL_THIS1,   MATH_FLOOR,          UNARY) \
+    X(CALL_THIS1,   MATH_ROUND,          UNARY) \
+    X(CALL_THIS1,   ARRAY_IS_ARRAY,      ARRAY) \
+    X(CALL_THIS1,   STRING_CHAR_CODE_AT, UNIT) \
+    X(CALL1,        ARRAY_IS_ARRAY,      ARRAY) \
+    X(CALL_PROP1_8, MATH_FLOOR,          UNARY) \
+    X(CALL_PROP1_8, ARRAY_IS_ARRAY,      ARRAY) \
+    X(CALL_PROP1_8, STRING_CHAR_CODE_AT, UNIT) \
+    X(CALL_THIS2,   MATH_MAX,            MIN_MAX) \
+    X(CALL_THIS2,   MATH_MIN,            MIN_MAX) \
+    X(CALL_THIS2,   MATH_IMUL,           IMUL) \
+    X(CALL_PROP2_8, MATH_IMUL,           IMUL)
+
+#define INDEX_ACTION(op_, id_, kind_) ACTION_##op_##_##id_,
+enum { FOREACH_NATIVE_ACTION(INDEX_ACTION) ACTION_COUNT };
+#undef INDEX_ACTION
+
+IBEX_ALWAYS_INLINE void *native_action(uint8_t op, uint32_t id, void *const *labels) {
+    if (id > UINT16_MAX) return NULL;
+    switch ((op << 16) | id) {
+#define CHOOSE_ACTION(op_, id_, kind_) \
+        case (OP_##op_ << 16) | BID_##id_: return labels[ACTION_##op_##_##id_];
+        FOREACH_NATIVE_ACTION(CHOOSE_ACTION)
+#undef CHOOSE_ACTION
+        default: return NULL;
+    }
+}
+
+IBEX_ALWAYS_INLINE int inline_imul(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a >= FIRST_TAG_BITS || b >= FIRST_TAG_BITS) return 0;
+    uint32_t x = (uint32_t)js_to_i32(u64_to_f64(a));
+    uint32_t y = (uint32_t)js_to_i32(u64_to_f64(b));
+    *out = f64_to_u64((double)(int32_t)(x * y));
+    return 1;
+}
+
 /* @ref LLP 0032.002#2.2 — frame templates are interpreter-only scalar
  * words. Slot zero is the handler. Slots one and two contain the frame's
  * immutable last 16 bytes: fn_id/nregs/dst/len and argc/module. A call
  * re-reads the actual closure and current metadata before publication. */
 static __attribute__((noinline)) void observe_call(
     const VmState *vm, const uint8_t *ip, uint64_t *regs, const uint8_t *cage,
-    Pic4 *ics, Arm64Table jt, void *const *primary, void *const *ready
+    Pic4 *ics, Arm64Table jt, void *const *primary, void *const *ready, void *const *native
 ) {
     uint8_t op = *ip, len = OP_LENGTHS[op];
     uintptr_t *record = dispatch_words(jt, ip);
@@ -35,23 +75,35 @@ static __attribute__((noinline)) void observe_call(
     }
     if ((callee & PTAG_MASK) != PTAG_OBJECT) goto reject;
     const uint8_t *obj = cage + (uint32_t)callee;
+    if (obj[0] == CELL_NATIVE_FN) {
+        void *action = native_action(op, rd_u32(obj + 4), native);
+        if (!action || rd_u32(obj + OFF_NF_BOUND_CAP)) goto reject;
+        record[0] = (uintptr_t)action;
+        return;
+    }
     if (obj[0] != CELL_CLOSURE || rd_u32(obj + OFF_CL_MOD_ID) != vm->cur_module_id) goto reject;
     uint32_t fn = rd_u32(obj + 4);
     if (fn >= vm->num_funcs) goto reject;
     const FuncExecMeta *m = vm->funcs + fn;
     if (!m->code) goto retry;
-    if ((m->flags & FUNC_FLAG_CLASS_CTOR) || m->init_kind || m->aot_fn) goto reject;
+    /* Only plans executed within the callee may use the ordinary
+     * activation template. Entry projections still need their probes. */
+    if ((m->flags & FUNC_FLAG_CLASS_CTOR) || m->aot_fn ||
+        (m->init_kind && m->init_kind != RECORD_DIFF &&
+         m->init_kind != UNUSED_ARGUMENT && m->init_kind != COPY_KEYS &&
+         m->init_kind != FILTER_KEYS && m->init_kind != RECORD_EQUAL)) goto reject;
     uint32_t nregs = m->num_regs;
     if (nregs < argc) nregs = argc;
     record[1] = fn | ((uint64_t)nregs << 32) | ((uint64_t)ip[1] << 48) | ((uint64_t)len << 56);
     record[2] = argc | ((uint64_t)vm->cur_module_id << 32);
+    if (len > 3) record[3] = 0;
     record[0] = (uintptr_t)ready[op];
     return;
 retry:
-    /* One retry lets the ordinary handler fill the PIC or verify a body.
-     * The untrained operand word initially holds a handler address. */
-    if (record[1] != 1) {
-        record[1] = 1;
+    /* The untrained operand word initially holds a handler address.
+     * Bound retries while a method lookup warms up and verifies a body. */
+    if (record[1] != 5) {
+        record[1] = record[1] < 5u ? record[1] + 1u : 1u;
         return;
     }
 reject:

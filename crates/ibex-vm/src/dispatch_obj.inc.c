@@ -50,6 +50,7 @@
 
     OP_LABEL(OP_GET_BY_ID, get_by_id) { FIELD_HEADER(OP_LEN_GET_BY_ID); goto L_get_by_id_body; }
 #ifdef IBEX_DIRECT_DISPATCH
+#include "dispatch_field_condition.inc.c"
     L_promoted_read: {
         Arm64Step step = arm64_get_promoted(cage, ip, regs, jt);
         if (step.ready) { ip = step.ip; goto *step.target; }
@@ -554,7 +555,7 @@
         NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
     }
 
-    OP_LABEL(OP_GET_LENGTH, get_length) {
+    OP_LABEL(OP_GET_LENGTH, get_length) PRODUCER_SITE(GET_LENGTH) {
         uint64_t ov = regs[ip[2]];
         if ((ov & PTAG_MASK) == PTAG_OBJECT) {
             uint8_t *obj = cage + (uint32_t)ov;

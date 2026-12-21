@@ -6,10 +6,10 @@
  */
 
 #ifdef IBEX_DIRECT_DISPATCH
-    L_observe:
-        observe_call(vm, ip, regs, cage, ics, jt, targets, records);
-        goto *targets[*ip];
+#include "dispatch_actions.inc.c"
 
+    /* @ref LLP 0001#8 — reaching a refill is independent of the
+     * callee. Only count misses with enough fuel for frame entry. */
 #define FRAME_TEMPLATE(name_, label_, kind_) \
     L_record_##name_: { \
         RESOLVE_##kind_(name_) \
@@ -21,7 +21,9 @@
             --budget; \
             goto *call.target; \
         } \
-        *dispatch_words(jt, ip) = (uintptr_t)&&L_##label_; \
+        uintptr_t *site = dispatch_words(jt, ip); \
+        if (budget > 1u && (OP_LENGTHS[OP_##name_] <= 3u || ++site[3] >= 4u)) \
+            *site = (uintptr_t)&&L_##label_; \
         goto L_##label_; \
     }
     FOREACH_FRAME_TEMPLATE(FRAME_TEMPLATE)
@@ -448,7 +450,7 @@
     /* Pass-4 verifier (`verify_types.rs` / Verus-verified `verify_core.rs`) and IBS0
      * snapshot closure upvalue-demand validation guarantee that `LoadCell`/`StoreCell`
      * cell operands always hold a non-null `PTAG_CELL` pointing to a live `CELL_UPVAL_CELL`. */
-    OP_LABEL(OP_LOAD_CELL, load_cell) {
+    OP_LABEL(OP_LOAD_CELL, load_cell) PRODUCER_SITE(LOAD_CELL) {
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Step step = arm64_capture(OP_LOAD_CELL, ip, fp, cage, regs, jt);
         if (step.ready) { ip = step.ip; goto *step.target; }
@@ -1278,3 +1280,6 @@ L_materialize_rest: ;
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_IN);
     }
+
+#undef BRANCH_SITE
+#undef PRODUCER_SITE

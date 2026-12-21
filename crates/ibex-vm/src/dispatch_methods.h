@@ -14,6 +14,26 @@ IBEX_ALWAYS_INLINE int method_loop_header(const uint8_t *pc) {
     return *pc == OP_GET_BY_ID8 && method_call_op(pc[OP_LEN_GET_BY_ID8]);
 }
 
+static __attribute__((noinline)) int append_candidate(const VmState *vm, const uint64_t *regs,
+                                                      const uint8_t *p, const uint8_t *end,
+                                                      DispatchCache *cache) {
+    unsigned slot = ((uintptr_t)end >> 2) & 7;
+    uint8_t *retry = &cache->retry_count[slot];
+    uintptr_t *miss = &cache->skipped_loops[slot];
+    if (*miss == (uintptr_t)end && *retry && --*retry != 0) return 0;
+    *miss = (uintptr_t)end;
+    *retry = 16;
+    uint64_t receiver = regs[p[2]];
+    if ((receiver & PTAG_MASK) != PTAG_OBJECT || vm->cage_base[(uint32_t)receiver] != CELL_ARRAY ||
+        rd_u32(vm->cage_base + (uint32_t)receiver + 4) < 8u)
+        return 0;
+    for (; p < end; p += OP_LENGTHS[*p]) {
+        if (!OP_LENGTHS[*p]) return 0;
+        if (method_call_op(*p)) return 1;
+    }
+    return 0;
+}
+
 /* @ref LLP 0001#8 — guarded loop samples exist only under the current fuel grant.
  * All guards run before a terminal effect. A failed sample is retried at the
  * ordinary loop header, with its full budget and no registers published. */
@@ -41,7 +61,8 @@ enum {
     ML_XOR,
     ML_SHAPE,
     ML_CLOSURE,
-    ML_EFFECT
+    ML_EFFECT,
+    ML_APPEND
 };
 typedef struct {
     uint8_t kind, a, b, d; // Operation, input slots and output slot.
@@ -412,6 +433,19 @@ static __attribute__((noinline)) int method_gather(MethodLoop *s, VmState *vm, u
             k.off = (int8_t)p[3];
             break;
         case OP_ADD:
+            if (!s->effect.kind && *ctx->ip == OP_STORE_CELL && ctx->ip[2] == dst &&
+                ctx->ip[1] != dst && (s->v[r[p[2]]] & PTAG_MASK) == PTAG_STRING &&
+                (s->v[r[p[3]]] & PTAG_MASK) == PTAG_STRING) {
+                unsigned result = method_new(s, ETAG_UNDEFINED);
+                if (!result) return 0;
+                s->effect = (MethodAccess){
+                    .kind = ML_APPEND, .a = r[ctx->ip[1]], .b = r[p[3]], .d = result, .off = r[p[2]]
+                };
+                r[dst] = result;
+                ctx->ip += OP_LEN_STORE_CELL;
+                continue;
+            }
+            IBEX_FALLTHROUGH;
         case OP_ADD_N:
             ML_BINARY(ML_ADD);
             break;
@@ -790,6 +824,104 @@ static __attribute__((noinline)) uint32_t method_laps(MethodLoop *s, VmState *vm
     return used;
 }
 
+/* @ref LLP 0001#8 — defer the only store of a string reduction until all
+ * committed laps have passed their guards. The old cell value may flow
+ * only to the concatenation. Neither an input nor the result may escape
+ * in a caller register, nor can there be an aliasing second cell read. */
+static int method_append_proof(MethodLoop *s, unsigned nregs) {
+    unsigned old = s->effect.off, result = s->effect.d;
+    unsigned found = 0;
+    for (unsigned i = 0; i < s->n; ++i) {
+        const MethodAccess *k = &s->accesses[i];
+        if (k->kind == ML_CELL) {
+            if (k->a != s->effect.a || k->d != old) return 0;
+            found = 1;
+        }
+        if (k->a == old || k->b == old || k->a == result || k->b == result) return 0;
+    }
+    for (unsigned i = 0; i < nregs; ++i) {
+        unsigned r = s->frame[0].map[i];
+        if (r == old || r == result) return 0;
+    }
+    return found && s->effect.b != old;
+}
+
+/* @ref LLP 0007.015#2.3 — keep the committed prefix immutable. The tip
+ * belongs to this active external string. Only inline pieces may be
+ * copied into spare capacity, so no source can overlap a destination. */
+static __attribute__((noinline)) uint32_t method_append(MethodLoop *s, VmState *vm, uint8_t *cage,
+                                                        uint64_t *regs, uint32_t budget) {
+    unsigned cost = s->calls + 1;
+    if (budget <= cost || vm->nursery_ptr > vm->nursery_end || vm->nursery_end - vm->nursery_ptr < 32u ||
+        !vm->str_append_base)
+        return 0;
+    uint64_t key = s->v[s->effect.a];
+    if ((key & PTAG_MASK) != PTAG_CELL) return 0;
+    uint32_t cell = (uint32_t)key;
+    if (!cell || cage[cell] != CELL_UPVAL_CELL) return 0;
+    if ((cell - vm->nursery_start) >= vm->nursery_size && !(rd_u32(cage + cell) & FLAG_REMEMBERED))
+        return 0;
+    uint32_t sv = rd_u32(cage + cell + OFF_UPVAL_VALUE);
+    if ((sv & STAG_MASK) != STAG_STRING) return 0;
+    const uint8_t *str = cage + (sv & ~STAG_MASK);
+    uint32_t meta = rd_u32(str), units, bytes;
+    const uint8_t *base;
+    if ((meta & (0xffu | FLAG_EXTERNAL | FLAG_HOST_ARENA | FLAG_COW)) !=
+            (CELL_STRING_EXT | FLAG_EXTERNAL) ||
+        !str_raw_view(vm, cage, str, meta, &base, &units, &bytes))
+        return 0;
+    uint32_t ext = rd_u32(str + OFF_STR_EXT_EXT_ID);
+    uint32_t handle = rd_u32(str + OFF_STR_EXT_EPT);
+    uint32_t used = rd_u32(str + OFF_STR_EXT_BYTE_LEN);
+    if (ext != vm->str_append_ext_id || handle != vm->str_append_ept_handle ||
+        base != vm->str_append_base || used != bytes || used != vm->str_append_used ||
+        used > vm->str_append_cap || units > 0x3fffffffu || !units)
+        return 0;
+    uint32_t wide = meta & FLAG_TWO_BYTE, paid = 0;
+    while (paid + cost < budget && paid < 65536) {
+        for (unsigned i = 0; i < s->n; i++) {
+            if (!method_eval(vm, cage, s->accesses + i, s->v, NULL)) goto done;
+        }
+        uint64_t piece = s->v[s->effect.b];
+        if (s->v[s->effect.a] != key || (piece & PTAG_MASK) != PTAG_STRING) break;
+        const uint8_t *input = cage + (uint32_t)piece, *data;
+        uint32_t im = rd_u32(input), len, size;
+        if ((im & 255u) != CELL_STRING_INLINE || ((im & FLAG_TWO_BYTE) && !wide) ||
+            !str_raw_view(vm, cage, input, im, &data, &len, &size) || len > 0x3fffffffu - units)
+            break;
+        uint32_t extra = wide ? 2u * len : len;
+        if (extra > vm->str_append_cap - used) break;
+        uint8_t *dest = vm->str_append_base + used;
+        if (size == extra)
+            memcpy(dest, data, extra);
+        else
+            for (uint32_t i = 0; i < len; i++) {
+                uint16_t x = data[i];
+                memcpy(dest + 2u * i, &x, 2);
+            }
+        units += len;
+        used += extra;
+        for (unsigned i = 0; i < s->write_count; ++i)
+            regs[s->writes[i]] = s->v[s->sources[i]];
+        for (unsigned i = 0; i < s->carry_count; ++i)
+            s->v[s->carry[i] + 1] = regs[s->carry[i]];
+        paid += cost;
+    }
+done:
+    if (used != bytes) {
+        uint32_t off = vm->nursery_ptr;
+        uint64_t value[4] = {(uint64_t)(CELL_STRING_EXT | FLAG_EXTERNAL | wide) | ((uint64_t)units << 32),
+                             (uint64_t)ext << 32, handle, used};
+        memcpy(cage + off, value, sizeof(value));
+        vm->nursery_ptr += 32u;
+        vm->str_append_used = used;
+        sv = STAG_STRING | off;
+        memcpy(cage + cell + OFF_UPVAL_VALUE, &sv, 4);
+        /* The cell is young or already remembered. */
+    }
+    return paid;
+}
+
 static __attribute__((noinline)) uint32_t method_loop(VmState *vm, uint8_t *cage, CallFrame *fp,
                                                       uint64_t *regs, const uint8_t *start,
                                                       const uint8_t *end, uint32_t budget,
@@ -797,7 +929,10 @@ static __attribute__((noinline)) uint32_t method_loop(VmState *vm, uint8_t *cage
     if (vm->gc_stress || budget <= 2u || fp->num_regs > ML_REG) return 0;
     MethodLoop s;
     if (!method_gather(&s, vm, cage, fp, regs, ics, start, end)) return 0;
+    if (*start == OP_GET_LENGTH && s.effect.kind != ML_APPEND) return 0;
+    if (s.effect.kind == ML_APPEND && !method_append_proof(&s, fp->num_regs)) return 0;
     method_hoist(&s, fp->num_regs);
+    if (s.effect.kind == ML_APPEND) return method_append(&s, vm, cage, regs, budget);
     if (!s.effect.kind && s.carry_count) {
         uint32_t n = method_span(&s, regs, budget);
         if (n) return n;

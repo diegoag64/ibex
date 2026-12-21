@@ -91,6 +91,7 @@ static __attribute__((noinline)) int ibex_try_getter_entry(
 #include "dispatch_numeric_range.h"
 #include "dispatch_integer.h"
 #include "dispatch_methods.h"
+#include "dispatch_transfer.h"
 
 static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     const VmState *vm,

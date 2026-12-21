@@ -30,9 +30,16 @@
      * continuations. A missing map stays ordinary for the whole entry. */
     DISPATCH_TABLE(targets);
     static void *const records[256] = {
+        [OP_LOAD_STR8] = &&L_observe,
+        [OP_GET_GLOBAL_BY_ID8] = &&L_observe,
 #define FRAME_TARGET(name_, label_, kind_) [OP_##name_] = &&L_record_##name_,
         FOREACH_FRAME_TEMPLATE(FRAME_TARGET)
 #undef FRAME_TARGET
+    };
+    static void *const native_actions[ACTION_COUNT] = {
+#define NATIVE_TARGET(op_, id_, kind_) &&L_action_##op_##_##id_,
+        FOREACH_NATIVE_ACTION(NATIVE_TARGET)
+#undef NATIVE_TARGET
     };
     Arm64Table jt = { dispatch_bias(vm, records, &&L_observe, targets, ip), 1 };
     if (!jt.base) return ibex_dispatch_ordinary(vm, ip, regs, cage, ics, budget);

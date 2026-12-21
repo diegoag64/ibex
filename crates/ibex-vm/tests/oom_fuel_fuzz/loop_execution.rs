@@ -126,3 +126,86 @@ fn method_loops_preserve_aliases_and_pause_boundaries() {
     "#;
     super::check_stepped_scan(src, 1.0);
 }
+
+// @ref LLP 0001#8 — all stream addresses are proved before the first store.
+// Overlap preserves source order, even for two views of the same buffer.
+#[test]
+fn numeric_streams_preserve_aliases_endianness_and_overrides() {
+    let src = r#"
+        "use strict";
+        function write(v, n, offset) {
+            for (let i = 0; i < n; ++i) {
+                v.setUint16(offset + i * 4, (i & 3) === 0 ? 7 : 505, false);
+                v.setUint16(offset + i * 4 + 2, (i * 13 + 9) & 255, true);
+            }
+        }
+        function copy(v, out, little) {
+            let j = 0;
+            for (let i = 0; i < 40; ++i, j += 4) out[i] = v.getUint32(j, little);
+            return j;
+        }
+        function conditional(v, n, limit) {
+            for (let i = 0; i < n; ++i) {
+                v.setUint16(i * 4, i, false);
+                if (i < limit) v.setUint16(i * 4 + 2, i, true);
+            }
+        }
+
+        const buffer = new ArrayBuffer(164), v = new DataView(buffer), out = new Uint32Array(40);
+        write(v, 40, 0);
+        if (copy(v, out, false) !== 160) throw 1;
+        for (let i = 0; i < 40; ++i) {
+            const expected = ((i % 4 === 0 ? 7 : 505) * 65536) + ((i * 13 + 9) % 256) * 256;
+            if (out[i] !== expected) throw 2;
+        }
+        const first = v.getUint32(0, true), alias = new Uint32Array(buffer, 4, 40);
+        copy(v, alias, true);
+        if (alias[39] !== first) throw 3;
+        let caught = false;
+        try { write(v, 42, 0); } catch (e) { caught = e instanceof RangeError; }
+        if (!caught || v.getUint16(160, false) !== 7) throw 4;
+        conditional(v, 40, 11);
+        if (v.getUint16(42, true) !== 10 || v.getUint16(46, true) !== 152) throw 5;
+        let calls = 0;
+        v.getUint32 = function (j) { ++calls; return j; };
+        copy(v, out, true);
+        if (calls !== 40 || out[39] !== 156) throw 6;
+        globalThis.answer = 1;
+    "#;
+    super::check_stepped_scan(src, 1.0);
+}
+
+// @ref LLP 0001#8 — only the unobserved intermediate accumulator can be elided.
+#[test]
+fn string_sink_publishes_prefix_on_guard_exit_and_retains_old_values() {
+    let src = r#"
+        "use strict";
+        function sink() {
+            let text = "start";
+            return {
+                push(p) { if (p !== null) text += p; return true; },
+                value() { return text; },
+                capture(p) { text += p; return text; }
+            };
+        }
+        function run(out, parts) {
+            for (let i = 0; i < parts.length; ++i) out.push(parts[i]);
+        }
+        const out = sink(), parts = [];
+        for (let i = 0; i < 120; ++i) parts.push("0123456789abcdef");
+        run(out, parts);
+        const saved = out.value();
+        parts[24] = null;
+        parts[59] = "😀";
+        run(out, parts);
+        if (saved !== "start" + "0123456789abcdef".repeat(120)) throw 1;
+        const before = saved + parts.join("");
+        if (out.value() !== before) throw 2;
+        Object.defineProperty(parts, 13, { get() { out.capture("!"); throw "stop"; } });
+        let caught = false;
+        try { run(out, parts); } catch (e) { caught = e === "stop"; }
+        if (!caught || out.value() !== before + parts.slice(0, 13).join("") + "!") throw 3;
+        globalThis.answer = 1;
+    "#;
+    super::check_stepped_scan(src, 1.0);
+}

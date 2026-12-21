@@ -92,6 +92,7 @@ miss:
 }
 
 #include "dispatch_arm64_templates.h"
+#include "dispatch_conditions.h"
 #endif
 
 #include "dispatch_storage.h"

@@ -5,6 +5,8 @@
  * @ref LLP 0005.002#step-0--pure-include-split-of-dispatchc-independent-zero-behavioral-change — arithmetic/control slice
  */
 
+#include "dispatch_conditions.inc.c"
+
 /* @ref LLP 0001#3.4 — publish the boolean even if the next branch
      * consumes it. Leave every taken backedge to its own budget check. */
 #ifdef IBEX_FAST_NUMERIC_STEPS
@@ -28,7 +30,7 @@ _Static_assert(OP_JFALSE8 == OP_JTRUE8 + 1u && OP_LEN_JFALSE8 == OP_LEN_JTRUE8,
     } while (0)
 #endif
 
-    OP_LABEL(OP_MOV, mov) {
+    OP_LABEL(OP_MOV, mov) PRODUCER_SITE(MOV) {
 #if (defined(IBEX_JIT) && defined(__linux__) && defined(__x86_64__)) || \
     defined(IBEX_ARM64_INTERP_FAST_PATHS)
         /* @ref LLP 0001#3.4 — the inner bound lets Clang unroll four moves.
@@ -46,19 +48,19 @@ _Static_assert(OP_JFALSE8 == OP_JTRUE8 + 1u && OP_LEN_JFALSE8 == OP_LEN_JTRUE8,
         NEXT_AT(ip + OP_LEN_MOV);
 #endif
     }
-    OP_LABEL(OP_LOAD_UNDEF, load_undef) {
+    OP_LABEL(OP_LOAD_UNDEF, load_undef) PRODUCER_SITE(LOAD_UNDEF) {
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Step step = arm64_load(OP_LOAD_UNDEF, vm, fp, ip, regs, jt);
         if (step.ready) { ip = step.ip; goto *step.target; }
 #endif
         regs[ip[1]] = ETAG_UNDEFINED; NEXT_AT(ip + OP_LEN_LOAD_UNDEF); }
-    OP_LABEL(OP_LOAD_NULL, load_null) {
+    OP_LABEL(OP_LOAD_NULL, load_null) PRODUCER_SITE(LOAD_NULL) {
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Step step = arm64_load(OP_LOAD_NULL, vm, fp, ip, regs, jt);
         if (step.ready) { ip = step.ip; goto *step.target; }
 #endif
         regs[ip[1]] = ETAG_NULL; NEXT_AT(ip + OP_LEN_LOAD_NULL); }
-    OP_LABEL(OP_LOAD_TRUE, load_true) {
+    OP_LABEL(OP_LOAD_TRUE, load_true) PRODUCER_SITE(LOAD_TRUE) {
         /* @ref LLP 0032.003#2.3 — committing the flag must still give the
          * iterator scan a chance before dispatching the next opcode. */
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
@@ -83,19 +85,19 @@ L_load_true_plain:
 #endif
         NEXT_AT(ip + OP_LEN_LOAD_TRUE);
     }
-    OP_LABEL(OP_LOAD_FALSE, load_false) {
+    OP_LABEL(OP_LOAD_FALSE, load_false) PRODUCER_SITE(LOAD_FALSE) {
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Step step = arm64_load(OP_LOAD_FALSE, vm, fp, ip, regs, jt);
         if (step.ready) { ip = step.ip; goto *step.target; }
 #endif
         regs[ip[1]] = ETAG_FALSE; NEXT_AT(ip + OP_LEN_LOAD_FALSE); }
-    OP_LABEL(OP_LOAD_ZERO, load_zero) {
+    OP_LABEL(OP_LOAD_ZERO, load_zero) PRODUCER_SITE(LOAD_ZERO) {
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Step step = arm64_load(OP_LOAD_ZERO, vm, fp, ip, regs, jt);
         if (step.ready) { ip = step.ip; goto *step.target; }
 #endif
         regs[ip[1]] = 0; NEXT_AT(ip + OP_LEN_LOAD_ZERO); }
-    OP_LABEL(OP_LOAD_ONE, load_one) {
+    OP_LABEL(OP_LOAD_ONE, load_one) PRODUCER_SITE(LOAD_ONE) {
         regs[ip[1]] = UINT64_C(0x3ff0000000000000);
 #if defined(IBEX_FAST_NUMERIC_STEPS) || (defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
         ip += OP_LEN_LOAD_ONE;
@@ -104,7 +106,7 @@ L_load_true_plain:
         NEXT_AT(ip + OP_LEN_LOAD_ONE);
 #endif
     }
-    OP_LABEL(OP_LOAD_I8, load_i8) {
+    OP_LABEL(OP_LOAD_I8, load_i8) PRODUCER_SITE(LOAD_I8) {
 #ifdef IBEX_FAST_NUMERIC_STEPS
         if (__builtin_expect(ip[OP_LEN_LOAD_I8] == OP_MUL, 0)) {
             const uint8_t *next = scaled_reads(vm, cage, regs, ip);
@@ -116,7 +118,7 @@ L_load_true_plain:
         regs[ip[1]] = u;
         NEXT_AT(ip + OP_LEN_LOAD_I8);
     }
-    OP_LABEL(OP_LOAD_I16, load_i16) {
+    OP_LABEL(OP_LOAD_I16, load_i16) PRODUCER_SITE(LOAD_I16) {
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Step step = arm64_load(OP_LOAD_I16, vm, fp, ip, regs, jt);
         if (step.ready) { ip = step.ip; goto *step.target; }
@@ -544,7 +546,7 @@ L_add_after_one:
         NEXT_AT(ip + OP_LEN_BIT_AND_U16_N);
     }
 
-    OP_LABEL(OP_EQ, eq) {
+    OP_LABEL(OP_EQ, eq) BRANCH_SITE(EQ) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) {
@@ -563,7 +565,7 @@ L_add_after_one:
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_EQ);
     }
-    OP_LABEL(OP_NEQ, neq) {
+    OP_LABEL(OP_NEQ, neq) BRANCH_SITE(NEQ) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) {
@@ -582,7 +584,7 @@ L_add_after_one:
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_NEQ);
     }
-    OP_LABEL(OP_STRICT_EQ, strict_eq) {
+    OP_LABEL(OP_STRICT_EQ, strict_eq) BRANCH_SITE(STRICT_EQ) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) r = (uint32_t)(u64_to_f64(a) == u64_to_f64(b));
@@ -593,7 +595,7 @@ L_add_after_one:
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_STRICT_EQ);
     }
-    OP_LABEL(OP_STRICT_NEQ, strict_neq) {
+    OP_LABEL(OP_STRICT_NEQ, strict_neq) BRANCH_SITE(STRICT_NEQ) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
         uint32_t r;
         if ((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS)) r = (uint32_t)(u64_to_f64(a) != u64_to_f64(b));
@@ -605,7 +607,7 @@ L_add_after_one:
         NEXT_AT(ip + OP_LEN_STRICT_NEQ);
     }
 
-    OP_LABEL(OP_LT, lt) {
+    OP_LABEL(OP_LT, lt) BRANCH_SITE(LT) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
 #ifdef IBEX_LASER_ARITH_DISPATCH
         ArithFastResult _lr = {0};
@@ -622,7 +624,7 @@ L_add_after_one:
         FINISH_COMPARE(OP_LEN_LT, r);
 #endif
     }
-    OP_LABEL(OP_LE, le) {
+    OP_LABEL(OP_LE, le) BRANCH_SITE(LE) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
 #ifdef IBEX_LASER_ARITH_DISPATCH
         ArithFastResult _lr = {0};
@@ -639,7 +641,7 @@ L_add_after_one:
         FINISH_COMPARE(OP_LEN_LE, r);
 #endif
     }
-    OP_LABEL(OP_GT, gt) {
+    OP_LABEL(OP_GT, gt) BRANCH_SITE(GT) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
 #ifdef IBEX_LASER_ARITH_DISPATCH
         ArithFastResult _lr = {0};
@@ -656,7 +658,7 @@ L_add_after_one:
         FINISH_COMPARE(OP_LEN_GT, r);
 #endif
     }
-    OP_LABEL(OP_GE, ge) {
+    OP_LABEL(OP_GE, ge) BRANCH_SITE(GE) {
         uint64_t a = regs[ip[2]], b = regs[ip[3]];
 #ifdef IBEX_LASER_ARITH_DISPATCH
         ArithFastResult _lr = {0};
@@ -689,19 +691,22 @@ L_add_after_one:
 
         const uint8_t *next = ip + rel;
 #ifdef IBEX_FAST_NUMERIC_STEPS
-        if (rel <= -16 && (*next == OP_JLESS8 || *next == OP_JLESS_N8)) {
-            ShortLoop result = run_short_loop(vm, cage, regs, ip, budget, &cache);
+        if (rel <= -16 && (*next == OP_JLESS8 || *next == OP_JLESS_N8 ||
+                           (*next == OP_LOAD_I8 && vm->dataview_shape_id))) {
+            ShortLoop result = run_stream_short(vm, cage, regs, ip, budget, &cache, ics);
             next = result.next;
             budget = result.budget;
-        } else if (rel <= -18 && method_loop_header(next)) {
+        } else if (rel <= -18 && (method_loop_header(next) ||
+                   (*next == OP_GET_LENGTH && vm->str_append_base &&
+                    append_candidate(vm, regs, next, ip, &cache)))) {
             budget -= method_loop(vm, cage, fp, regs, next, ip, budget, ics);
         }
 #endif
         NEXT_AT(next);
     }
     OP_LABEL(OP_JMP32, jmp32) { sh_rel = rd_i32(ip + 1); goto L_jmp_body; }
-    OP_LABEL(OP_JTRUE, jtrue) { sh_rel = rd_i16(ip + 2); sh_next = ip + OP_LEN_JTRUE; goto L_jtrue_body; }
-    OP_LABEL(OP_JTRUE8, jtrue8) {
+    OP_LABEL(OP_JTRUE, jtrue) BRANCH_SITE(JTRUE) { sh_rel = rd_i16(ip + 2); sh_next = ip + OP_LEN_JTRUE; goto L_jtrue_body; }
+    OP_LABEL(OP_JTRUE8, jtrue8) BRANCH_SITE(JTRUE8) {
         if (inline_truthy(vm, cage, regs[ip[1]])) {
             int32_t rel = (int8_t)ip[2];
 #ifdef IBEX_JIT
@@ -718,8 +723,8 @@ L_add_after_one:
         }
         NEXT_AT(ip + OP_LEN_JTRUE8);
     }
-    OP_LABEL(OP_JFALSE, jfalse) { sh_rel = rd_i16(ip + 2); sh_next = ip + OP_LEN_JFALSE; goto L_jfalse_body; }
-    OP_LABEL(OP_JFALSE8, jfalse8) {
+    OP_LABEL(OP_JFALSE, jfalse) BRANCH_SITE(JFALSE) { sh_rel = rd_i16(ip + 2); sh_next = ip + OP_LEN_JFALSE; goto L_jfalse_body; }
+    OP_LABEL(OP_JFALSE8, jfalse8) BRANCH_SITE(JFALSE8) {
         if (!inline_truthy(vm, cage, regs[ip[1]])) {
             int32_t rel = (int8_t)ip[2];
             if (rel <= 0 && __builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
@@ -736,11 +741,11 @@ L_add_after_one:
 #ifdef IBEX_PORTABLE_SWITCH
     case OP_JLESS_N:
 #endif
-    OP_LABEL(OP_JLESS, jless) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JLESS; goto L_jless_body; }
+    OP_LABEL(OP_JLESS, jless) BRANCH_SITE(JLESS) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JLESS; goto L_jless_body; }
 #ifdef IBEX_PORTABLE_SWITCH
     case OP_JLESS_N8:
 #endif
-    OP_LABEL(OP_JLESS8, jless8) {
+    OP_LABEL(OP_JLESS8, jless8) BRANCH_SITE(JLESS8) {
 #ifdef IBEX_JIT
         /* @ref LLP 0032.003#2.3 — the shared handler owns region entry and the backedge charge. */
         if (vm->jit_loops) {
@@ -795,16 +800,16 @@ L_add_after_one:
         }
         sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JLESS8; goto L_jless_body;
     }
-    OP_LABEL(OP_JLE_N, jle_n) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JLE_N; goto L_jle_n_body; }
-    OP_LABEL(OP_JLE_N8, jle_n8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JLE_N8; goto L_jle_n_body; }
-    OP_LABEL(OP_JSTRICT_EQ, jstrict_eq) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_EQ; goto L_jstrict_eq_body; }
-    OP_LABEL(OP_JSTRICT_EQ8, jstrict_eq8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_EQ8; goto L_jstrict_eq_body; }
-    OP_LABEL(OP_JSTRICT_NEQ, jstrict_neq) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_NEQ; goto L_jstrict_neq_body; }
-    OP_LABEL(OP_JSTRICT_NEQ8, jstrict_neq8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_NEQ8; goto L_jstrict_neq_body; }
-    OP_LABEL(OP_JSTRICT_EQ_I8, jstrict_eq_i8) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_EQ_I8; goto L_jstrict_eq_i8_body; }
-    OP_LABEL(OP_JSTRICT_EQ_I8_8, jstrict_eq_i8_8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_EQ_I8_8; goto L_jstrict_eq_i8_body; }
-    OP_LABEL(OP_JSTRICT_NEQ_I8, jstrict_neq_i8) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_NEQ_I8; goto L_jstrict_neq_i8_body; }
-    OP_LABEL(OP_JSTRICT_NEQ_I8_8, jstrict_neq_i8_8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_NEQ_I8_8; goto L_jstrict_neq_i8_body; }
+    OP_LABEL(OP_JLE_N, jle_n) BRANCH_SITE(JLE_N) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JLE_N; goto L_jle_n_body; }
+    OP_LABEL(OP_JLE_N8, jle_n8) BRANCH_SITE(JLE_N8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JLE_N8; goto L_jle_n_body; }
+    OP_LABEL(OP_JSTRICT_EQ, jstrict_eq) BRANCH_SITE(JSTRICT_EQ) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_EQ; goto L_jstrict_eq_body; }
+    OP_LABEL(OP_JSTRICT_EQ8, jstrict_eq8) BRANCH_SITE(JSTRICT_EQ8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_EQ8; goto L_jstrict_eq_body; }
+    OP_LABEL(OP_JSTRICT_NEQ, jstrict_neq) BRANCH_SITE(JSTRICT_NEQ) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_NEQ; goto L_jstrict_neq_body; }
+    OP_LABEL(OP_JSTRICT_NEQ8, jstrict_neq8) BRANCH_SITE(JSTRICT_NEQ8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_NEQ8; goto L_jstrict_neq_body; }
+    OP_LABEL(OP_JSTRICT_EQ_I8, jstrict_eq_i8) BRANCH_SITE(JSTRICT_EQ_I8) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_EQ_I8; goto L_jstrict_eq_i8_body; }
+    OP_LABEL(OP_JSTRICT_EQ_I8_8, jstrict_eq_i8_8) BRANCH_SITE(JSTRICT_EQ_I8_8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_EQ_I8_8; goto L_jstrict_eq_i8_body; }
+    OP_LABEL(OP_JSTRICT_NEQ_I8, jstrict_neq_i8) BRANCH_SITE(JSTRICT_NEQ_I8) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_JSTRICT_NEQ_I8; goto L_jstrict_neq_i8_body; }
+    OP_LABEL(OP_JSTRICT_NEQ_I8_8, jstrict_neq_i8_8) BRANCH_SITE(JSTRICT_NEQ_I8_8) { sh_rel = (int8_t)ip[3]; sh_next = ip + OP_LEN_JSTRICT_NEQ_I8_8; goto L_jstrict_neq_i8_body; }
     OP_LABEL(OP_INC_AND_JLESS_N, inc_and_jless_n) { sh_rel = rd_i16(ip + 3); sh_next = ip + OP_LEN_INC_AND_JLESS_N; goto L_inc_and_jless_n_body; }
     OP_LABEL(OP_INC_AND_JLESS_N8, inc_and_jless_n8) {
 #ifdef IBEX_JIT
@@ -838,8 +843,9 @@ L_add_after_one:
                 int32_t rel = (int8_t)ip[3];
                 if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ip + rel); }
 #ifdef IBEX_FAST_NUMERIC_STEPS
-                if (rel < 0 && column_start(ip + rel, ra)) {
-                    const uint8_t *next = column_walk(vm, cage, regs, ip + rel, ip, &budget);
+                if (rel < 0 && (column_start(ip + rel, ra) ||
+                                (rel <= -18 && vm->dataview_shape_id && transfer_start(ip + rel)))) {
+                    const uint8_t *next = run_stream_column(vm, cage, regs, ip + rel, ip, &budget, ics);
                     NEXT_AT(next);
                 }
 #endif

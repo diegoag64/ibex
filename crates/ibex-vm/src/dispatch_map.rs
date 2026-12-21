@@ -331,12 +331,155 @@ mod active_tests {
         }
     }
 
+    #[test]
+    fn native_entries_decline_guest_conversions_proxies_and_changed_methods() {
+        let bytes = compile(
+            r#"
+            const obj = { test: Math.floor };
+            const p = Proxy.revocable([], {});
+            const test = Array.isArray;
+            let visits = 0, sum = 0;
+            const arg = { valueOf() { ++visits; return 7.75; } };
+            for (let i = 0; i < 20; ++i) {
+                if (i === 6) obj.test = Math.floor.bind(null, 13.25);
+                if (i === 9) obj.test = n => n + 2;
+                if (i === 12) Object.defineProperty(obj, "test", {
+                    get() { ++visits; return n => n + 3; }
+                });
+                if (i === 14) p.revoke();
+                sum += obj.test(i === 4 ? arg : i);
+                try { if (test(i < 10 ? [] : p.proxy)) sum += 5; }
+                catch (error) { if (error instanceof TypeError) sum -= 2; else throw error; }
+                if (!Object.is(Math.round(-0.25), -0)) throw "negative zero";
+                if (Math.imul(4294967297, -3) !== -3) throw "wrap";
+                if ("a\u2603".charCodeAt(i & 1) !== (i & 1 ? 9731 : 97)) throw "unit";
+            }
+            globalThis.answer = sum + visits;
+        "#,
+        );
+        assert_same_execution(bytes, 308.0);
+    }
+
+    #[test]
+    fn global_entries_reload_the_slot_and_accept_a_new_getter() {
+        let bytes = compile(
+            r#"
+            let sum = 0, gets = 0;
+            for (let i = 0; i < 20; ++i) {
+                if (i === 5) Math.floor = n => n + 1;
+                if (i === 10) globalThis.Math = { floor: n => n + 2 };
+                if (i === 15) Object.defineProperty(globalThis, "Math", {
+                    get() { ++gets; return { floor: n => n + 3 }; }
+                });
+                sum += Math.floor(i);
+            }
+            globalThis.answer = sum + gets;
+        "#,
+        );
+        assert_execution_in_realm(bytes, 225.0, false);
+    }
+
+    #[test]
+    fn forward_conditions_recheck_values_and_preserve_conversion_order() {
+        let bytes = compile(
+            r#"
+            let checks = 0, seq = 0;
+            function expect(ok) { if (!ok) throw checks; checks++; }
+            function same(a, b) { if (a.x === b) return 1; return 0; }
+            function less(a, b) { if (a.x < b) return 1; return 0; }
+            function loose(a, b) { let v = a == b; if (v) return 1; return 0; }
+            function present(a) { return a.x ?? 55; }
+            function truth(a) { if (a.x) return 1; return 0; }
+            function test(a, b) { if (a.length <= b) return 1; return 0; }
+            function number(n) { if (n === -129 || n === 0) return n; return 42; }
+            function probe(id, result, fail) {
+                return { get [Symbol.toPrimitive]() {
+                    seq = seq * 10 + id;
+                    return function() {
+                        seq = seq * 10 + id + 1;
+                        if (fail) throw id;
+                        return result;
+                    };
+                }};
+            }
+            const obj = {x: 7};
+            for (let i = 0; i < 8; i++) {
+                expect(same(obj, 7) && less(obj, 8));
+                expect(loose(7, 7) && truth(obj) && present(obj) === 7);
+                expect(test([1], 1) && number(-129) === -129);
+            }
+            obj.x = -0;
+            expect(same(obj, 0) && Object.is(present(obj), -0) && Object.is(number(-0), -0));
+            obj.x = NaN;
+            expect(!same(obj, NaN) && !less(obj, 0) && !truth(obj));
+            obj.x = null;
+            expect(present(obj) === 55 && !truth(obj));
+            obj.x = ['h', 'i'].join('');
+            expect(same(obj, 'hi') && !same(obj, ''));
+            obj.x = 3n;
+            expect(same(obj, 3n) && !same(obj, 3) && loose(obj.x, 3));
+            const l = probe(1, 7, false), r = probe(3, 8, false);
+            obj.x = l;
+            expect(same(obj, l) && !same(obj, r) && !seq);
+            expect(less(obj, r) && seq === 1234);
+            seq = 0;
+            expect(loose(l, 7) && seq === 12);
+            seq = 0;
+            let code = 0;
+            try { less(obj, probe(3, 8, true)); } catch (e) { code = e; }
+            expect(code === 3 && seq === 1234);
+            seq = 0;
+            Object.defineProperty(obj, 'x', {get() { seq++; return false; }});
+            expect(!truth(obj) && seq === 1);
+            expect(test({get length() { seq++; return 4; }}, 5) && seq === 2);
+            globalThis.answer = checks;
+            "#,
+        );
+        assert_same_execution(bytes, 35.0);
+    }
+
+    #[test]
+    fn forward_condition_hints_reset_with_the_realm() {
+        let initial_code = compile(
+            r#"
+            globalThis.read = function(obj, expected) {
+                if (obj.x === expected) return 1;
+                return 0;
+            };
+            "#,
+        );
+        let mut initial = Vm::new(VmConfig::default()).unwrap();
+        initial.run_module(initial_code).unwrap();
+        let template = initial.capture_realm_template().unwrap();
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        for value in ["3", "'3'", "null", "false", "3"] {
+            vm.reset_from_template(&template).unwrap();
+            assert_eq!(vm.dispatch_map_bytes, 0);
+            let round = compile(&format!(
+                r#"
+                let n = 0;
+                const obj = {{x: {value}}};
+                for (let i = 0; i < 16; i++) n += read(obj, {value});
+                globalThis.answer = n;
+                "#
+            ));
+            vm.run_module(round).unwrap();
+            assert_eq!(vm.get_global("answer").as_f64(), Some(16.0));
+            assert!(vm.dispatch_map_bytes > 0);
+        }
+    }
+
     fn assert_same_execution(bytes: Vec<u8>, expected: f64) {
+        assert_execution_in_realm(bytes, expected, true);
+    }
+
+    fn assert_execution_in_realm(bytes: Vec<u8>, expected: f64, lockdown: bool) {
         for stress in [false, true] {
             for slice in [1, 7, u64::MAX] {
                 let run = |ordinary: bool| {
                     let mut vm = Vm::new(VmConfig {
                         fuel_budget: slice,
+                        lockdown,
                         ..VmConfig::default()
                     })
                     .unwrap();

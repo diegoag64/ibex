@@ -675,8 +675,18 @@ L_get_by_id_body: {
                 if (__builtin_expect(inline_read_own_slot(cage, obj, meta >> 16, e->slot, &val), 1)) {
 #ifdef IBEX_DIRECT_DISPATCH
                     if (*ip == OP_GET_BY_ID8) {
-                        train_own_read(dispatch_words(jt, ip), meta, sh, e,
-                                       &&L_canonical_read, &&L_promoted_read);
+                        static void *const field_choices[READ_COUNT] = {
+#define FIELD_ACTION(op_) [READ_##op_] = &&L_field_condition_##op_
+                            FIELD_ACTION(BOOL), FIELD_ACTION(NIL), FIELD_ACTION(TRUTH),
+                            FIELD_ACTION(NUM), FIELD_ACTION(STR), FIELD_ACTION(WORD),
+                            FIELD_ACTION(INT8), FIELD_ACTION(LOWER), FIELD_ACTION(GREATER),
+                            FIELD_ACTION(LE), FIELD_ACTION(GE),
+#undef FIELD_ACTION
+                        };
+                        uintptr_t *words = dispatch_words(jt, ip);
+                        void *action = field_choices[after_field(ip, words, val)];
+                        train_own_read(words, meta, sh, e,
+                                       &&L_canonical_read, action ? action : &&L_promoted_read);
                     }
 #endif
                     regs[dst] = val;

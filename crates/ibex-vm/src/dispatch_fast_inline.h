@@ -390,15 +390,9 @@ IBEX_ALWAYS_INLINE int dataview_index(uint64_t arg, uint32_t *idx) {
     return arg < UINT64_C(0x41e0000000000000) && decode_nonnegative_index(u64_to_f64(arg), idx);
 }
 
-IBEX_ALWAYS_INLINE int dataview_read(
-    const uint8_t *base, uint32_t len, uint32_t bid, uint64_t index, uint64_t endian, uint64_t *out
-) {
-    uint32_t k = bid - BID_DATAVIEW_GET_INT8, idx;
+/* The caller has validated the live backing store, range, kind and byte order. */
+IBEX_ALWAYS_INLINE double dataview_number(const uint8_t *p, uint32_t k, int le) {
     uint32_t width = dataview_width(k);
-    if (k > 7u || !dataview_index(index, &idx) || idx + width > len) return 0;
-    int le = endian == ETAG_TRUE;
-    if (width > 1 && !le && endian != ETAG_FALSE && endian != ETAG_UNDEFINED) return 0;
-    const uint8_t *p = base + idx;
     double dv;
     if (width == 4u) {
         uint32_t raw; memcpy(&raw, p, 4);
@@ -420,7 +414,19 @@ IBEX_ALWAYS_INLINE int dataview_read(
         if (!le) raw = __builtin_bswap64(raw);
         memcpy(&dv, &raw, 8);
     }
-    *out = f64_to_u64(dv);
+    return dv;
+}
+
+IBEX_ALWAYS_INLINE int dataview_read(
+    const uint8_t *base, uint32_t len, uint32_t bid, uint64_t index, uint64_t endian, uint64_t *out
+) {
+    uint32_t k = bid - BID_DATAVIEW_GET_INT8, idx;
+    uint32_t width = dataview_width(k);
+    if (k > 7u || !dataview_index(index, &idx) || idx + width > len) return 0;
+    int le = endian == ETAG_TRUE;
+    if (width > 1 && !le && endian != ETAG_FALSE && endian != ETAG_UNDEFINED) return 0;
+    const uint8_t *p = base + idx;
+    *out = f64_to_u64(dataview_number(p, k, le));
     return 1;
 }
 
@@ -433,6 +439,29 @@ IBEX_ALWAYS_INLINE int dataview_bytes(
         !ept_resolve_buffer_ro(vm, handle, &data, &cap) || offset + *len > cap) return 0;
     *bytes = data + offset;
     return 1;
+}
+
+IBEX_ALWAYS_INLINE void dataview_store_number(uint8_t *cell_p, uint32_t k, int le, double sv_d) {
+    if (k == 6u) {
+        float fv = f64_to_f32_safe(sv_d);
+        uint32_t raw; memcpy(&raw, &fv, 4);
+        if (!le) raw = __builtin_bswap32(raw);
+        memcpy(cell_p, &raw, 4);
+    } else if (k <= 1u) {
+        cell_p[0] = (uint8_t)(uint32_t)js_to_i32(sv_d);
+    } else if (k <= 3u) {
+        uint16_t raw = (uint16_t)(uint32_t)js_to_i32(sv_d);
+        if (!le) raw = __builtin_bswap16(raw);
+        memcpy(cell_p, &raw, 2);
+    } else if (k <= 5u) {
+        uint32_t raw = (uint32_t)js_to_i32(sv_d);
+        if (!le) raw = __builtin_bswap32(raw);
+        memcpy(cell_p, &raw, 4);
+    } else {
+        uint64_t raw; memcpy(&raw, &sv_d, 8);
+        if (!le) raw = __builtin_bswap64(raw);
+        memcpy(cell_p, &raw, 8);
+    }
 }
 
 IBEX_ALWAYS_INLINE int ibex_try_call_dataview_fast(
@@ -458,26 +487,7 @@ IBEX_ALWAYS_INLINE int ibex_try_call_dataview_fast(
     if (width > 1 && !le && endian != ETAG_FALSE && endian != ETAG_UNDEFINED) return 0;
     uint8_t *cell_p = data + offset + idx;
     double sv_d = u64_to_f64(args[1]);
-    if (k == 6u) {
-        float fv = f64_to_f32_safe(sv_d);
-        uint32_t raw; memcpy(&raw, &fv, 4);
-        if (!le) raw = __builtin_bswap32(raw);
-        memcpy(cell_p, &raw, 4);
-    } else if (k <= 1u) {
-        cell_p[0] = (uint8_t)(uint32_t)js_to_i32(sv_d);
-    } else if (k <= 3u) {
-        uint16_t raw = (uint16_t)(uint32_t)js_to_i32(sv_d);
-        if (!le) raw = __builtin_bswap16(raw);
-        memcpy(cell_p, &raw, 2);
-    } else if (k <= 5u) {
-        uint32_t raw = (uint32_t)js_to_i32(sv_d);
-        if (!le) raw = __builtin_bswap32(raw);
-        memcpy(cell_p, &raw, 4);
-    } else {
-        uint64_t raw; memcpy(&raw, &sv_d, 8);
-        if (!le) raw = __builtin_bswap64(raw);
-        memcpy(cell_p, &raw, 8);
-    }
+    dataview_store_number(cell_p, k, le, sv_d);
     *out = ETAG_UNDEFINED;
     return 1;
 }
