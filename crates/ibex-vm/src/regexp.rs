@@ -555,6 +555,8 @@ pub struct CompiledRegExp {
     pub(crate) fast_matcher: crate::regexp_fast::FastMatcher,
     pub(crate) required_ascii_byte: Option<u8>,
     pub(crate) dfa: Option<crate::regexp_dfa::AsciiDfa>,
+    #[cfg(not(feature = "jit"))]
+    pub(crate) alphabet: Option<alphabet::Alphabet>,
 }
 
 impl CompiledRegExp {
@@ -772,6 +774,11 @@ impl RegExpCache {
             .saturating_add(compiled.literal_prefix.capacity())
             .saturating_add(compiled.dfa.as_ref().map_or(0, |d| d.tracked_bytes()))
             .saturating_add(128);
+        // @ref LLP 0003#2 — reconcile the optional alphabet with the program cache.
+        #[cfg(not(feature = "jit"))]
+        let prog_bytes = prog_bytes
+            .saturating_add(size_of_val(&compiled.alphabet))
+            .saturating_add(compiled.alphabet.as_ref().map_or(0, alphabet::Alphabet::bytes));
         let id = self.programs.len() as u32;
         self.fast_table
             .push(crate::fast_paths_w21::build_regexp_fast_entry_w21(&compiled, &mut self.packed_lits));
@@ -1375,8 +1382,14 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         fast_matcher,
         required_ascii_byte,
         dfa: None,
+        #[cfg(not(feature = "jit"))]
+        alphabet: None,
     };
     compiled.dfa = crate::regexp_dfa::build_ascii_dfa(&compiled);
+    #[cfg(not(feature = "jit"))]
+    {
+        compiled.alphabet = alphabet::Alphabet::build(&compiled);
+    }
     Ok(compiled)
 }
 
@@ -1422,6 +1435,10 @@ fn optimize_possessive(ops: &mut [Op], classes: &[CharClass], flags: u32) {
         }
     }
 }
+
+#[cfg(not(feature = "jit"))]
+#[path = "regexp_alphabet.rs"]
+mod alphabet;
 
 #[cfg(test)]
 #[path = "regexp_tests.rs"]
