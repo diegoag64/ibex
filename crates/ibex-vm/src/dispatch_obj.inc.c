@@ -142,6 +142,23 @@
 
     OP_LABEL(OP_PUT_BY_ID, put_by_id) { FIELD_HEADER(OP_LEN_PUT_BY_ID); goto L_put_by_id_body; }
     OP_LABEL(OP_PUT_BY_ID8, put_by_id8) {
+#ifdef IBEX_DIRECT_DISPATCH
+        dispatch_words(jt, ip)[4] = 0;
+    }
+    L_store_train: {
+#define STORE_TARGET(role_) [STORE_##role_] = &&L_store_##role_
+        static void *const store_targets[] = {
+            [STORE_RETRY] = &&L_store_retry,
+            STORE_TARGET(VALUE), STORE_TARGET(INT), STORE_TARGET(NUMBER),
+            STORE_TARGET(BOOL), STORE_TARGET(OBJECT), STORE_TARGET(STRING), STORE_TARGET(ADD),
+        };
+#undef STORE_TARGET
+        uintptr_t *row = dispatch_words(jt, ip);
+        *row = (uintptr_t)store_targets[select_store(cage, ip, regs, ics, row)];
+        goto L_store_plain;
+    }
+    L_store_plain: {
+#endif
         uint8_t obj_r = ip[1], val_r = ip[2];
         uint64_t ov = regs[obj_r], vv = regs[val_r];
         if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {

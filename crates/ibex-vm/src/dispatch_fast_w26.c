@@ -246,12 +246,10 @@ static __attribute__((noinline)) int ibex_fn_call_native_target(
                 new_args = apply_buf;
                 new_argc = alen;
             }
-        } else if ((ameta & 0xffu) == CELL_OBJECT && (ameta & FLAG_OBJ_NON_CONFIG) != 0u) {
-            uint32_t aicap = ameta >> 16;
-            if (alen == 0u || aicap < 4u || aicap > 20u || vm->args_shapes[aicap - 4u] != alen) return 0;
-            uint32_t ak_found = aicap - 4u;
+        } else if ((ameta & 0xffu) == CELL_OBJECT) {
+            uint32_t ak_found;
+            if (!argument_span(vm, arr, ameta, alen, &ak_found)) return 0;
             const uint32_t *sp = (const uint32_t *)(arr + 16);
-            if (sp[ak_found] != ((ak_found << 3) | STAG_SMI)) return 0;
             for (uint32_t _i = 0u; _i < ak_found; _i++) apply_buf[_i] = unpack_sv(cage, sp[_i]);
             new_args = apply_buf;
             new_argc = ak_found;
@@ -360,12 +358,10 @@ __attribute__((noinline)) int ibex_try_fn_call_fast(
                 }
             }
             new_argc = alen;
-        } else if ((ameta & 0xffu) == CELL_OBJECT && (ameta & FLAG_OBJ_NON_CONFIG) != 0u) {
-            uint32_t aicap = ameta >> 16;
-            if (alen == 0u || aicap < 4u || aicap > 20u || vm->args_shapes[aicap - 4u] != alen) return 0;
-            uint32_t ak_found = aicap - 4u;
+        } else if ((ameta & 0xffu) == CELL_OBJECT) {
+            uint32_t ak_found;
+            if (!argument_span(vm, arr, ameta, alen, &ak_found)) return 0;
             const uint32_t *sp = (const uint32_t *)(arr + 16);
-            if (sp[ak_found] != ((ak_found << 3) | STAG_SMI)) return 0;
             if (ak_found > (uint32_t)nregs) fregs = (uint16_t)ak_found;
             if (nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs) return 0;
             for (uint32_t _i = 0u; _i < ak_found; _i++) new_regs[_i] = unpack_sv(cage, sp[_i]);

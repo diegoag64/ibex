@@ -130,6 +130,91 @@ pub(crate) unsafe extern "C" fn ibex_dispatch_map(
     base
 }
 
+/// @ref LLP 0006.005#1-zero-ambient-authority--hardened-primordials-native-lockdown — immutable own methods.
+///
+/// The map retains only a precompiled label. Realm template rewind discards
+/// the map even when an earlier checkpoint can restore different objects.
+///
+/// # Safety
+/// The C interpreter holds the live state and suspends writes for this leaf.
+/// The check does not allocate, invoke JavaScript or retain GC addresses.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn ibex_frozen_method(
+    state: *const VmState,
+    receiver: u32,
+    sid: u32,
+    builtin: u32,
+) -> u32 {
+    use crate::abi;
+    use crate::shape::{PROP_ACCESSOR, PROP_CONFIGURABLE, PROP_WRITABLE};
+    use ibex_heap::{CellHeader, CellKind, FLAG_FROZEN, FLAG_IMMUTABLE_PROTO, NativeFnCell};
+
+    // SAFETY: the interpreter observes this verified call in its active VM.
+    let vm = unsafe { &*((*state).vm_ptr.cast::<Vm>()) };
+    if !vm.locked_down || vm.active_module != vm.state.cur_module_id {
+        return 0;
+    }
+    let Some(&key) = vm
+        .modules
+        .get(vm.active_module as usize)
+        .and_then(|m| m.mod_str_atoms.get(sid as usize))
+    else {
+        return 0;
+    };
+    if key == u32::MAX {
+        return 0;
+    }
+    // Primitive strings and dense arrays have own length and indexed keys
+    // even with no property storage. Exclude all such spellings, plus size.
+    let name = vm.roots.atoms.get_str(key);
+    if !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        || matches!(name, "length" | "size")
+    {
+        return 0;
+    }
+    let roots = &vm.roots.intrinsics;
+    let proto = match receiver {
+        abi::SYNTH_SHAPE_STRING => roots.string_proto,
+        abi::SYNTH_SHAPE_ARRAY => roots.array_proto,
+        abi::SYNTH_SHAPE_MAP => roots.map_proto,
+        abi::SYNTH_SHAPE_SET => roots.set_proto,
+        _ => return 0,
+    };
+    if proto.is_null() {
+        return 0;
+    }
+    // SAFETY: the prototype is a live intrinsic root.
+    let hdr = unsafe { &*vm.heap.ptr_to_raw(proto).cast::<CellHeader>() };
+    let frozen = FLAG_FROZEN | FLAG_IMMUTABLE_PROTO;
+    if hdr.kind() != Some(CellKind::Object)
+        || hdr.meta & frozen != frozen
+        || vm.shapes.is_dict(hdr.extra)
+    {
+        return 0;
+    }
+    let Some(desc) = vm.shapes.lookup(hdr.extra, key) else {
+        return 0;
+    };
+    if desc.attrs & (PROP_ACCESSOR | PROP_WRITABLE | PROP_CONFIGURABLE) != 0 {
+        return 0;
+    }
+    let target = crate::object::read_own_slot(vm, proto, desc.slot);
+    if !target.is_object() {
+        return 0;
+    }
+    let Some(ptr) = target.as_ptr() else { return 0 };
+    let raw = vm.heap.ptr_to_raw(ptr);
+    // SAFETY: the value came from a live own data slot. Read the header
+    // before interpreting the remainder of the cell as a native function.
+    let hdr = unsafe { &*raw.cast::<CellHeader>() };
+    if hdr.kind() != Some(CellKind::NativeFn) || hdr.extra != builtin || hdr.meta & frozen != frozen
+    {
+        return 0;
+    }
+    // SAFETY: the checked cell is a native function.
+    u32::from(unsafe { (*raw.cast::<NativeFnCell>()).bound_cap } == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +417,87 @@ mod active_tests {
     }
 
     #[test]
+    fn intrinsic_methods_recheck_the_receiver_and_convert_once() {
+        let js = r#"
+            function code(s, i) { return s.charCodeAt(i); }
+            function char(s, i) { return s.charAt(i); }
+            function contains(s, q) { return s.includes(q); }
+            function find(s, q) { return s.indexOf(q); }
+            function read(m, k) { return m.get(k); }
+            function has(m, k) { return m.has(k); }
+            function member(s, k) { return s.has(k); }
+            function last(a) { return a.pop(); }
+            function append(a, x) { return a.push(x); }
+            function check(t) { if (!t) throw Error("method mismatch"); }
+            const key = {}, map = new Map(), set = new Set();
+            map.set(key, 7); map.set(1, 5);
+            set.add(key); set.add(NaN);
+            const arr = [2, 3, 5], text = "xyz";
+            for (let i = 0; i < 36; i++) {
+                check(code(text, 1) === 121 && char(text, 2) === "z");
+                check(contains(text, "yz") && find(text, "x") === 0);
+                check(read(map, 1) === 5 && read(map, key) === 7 && has(map, key));
+                check(!has(map, 2) && member(set, NaN) && member(set, key));
+                check(last(arr) === 5 && append(arr, 5) === 3);
+            }
+            map.set(1, 11);
+            set.delete(key);
+            check(read(map, 1) === 11 && !member(set, key));
+            let visits = 0;
+            const arg = { valueOf() { visits++; return 1; } };
+            check(code(text, arg) === 121 && visits === 1);
+            check(char(text, -0) === "x" && char(text, 5) === "");
+            const needle = { toString() { visits++; return "z"; } };
+            check(find(text, needle) === 2 && visits === 2);
+            Object.defineProperty(map, "get", {get() {
+                visits++;
+                return function(k) { return this === map ? k + 2 : 0; };
+            }});
+            check(read(map, 4) === 6 && visits === 3);
+            Object.defineProperty(set, "has", {value() { return 41; }});
+            check(member(set, 1) === 41);
+            const altered = [3];
+            Object.setPrototypeOf(altered, {pop() { return this.length + 8; }});
+            check(last(altered) === 9 && altered.length === 1);
+            Object.defineProperty(arr, "push", {value(x) { return x + 1; }});
+            check(append(arr, 13) === 14 && arr.length === 3);
+            check(last([]) === undefined && last([7,,]) === undefined);
+            globalThis.answer = 1;
+        "#;
+        assert_same_execution(compile(js), 1.0);
+    }
+
+    #[test]
+    fn mutable_prototypes_do_not_seed_frozen_methods() {
+        let js = r#"
+            function last(a) { return a.pop(); }
+            function read(m, k) { return m.get(k); }
+            function code(s, i) { return s.charCodeAt(i); }
+            const map = new Map(), arr = [1,2,3];
+            map.set(1, 9);
+            let ok = true;
+            for (let i = 0; i < 24; i++) {
+                if (last(arr) !== 3 || read(map, 1) !== 9 || code("x", 0) !== 120) ok = false;
+                arr.push(3);
+            }
+            const pop = Array.prototype.pop, get = Map.prototype.get, unit = String.prototype.charCodeAt;
+            let visits = 0;
+            try {
+                Array.prototype.pop = function() { visits++; return 55; };
+                Map.prototype.get = function(k) { visits++; return k * 3; };
+                String.prototype.charCodeAt = function(i) { visits++; return 6 + i; };
+                if (last(arr) !== 55 || read(map, 2) !== 6 || code("x", 0) !== 6) ok = false;
+            } finally {
+                Array.prototype.pop = pop;
+                Map.prototype.get = get;
+                String.prototype.charCodeAt = unit;
+            }
+            globalThis.answer = ok && visits === 3 && arr.length === 3 ? 1 : 0;
+        "#;
+        assert_execution_in_realm(compile(js), 1.0, false);
+    }
+
+    #[test]
     fn native_entries_decline_guest_conversions_proxies_and_changed_methods() {
         let bytes = compile(
             r#"
@@ -467,6 +633,74 @@ mod active_tests {
             assert_eq!(vm.get_global("answer").as_f64(), Some(16.0));
             assert!(vm.dispatch_map_bytes > 0);
         }
+    }
+
+    #[test]
+    fn inline_store_rechecks_shape_representation_and_writability() {
+        let bytes = compile(
+            r#"
+            "use strict";
+            let checks = 0;
+            function check(v) { if (!v) throw checks; ++checks; }
+            function int(o, v) { o.i = v; }
+            function decimal(o, v) { o.d = v; }
+            function text(o, v) { o.t = v; }
+            function ref(o, v) { o.r = v; }
+            function bit(o, v) { o.b = v; }
+            function other(o, v) { o.n = v; }
+            const a = {i:0, d:0, t:"", r:null}, b = {b:false, n:null};
+            for (let i = 0; i < 20; ++i) {
+                int(a, i); check(a.i === i);
+                decimal(a, i + 0.25); check(a.d === i + 0.25);
+                text(a, "x" + i); check(a.t === "x" + i);
+                ref(a, {i}); check(a.r.i === i);
+                bit(b, i < 10); check(b.b === (i < 10));
+                other(b, null); check(b.n === null);
+            }
+            int(a, -0); check(Object.is(a.i, -0));
+            int(a, 268435456); check(a.i === 268435456);
+            decimal(a, NaN); check(Number.isNaN(a.d));
+            decimal(a, Infinity); check(a.d === Infinity);
+            const s = Symbol();
+            text(a, s); check(a.t === s);
+            ref(a, 33); check(a.r === 33);
+            bit(b, "yes"); check(b.b === "yes");
+            other(b, undefined); check(b.n === undefined);
+            const child = Object.create(a);
+            ref(a, {i:42}); check(child.r.i === 42);
+            let seen = 0;
+            Object.defineProperty(a, "i", {set(v){ seen = v; }});
+            int(a, 7); check(seen === 7);
+            Object.freeze(b);
+            let threw = false;
+            try { bit(b, true); } catch (e) { threw = true; }
+            check(threw && b.b === "yes");
+            globalThis.answer = checks;
+        "#,
+        );
+        assert_execution_in_realm(bytes, 131.0, false);
+    }
+
+    #[test]
+    fn add_field_rechecks_the_live_prototype_transition() {
+        let bytes = compile(
+            r#"
+            let seen = 0, total = 0;
+            function Box() { this.ready = true; }
+            function set(o,v) { o.value = v; }
+            for (let i = 0; i < 20; ++i) {
+                if (i === 10) Object.defineProperty(Box.prototype, "value", {
+                    set(v) { seen += v; }, get() { return 100; }
+                });
+                const t = new Box();
+                set(t, i);
+                total += t.value;
+                if (!t.ready || Object.hasOwn(t, "value") !== (i < 10)) throw i;
+            }
+            globalThis.answer = total + seen;
+        "#,
+        );
+        assert_execution_in_realm(bytes, 1190.0, false);
     }
 
     fn assert_same_execution(bytes: Vec<u8>, expected: f64) {

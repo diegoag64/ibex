@@ -361,6 +361,16 @@ extern int ibex_try_iter_next_raw(VmState *vm, uint8_t *cage, uint64_t iter_v, u
 extern int ibex_try_coll_iter_create_fast(VmState *, uint8_t *, uint32_t, uint64_t, uint64_t *);
 extern int ibex_try_iter_open_fast(VmState *vm, uint8_t *cage, uint64_t src, uint64_t *out_iter);
 extern int ibex_try_iter_close_fast(const VmState *vm, const uint8_t *cage, uint64_t iter);
+extern int ibex_try_iter_close_closure_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t iter_v, uint32_t suppress, uint32_t *io_budget);
+extern int ibex_try_array_append_iterable_w24(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t dst_v, uint64_t src_v, uint32_t *io_budget);
+extern int ibex_try_fn_apply_hof_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t target, const uint64_t *call_args, uint32_t call_argc, uint32_t *io_budget, uint64_t *out_res);
+extern int ibex_rt_instanceof_fast(
+    const VmState *vm,
+    const uint8_t *cage,
+    uint64_t lhs,
+    uint64_t rhs,
+    uint32_t *out_res
+);
 /* Shared module-independent AOT runtime helpers (`dispatch_aot_helpers.c`, LLP 0024.003 §2.1). */
 extern IBEX_PRESERVE uint32_t ibex_aot_ool_truthy(VmState *vm, const uint8_t *cage, uint64_t v);
 extern void ibex_aot_ool_wb(VmState *vm, uint8_t *cage, uint32_t off, uint32_t sv);

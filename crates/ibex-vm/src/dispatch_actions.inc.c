@@ -82,6 +82,47 @@
     }
     FOREACH_NATIVE_ACTION(NATIVE_ACTION)
 #undef NATIVE_ACTION
+
+/* @ref LLP 0001#3.4 — the selector proved the exact intrinsic method.
+ * A guard or conversion miss returns to the original lookup before effects.
+ * Keep the string code-unit PIC warm for adjacent verified scanners. */
+#define GUARD_STRING() ((receiver & PTAG_MASK) == PTAG_STRING)
+#define GUARD_MAP() unshadowed_method(cage, receiver, CELL_MAP, vm->map_proto)
+#define GUARD_SET() unshadowed_method(cage, receiver, CELL_SET, vm->set_proto)
+#define GUARD_ARRAY() unshadowed_method(cage, receiver, CELL_ARRAY, vm->array_proto)
+#define FIXED_ARGS_0
+#define FIXED_ARGS_1 uint64_t a = regs[ip[3]]
+#define TRY_COLL(id_) ibex_try_coll_lookup_fast(vm, cage, receiver, &a, ((id_) << 16) | 1u, &out)
+#define TRY_POP(id_) pop_array_element(cage, (uint32_t)receiver, &out)
+#define TRY_PUSH(id_) inline_array_push_one(vm, cage, receiver, a, &out)
+#define TRY_SEARCH(id_) ibex_try_str_indexof_1(cage, id_, receiver, a, &out)
+#define FIXED_ACTION(op_, id_, shape_, kind_, arity_) \
+    L_fixed_##op_##_##id_: { \
+        uint64_t receiver = regs[ip[2]]; \
+        if (!GUARD_##shape_()) goto L_native_miss; \
+        if (BID_##id_ == BID_STRING_CHAR_CODE_AT) { \
+            const PicEntry *head = ics[ip[OP_LEN_##op_ - 1]].entries; \
+            if (head->shape_id != SYNTH_SHAPE_STRING || \
+                (head->kind_epoch >> 8) != (vm->proto_epoch & 0x00ffffffu)) goto L_call_prop1_8; \
+        } \
+        FIXED_ARGS_##arity_; \
+        uint64_t out; \
+        if (!TRY_##kind_(BID_##id_)) goto L_native_miss; \
+        regs[ip[1]] = out; \
+        NEXT_AT(ip + OP_LEN_##op_); \
+    }
+    FOREACH_FIXED_ACTION(FIXED_ACTION)
+#undef FIXED_ACTION
+#undef TRY_SEARCH
+#undef TRY_PUSH
+#undef TRY_POP
+#undef TRY_COLL
+#undef FIXED_ARGS_1
+#undef FIXED_ARGS_0
+#undef GUARD_ARRAY
+#undef GUARD_SET
+#undef GUARD_MAP
+#undef GUARD_STRING
 #undef TRY_IMUL
 #undef TRY_MIN_MAX
 #undef TRY_UNIT

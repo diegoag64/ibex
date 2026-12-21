@@ -53,3 +53,27 @@
         goto L_literal_general;
     }
 #endif
+
+#ifdef IBEX_DIRECT_DISPATCH
+#define STORE_CASE(role_) \
+    L_store_##role_: \
+        if (__builtin_expect(store_inline(STORE_##role_, vm, cage, ip, regs, ics, jt), 1)) \
+            NEXT_AT(ip + OP_LEN_PUT_BY_ID8); \
+        goto L_store_retry
+    STORE_CASE(VALUE);
+    STORE_CASE(INT);
+    STORE_CASE(NUMBER);
+    STORE_CASE(BOOL);
+    STORE_CASE(OBJECT);
+    STORE_CASE(STRING);
+    STORE_CASE(ADD);
+#undef STORE_CASE
+    L_store_retry: {
+        uintptr_t *row = dispatch_words(jt, ip);
+        if (++row[4] >= 5u) {
+            *row = (uintptr_t)&&L_store_plain;
+            goto L_store_plain;
+        }
+        goto L_store_train;
+    }
+#endif

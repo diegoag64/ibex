@@ -1,4 +1,4 @@
-/* @ref LLP 0001#3.4 — an action is a precompiled, effect-free attempt.
+/* @ref LLP 0001#3.4 — a native action must miss before effects.
  * One list defines its table, selector and handlers. The argument layout
  * comes from the opcode. Only the live callee can authorize the operation. */
 #define FOREACH_NATIVE_ACTION(X) \
@@ -15,9 +15,57 @@
     X(CALL_THIS2,   MATH_IMUL,           IMUL) \
     X(CALL_PROP2_8, MATH_IMUL,           IMUL)
 
+/* @ref LLP 0001#3.4 — in a hardened realm a verified frozen method on
+ * the intrinsic prototype does not require another slot read. Its receiver
+ * brand, chain and absence of shadowing properties remain live guards. */
+#define FOREACH_FIXED_ACTION(X) \
+    X(CALL_PROP1_8, STRING_CHAR_CODE_AT, STRING, UNIT, 1) \
+    X(CALL_PROP1_8, STRING_CHAR_AT, STRING, UNIT, 1) \
+    X(CALL_PROP1_8, MAP_GET, MAP, COLL, 1) \
+    X(CALL_PROP1_8, MAP_HAS, MAP, COLL, 1) \
+    X(CALL_PROP1_8, SET_HAS, SET, COLL, 1) \
+    X(CALL_PROP0_8, ARRAY_POP, ARRAY, POP, 0) \
+    X(CALL_PROP1_8, ARRAY_PUSH, ARRAY, PUSH, 1) \
+    X(CALL_PROP1_8, STRING_INCLUDES, STRING, SEARCH, 1) \
+    X(CALL_PROP1_8, STRING_INDEX_OF, STRING, SEARCH, 1)
+
 #define INDEX_ACTION(op_, id_, kind_) ACTION_##op_##_##id_,
-enum { FOREACH_NATIVE_ACTION(INDEX_ACTION) ACTION_COUNT };
+#define INDEX_FIXED(op_, id_, shape_, kind_, arity_) FIXED_##op_##_##id_,
+enum { FOREACH_NATIVE_ACTION(INDEX_ACTION) FOREACH_FIXED_ACTION(INDEX_FIXED) ACTION_COUNT };
+#undef INDEX_FIXED
 #undef INDEX_ACTION
+
+extern uint32_t ibex_frozen_method(const VmState *, uint32_t, uint32_t, uint32_t);
+static void *fixed_action(const VmState *vm, const uint8_t *ip, uint32_t id, void *const *labels) {
+    if (id > UINT16_MAX) return NULL;
+    uint32_t receiver, name;
+    void *action;
+    switch (((uint32_t)*ip << 16) | id) {
+#define FIXED_TARGET(op_, id_, shape_, kind_, arity_) \
+        case (OP_##op_ << 16) | BID_##id_: { \
+            _Static_assert(OP_LEN_##op_ == 5u + arity_, "narrow method operand layout"); \
+            receiver = SYNTH_SHAPE_##shape_; \
+            name = ip[3 + arity_]; \
+            action = labels[FIXED_##op_##_##id_]; \
+            break; \
+        }
+        FOREACH_FIXED_ACTION(FIXED_TARGET)
+#undef FIXED_TARGET
+        default: return NULL;
+    }
+    return ibex_frozen_method(vm, receiver, name, id) ? action : NULL;
+}
+
+IBEX_ALWAYS_INLINE int unshadowed_method(
+    const uint8_t *cage, uint64_t value, uint32_t kind, uint32_t proto
+) {
+    _Static_assert(OFF_COLL_PROTO == OFF_ARR_PROTO && OFF_COLL_PROPS == OFF_ARR_PROPS,
+                   "collection and array receiver layout");
+    if ((value & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *obj = cage + (uint32_t)value;
+    if (*obj != kind || rd_u32(obj + OFF_ARR_PROTO) != proto) return 0;
+    return rd_u32(obj + OFF_ARR_PROPS) == 0;
+}
 
 IBEX_ALWAYS_INLINE void *native_action(uint8_t op, uint32_t id, void *const *labels) {
     if (id > UINT16_MAX) return NULL;
@@ -76,8 +124,10 @@ static __attribute__((noinline)) void observe_call(
     if ((callee & PTAG_MASK) != PTAG_OBJECT) goto reject;
     const uint8_t *obj = cage + (uint32_t)callee;
     if (obj[0] == CELL_NATIVE_FN) {
-        void *action = native_action(op, rd_u32(obj + 4), native);
-        if (!action || rd_u32(obj + OFF_NF_BOUND_CAP)) goto reject;
+        if (rd_u32(obj + OFF_NF_BOUND_CAP)) goto reject;
+        void *action = fixed_action(vm, ip, rd_u32(obj + 4), native);
+        if (!action) action = native_action(op, rd_u32(obj + 4), native);
+        if (!action) goto reject;
         record[0] = (uintptr_t)action;
         return;
     }

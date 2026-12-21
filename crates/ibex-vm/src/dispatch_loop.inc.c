@@ -40,6 +40,9 @@
 #define NATIVE_TARGET(op_, id_, kind_) &&L_action_##op_##_##id_,
         FOREACH_NATIVE_ACTION(NATIVE_TARGET)
 #undef NATIVE_TARGET
+#define FIXED_TARGET(op_, id_, shape_, kind_, arity_) &&L_fixed_##op_##_##id_,
+        FOREACH_FIXED_ACTION(FIXED_TARGET)
+#undef FIXED_TARGET
     };
     Arm64Table jt = { dispatch_bias(vm, records, &&L_observe, targets, ip), 1 };
     if (!jt.base) return ibex_dispatch_ordinary(vm, ip, regs, cage, ics, budget);

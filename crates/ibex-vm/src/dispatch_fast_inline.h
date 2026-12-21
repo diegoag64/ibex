@@ -1367,17 +1367,6 @@ IBEX_ALWAYS_INLINE uint32_t inline_typeof_matches(const VmState *vm, const uint8
 #endif
 }
 
-extern int ibex_try_iter_close_closure_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t iter_v, uint32_t suppress, uint32_t *io_budget);
-extern int ibex_try_array_append_iterable_w24(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t dst_v, uint64_t src_v, uint32_t *io_budget);
-extern int ibex_try_fn_apply_hof_fast(VmState *vm, uint8_t *cage, CallFrame *fp, const uint8_t *ret_ip, uint64_t target, const uint64_t *call_args, uint32_t call_argc, uint32_t *io_budget, uint64_t *out_res);
-extern int ibex_rt_instanceof_fast(
-    const VmState *vm,
-    const uint8_t *cage,
-    uint64_t lhs,
-    uint64_t rhs,
-    uint32_t *out_res
-);
-
 #ifdef IBEX_SHARED_MEMORY
 #include "dispatch_shared_mem.h"
 #else
@@ -1489,6 +1478,20 @@ IBEX_ALWAYS_INLINE int inline_ta_put(const VmState *vm, const uint8_t *cage, uin
         memcpy(dp + (size_t)idx * 8u, &dv, 8); return 1;
     }
     return 0;
+}
+
+/* @ref LLP 0007.016#24-c--dense-rust-fast-paths-for-arrayprototypeslice--arrayprototypeshift-dispatch_fast_extrac-array_genericrs-pic_cachers-intrinsicsrs — shared argument span.
+ * Strict arguments have four extra inline fields. Their data slots can change
+ * without changing shape, so read the length and elements from this receiver. */
+static inline int argument_span(const VmState *vm, const uint8_t *obj,
+                                uint32_t meta, uint32_t shape, uint32_t *count) {
+    uint32_t n = (meta >> 16) - 4u;
+    if ((meta & (0xffu | FLAG_OBJ_NON_CONFIG)) != (CELL_OBJECT | FLAG_OBJ_NON_CONFIG) ||
+        !shape || n > 16u || vm->args_shapes[n] != shape) return 0;
+    uint32_t len; memcpy(&len, obj + 16 + 4 * n, 4);
+    if (len != ((n << 3) | STAG_SMI)) return 0;
+    *count = n;
+    return 1;
 }
 
 #endif /* IBEX_DISPATCH_FAST_INLINE_H */
