@@ -209,3 +209,74 @@ fn string_sink_publishes_prefix_on_guard_exit_and_retains_old_values() {
     "#;
     super::check_stepped_scan(src, 1.0);
 }
+
+// @ref LLP 0001#3.4 — every successful interpolation must preserve the
+// last temporary. A miss must replay all observable coercions in order.
+#[test]
+fn string_additions_keep_left_association_and_getter_order() {
+    let src = r#"
+        "use strict";
+        function label(head, row, tail) {
+            return head + row.a + ":" + row.b + "-" + tail;
+        }
+        function render(a, b, c, d, e) { return a + b + c + d + e; }
+        const row = {a: 23, b: -9};
+        for (let i = 0; i < 32; ++i) {
+            if (label("@", row, i) !== "@23:-9-" + i) throw 1;
+            if (render("a", "b", "c", -0, i) !== "abc0" + i) throw 2;
+        }
+        if (render(1, 2, "z", -2147483648, 2147483647) !== "3z-21474836482147483647") throw 3;
+        if (render("a", "\u03b2", "", null, -2.5) !== "a\u03b2null-2.5") throw 4;
+        let order = "";
+        Object.defineProperty(row, "a", {
+            get() {
+                order += "A";
+                return {valueOf() { order += "B"; return 9; }};
+            }
+        });
+        Object.defineProperty(row, "b", {
+            get() { order += "C"; throw "stop"; }
+        });
+        let caught = false;
+        try { label("!", row, 4); } catch (e) { caught = e === "stop"; }
+        if (!caught || order !== "ABC") throw 5;
+        globalThis.answer = 1;
+    "#;
+    super::check_stepped_scan(src, 1.0);
+}
+
+// @ref LLP 0001#3.4 — coincident keys require full comparison and duplicate
+// literals resolve to the first case. Never coerce a non-string on a miss.
+#[test]
+fn string_tests_preserve_first_match_and_fallthrough() {
+    let src = r#"
+        "use strict";
+        function tag(x) {
+            switch (x) {
+            case "aa": return 1;
+            case "ab": return 2;
+            case "bb": return 3;
+            case "bc": return 4;
+            case "ab": return 5;
+            case "cat": return 6;
+            case "dog": return 7;
+            case "": return 8;
+            case "xyz": return 9;
+            default: return 0;
+            }
+        }
+        const values = ["ax", "aa", "ab", "bb", "bc", "\u03b1", "cat", "dog", "", "xyz",
+                        {toString() { throw 1; }}, null];
+        let answer = 0;
+        for (let i = 0; i < 6; ++i) {
+            for (let j = 0; j < values.length; ++j) answer += tag(values[j]);
+        }
+        // Alternate phases to cover the group and ordinary dispatch after
+        // early literal identity hits, with collisions on both sides.
+        for (let i = 0; i < 65; ++i) answer += tag("zz");
+        for (let i = 0; i < 70; ++i) answer += tag("aa");
+        for (let j = 0; j < values.length; ++j) answer += tag(values[j]);
+        globalThis.answer = answer;
+    "#;
+    super::check_stepped_scan(src, 350.0);
+}

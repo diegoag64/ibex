@@ -532,6 +532,86 @@ mod active_tests {
     }
 
     #[test]
+    fn polymorphic_reads_keep_shape_holder_and_slot_together() {
+        let js = r#"
+            function read(x) { return x.item; }
+            function invoke(x) { return x.run(7); }
+            function plus(n) { return n + this.bias; }
+            function minus(n) { return this.bias - n; }
+            const a = {item: 1, run: plus, bias: 2};
+            const b = {pad: 0, run: minus, bias: 8, item: 5};
+            const root = {item: 13, run: plus};
+            const c = Object.create(root);
+            c.bias = 10;
+            const d = {a:1, b:2, c:3, d:4, e:5, f:6, g:7, h:8, i:9, j:10, k:11, l:12,
+                m:13, n:14, bias:20, run:minus, item:21};
+            const e = {};
+            for (const k of Object.keys(d)) e[k] = d[k];
+            e.item = 55;
+            e.run = plus;
+            let ok = true, visits = 0;
+            for (let i = 0; i < 20; i++) {
+                const x = i & 1 ? d : e;
+                if (read(a) !== 1 || read(b) !== 5 || read(c) !== 13 || read(x) !== (i & 1 ? 21 : 55)) ok = false;
+                if (invoke(a) !== 9 || invoke(x) !== (i & 1 ? 13 : 27) || invoke(b) !== 1 || invoke(c) !== 17) ok = false;
+            }
+            b.run = plus;
+            root.run = minus;
+            root.item = 31;
+            if (read(c) !== 31 || invoke(c) !== 3 || invoke(b) !== 15) ok = false;
+            Object.defineProperty(root, "item", {get() { visits++; return this.bias * 4; }});
+            Object.defineProperty(e, "run", {get() { visits++; return minus; }});
+            if (read(c) !== 40 || invoke(e) !== 13 || visits !== 2) ok = false;
+            delete d.run;
+            try { invoke(d); ok = false; } catch (err) { if (!(err instanceof TypeError)) ok = false; }
+            globalThis.answer = ok ? 1 : 0;
+        "#;
+        assert_same_execution(compile(js), 1.0);
+    }
+
+    #[test]
+    fn object_valued_method_reads_reload_after_shadowing() {
+        let js = r#"
+            function readMap(x) { return x.get; }
+            function readSlice(x) { return x.slice; }
+            function readSide(x) { return x.extra; }
+            const map = new Map(), list = [1, 2, 3];
+            const get = Map.prototype.get, slice = Array.prototype.slice;
+            function f() {}
+            f.extra = get;
+            let ok = true, hits = 0;
+            for (let i = 0; i < 18; i++) {
+                if (readMap(map) !== get || readSlice(list) !== slice || readSide(f) !== get) ok = false;
+            }
+            try {
+                const replacement = {value: 21};
+                Map.prototype.get = replacement;
+                if (readMap(map) !== replacement) ok = false;
+                map.get = slice;
+                if (readMap(map) !== slice) ok = false;
+                delete map.get;
+                Object.defineProperty(Map.prototype, "get", {configurable: true, get() {
+                    hits++;
+                    return this === map ? 37 : 0;
+                }});
+                if (readMap(map) !== 37 || hits !== 1) ok = false;
+                list.slice = replacement;
+                if (readSlice(list) !== replacement || readSlice("abc") !== String.prototype.slice) ok = false;
+                f.extra = undefined;
+                if (readSide(f) !== undefined) ok = false;
+                Object.defineProperty(f, "extra", {get() { hits++; return list; }});
+                if (readSide(f) !== list || hits !== 2) ok = false;
+                const proxy = new Proxy({}, {get() { hits++; return 29; }});
+                if (readMap(proxy) !== 29 || hits !== 3) ok = false;
+            } finally {
+                Object.defineProperty(Map.prototype, "get", {value: get, writable: true, configurable: true});
+            }
+            globalThis.answer = ok ? 1 : 0;
+        "#;
+        assert_execution_in_realm(compile(js), 1.0, false);
+    }
+
+    #[test]
     fn native_entries_decline_guest_conversions_proxies_and_changed_methods() {
         let bytes = compile(
             r#"
@@ -735,6 +815,143 @@ mod active_tests {
         "#,
         );
         assert_execution_in_realm(bytes, 1190.0, false);
+    }
+
+    #[test]
+    fn typed_fields_recheck_values_headers_and_receivers() {
+        let bytes = compile(
+            r#"
+            let checks = 0, calls = 0;
+            function check(v) { if (!v) throw checks; ++checks; }
+            const ref = {}, sym = Symbol();
+            const a = {o:ref, s:"abc", i:10, x:1.25, b:false};
+            for (let i = 0; i < 24; ++i) {
+                if (i === 8) {
+                    a.o = 0; a.s = ref; a.i = -0; a.x = true; a.b = "new";
+                }
+                if (i === 12) {
+                    a.o = sym; a.s = 7n; a.i = NaN; a.x = -Infinity; a.b = null;
+                }
+                if (i === 16) {
+                    Object.defineProperty(a, "s", {get() { ++calls; return "getter"; }});
+                    Object.freeze(a);
+                }
+                const o = a.o, s = a.s, n = a.i, x = a.x, b = a.b;
+                check(o === (i < 8 ? ref : i < 12 ? 0 : sym));
+                check(s === (i < 8 ? "abc" : i < 12 ? ref : i < 16 ? 7n : "getter"));
+                check(Object.is(n, i < 8 ? 10 : i < 12 ? -0 : NaN));
+                check(x === (i < 8 ? 1.25 : i < 12 ? true : -Infinity));
+                check(b === (i < 8 ? false : i < 12 ? "new" : null));
+            }
+            check(calls === 8);
+            globalThis.answer = checks;
+        "#,
+        );
+        assert_execution_in_realm(bytes, 121.0, false);
+    }
+
+    #[test]
+    fn read_hints_follow_overflow_slots_and_replaced_prototypes() {
+        let bytes = compile(
+            r#"
+            let calls = 0, sum = 0;
+            const p = {base: 3};
+            for (let i = 0; i < 40; ++i) p["key" + i] = i;
+            p.tail = 7;
+            const q = Object.create(p);
+            for (let i = 0; i < 20; ++i) {
+                if (i === 5) {
+                    p.base = 10; p.tail = 11; p.late = 12;
+                }
+                if (i === 10) {
+                    delete p.tail;
+                    Object.defineProperty(p, "tail", {get() { ++calls; return 19; }});
+                    delete p.late;
+                }
+                if (i === 15) {
+                    Object.setPrototypeOf(q, {base: 20, tail: 22, late: 23});
+                }
+                const a = q.base, b = q.tail, c = q.late, d = p.tail;
+                sum += a + b + (c || 0) + d;
+            }
+            globalThis.answer = sum + calls;
+        "#,
+        );
+        assert_execution_in_realm(bytes, 980.0, false);
+    }
+
+    #[test]
+    fn capture_groups_and_cells_guard_each_lane() {
+        let bytes = compile(
+            r#"
+            function first(a) { return () => a; }
+            function pair(a, b) { return () => [a, b]; }
+            function triple(a, b, c) { return () => [a, b, c]; }
+            function state(a) { return [() => a, (x) => { a = x; }]; }
+            const x = {}, sym = Symbol();
+            const values = [x, x, x, x, "abc", 5n, true, -0, NaN, sym, null, undefined];
+            const one = state(1), two = state(x), three = state("abc"), four = state(0.5);
+            let checks = 0;
+            function check(a, b) { if (!Object.is(a, b)) throw checks; ++checks; }
+            for (let i = 0; i < values.length; ++i) {
+                const a = values[i];
+                check(first(a)(), a);
+                const p = pair(x, a)(), t = triple("x", 7n, a)();
+                check(p[0], x); check(p[1], a);
+                check(t[0], "x"); check(t[1], 7n); check(t[2], a);
+                check(one[0](), i < 4 ? 1 : a);
+                if (i === 3) one[1](values[4]);
+                if (i >= 4) one[1](values[i + 1]);
+                two[1](a); three[1](a); four[1](a);
+                check(two[0](), a); check(three[0](), a); check(four[0](), a);
+            }
+            globalThis.answer = checks;
+        "#,
+        );
+        assert_same_execution(bytes, 120.0);
+    }
+
+    #[test]
+    fn string_lookup_and_length_misses_repeat_the_original_operation() {
+        let bytes = compile(
+            r#"
+            let total = 0, calls = 0;
+            const old = String.prototype.slice;
+            const x = {get length() { ++calls; return 9; }};
+            for (let i = 0; i < 15; ++i) {
+                if (i === 5) String.prototype.slice = function() { return "changed"; };
+                if (i === 10) String.prototype.slice = old;
+                const s = "ab", a = i < 7 ? s : x, b = i < 7 ? [1, 2, 3] : x;
+                const fn = s.slice;
+                total += a.length + b.length + (fn === old ? 1 : 0);
+            }
+            globalThis.answer = total + calls;
+        "#,
+        );
+        assert_execution_in_realm(bytes, 205.0, false);
+    }
+
+    #[test]
+    fn wide_named_reads_recheck_the_receiver() {
+        // The compiler assigns narrow IDs by frequency. Reserve all 256
+        // of them with repeated property reads outside the exercised body.
+        let names = (0..256)
+            .map(|i| format!("x.key{i};"))
+            .collect::<String>()
+            .repeat(2);
+        let body = r#"
+            const a = {value: 5}, b = {other: 1, value: 9};
+            let total = 0;
+            for (let i = 0; i < 20; ++i) {
+                const receiver = i < 10 ? a : b;
+                total += receiver.value;
+            }
+            globalThis.answer = total;
+        "#;
+        assert_same_execution(
+            compile(&format!("function names(x) {{{names}}}{body}")),
+            140.0,
+        );
     }
 
     fn assert_same_execution(bytes: Vec<u8>, expected: f64) {

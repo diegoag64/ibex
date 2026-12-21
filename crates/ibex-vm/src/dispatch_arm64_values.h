@@ -370,6 +370,13 @@ _Static_assert(sizeof(PicEntry) == 16 && offsetof(PicEntry, shape_id) == 0 &&
     "b.ne %l[miss]\n\t" A64_IMMEDIATE "b 6f\n\t" \
     "5: " A64_BOXED "6: " next_ A64_STORE_X "b 9f\n\t"
 
+/* @ref LLP 0030.002#4 — a prototype read uses the selected way's
+ * holder as well as its epoch and slot. Advance the whole entry. */
+#define A64_NEXT_FIELD_WAY \
+    "add %x[key], %x[key], #16\n\t" \
+    "ldr %w[actual], [%x[key]]\n\t" \
+    "cmp %x[actual], %x[header], lsr #32\n\t"
+
 IBEX_ALWAYS_INLINE Arm64Step arm64_get_field(
     const VmState *vm, const uint8_t *cage, const uint8_t *ip,
     const Pic4 *ics, uint64_t *regs, Arm64Table jt
@@ -401,6 +408,22 @@ IBEX_ALWAYS_INLINE Arm64Step arm64_get_field(
         "Lfield_other_%=:\n\t"
         "cmp %w[kind], #2\n\t"
         "b.ne %l[miss]\n\t"
+#ifdef IBEX_DIRECT_DISPATCH
+        A64_NEXT_FIELD_WAY
+        "b.eq Lfield_found_%=\n\t"
+        A64_NEXT_FIELD_WAY
+        "b.eq Lfield_found_%=\n\t"
+        A64_NEXT_FIELD_WAY
+        "b.ne %l[miss]\n\t"
+        "Lfield_found_%=:\n\t"
+        "ldp %w[slot], %w[expected], [%x[key], #8]\n\t"
+        "and %w[kind], %w[expected], #255\n\t"
+        "cmp %w[kind], #1\n\t"
+        "b.ne Lfield_shape_%=\n\t"
+        "cmp %w[slot], %w[header], lsr #16\n\t"
+        "b.lo 1b\n\t"
+        "b %l[miss]\n\t"
+#else
         "ldr %w[actual], [%x[key], #16]\n\t"
         "ldp %w[slot], %w[expected], [%x[key], #24]\n\t"
         "cmp %x[actual], %x[header], lsr #32\n\t"
@@ -413,6 +436,7 @@ IBEX_ALWAYS_INLINE Arm64Step arm64_get_field(
         "cmp %w[slot], %w[header], lsr #16\n\t"
         "b.lo 1b\n\t"
         "b %l[miss]\n\t"
+#endif
         "Lfield_shape_%=:\n\t"
         "cmp %w[kind], #2\n\t"
         "b.eq Lfield_own_overflow_%=\n\t"
@@ -478,6 +502,7 @@ absent: {
 miss:
     return (Arm64Step){0};
 }
+#undef A64_NEXT_FIELD_WAY
 #else
 #define FIELD_HEADER(width_) do { sh_u8 = ip[(width_) - 1u]; sh_next = ip + (width_); } while (0)
 #define CALL_HEADER(width_) do { sh_u8 = ip[(width_) - 1u]; } while (0)

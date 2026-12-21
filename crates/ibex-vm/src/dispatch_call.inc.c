@@ -204,6 +204,27 @@
     }
 
     OP_LABEL(OP_GET_UPVAL, get_upval) {
+#ifdef IBEX_DIRECT_DISPATCH
+        /* @ref LLP 0001#3.4 — learn a class mask, never a closure or a
+         * captured value. The same site may run on another closure. */
+        const uint8_t *src = cage + (uint32_t)fp->closure + 24 + (size_t)ip[2] * 4u;
+        uint64_t mask = capture_mask(rd_u32(src));
+        if (!mask) goto L_untyped_capture;
+        uintptr_t *row = dispatch_words(jt, ip);
+        row[1] = mask;
+        *row = (uintptr_t)&&L_typed_capture;
+    }
+    L_typed_capture: {
+        const uint8_t *src = cage + (uint32_t)fp->closure + 24 + (size_t)ip[2] * 4u;
+        uint64_t value = rd_u32(src) ^ dispatch_words(jt, ip)[1];
+        if (value & STAG_MASK) goto L_untyped_capture;
+        regs[ip[1]] = value;
+        NEXT_AT(ip + OP_LEN_GET_UPVAL);
+    }
+    L_untyped_capture:
+        *dispatch_words(jt, ip) = (uintptr_t)&&L_general_capture;
+    L_general_capture: {
+#endif
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Step step = arm64_capture(OP_GET_UPVAL, ip, fp, cage, regs, jt);
         if (step.ready) { ip = step.ip; goto *step.target; }
@@ -214,6 +235,52 @@
         NEXT_AT(ip + OP_LEN_GET_UPVAL);
     }
     OP_LABEL(OP_GET_UPVALS, get_upvals) {
+#ifdef IBEX_DIRECT_DISPATCH
+        /* @ref LLP 0001#3.4 — guard every lane before publishing the
+         * group. Each mask occupies one verified operand word. */
+        _Static_assert(OP_LEN_GET_UPVALS == 4, "capture group operands");
+        if (ip[3] != 2u && ip[3] != 3u) goto L_untyped_range;
+        const uint8_t *src = cage + (uint32_t)fp->closure + 24 + (size_t)ip[2] * 4u;
+        uintptr_t *row = dispatch_words(jt, ip);
+        for (unsigned j = 0; j < ip[3]; ++j) {
+            uint64_t mask = capture_mask(rd_u32(src + 4u * j));
+            if (!mask) goto L_untyped_range;
+            row[j + 1] = mask;
+        }
+        if (ip[3] == 2u) {
+            *row = (uintptr_t)&&L_two_captures;
+            goto L_two_captures;
+        }
+        *row = (uintptr_t)&&L_three_captures;
+    }
+    L_three_captures: {
+        const uintptr_t *row = dispatch_words(jt, ip);
+        const uint8_t *src = cage + (uint32_t)fp->closure + 24 + (size_t)ip[2] * 4u;
+        uint64_t a = rd_u32(src) ^ row[1];
+        uint64_t b = rd_u32(src + 4) ^ row[2];
+        uint64_t c = rd_u32(src + 8) ^ row[3];
+        if ((a | b | c) & STAG_MASK) goto L_untyped_range;
+        uint64_t *dst = regs + ip[1];
+        dst[0] = a;
+        dst[1] = b;
+        dst[2] = c;
+        NEXT_AT(ip + OP_LEN_GET_UPVALS);
+    }
+    L_two_captures: {
+        const uintptr_t *row = dispatch_words(jt, ip);
+        const uint8_t *src = cage + (uint32_t)fp->closure + 24 + (size_t)ip[2] * 4u;
+        uint64_t a = rd_u32(src) ^ row[1];
+        uint64_t b = rd_u32(src + 4) ^ row[2];
+        if ((a | b) & STAG_MASK) goto L_untyped_range;
+        uint64_t *dst = regs + ip[1];
+        dst[0] = a;
+        dst[1] = b;
+        NEXT_AT(ip + OP_LEN_GET_UPVALS);
+    }
+    L_untyped_range:
+        *dispatch_words(jt, ip) = (uintptr_t)&&L_general_captures;
+    L_general_captures: {
+#endif
 #ifdef IBEX_ARM64_DISPATCH
         Arm64Step step = arm64_capture_range(ip, fp, cage, regs, jt);
         if (step.ready) { ip = step.ip; goto *step.target; }

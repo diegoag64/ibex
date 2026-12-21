@@ -31,6 +31,10 @@
     DISPATCH_TABLE(targets);
     static void *const records[256] = {
         [OP_LOAD_STR8] = &&L_observe,
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        [OP_LOAD_STR16] = &&L_observe,
+        [OP_ADD] = &&L_observe,
+#endif
         [OP_GET_GLOBAL_BY_ID8] = &&L_observe,
 #define FRAME_TARGET(name_, label_, kind_) [OP_##name_] = &&L_record_##name_,
         FOREACH_FRAME_TEMPLATE(FRAME_TARGET)

@@ -35,10 +35,53 @@
         uintptr_t *row = dispatch_words(jt, ip);
         unsigned role = train_edge(ip, row);
         void *action = edge_action[role];
+        /* @ref LLP 0001#3.4 — an existing fused condition takes
+         * precedence. A lone read can still learn its live value class. */
+        if (!action && *ip == OP_GET_LENGTH) {
+            uint64_t v = regs[ip[2]];
+            if ((v & PTAG_MASK) == PTAG_STRING) action = &&L_string_length;
+            if ((v & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)v] == CELL_ARRAY)
+                action = &&L_array_length;
+        }
+        if (!action && *ip == OP_LOAD_CELL) {
+            uint32_t sv = rd_u32(cage + (uint32_t)regs[ip[2]] + OFF_UPVAL_VALUE);
+            switch (sv & STAG_MASK) {
+            case STAG_SMI: action = &&L_cell_SMI; break;
+            case STAG_OBJECT: action = &&L_cell_OBJECT; break;
+            case STAG_STRING: action = &&L_cell_STRING; break;
+            case STAG_BOXED_DOUBLE: action = &&L_cell_BOXED_DOUBLE; break;
+            default: break;
+            }
+        }
         if (!action) action = edge_plain[*ip];
         *row = (uintptr_t)action;
         goto *action;
     }
+    L_string_length: {
+        uint64_t value = regs[ip[2]];
+        if ((value & PTAG_MASK) != PTAG_STRING) goto L_edge_deopt;
+        regs[ip[1]] = f64_to_u64((double)rd_u32(cage + (uint32_t)value + 4));
+        NEXT_AT(ip + OP_LEN_GET_LENGTH);
+    }
+    L_array_length: {
+        uint64_t value = regs[ip[2]];
+        if ((value & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)value] != CELL_ARRAY)
+            goto L_edge_deopt;
+        regs[ip[1]] = f64_to_u64((double)rd_u32(cage + (uint32_t)value + 4));
+        NEXT_AT(ip + OP_LEN_GET_LENGTH);
+    }
+#define CELL_LOAD(tag_, value_) \
+    L_cell_##tag_: { \
+        uint32_t sv = rd_u32(cage + (uint32_t)regs[ip[2]] + OFF_UPVAL_VALUE); \
+        if ((sv & STAG_MASK) != STAG_##tag_) goto L_edge_deopt; \
+        regs[ip[1]] = (value_); \
+        NEXT_AT(ip + OP_LEN_LOAD_CELL); \
+    }
+    CELL_LOAD(SMI, f64_to_u64((double)((int32_t)sv >> 3)))
+    CELL_LOAD(OBJECT, PTAG_OBJECT | sv)
+    CELL_LOAD(STRING, (PTAG_STRING | STAG_STRING) ^ sv)
+    CELL_LOAD(BOXED_DOUBLE, unpack_sv(cage, sv))
+#undef CELL_LOAD
     L_edge_deopt: {
         void *entry = edge_plain[*ip];
         *dispatch_words(jt, ip) = (uintptr_t)entry;

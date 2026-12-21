@@ -364,9 +364,27 @@ IBEX_ALWAYS_INLINE Arm64Method arm64_method(
         "cmp %w[kind], #2\n\t"
         "b.ne Lmethod_receiver_%=\n\t"
         "cmp %x[shape], %x[header], lsr #32\n\t"
+#ifdef IBEX_DIRECT_DISPATCH
+        /* @ref LLP 0030.002#4 — change all four PIC fields together. */
+        "b.eq Lmethod_way_%=\n\t"
+        "ldp %w[shape], %w[holder], [%x[pic], #16]\n\t"
+        "ldp %w[slot], %w[key], [%x[pic], #24]\n\t"
+        "and %w[way], %w[key], #255\n\t"
+        "cmp %x[shape], %x[header], lsr #32\n\t"
+#endif
         "b.ne %l[miss]\n\t"
+        "Lmethod_way_%=:\n\t"
         "cmp %w[way], #1\n\t"
         "b.eq Lmethod_own_%=\n\t"
+#ifdef IBEX_DIRECT_DISPATCH
+        /* For own overflow, holder contains the inline capacity at
+         * installation. A different live capacity needs a fresh index. */
+        "cmp %w[way], #2\n\t"
+        "b.ne Lmethod_proto_%=\n\t"
+        "cmp %w[holder], %w[header], lsr #16\n\t"
+        "b.ne %l[miss]\n\t"
+        "b Lmethod_overflow_%=\n\t"
+#endif
         "Lmethod_proto_%=:\n\t"
         "ldr %w[shape], [%x[vm], #%c[epoch]]\n\t"
         "and %w[shape], %w[shape], #0xffffff\n\t"
@@ -377,6 +395,7 @@ IBEX_ALWAYS_INLINE Arm64Method arm64_method(
         "b.eq Lmethod_read_%=\n\t"
         "cmp %w[way], #6\n\t"
         "b.ne %l[miss]\n\t"
+        "Lmethod_overflow_%=:\n\t"
         "ldr %w[obj], [%x[obj], #8]\n\t"
         "cbz %w[obj], %l[miss]\n\t"
         "add %x[obj], %x[cage], %x[obj]\n\t"

@@ -48,14 +48,31 @@
         sh_u32 = ip[2]; goto L_new_object_buf_body;
     }
 
-    OP_LABEL(OP_GET_BY_ID, get_by_id) { FIELD_HEADER(OP_LEN_GET_BY_ID); goto L_get_by_id_body; }
+    OP_LABEL(OP_GET_BY_ID, get_by_id) {
+#ifdef IBEX_DIRECT_DISPATCH
+        dispatch_words(jt, ip)[2] = 0;
+#endif
+        FIELD_HEADER(OP_LEN_GET_BY_ID);
+        goto L_get_by_id_body;
+    }
 #ifdef IBEX_DIRECT_DISPATCH
 #include "dispatch_field_condition.inc.c"
-    L_promoted_read: {
-        Arm64Step step = arm64_get_promoted(cage, ip, regs, jt);
-        if (step.ready) { ip = step.ip; goto *step.target; }
-        goto L_training_read;
+    L_wide_read: {
+        uintptr_t *words = dispatch_words(jt, ip);
+        uint32_t sv;
+        if (edge_field(cage, regs[ip[2]], words, &sv)) {
+            regs[ip[1]] = unpack_sv(cage, sv);
+            NEXT_AT(ip + OP_LEN_GET_BY_ID);
+        }
+        if ((words[2] >> 32) >= 3u) *words = (uintptr_t)&&L_general_wide;
+        else words[2] += UINT64_C(1) << 32;
+        goto L_general_wide;
     }
+    L_general_wide: {
+        FIELD_HEADER(OP_LEN_GET_BY_ID);
+        goto L_get_by_id_body;
+    }
+
 #endif
     OP_LABEL(OP_GET_BY_ID8, get_by_id8) {
 #ifdef IBEX_DIRECT_DISPATCH
@@ -72,6 +89,74 @@
         words[2] += UINT64_C(1) << 32;
         FIELD_HEADER(OP_LEN_GET_BY_ID8);
         goto L_get_by_id_body;
+    }
+    /* @ref LLP 0001#3.4 — a typed miss preserves the shape proof. The
+     * ordinary promoted arm handles changed flags and result classes. */
+#define READ_TYPED(tag_) \
+    L_typed_##tag_: { \
+        Arm64Step step = arm64_typed_field(cage, ip, regs, jt, STAG_##tag_); \
+        if (step.ready) { ip = step.ip; goto *step.target; } \
+        goto L_typed_miss; \
+    }
+    READ_TYPED(OBJECT)
+    READ_TYPED(STRING)
+    READ_TYPED(SMI)
+    READ_TYPED(BOXED_DOUBLE)
+    READ_TYPED(IMMEDIATE)
+#undef READ_TYPED
+    L_typed_miss:
+        *dispatch_words(jt, ip) = (uintptr_t)&&L_promoted_read;
+        goto L_promoted_read;
+
+    L_string_read: {
+        uint64_t receiver = regs[ip[2]], v;
+        if ((receiver & PTAG_MASK) != PTAG_STRING ||
+            !inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, ics + ip[4], &v))
+            goto L_training_read;
+        regs[ip[1]] = v;
+        NEXT_AT(ip + OP_LEN_GET_BY_ID8);
+    }
+    L_overflow_read: {
+        uint64_t receiver = regs[ip[2]], v;
+        if ((receiver & PTAG_MASK) != PTAG_OBJECT) goto L_training_read;
+        const uint8_t *obj = cage + (uint32_t)receiver;
+        const uintptr_t *words = dispatch_words(jt, ip);
+        uint64_t h;
+        memcpy(&h, obj, 8);
+        /* The shape fixes a logical slot. The live capacity determines
+         * whether to follow an overflow array or read inline. */
+        if ((uint8_t)h != CELL_OBJECT || h >> 32 != words[4] >> 32 ||
+            !inline_read_own_slot(cage, obj, (uint16_t)(h >> 16), (uint32_t)words[4], &v))
+            goto L_training_read;
+        regs[ip[1]] = v;
+        NEXT_AT(ip + OP_LEN_GET_BY_ID8);
+    }
+#define READ_WAY(kind_) \
+    L_read_##kind_: { \
+        uint64_t v; \
+        if (!read_known_way(vm, cage, ics + ip[4], regs[ip[2]], dispatch_words(jt, ip)[4], kind_, &v)) \
+            goto L_training_read; \
+        regs[ip[1]] = v; \
+        NEXT_AT(ip + OP_LEN_GET_BY_ID8); \
+    }
+    READ_WAY(PIC_ABSENT)
+    READ_WAY(PIC_PROTO_INLINE)
+    READ_WAY(PIC_PROTO_OVERFLOW)
+#undef READ_WAY
+    L_promoted_read: {
+        Arm64Step step = arm64_get_promoted(cage, ip, regs, jt);
+        if (step.ready) { ip = step.ip; goto *step.target; }
+        goto L_training_read;
+    }
+    /* @ref LLP 0001#3.4 — non-ordinary receivers often supply a
+     * function as a value. Read the live object without invoking it. */
+    L_method_value: {
+        Arm64Method live = arm64_method(vm, cage, regs[ip[2]], ics + ip[4]);
+        if (live.callee) {
+            regs[ip[1]] = live.callee;
+            NEXT_AT(ip + OP_LEN_GET_BY_ID8);
+        }
+        goto L_training_read;
     }
     L_canonical_read: {
 #endif

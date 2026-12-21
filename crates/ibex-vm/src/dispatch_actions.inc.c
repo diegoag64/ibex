@@ -140,7 +140,37 @@
         *dispatch_words(jt, ip) = (uintptr_t)targets[*ip];
         goto *targets[*ip];
 
+#ifdef IBEX_FAST_NUMERIC_STEPS
+    /* @ref LLP 0001#3.4 — test live values again on every visit. */
+    L_string_tests: {
+        const uint8_t *resume = run_string_tests(
+            vm, cage, regs, ip, dispatch_words(jt, ip), targets[*ip]);
+        if (resume) NEXT_AT(resume);
+        goto *targets[*ip];
+    }
+#endif
     L_observe:
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        if (*ip == OP_LOAD_STR8 || *ip == OP_LOAD_STR16) {
+            const uint8_t *p = ip + OP_LENGTHS[*ip];
+            uintptr_t *words = dispatch_words(jt, ip);
+            if (literal_jump(*p) && p[2] == ip[1]) {
+                int group = plan_string_tests(vm, cage, ip, words);
+                if (group > 0) {
+                    *words = (uintptr_t)&&L_string_tests;
+                    goto L_string_tests;
+                }
+                if (group < 0 && words[1] != 5) {
+                    words[1] = words[1] < 5 ? words[1] + 1 : 1;
+                    goto *targets[*ip];
+                }
+            }
+            if (*ip == OP_LOAD_STR16) {
+                *words = (uintptr_t)targets[*ip];
+                goto *targets[*ip];
+            }
+        }
+#endif
         if (*ip == OP_LOAD_STR8) {
             /* A literal used by a following string test keeps the existing
              * fused comparison and switch-case handling. */
@@ -169,5 +199,43 @@
             *words = (uintptr_t)action;
             goto *action;
         }
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        if (*ip == OP_ADD) {
+            uintptr_t *words = dispatch_words(jt, ip);
+            void *action = targets[OP_ADD];
+            unsigned left = (regs[ip[2]] & PTAG_MASK) == PTAG_STRING;
+            unsigned right = (regs[ip[3]] & PTAG_MASK) == PTAG_STRING;
+            if ((left || right) && ip[OP_LEN_ADD] != OP_CALL2) {
+                if (plan_additions(ip, words)) {
+                    action = &&L_add_string_run;
+                } else if (left && right && ip[OP_LEN_ADD] != OP_LOAD_STR8) {
+                    words[3] = 0;
+                    action = &&L_add_string_pair;
+                }
+            }
+            *words = (uintptr_t)action;
+            goto *action;
+        }
+#endif
         observe_call(vm, ip, regs, cage, ics, jt, targets, records, native_actions);
         goto *targets[*ip];
+
+#ifdef IBEX_FAST_NUMERIC_STEPS
+    L_add_string_run: {
+        uintptr_t *words = dispatch_words(jt, ip);
+        const uint8_t *resume = add_string_run(vm, cage, regs, ip, ics, words, fp->closure);
+        if (resume) NEXT_AT(resume);
+        if ((words[3] += UINT64_C(1) << 32) >= (UINT64_C(16) << 32)) words[0] = (uintptr_t)&&L_add;
+        goto L_add;
+    }
+    L_add_string_pair: {
+        uint64_t cat;
+        if (add_string_pair(vm, cage, regs[ip[2]], regs[ip[3]], &cat)) {
+            regs[ip[1]] = cat;
+            NEXT_AT(ip + OP_LEN_ADD);
+        }
+        uintptr_t *words = dispatch_words(jt, ip);
+        if (++words[3] >= 12) words[0] = (uintptr_t)&&L_add;
+        goto L_add;
+    }
+#endif

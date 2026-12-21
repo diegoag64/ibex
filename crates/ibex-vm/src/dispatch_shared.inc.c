@@ -684,9 +684,31 @@ L_get_by_id_body: {
 #undef FIELD_ACTION
                         };
                         uintptr_t *words = dispatch_words(jt, ip);
-                        void *action = field_choices[after_field(ip, words, val)];
-                        train_own_read(words, meta, sh, e,
-                                       &&L_canonical_read, action ? action : &&L_promoted_read);
+                        /* The condition and the typed read share operand words.
+                         * Only a successful promotion can replace either proof. */
+                        if (train_own_read(words, meta, sh, e, &&L_canonical_read, &&L_promoted_read)) {
+                            void *action = field_choices[after_field(ip, words, val)];
+                            if (action) {
+                                *words = (uintptr_t)action;
+                            } else {
+                                /* The two operand hints come from this immutable
+                                 * instruction. No guest address enters the map. */
+                                uint32_t sv = rd_u32(obj + OFF_OBJ_SLOTS + (size_t)e->slot * 4u);
+                                words[3] = ohdr;
+                                words[4] = ((uint64_t)ip[1] << 32) | ip[2];
+                                switch (sv & STAG_MASK) {
+                                case STAG_OBJECT: *words = (uintptr_t)&&L_typed_OBJECT; break;
+                                case STAG_STRING: *words = (uintptr_t)&&L_typed_STRING; break;
+                                case STAG_SMI: *words = (uintptr_t)&&L_typed_SMI; break;
+                                case STAG_BOXED_DOUBLE: *words = (uintptr_t)&&L_typed_BOXED_DOUBLE; break;
+                                case STAG_IMMEDIATE: *words = (uintptr_t)&&L_typed_IMMEDIATE; break;
+                                default: break;
+                                }
+                            }
+                        }
+                    } else {
+                        uintptr_t *words = dispatch_words(jt, ip);
+                        train_own_read(words, meta, sh, e, &&L_general_wide, &&L_wide_read);
                     }
 #endif
                     regs[dst] = val;
@@ -695,15 +717,42 @@ L_get_by_id_body: {
             } else if (kind == PIC_OWN_OVERFLOW) {
                 uint64_t val;
                 if (__builtin_expect(inline_read_own_slot(cage, obj, meta >> 16, e->aux_u32 + e->slot, &val), 1)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                    if (*ip == OP_GET_BY_ID8 && sh && e->kind_epoch == PIC_OWN_OVERFLOW) {
+                        uintptr_t *words = dispatch_words(jt, ip);
+                        if (*words != (uintptr_t)&&L_canonical_read && (words[2] >> 32) <= 4u) {
+                            words[4] = ((uint64_t)sh << 32) | (e->aux_u32 + e->slot);
+                            *words = (uintptr_t)&&L_overflow_read;
+                        }
+                    }
+#endif
                     regs[dst] = val;
                     NEXT_AT(sh_next);
                 }
             } else if (kind == PIC_PROTO_INLINE && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                if (*ip == OP_GET_BY_ID8 && sh) {
+                    uintptr_t *words = dispatch_words(jt, ip);
+                    if (*words != (uintptr_t)&&L_canonical_read && (words[2] >> 32) <= 4u) {
+                        words[4] = (uintptr_t)(e - ics[sh_u8].entries);
+                        *words = (uintptr_t)&&L_read_PIC_PROTO_INLINE;
+                    }
+                }
+#endif
                 uint8_t *holder = cage + e->aux_u32;
                 uint32_t sv; memcpy(&sv, holder + 16 + e->slot * 4u, 4);
                 regs[dst] = unpack_sv(cage, sv);
                 NEXT_AT(sh_next);
             } else if (kind == PIC_PROTO_OVERFLOW && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                if (*ip == OP_GET_BY_ID8 && sh) {
+                    uintptr_t *words = dispatch_words(jt, ip);
+                    if (*words != (uintptr_t)&&L_canonical_read && (words[2] >> 32) <= 4u) {
+                        words[4] = (uintptr_t)(e - ics[sh_u8].entries);
+                        *words = (uintptr_t)&&L_read_PIC_PROTO_OVERFLOW;
+                    }
+                }
+#endif
                 uint32_t ov_off, ov_len, sv;
                 memcpy(&ov_off, cage + e->aux_u32 + 8, 4);
                 if (__builtin_expect(ov_off != 0u, 1)) {
@@ -715,6 +764,15 @@ L_get_by_id_body: {
                     }
                 }
             } else if (kind == PIC_ABSENT && (ke >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                if (*ip == OP_GET_BY_ID8 && sh) {
+                    uintptr_t *words = dispatch_words(jt, ip);
+                    if (*words != (uintptr_t)&&L_canonical_read && (words[2] >> 32) <= 4u) {
+                        words[4] = (uintptr_t)(e - ics[sh_u8].entries);
+                        *words = (uintptr_t)&&L_read_PIC_ABSENT;
+                    }
+                }
+#endif
                 regs[dst] = ETAG_UNDEFINED;
                 NEXT_AT(sh_next);
             } else {
@@ -741,6 +799,14 @@ L_get_by_id_body: {
             uint8_t ic = is8 ? ip[4] : ip[5];
             uint64_t sv_val;
             if (ibex_try_get_non_obj_cell(vm, cage, obj, ohdr, atom, &ics[ic], &sv_val)) {
+#ifdef IBEX_DIRECT_DISPATCH
+                if (is8 && (sv_val & PTAG_MASK) == PTAG_OBJECT) {
+                    uintptr_t *words = dispatch_words(jt, ip);
+                    if (*words != (uintptr_t)&&L_canonical_read) {
+                        *words = (uintptr_t)&&L_method_value;
+                    }
+                }
+#endif
                 regs[dst] = sv_val;
                 NEXT_AT(ip + OP_LENGTHS[*ip]);
             }
@@ -751,6 +817,14 @@ L_get_by_id_body: {
         uint8_t ic = is8 ? ip[4] : ip[5];
         uint64_t sv_val;
         if (ibex_try_get_by_id_prim(vm, cage, ov, atom, &ics[ic], &sv_val)) {
+#ifdef IBEX_DIRECT_DISPATCH
+            if (*ip == OP_GET_BY_ID8 && (ov & PTAG_MASK) == PTAG_STRING) {
+                uintptr_t *words = dispatch_words(jt, ip);
+                if (*words != (uintptr_t)&&L_canonical_read && (words[2] >> 32) <= 4u) {
+                    *words = (uintptr_t)&&L_string_read;
+                }
+            }
+#endif
             regs[dst] = sv_val;
             NEXT_AT(ip + OP_LENGTHS[*ip]);
         }
