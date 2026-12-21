@@ -467,6 +467,55 @@ thread_local! {
 
 #[cfg(all(test, target_os = "macos"))]
 #[test]
+fn nested_construction_keeps_live_initializers_and_fuel_pauses() {
+    use super::{call::CONSTRUCT_ARITIES, packed::tests::run};
+    let src = r#"
+      function Point(){ this.init.apply(this,arguments); }
+      Point.prototype.init=function(x,y,z){ this.x=x; this.y=y||0; this.z=z; };
+      var Types={Point:Point};
+      function Row(){ this.init.apply(this,arguments); }
+      Row.prototype.init=function(){ this.point=new Types.Point(0,0,0); };
+      function score(x){ return x*2; }
+      function make(x,f) {
+        var row=new Row();
+        var n=f(x);
+        if(n<=0) return row;
+        var y=(n+1)*(x+2)-3;
+        row.key=x;
+        row.value=y;
+        return row;
+      }
+      var first=make(3,score);
+      first.point.x=9;
+      for(var i=0;i<80;i++) {
+        var next=make(i%5,score);
+        if(!Object.is(next.point.x,0) || next.point===first.point) throw i;
+      }
+      print(first.point.x, next.value, next.point instanceof Point);
+      Point.prototype.init=function(x,y,z){ this.x=17; };
+      print(make(1,score).point.x);
+      Point.prototype.init.apply=function(obj,args){ obj.x=23; };
+      print(make(2,score).point.x);
+      Types.Point=function(){ this.x=42; };
+      print(make(3,score).point.x);
+      Object.defineProperty(Types,"Point",{get:function(){throw "changed";}});
+      try{ make(4,score); }catch(e){ print(e); }
+      Row.prototype.init=function(){ this.point=null; };
+      print(make(5,score).point);
+    "#;
+    CONSTRUCT_ARITIES.set(0);
+    for step in [1, 4, 5, 7, 19, 53, u64::MAX] {
+        let expected = run(src, step, false);
+        assert!(expected.0.contains("9 51 true") && expected.0.contains("changed"));
+        assert_eq!(run(src, step, true), expected, "step {step}");
+    }
+    if std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none() {
+        assert_ne!(CONSTRUCT_ARITIES.get() & 1, 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
 fn early_return_keeps_the_constructed_result_and_writes_once() {
     use super::packed::tests::run;
     let src = r#"

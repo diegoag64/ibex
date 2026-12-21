@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Nested construction on macOS ARM64](#nested-constructors-on-macos-arm64) reduced fixed RayTrace CPU time by **2.65%** from `c92fbc75` and **14.62%** from `4e00e064`. The upstream score improved by **3.41%** from the parent. Ibex still trailed both Bun and Node in the median scores.
+
 The interpreter reduced MiniSearch CPU time by **6.26%** from `530ecd6e` and **37.71%** from the [fixed baseline](https://github.com/expo/ibex/commit/4e00e064). MiniSearch still lost to at least one peer in 99 of 100 rounds. Without JIT, DeltaBlue took **1.92% more CPU** in a two-way repeat. A later three-way repeat was inconclusive.
 
 ## Where ARM64 JIT work pays off
@@ -54,3 +56,47 @@ MiniSearch still trailed both peers. The Exact shop page already led both on the
 The x86-64 JIT executable on 450b matched the parent byte for byte. Against the fixed JIT baseline, 24 application pairs gave −0.11% CPU [−0.62, +0.34] and six fixed suite pairs gave −0.51% [−0.85, +0.47]. On D the ARM64 JIT builds matched in loadable code and data after excluding the Mach-O UUID and link metadata. See `interpreterRowLayout` and `jitCostBreakdown` in the [raw measurements](results-js-engines-20261220.json) for hashes, fuel, answers, launch order and timings.
 
 All 244 VM library tests passed, including a stepped fuel test alternating two loop sites. The focused test passed under GC stress. All three out-of-memory and fuel tests passed. Forty extra cases matched Bun and Node on output and the parent on output and fuel.
+
+## Nested constructors on macOS ARM64
+
+RayTrace creates a result object whose initializer creates a second object with three zero fields. If argument layouts for both arities have warmed up, the compact JIT call now checks both constructors, the live initializer methods and the field transitions before allocating either object. It checks room for all four guest frames and 128 nursery bytes together. A failed check resumes ordinary construction with the original callee and fuel. This works for any matching pair of forwarding constructors.
+
+A separate instrumented run counted 5,952,704 successful pairs in 5,954,256 zero-argument probes on fixed RayTrace. The mutation test’s warmup took the fast path 22 times in 23 probes. All 36 extra cases agreed with Bun and Node on output and with the parent on fuel. The cases covered replaced constructors and methods, own `apply` properties, proxies and throwing accessors. On M6 E all 256 compiler tests, 300 VM tests and three out-of-memory and fuel tests passed. The new test compared outputs and pause boundaries at seven fuel settings and passed under GC stress. On 450b all 887 compiler tests, 294 VM tests and three out-of-memory and fuel tests passed.
+
+### Fixed work and upstream scores
+
+These measurements compare release builds on M6 D and F to [`c92fbc75`](https://github.com/expo/ibex/commit/c92fbc751fe371846531b65b0c2fa3ee5225bf71) and the original `4e00e064` baseline. We reused the JIT binaries from `530ecd6e` after verifying that the interpreter change left the executable code unchanged. The two Minis ran identical copies of the new binary. An independent build on E matched it byte for byte.
+
+| Measure | Rounds per Mini | From parent | From fixed baseline |
+| --- | ---: | ---: | ---: |
+| RayTrace process CPU | 24 | −2.65% [−3.77, −0.40] | −14.62% [−15.48, −12.16] |
+| DeltaBlue process CPU | 24 | −0.14% [−1.09, +1.22] | −39.40% [−40.01, −38.87] |
+| Eight fixed workloads, total CPU | 9 | −0.99% [−1.64, +0.04] | −20.28% [−20.64, −19.41] |
+| 13 applications, total CPU | 30 | −0.14% [−0.36, −0.08] | −0.35% [−0.53, −0.20] |
+| Upstream RayTrace score, higher is better | 15 | +3.41% [+2.49, +3.82] | +16.88% [+14.20, +17.22] |
+
+Each row reports median paired changes and 95% intervals from 4,000 resamples of complete launch rotations within each host. CPU totals compare the sum in each round. The first two rows come from a separate run of just those two workloads. In that run, RayTrace wall time changed by −2.50% [−3.88, +1.33] from the parent. Separate counter runs measured 3.48% fewer retired instructions on RayTrace.
+
+The upstream harness ran only RayTrace, rotating all five engines. The new median score was **49,308**, against 47,470 for the parent, 42,142 for the baseline, 344,539 for [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0) and 249,080 for [Node 26.15.1](https://nodejs.org/dist/index.json). Ibex beat both in **0 of 30 rounds**.
+
+### Why the argument layout check matters
+
+The first version attempted this optimization on every zero-argument construction from the compact JIT entry. Fixed DeltaBlue made 1,254,276 unsuccessful attempts in an instrumented run. In 42 pairs per Mini on D and F, that version increased CPU time by 1.20% [+0.58, +2.02]. Both calls in the specialization require cached argument layouts, one for zero arguments and one for three. Testing for those layouts first eliminated every DeltaBlue probe while preserving all successful RayTrace pairs. DeltaBlue's instruction cost fell from +0.70% to +0.02%.
+
+A separate three-way repeat on E measured −3.30% [−5.29, +1.54] CPU for DeltaBlue against the parent in 24 rounds. Across Prettier, React TSX, access logs and the position feed, total CPU changed by −1.49% [−4.00, +1.12] in 72 rounds on E.
+
+### What the x86 backend can reuse
+
+The x86-64 JIT executable on 450b and the ARM64 interpreter without JIT matched their respective parents byte for byte. Against the fixed JIT baseline on 450b, application CPU changed −0.16% [−0.85, +0.45] across 24 pairs. The eight fixed workloads together used 0.75% less CPU across six pairs.
+
+On 450b we changed one runtime option at a time, then disabled both optimizations. Each of 16 rounds ran all four configurations on the same fixed RayTrace input. All answers and fuel charges matched.
+
+| Change to the x86-64 JIT | CPU time relative to default |
+| --- | ---: |
+| Repeat the full forwarding checks on each call | +19.05% [+17.10, +19.75] |
+| Repeat the common part of the parent and child property lookup | +8.76% [+4.68, +12.77] |
+| Disable both optimizations | +22.36% [+18.58, +27.49] |
+
+The x86 backend can keep a previously checked constructor identity and revalidate the live data slots. It can also keep the checked object that owns both constructors when no call, mutation or collection intervenes. The new ARM64 path still walks the property chain again. The 450b results justify testing this reuse on ARM64. The size of any ARM64 gain remains unknown.
+
+See `armNestedForwarding` in the [raw measurements](results-js-engines-20261220.json) for the hashes, samples, fuel, answers and runtime flags.

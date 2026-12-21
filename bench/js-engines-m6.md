@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 21, 2026, [checking both constructors before allocation](js-engines-20261221.md#nested-constructors-on-macos-arm64) reduced fixed RayTrace CPU by 2.65% from `c92fbc75` and raised its upstream score 3.41%. The eight fixed workloads together used 20.28% less CPU than `4e00e064` on macOS ARM64 with JIT. Application CPU fell 0.35% from that baseline.
+
 On December 21, 2026, [reusing verified edit distance rows](js-engines-20261221.md) cut MiniSearch CPU time by 6.26% from `530ecd6e` and 37.71% from `4e00e064` without JIT. All 13 applications together used 11.50% less CPU than the fixed baseline. DeltaBlue showed a possible regression. The report also compares ARM64 and x86-64 JIT coverage.
 
 On December 21, 2026, [short-circuit field tests on macOS ARM64](#short-circuit-field-tests-on-macos-arm64) cut isolated DeltaBlue CPU time by 1.49% from `6ff89f02` and 39.74% from `4e00e064`. Across all eight fixed workloads, CPU time fell 19.65% from the fixed baseline. The 13 applications showed no clear aggregate change. NavierStokes took 0.74% more CPU than the parent in a repeat on two Minis.

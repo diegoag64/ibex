@@ -568,12 +568,14 @@ int32_t ibex_jit_compact_construct(VmState *vm, CallFrame *fp, FuncExecMeta *fm,
     uint32_t pc, uint32_t post_pc, uint64_t cv, const uint64_t *args, uint32_t argc,
     uint8_t dst, uint64_t *out_ret) {
 #if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
-    if (argc == 3u) {
-        uint32_t off = ibex_init_triple(vm, fp, cv, args);
+    /* Both forwarded calls require a warm arguments layout. Skip the
+     * probe when the program has never used one of those arities. */
+    if (argc == 3u || (!argc && vm->args_shapes[0] && vm->args_shapes[3])) {
+        uint32_t off = argc ? ibex_init_triple(vm, fp, cv, args) : ibex_init_nested(vm, fp, cv);
         if (off) {
             vm->fp = fp;
             vm->cur_ip = fm->code + pc;
-            vm->fuel_budget_left -= 2u;
+            vm->fuel_budget_left -= argc ? 2u : 4u;
             *out_ret = PTAG_OBJECT | off;
             return DISPATCH_OK;
         }

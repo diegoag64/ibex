@@ -325,6 +325,44 @@ IBEX_ALWAYS_INLINE uint32_t init_global_ctor(
     return owner;
 }
 
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0007.019#2.2 — preflight both forwarded initializers before
+ * publishing either receiver. Each nibble in 0x111 represents LoadZero. */
+uint32_t ibex_init_nested(VmState *vm, CallFrame *fp, uint64_t cv) {
+    uint8_t *cage = vm->cage_base;
+    uint32_t off = vm->nursery_ptr, id, shape, proto, final;
+    if (!off || off > vm->nursery_end || vm->nursery_end - off < 128u || vm->fuel_budget_left <= 4u ||
+        vm->aot_depth >= IBEX_AOT_MAX_DEPTH || !vm->jit_fns || vm->frames_end - fp <= 4) return 0;
+    const FuncExecMeta *ctor = ctor_target(vm, cage, cv, &id, &shape, &proto);
+    size_t left = (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs));
+    if (!ctor || ctor->init_kind != INIT_FORWARD || ctor->aot_fn || !ctor->code || vm->jit_fns[id] ||
+        left < ctor->num_regs) return 0;
+    left -= ctor->num_regs;
+    const FuncExecMeta *parent = init_forward_plan(vm, cage, ctor, shape, fp + 1, 0, left, 5u, &final);
+    if (!parent || parent->init_kind != INIT_NESTED || parent->init_data != 0x111u) return 0;
+    const PicEntry *add = parent->ics[parent->num_ics - 1].entries;
+    if (add->shape_id != shape || add->slot != 0u ||
+        add->kind_epoch != ((vm->proto_epoch << 8) | PIC_ADD_INLINE)) return 0;
+    uint32_t owner = init_global_ctor(vm, cage, parent->ics, parent->num_ics - 1u);
+    if (!owner) return 0;
+    uint32_t child_shape, child_proto;
+    const FuncExecMeta *child = ctor_target(vm, cage, PTAG_OBJECT | owner, &id, &child_shape, &child_proto);
+    if (!child || !child->code || child->aot_fn || vm->jit_fns[id] || child->init_kind != INIT_FORWARD) return 0;
+    size_t regs = child->num_regs < 3u ? 3u : child->num_regs;
+    left -= parent->num_regs;
+    if (left < regs) return 0;
+    const FuncExecMeta *target = init_forward_plan(vm, cage, child, child_shape, fp + 3, 3u, left - regs, 3u, &final);
+    if (!target || target->init_kind == INIT_NESTED) return 0;
+    uint8_t *inst = ctor_allocate(vm, cage, add->aux_u32, proto);
+    uint8_t *nested = ctor_allocate(vm, cage, final, child_proto);
+    const uint32_t zero[] = {STAG_SMI, STAG_SMI, STAG_SMI};
+    memcpy(nested + OFF_OBJ_SLOTS, zero, sizeof zero);
+    uint32_t offset = off + 64u;
+    memcpy(inst + OFF_OBJ_SLOTS, &offset, 4);
+    return off;
+}
+#endif
+
 /* @ref LLP 0007.019#2.2 — no effects until a complete nested initialization.
  * An empty literal list can call only the native Array constructor. */
 static __attribute__((noinline)) uint32_t init_nested(
