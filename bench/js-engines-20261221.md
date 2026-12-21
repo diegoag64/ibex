@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Full results against Bun and Node](#full-comparison-after-inlining-nested-construction) cover all eight V8-v7 workloads and 13 applications. The strongest new lead since baseline was the ARM64 JIT position feed, winning **54 of 64 rounds**.
+
 [Inlining nested construction](#inlining-nested-construction-on-macos-arm64) brought the cumulative fixed V8-v7 CPU reduction to **21.41%** on the two M6 Minis with JIT. Fixed RayTrace used **17.50% less CPU** than `4e00e064`. It still lost all 30 rounds against Bun and Node. Total application CPU was unchanged within measurement uncertainty.
 
 [Nested construction on macOS ARM64](#nested-constructors-on-macos-arm64) reduced fixed RayTrace CPU time by **2.65%** from `c92fbc75` and **14.62%** from `4e00e064`. The upstream score improved by **3.41%** from the parent. Ibex still trailed both Bun and Node in the median scores.
@@ -139,3 +141,105 @@ The application suite showed no cumulative improvement. React DOM CPU rose +0.82
 The interpreter and JIT matched on output and pause points at seven fuel budgets. Both Minis also passed 36 mutation cases against the parent, the interpreter, Bun and Node, including replaced methods, getters and proxies. On E all 256 compiler and 300 VM tests passed, including a separate focused run under GC stress. On 450b all 887 compiler and 294 VM tests passed. Both platforms passed the three allocation and fuel tests and Clippy. The 450b executable matched the parent byte for byte. Its cumulative CPU changes were +0.22% [−0.71, +0.39] on fixed V8 work and −0.09% [−0.58, +0.30] on applications.
 
 See `armNestedInline` in the [raw measurements](results-js-engines-20261220.json) for the answers, fuel, hashes, launch order, control runs and individual results.
+
+## Full comparison after inlining nested construction
+
+On [`2978952a`](https://github.com/expo/ibex/commit/2978952a630e175dcd902f508cc5230817248941), Ibex led both peers by median on **3/8 V8-v7 workloads and 4/13 applications** with JIT on ARM64. On x86-64 the counts were **5/8 and 3/13**. The ARM64 interpreter led on **3/13 applications**.
+
+Baseline is [`4e00e064`](https://github.com/expo/ibex/commit/4e00e064809260b5a273c24989a5d0aaaa917743). We checked [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0) and [Node 26.15.1](https://nodejs.org/dist/index.json) against their release listings. Each engine took each launch position once per four-round rotation. **Bold** marks a better Ibex median than both peers. Wins count rounds beating both peers on the same host. The overall score is separate from the eight workload counts.
+
+The clearest new application lead since baseline was the ARM64 JIT position feed. Its paired execution time fell **22.77%** (95% interval 21.06% to 24.63% less time). Wins over both peers rose from **28 to 54 of 64** rounds. The ARM64 interpreter also moved ahead on Hono by median, but the paired interval against Bun included a tie. On 450b the lead on Exact shop and the loss on React TSX were both too close to call. The paired intervals compare each launch to the corresponding launch in the same round. The change between pooled medians can differ. The intervals use 4,000 resamples of complete rotations within each host.
+
+### V8-v7 scores
+
+Higher is better. The upstream suite ran four times per engine per host. We pooled M6 D and F for ARM64 and used 450b (R) for x86-64. The one-minute load averages at launch ranged widely (D 6.8–14.9, F 6.8–26.5, R 1.0–1.5). These scores describe those runs. Use the paired fixed-work measurements above for changes to the engine.
+
+ARM64's median overall score was below baseline despite the fixed-work CPU gains. Splay led by median but won only three of eight rounds. On 450b, RegExp moved ahead of Bun and Node in all four rounds. Richards lost all four, trailing Bun by 3.7% in median score. The full suite and the isolated RayTrace score above measure different runs.
+
+#### macOS ARM64 with JIT
+
+| V8-v7 | Baseline | Ibex | Bun | Node | Wins / 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Richards | 11,242 | 15,232.5 | 74,385 | 67,490 | 0 |
+| DeltaBlue | 13,094.5 | 13,739.5 | 110,533 | 169,073.5 | 0 |
+| Crypto | 35,850 | 34,473.5 | 101,819 | 69,015.5 | 0 |
+| RayTrace | 34,224 | 32,728 | 224,476 | 181,704 | 0 |
+| EarleyBoyer | 27,209 | 22,459 | 129,775.5 | 145,000 | 0 |
+| RegExp | 53,201.5 | **46,823.5** | 38,567.5 | 23,183.5 | 7 |
+| Splay | 55,141 | **52,932.5** | 51,273.5 | 31,928 | 3 |
+| NavierStokes | 84,324.5 | **83,658** | 61,746.5 | 68,304.5 | 5 |
+| Score | 32,109.5 | 31,118 | 83,815 | 74,197 | 0 |
+
+#### Linux x86-64 with JIT
+
+| V8-v7 | Baseline | Ibex | Bun | Node | Wins / 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Richards | 46,470 | 46,222.5 | 47,982.5 | 38,366.5 | 0 |
+| DeltaBlue | 97,910.5 | **98,367** | 65,397.5 | 90,968.5 | 4 |
+| Crypto | 57,735 | **57,975.5** | 53,170.5 | 48,198 | 4 |
+| RayTrace | 76,404 | 76,441 | 108,852 | 104,597 | 0 |
+| EarleyBoyer | 55,494.5 | 56,116.5 | 72,777.5 | 71,749.5 | 0 |
+| RegExp | 18,465.5 | **19,028** | 18,619 | 10,425.5 | 4 |
+| Splay | 45,317.5 | **46,360.5** | 26,048.5 | 30,557.5 | 4 |
+| NavierStokes | 69,194 | **69,045.5** | 42,993 | 48,232 | 4 |
+| Score | 53,235 | **53,623** | 47,947.5 | 45,073.5 | 4 |
+
+### Application execution times
+
+Lower is better. Values are median milliseconds measured inside each application over 32 rounds per host and engine. The last three rows measure an average per iteration over eight iterations following two warmups. Ibex runs bytecode and the other engines load source. Startup-inclusive wall times, answer checks, hashes and paired ratios are in `dec21PeerCheck` in the [raw measurements](results-js-engines-20261220.json).
+
+#### M6 D and F with JIT
+
+| Application | Baseline | Ibex | Bun | Node | Wins / 64 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 8.725 | 8.337 | 6.705 | 13.365 | 20 |
+| react-dom-ssr | 20.637 | 20.153 | 13.613 | 19.060 | 5 |
+| edge-api-hono | 3.766 | **3.909** | 4.317 | 4.916 | 43 |
+| graphql-engine | 27.723 | 27.606 | 22.547 | 23.994 | 13 |
+| search-etl-minisearch | 24.057 | 23.932 | 22.563 | 30.175 | 23 |
+| css-linter-postcss | 17.782 | 17.831 | 10.963 | 13.109 | 1 |
+| prettier-format-js | 68.319 | 67.751 | 46.565 | 45.658 | 1 |
+| async-sse-pipeline | 3.732 | 3.101 | 2.785 | 4.133 | 20 |
+| protocols-msgpack-xml-csv | 33.854 | 34.970 | 19.483 | 24.767 | 3 |
+| spatial-delaunay-rbush | 19.944 | 19.896 | 14.091 | 19.629 | 5 |
+| exact3-shop-page | 0.1579 | **0.1798** | 0.2128 | 0.4305 | 44 |
+| server-access-log | 0.4072 | **0.4031** | 0.4785 | 0.7881 | 52 |
+| server-position-feed | 0.6049 | **0.4383** | 0.5230 | 0.9584 | 54 |
+
+#### 450b with JIT
+
+| Application | Baseline | Ibex | Bun | Node | Wins / 32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 12.919 | 12.952 | 12.921 | 29.803 | 18 |
+| react-dom-ssr | 42.559 | 42.916 | 30.972 | 39.416 | 0 |
+| edge-api-hono | 11.179 | 11.259 | 9.465 | 13.609 | 2 |
+| graphql-engine | 46.046 | **46.145** | 48.005 | 50.740 | 20 |
+| search-etl-minisearch | 44.258 | 43.987 | 41.616 | 58.430 | 5 |
+| css-linter-postcss | 30.399 | 30.404 | 22.328 | 30.692 | 0 |
+| prettier-format-js | 119.393 | 119.103 | 101.407 | 99.802 | 0 |
+| async-sse-pipeline | 8.050 | 7.933 | 5.920 | 9.216 | 1 |
+| protocols-msgpack-xml-csv | 53.525 | 53.556 | 39.179 | 53.966 | 0 |
+| spatial-delaunay-rbush | 26.775 | 26.898 | 21.870 | 34.721 | 0 |
+| exact3-shop-page | 0.4687 | **0.4412** | 0.4549 | 0.7565 | 16 |
+| server-access-log | 1.048 | **0.9786** | 1.189 | 1.974 | 31 |
+| server-position-feed | 1.208 | 1.216 | 0.9964 | 1.748 | 0 |
+
+#### M6 E without JIT
+
+This build excludes the JIT. E ran the same interpreter as the parent because the latest change only affects the ARM64 JIT. Exact shop measures JavaScript data processing on a Mac. Phone performance remains unverified at this revision.
+
+| Application | Baseline | Ibex | Bun | Node | Wins / 32 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| react-tsx-native | 8.623 | 8.806 | 6.483 | 13.293 | 5 |
+| react-dom-ssr | 22.077 | 19.585 | 13.699 | 18.250 | 1 |
+| edge-api-hono | 4.433 | **4.054** | 4.264 | 4.855 | 18 |
+| graphql-engine | 29.466 | 28.690 | 22.375 | 23.879 | 0 |
+| search-etl-minisearch | 50.802 | 31.790 | 21.906 | 30.908 | 3 |
+| css-linter-postcss | 19.955 | 17.567 | 10.245 | 11.264 | 0 |
+| prettier-format-js | 73.701 | 67.032 | 42.741 | 43.385 | 0 |
+| async-sse-pipeline | 3.842 | 3.699 | 2.934 | 4.180 | 3 |
+| protocols-msgpack-xml-csv | 43.479 | 39.684 | 19.428 | 21.973 | 0 |
+| spatial-delaunay-rbush | 31.775 | 31.766 | 12.143 | 15.169 | 0 |
+| exact3-shop-page | 0.2045 | **0.1825** | 0.2119 | 0.3517 | 27 |
+| server-access-log | 0.4378 | **0.4413** | 0.4717 | 0.7945 | 21 |
+| server-position-feed | 0.7067 | 0.6938 | 0.5134 | 0.8914 | 5 |
