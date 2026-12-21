@@ -207,6 +207,17 @@ fn edit_distance_keeps_wrapping_aliases_and_fuel_pauses() {
         "let v = a[lower + i + 1] = Math.min(sub, del, ins);",
         "let v = Math.min(sub, del, ins); a[lower + i + 1] = v;",
     );
+    // Alternate two loop PCs in one dispatch. An extra parameter shifts
+    // every register in the second row, which also uses the other store order.
+    let (other, _) = separate.split_once("    const a =").unwrap();
+    let other = other.replace("function row(", "function second(unused, ");
+    let alternating = other + &source.replace(
+        "row(a, \"letters\", \"e\", 0, 8, 0, 7, 300);",
+        r#"{
+            if (i & 1) second(null, a, "letters", "e", 0, 8, 0, 7, 300);
+            else row(a, "letters", "e", 0, 8, 0, 7, 300);
+        }"#,
+    );
     // Mismatch is a boolean, so this conversion agrees for every cell.
     let scalar = source.replace("(+mismatch)", "(mismatch ? 1 : 0)");
     let expected = run(&scalar, u64::MAX).0;
@@ -219,7 +230,7 @@ fn edit_distance_keeps_wrapping_aliases_and_fuel_pauses() {
     for step in [1, 2, 3, 5, 11, u64::MAX] {
         let reference = run(&scalar, step);
         assert_eq!(reference.0, expected);
-        for src in [source, &separate] {
+        for src in [source, &separate, &alternating] {
             assert_eq!(run(src, step), reference, "step {step}");
         }
     }

@@ -1,5 +1,7 @@
 # JavaScript engines on an M6 Mac mini
 
+On December 21, 2026, [reusing verified edit distance rows](js-engines-20261221.md) cut MiniSearch CPU time by 6.26% from `530ecd6e` and 37.71% from `4e00e064` without JIT. All 13 applications together used 11.50% less CPU than the fixed baseline. DeltaBlue showed a possible regression. The report also compares ARM64 and x86-64 JIT coverage.
+
 On December 21, 2026, [short-circuit field tests on macOS ARM64](#short-circuit-field-tests-on-macos-arm64) cut isolated DeltaBlue CPU time by 1.49% from `6ff89f02` and 39.74% from `4e00e064`. Across all eight fixed workloads, CPU time fell 19.65% from the fixed baseline. The 13 applications showed no clear aggregate change. NavierStokes took 0.74% more CPU than the parent in a repeat on two Minis.
 
 On December 21, 2026, [inlining indexed method calls on macOS ARM64](#indexed-method-calls-on-macos-arm64) cut isolated Richards CPU time by 12.22% and raised its upstream score by 12.22% in separate runs. Across the eight fixed V8-v7 workloads, CPU time fell 19.75% from `4e00e064`. The 13 applications showed no clear aggregate change.

@@ -522,7 +522,7 @@ L_add_after_one:
 #if defined(__aarch64__) && !defined(IBEX_JIT)
                 if (rel == ROW_ENTER && ip[OP_LEN_JLESS8] == OP_JMP8) {
                     if (ip[OP_LEN_JLESS8 + 1] == ROW_EXIT) {
-                        const uint8_t *next = distance_row(vm, cage, ics, regs, ip, &budget);
+                        const uint8_t *next = distance_row(vm, cage, ics, regs, ip, &budget, &distance_plan);
                         NEXT_AT(next);
                     }
                     if (ip[ROW_ENTER] == OP_GET_BY_ID8 && ip[OP_LEN_JLESS8 + 1] == WRITE_EXIT) {

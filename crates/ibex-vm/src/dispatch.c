@@ -1026,12 +1026,7 @@ __attribute__((aligned(64)))
 #endif
 #endif
 int32_t ibex_dispatch_enter(
-    VmState *vm,
-    const uint8_t *ip,
-    uint64_t *regs,
-    uint8_t *cage,
-    Pic4 *ics,
-    uint32_t budget
+    VmState *vm, const uint8_t *ip, uint64_t *regs, uint8_t *cage, Pic4 *ics, uint32_t budget
 ) {
     CallFrame *fp = vm->fp;
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
@@ -1039,6 +1034,8 @@ int32_t ibex_dispatch_enter(
     uint32_t frame_id, frame_size, frame_argc;
     uint64_t *frame_regs;
     const uint8_t *frame_code;
+#elif defined(__aarch64__) && !defined(IBEX_JIT)
+    DistancePlan distance_plan = {0};
 #endif
     uint32_t slow_fn_id = 0u;
     uint64_t slow_callee = ETAG_UNDEFINED, slow_this = ETAG_UNDEFINED;
