@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Deferring ARM64 wrapper frames](#deferring-arm64-wrapper-frames) on `1b2c5076` cut fixed Richards CPU by **5.14%** against the parent. Since `4e00e064`, the ARM64 JIT used **26.89% less CPU** on the eight fixed V8 workloads. Application time with JIT remains close to baseline.
+
 [Reusing JSON layouts, decimal strings and Map positions](#reusing-json-layouts-decimal-strings-and-map-positions) on `43d2f7cf` cut Exact shop’s timed work **9.33% on 450b and 5.78% on M6** with JIT. MiniSearch CPU fell **6.11%** on the ARM64 interpreter. The JIT won **3/8 V8-v7 and 4/13 applications** on ARM64 and **6/8 and 3/13** on 450b by majority against both peers.
 
 [Paired appends and JSON records](#paired-appends-and-json-records-on-arm64) cut ARM64 DeltaBlue CPU by **2.60%** across two experiments and Exact shop’s timed work by **1.72%** without JIT. Since `4e00e064`, ARM64 fixed V8-v7 CPU fell **27.3%** with JIT and application CPU fell **12.18%** without JIT. Ibex won a majority of rounds against both peers on **3/8 V8 workloads and 4/13 applications** with JIT on ARM64 and **6/8 and 3/13** on 450b.
@@ -1363,3 +1365,77 @@ The final ARM64 interpreter passed 249 VM tests. JIT builds passed 308 on ARM64 
 Continuing is worthwhile for the interpreter and for one specific JIT experiment. On ARM64 Node still scored 6.24× as high as Ibex on DeltaBlue and Bun scored 6.84× as high on RayTrace. The JIT's cumulative improvement on fixed V8 work has yet to produce a broad application gain. Prioritize a guarded loop with several call targets and measure its effect on Richards, DeltaBlue and real application callers. Require a reduction in elapsed time before shipping it.
 
 See [sharedRecordsAndMap in the raw results](./results-js-engines-20261221.json) for the individual times, scores, build hashes, rejected trials, compiler observations and checking scripts.
+
+## Deferring ARM64 wrapper frames
+
+On macOS ARM64, [`1b2c5076`](https://github.com/expo/ibex/commit/1b2c50766a00a8f5c0561ec3064e84928776a43e) lets the JIT finish a chain of method calls without setting up a visible frame for the forwarding method. It checks space for the largest inline path once. If a method changes or a child needs to run separately, the JIT finishes the frame before entering that code. A pause still leaves the guest stack and fuel counter ready for resumption. [LLP 0032.002 §2.2](../llp/0032.002-mixed-tier-call-contract-and-inline-pics.rfc.md#22) describes the checks.
+
+### Richards
+
+Delaying just the register fill and frame publication changed CPU by +0.14% [−0.09%, +5.84%] in 15 rounds on D. Checking the whole chain together saved 4.16% in a first 60 rounds on D and F. We repeated the test with the final binary for 42 rounds on each machine.
+
+| Final Richards comparison | Change in CPU and 95% interval |
+|---|---:|
+| Previous main `e7d59e2b` | −5.14% [−8.80%, −1.48%] |
+| Same executable with `IBEX_JIT_NO_VIRTUAL_WRAPPER=1` | −5.96% [−9.17%, −2.38%] |
+
+Retired instructions fell 3.71% on D and 3.72% on F. Of 17 compiled functions, only the scheduler changed in the code captured on E and F. Its hot code shrank from 9,904 to 9,504 bytes.
+
+### Fixed work and regression checks
+
+The comparison uses identical bytecode, expected answers and fuel totals. D and F each ran six rounds of all eight fixed workloads and 18 rounds of the 13 applications. Each figure is the median paired change in total process CPU. The 95% intervals resample complete rotations within each host. Other builds were active on the minis.
+
+| ARM64 JIT | From previous main | From fixed baseline `4e00e064` |
+|---|---:|---:|
+| V8-v7 | +2.59% [−1.83%, +6.84%] | −26.89% [−27.90%, −25.02%] |
+| Applications | −0.96% [−6.00%, +2.34%] | −1.15% [−5.04%, +3.21%] |
+
+The short suite run put EarleyBoyer up 5.09% and NavierStokes up 8.10% against the parent. Retired instructions changed by less than 0.05% on both machines. On E and F all 16 captured EarleyBoyer functions and all nine NavierStokes functions matched byte for byte with the optimization on, off and in the parent. In 24 more rounds per machine the changes from the parent were −1.21% [−3.49%, +1.13%] and +0.23% [−2.63%, +6.30%], respectively.
+
+The release executable on 450b matched the previous main by SHA-256. It passed three fixed rounds and six application rounds. ARM64 passed 265 compiler tests and 10 integration tests. On x86-64 the counts were 887 and 11. Both passed Clippy. All 11 ARM64 forwarding tests also passed with collection stress and separately with deferred frames disabled. The extended test replaces the wrapper method and compares output and pause points across twelve fuel budgets.
+
+### Competition on the shared M6 minis
+
+Bun 1.5.0 and Node 26.15.1 were the latest stable releases checked on December 21. These upstream V8-v7 scores are medians from three rounds each on D and F. Higher scores win. A win requires beating both peers in the same round.
+
+| V8-v7 | Ibex | Bun | Node | Wins / 6 |
+|---|---:|---:|---:|---:|
+| Richards | 18,147 | 68,733 | 51,244.5 | 0 |
+| DeltaBlue | 22,185.5 | 99,864.5 | 136,649.5 | 0 |
+| Crypto | 32,722.5 | 89,856 | 58,377.5 | 0 |
+| RayTrace | 33,377.5 | 205,199 | 166,312.5 | 0 |
+| EarleyBoyer | 23,384 | 99,122 | 97,089.5 | 0 |
+| RegExp | 40,857.5 | 26,440 | 18,629 | 5 |
+| Splay | 46,715 | 42,792.5 | 37,011.5 | 2 |
+| NavierStokes | 77,168 | 52,899 | 54,435.5 | 6 |
+| Score | 32,642.5 | 72,943.5 | 64,719.5 | 0 |
+
+For applications, E ran 30 rounds including the current and baseline interpreter builds. A second comparison on E and F ran 30 rounds each with the previous JIT in place of the two interpreters. These are median internal milliseconds from the second comparison. Lower times win. The last column gives the current interpreter’s wins from the first comparison.
+
+| Application | JIT | Bun | Node | JIT wins / 60 | Interpreter wins / 30 |
+|---|---:|---:|---:|---:|---:|
+| react-tsx-native | 8.914 | 7.965 | 16.674 | 21 | 13 |
+| react-dom-ssr | 24.859 | 20.137 | 22.627 | 10 | 3 |
+| edge-api-hono | 4.369 | 5.803 | 5.998 | 46 | 24 |
+| graphql-engine | 30.706 | 31.563 | 31.486 | 16 | 5 |
+| search-etl-minisearch | 28.499 | 32.126 | 43.585 | 29 | 10 |
+| css-linter-postcss | 19.986 | 16.259 | 15.533 | 9 | 1 |
+| prettier-format-js | 74.272 | 54.108 | 55.653 | 6 | 3 |
+| async-sse-pipeline | 3.496 | 2.742 | 5.382 | 13 | 14 |
+| protocols-msgpack-xml-csv | 40.059 | 27.443 | 34.071 | 2 | 0 |
+| spatial-delaunay-rbush | 20.973 | 14.912 | 21.250 | 9 | 0 |
+| exact3-shop-page | 0.191 | 0.294 | 0.530 | 47 | 25 |
+| server-access-log | 0.434 | 0.474 | 0.868 | 50 | 25 |
+| server-position-feed | 0.466 | 0.607 | 1.121 | 44 | 10 |
+
+The JIT won a strict majority on **2/8 V8-v7 and 4/13 applications**. The interpreter won **3/13 applications**. Splay won two of six rounds, down from four in the preceding comparison. Its fixed work changed −1.59% [−5.32%, +1.33%] from the parent. With high background load and six observations, the change in wins is inconclusive. MiniSearch won 15 of 30 rounds on E and 29 of 60 in the repeat. Its separate medians favor Ibex in the repeat, but that does not translate into a majority of paired wins.
+
+Across the applications the JIT’s internal time changed +0.65% [−1.37%, +2.93%] from previous main and +0.60% [−0.95%, +1.94%] from baseline. The first comparison measured +1.65% [+0.20%, +4.33%] from baseline with JIT and −16.18% [−17.58%, −13.57%] without. The no-JIT release is unchanged. These macOS measurements leave iOS and Android performance unverified.
+
+### What to pursue
+
+Further JIT work looks worthwhile if it can eliminate the separate task call in the [scheduler profile](#where-the-arm64-jit-spends-time-on-richards-and-deltablue). A compiler that can inline several observed method bodies could keep more fields in registers. Node scored 6.16× as high on DeltaBlue and Bun scored 6.15× as high on RayTrace. Deferring a frame alone cannot close those gaps. The application results give no evidence of a broad JIT win since baseline.
+
+We dropped a comparison rewrite that prevented the compiler from recognizing a whole string distance loop. MiniSearch used 8.42% more CPU on F and 5.49% more on 450b. Reusing the interpreter’s Map lookup on 450b saved 2.11% on MiniSearch but changed suite CPU by +0.20% [−0.20%, +0.73%]. Training the interpreter’s C code on 26 separate fixtures raised application CPU 12.53% on E. Retaining separate dispatch branches and disabling outlining still cost 13.57%.
+
+The [raw results](./results-js-engines-20261221.json) under `deferredWrapper` include hashes, samples, controls and test counts.
