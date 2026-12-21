@@ -236,7 +236,8 @@ pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
                 nested(&ins, f.num_ics as u8)
                     .map(|bits| (NESTED, bits))
                     .or_else(|| {
-                        if !cfg!(target_arch = "x86_64") { return None }
+                        if !cfg!(any(target_arch = "x86_64",
+                            all(target_arch = "aarch64", target_os = "macos"))) { return None }
                         append_calls(&ins, code).map(|bits| {
                             let kind = if bits >> 24 == 0 { APPEND_CALLS } else { RETURN_APPEND };
                             (kind, bits)

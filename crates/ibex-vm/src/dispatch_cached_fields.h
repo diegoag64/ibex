@@ -240,6 +240,10 @@ IBEX_ALWAYS_INLINE int append_object(
     uint64_t h;
     memcpy(&h, arr, 8);
     if ((uint8_t)h != CELL_ARRAY) return 0;
+#if defined(__aarch64__)
+    /* @ref LLP 0031.007#charge — the first push can change the length of the second array. */
+    if (ibex_may_defer_fill_lookup(vm, PTAG_OBJECT | array)) return 0;
+#endif
     uint32_t proto, storage, props;
     memcpy(&proto, arr + 8, 4);
     memcpy(&storage, arr + 12, 4);

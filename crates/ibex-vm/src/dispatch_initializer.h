@@ -1257,34 +1257,7 @@ static __attribute__((noinline)) const uint8_t *init_updates(
     return ip;
 }
 
-#ifdef __x86_64__
-/* @ref LLP 0032.002#2.4 — the callee may mutate both following
- * receivers. Prepare its actual interpreter frame before any append. */
-static __attribute__((noinline)) const FuncExecMeta *append_parent(
-    VmState *vm, uint8_t *cage, CallFrame *fp, const FuncExecMeta *caller
-) {
-    if (vm->gc_stress || !vm->jit_fns || !vm->jit_hotness || vm->jit_depth >= IBEX_AOT_MAX_DEPTH ||
-        fp + 1 >= vm->frames_end || (fp->this_val & PTAG_MASK) != PTAG_OBJECT) return NULL;
-    uint32_t path[5], native;
-    const FuncExecMeta *f = append_target(vm, cage, caller, fp->regs + fp->num_regs, path, &native);
-    if (!f) return NULL;
-    uint32_t id = (uint32_t)(f - vm->funcs), module = vm->cur_module_id;
-    uint32_t first = (uint8_t)(caller->init_data >> 16), closure = path[first - 2];
-    const uint8_t *ip = caller->code + OP_LEN_LOAD_THIS;
-    for (uint32_t i = 0; i < first - 1; ++i, ip += OP_LENGTHS[*ip]) {
-        fp->regs[ip[1]] = PTAG_OBJECT | path[i];
-    }
-    fp->regs[ip[1]] = PTAG_OBJECT | native;
-    const uint8_t *call = ip + OP_LENGTHS[*ip];
-    uint64_t *regs = fp->regs + fp->num_regs;
-    fill_undef_regs(regs, 0, f->num_regs);
-    fp[1] = (CallFrame){ .saved_ip = call + OP_LEN_CALL_THIS1, .saved_regs = fp->regs,
-        .saved_ics = caller->ics, .regs = regs, .closure = PTAG_OBJECT | closure,
-        .this_val = fp->this_val, .fn_id = id, .num_regs = f->num_regs, .dst_reg = call[1],
-        .mod_id = module };
-    return f;
-}
-
+#ifdef IBEX_APPEND_WRAPPER_KIND
 /* The plan holds the offsets of the two verified CallThis1 instructions.
  * A partial success resumes immediately after the first call. */
 IBEX_ALWAYS_INLINE const uint8_t *append_resume(const uint8_t *code, uint32_t plan, uint32_t hits) {
@@ -1316,7 +1289,7 @@ IBEX_ALWAYS_INLINE const FuncExecMeta *append_wrapper(
     memcpy(&module, cage + method + 20, 4);
     if (module != vm->cur_module_id || id >= vm->num_funcs) return NULL;
     const FuncExecMeta *f = vm->funcs + id;
-    return f->init_kind == APPEND_WRAPPER && f->code && !f->aot_fn ? f : NULL;
+    return f->init_kind == IBEX_APPEND_WRAPPER_KIND && f->code && !f->aot_fn ? f : NULL;
 }
 
 /* Keep the PIC walk off the path for a repeated wrapper. */
@@ -1421,6 +1394,9 @@ commit:
     return 2;
 }
 
+#endif
+
+#ifdef __x86_64__
 #if defined(__unix__) || defined(__APPLE__)
 /* @ref LLP 0032.002#2.1 — after a packed insertion, a repeated
  * assignment is redundant only when the live write PIC also succeeds.

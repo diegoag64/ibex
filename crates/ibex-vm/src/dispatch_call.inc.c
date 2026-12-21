@@ -145,7 +145,7 @@
         fp--;
         regs = pregs;
         ics = pics;
-#if defined(IBEX_JIT) && defined(__x86_64__)
+#ifdef IBEX_APPEND_WRAPPER_KIND
         /* @ref LLP 0032.002#2.4 — reload every operand after the preceding
          * call. The continuation must still pass its original receiver. */
         const FuncExecMeta *caller = vm->funcs + fp->fn_id;

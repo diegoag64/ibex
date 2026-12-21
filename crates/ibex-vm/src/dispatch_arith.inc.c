@@ -92,7 +92,7 @@ L_load_true_plain:
     }
     OP_LABEL(OP_LOAD_THIS, load_this) {
         regs[ip[1]] = fp->this_val;
-#if defined(IBEX_JIT) && defined(__x86_64__)
+#ifdef IBEX_APPEND_WRAPPER_KIND
         /* @ref LLP 0032.002#2.4 — no intervening code before the first
          * lookup. A miss can still use the ordinary field reads. */
         const FuncExecMeta *caller = vm->funcs + fp->fn_id;

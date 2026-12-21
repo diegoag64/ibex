@@ -484,3 +484,101 @@ fn ascii_rows_preserve_partial_copies_method_changes_and_fuel_pauses() {
         assert_eq!(run(source, step), run(&scalar, step), "step {step}");
     }
 }
+
+#[cfg(all(
+    feature = "jit",
+    any(
+        target_arch = "x86_64",
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+#[test]
+fn paired_appends_resume_after_the_last_completed_call() {
+    // @ref LLP 0032.002#2.4 — both wrappers must recheck the receiver after a forwarded call.
+    let src = r#"
+        function Bin() { this.data = []; }
+        Bin.prototype.put = function(x) { this.data.push(x); };
+        function Owner() { this.bin = new Bin; }
+        Owner.prototype.send = function(x) { this.bin.put(x); };
+        function Hook() {}
+        Hook.prototype.enter = function() {
+            this.log.send(this);
+            if (mode === 1) this.right = this.left;
+            if (mode === 2) throw 9;
+        };
+        function Pair(a,b) { this.left = a; this.right = b; this.log = new Owner; }
+        Pair.prototype.visit = function() {
+            Hook.prototype.enter.call(this);
+            this.left.send(this); this.right.send(this);
+        };
+        var mode = 0, a = new Owner, b = new Owner, p = new Pair(a,b);
+        var l = a.bin.data, r = b.bin.data;
+        for (var i = 0; i < 12; ++i) p.visit();
+        mode = 1; p.visit();
+        mode = 2; try { p.visit(); } catch(e) { print("hook",e,l.length); }
+        mode = 0; p.right = b;
+        r.push = function(x) { print("later",l.length,x === p); throw 7; };
+        try { p.visit(); } catch(e) { print("caught",e); }
+        delete r.push;
+        Object.defineProperty(p,"right",{get() { print("read",l.length); return b; }});
+        p.visit();
+        print("end",p.log.bin.data.length,l.length,r.length);
+    "#;
+    let code = ibex_compile::compile_source(
+        src,
+        &ibex_compile::CompileOptions {
+            is_script: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let run = |step, classify| {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            fuel_budget: step,
+            ..Default::default()
+        })
+        .unwrap();
+        if classify {
+            vm.jit_hotness_threshold = 2;
+            vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
+        }
+        let lines = Arc::new(Mutex::new(String::new()));
+        let log = lines.clone();
+        vm.print_sink = Some(Box::new(move |s| log.lock().unwrap().push_str(s)));
+        let mut stops = Vec::new();
+        let mut result = vm.run_module_stepped(code.clone()).unwrap();
+        while matches!(result, RunOutcome::OutOfFuel) {
+            stops.push((vm.fuel_spent(), lines.lock().unwrap().len()));
+            assert!(stops.len() < 500);
+            result = vm.resume_with_fuel(step).unwrap();
+        }
+        assert!(matches!(result, RunOutcome::Completed(_)));
+        if classify && std::env::var_os("IBEX_JIT_NO_PAIR_APPEND").is_none() {
+            let funcs = &vm.modules[0].funcs;
+            assert!(funcs.iter().any(|f| f.pad0 == 11));
+            if std::env::var_os("IBEX_JIT_NO_RETURN_APPEND").is_none() {
+                assert!(funcs.iter().any(|f| f.pad0 == 13));
+            }
+        }
+        (lines.lock().unwrap().clone(), stops, vm.fuel_spent())
+    };
+    for step in [1, 2, 3, 4, 5, 7, u64::MAX] {
+        let expected = run(step, false);
+        for marker in [
+            "hook 9 14",
+            "later 15 true",
+            "caught 7",
+            "read 16",
+            "end 16 16 13",
+        ] {
+            assert_eq!(
+                expected.0.matches(marker).count(),
+                1,
+                "{marker}: {}",
+                expected.0
+            );
+        }
+        assert_eq!(run(step, true), expected);
+    }
+}
