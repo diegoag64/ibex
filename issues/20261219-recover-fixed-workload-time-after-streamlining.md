@@ -43,3 +43,9 @@ The [short-circuit field tests](../bench/js-engines-m6.md#short-circuit-field-te
 [Inlining nested construction](../bench/js-engines-20261221.md#application-risk-and-validation) increased React DOM process CPU by 0.82% compared with `9fe40944` in the full application run. In a three-way repeat on M6 D and F the increase was 1.33% [0.73, 1.81]. A four-way repeat gave 0.09% [−2.50, +2.75]. Neither disabling the new path nor comparing retired instructions isolated a cause.
 
 On an idle M6, repeat the four-way test with the two release executables, both with and without `IBEX_JIT_NO_ARM_NESTED=1`. Rotate launch order as in `armNestedInline.reactControl` in the [raw data](../bench/results-js-engines-20261220.json). Report CPU and instructions alongside timed guest execution. Separate any difference between builds with the optimization disabled from the cost of the new code path.
+
+## Application CPU after inlining array methods on December 21
+
+[Inlining array stack methods](../bench/js-engines-20261221.md#checking-costs-outside-deltablue) increased total CPU across 13 apps by 0.43% (95% interval +0.36 to +0.47) against `a9c66258` on M6 D and F with JIT. React DOM rose 0.83%, GraphQL 0.54% and Prettier 0.48%. The earlier build without the two cold annotations had a similar aggregate cost. Disabling both new cases and the extra feedback delay in that build left most of the difference from the parent intact. The ARM64 build without JIT was unchanged.
+
+Repeat the full suite on both hosts with the parent and revised release, then repeat with `IBEX_JIT_NO_ARM_STACK_METHODS=1` on both. Use the same bytecode, expected fuel and randomized rotation blocks as `armStackMethods` in the [raw measurements](../bench/results-js-engines-20261221.json). Compare time spent compiling and interpreting on the three affected apps. Verify any recovery against the parent's app times and retain the DeltaBlue reduction.

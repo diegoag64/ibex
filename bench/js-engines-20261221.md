@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Inlining array stack methods](#inlining-array-stack-methods-on-macos-arm64) brought the cumulative fixed V8-v7 CPU reduction to **22.80%** on the M6 minis. Application CPU rose **0.43%** from the parent and was flat against the fixed baseline. [The compiler tier comparison](#comparing-the-jit-tiers) points to a gap in ARM64 support for React TSX.
+
 [The warmup experiment](#where-the-gap-opens-after-warmup) found that the ARM64 JIT helped MiniSearch substantially but slowed React DOM and GraphQL on the same hosts. [The DeltaBlue experiments](#two-costs-in-deltablue) separate getting a loop compiled from the cost of the calls inside it. The [latest Richards change](#packed-field-transfers-on-macos-arm64) saved another 1.91% CPU.
 
 [Full results against Bun and Node](#full-comparison-after-inlining-nested-construction) cover all eight V8-v7 workloads and 13 applications. The strongest new lead since baseline was the ARM64 JIT position feed, winning **54 of 64 rounds**.
@@ -325,3 +327,86 @@ On 450b we changed one JIT option at a time for fixed DeltaBlue. The CPU ratios 
 ARM64 already benefits from compiled field readers and compact calls. Its remaining dispatches cluster in different functions. In particular, `projectionTest` and `chainTest` together account for 19.14 million entries on ARM64. The x86-64 compiler handles both. The next experiment worth running is to reuse checked method targets across a loop on ARM64 and measure how often it still needs a guest frame or a helper. Keep checking prototype changes, exceptions, fuel and GC across calls. A decline in interpreter visits alone is insufficient evidence of a speedup.
 
 The [raw results](results-js-engines-20261221.json) include source and binary hashes, launch order, individual calls, CPU and instruction samples, handler counts and the compilation traces summarized by function.
+
+## Inlining array stack methods on macOS ARM64
+
+The DeltaBlue experiment [above](#two-costs-in-deltablue) pointed to calls inside compiled loops. The ARM64 JIT can now inline a small method that pops an object from an array field or pushes an object and discards the return value. It checks the current prototype and native function before modifying the array. For short loops with incomplete call feedback, it can wait once before compiling. This also let DeltaBlue compile a comparison it previously missed.
+
+### Where the calls went
+
+Two instrumented builds counted calls reaching the compact C helper after resolving the JavaScript target. Both ran the same fixed input and spent 312,885,625 fuel units. The counts cover calls from compiled code. An inlined call still executes the required JavaScript operations.
+
+| Callee on fixed DeltaBlue | Parent on F | New on E |
+| --- | ---: | ---: |
+| Pop wrapper | 2,907,823 | 181 |
+| Direct push wrapper | 2,929,983 | 506,435 |
+| Field comparison | 1,694,515 | 247 |
+| Two-argument selection | 1,933,535 | 1,933,534 |
+| All targets | 11,585,039 | 4,559,303 |
+
+The two-argument selector now accounts for **42% of these remaining calls**. It calls a comparison method before returning one of its original arguments.
+
+### Cost and upstream score
+
+On D and F we ran 12 four-way rounds each for fixed DeltaBlue and RayTrace. Against [the parent](https://github.com/expo/ibex/commit/a9c662586ac9b1a5dd62c2e9cc7aad7accbdc3a2), median paired CPU time on DeltaBlue fell **7.39%** and wall time fell **7.37%**. The instruction count fell **7.43%** on separate launches. CPU time fell **7.58%** against the same executable with `IBEX_JIT_NO_ARM_STACK_METHODS=1`.
+
+| CPU time, lower is better | Rounds per mini | Change from parent | Change from [fixed baseline](https://github.com/expo/ibex/commit/4e00e064809260b5a273c24989a5d0aaaa917743) |
+| --- | ---: | ---: | ---: |
+| DeltaBlue, focused run | 12 | −7.39% [−7.45, −7.32] | −44.47% [−44.58, −44.24] |
+| RayTrace, focused run | 12 | −1.76% [−2.01, −1.46] | −19.12% [−19.44, −18.79] |
+| All eight fixed V8-v7 inputs | 9 | −1.65% [−1.77, −1.24] | −22.80% [−24.55, −22.56] |
+| All 13 applications | 36 | +0.43% [+0.36, +0.47] | +0.04% [−0.03, +0.12] |
+
+Each full-suite round rotated three executables. Totals sum process CPU within the round. The 95% intervals resample complete launch rotations within each host 4,000 times.
+
+The isolated upstream DeltaBlue score increased **4.10% [3.98, 4.66]** against the parent and **29.30% [28.77, 29.35]** against baseline. Higher scores are better. Each mini ran two five-position rotations.
+
+| Fixed baseline | Parent | Ibex | Bun 1.5.0 | Node 26.15.1 | Ibex wins |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,787.5 | 20,645.5 | **21,581** | 170,512 | 228,705.5 | 0/20 |
+
+### Checking costs outside DeltaBlue
+
+On an earlier build RayTrace used 1.16% more CPU than the parent. We marked the two new compiler routines as cold and compared both builds directly on D and F. Across nine rounds per host this saved 2.47% on RayTrace. In the revised build the same-binary switch changed RayTrace CPU by −0.18% [−0.49, +0.09]. The RayTrace result appears sensitive to the build. The new inlining itself showed little effect on that workload.
+
+The application regression [remains open](../issues/20261219-recover-fixed-workload-time-after-streamlining.md). The full-suite change for Exact shop was −0.44% [−0.71, −0.02]. On D and F, a separate 30-round comparison of seven affected apps gave +0.49% [+0.33, +0.57] against the parent. We repeated those seven apps for 48 rounds on E with and without the disable switch on both executables.
+
+| Repeat CPU on E | Revised vs parent | Revised vs parent with both disabled | Enabled vs disabled in the revised binary |
+| --- | ---: | ---: | ---: |
+| Seven apps | +0.48% [−0.12, +1.62] | −0.07% [−0.64, +0.80] | +0.04% [−0.86, +1.37] |
+| Exact shop | +0.12% [−0.49, +1.00] | −2.08% [−6.68, +0.36] | −0.36% [−2.82, +2.25] |
+
+The [raw results](results-js-engines-20261221.json) under `armStackMethods` include all runs, the earlier build and the diagnostic counts. We measured the compact helper separately on the earlier build, before adding the compiler annotations.
+
+The ARM64 build without JIT matched the parent byte for byte. The 450b x86-64 build had an identical machine code section. Its fixed V8 CPU change from baseline was −0.77% over four rounds, and the 13 applications measured +0.14% over 16 rounds. Neither result measures the new ARM64 code.
+
+On D and F, 52 cases with changed methods, properties, argument types and array layouts matched both peers on output. The parent and new Ibex builds also agreed on fuel with JIT off, default settings and thresholds 4 and 8. The new unit test checked output and pause points at five budgets and confirmed emission of both operations. All 258 compiler and 300 VM tests on E and 887 compiler and 294 VM tests on 450b passed, along with Clippy and the three allocation and fuel tests on both hosts. The focused ARM64 test also passed under GC stress.
+
+
+### Other experiments
+
+- **Interpreter.** Exact shop made 19,042 eligible short Latin-1 concatenations with zero hits on the two cached keys. A 64-entry cache raised Exact CPU by 2.04% [+0.16, +4.90] over 48 pairs. Combining an indexed array read with its loop test also failed to improve four apps in 48 pairs. We dropped both changes.
+- **Splay.** On E, replacing branches with conditional selection for two object layouts raised CPU by 3.58% [+2.97, +5.46] across 24 four-way rounds. Passing floating-point comparisons directly to branches changed CPU by −0.33% [−1.13, +0.45]. We dropped both changes.
+
+### Comparing the JIT tiers
+
+On 450b the x86-64 JIT can compile a whole function in the [baseline tier](../crates/ibex-ssa/src/driver_jit.rs) when the optimizing compiler declines it. ARM64 has support for compiling loop regions but lacks that general x86-64 fallback. In 195 separate React TSX launches of an instrumented parent on 450b, 2,368 of 12,876 timer samples (18.4%) fell in the baseline code for `renderTree`, `diffTrees`, `toHtml` and `createElement`. We sampled every 251 microseconds across the process lifetime.
+
+We ran 20 four-way rounds on each of D, F and 450b. The first column compares the same JIT-capable release binary without and with `--jit`. The middle column disables compiled loop regions. The last column sets `IBEX_JIT_NO_BASELINE=1` relative to the run without regions. On x86-64 this also disables the baseline tier and related paths. On ARM64 the two settings disable the same loop regions. Positive values mean the disabled configuration took more CPU. The six apps are React TSX, React DOM, GraphQL, MiniSearch, Hono and Exact shop.
+
+| Input | JIT off vs on | Regions off vs default | Baseline also off vs regions off |
+| --- | ---: | ---: | ---: |
+| M6 React TSX | +1.39% [+1.14, +1.55] | +1.98% [+1.86, +2.40] | −0.29% [−0.60, +0.19] |
+| M6 GraphQL | +3.68% [+3.37, +3.91] | +1.18% [+1.08, +1.25] | −0.04% [−0.15, +0.03] |
+| M6 Exact shop | −0.70% [−1.41, +0.52] | −0.25% [−0.48, +0.43] | +0.26% [−0.48, +0.99] |
+| M6 all six apps | +23.97% [+23.86, +24.22] | +4.59% [+4.50, +4.74] | −0.04% [−0.19, +0.14] |
+| 450b React TSX | +46.38% [+45.31, +48.18] | −0.06% [−3.11, +0.48] | +38.94% [+37.25, +39.97] |
+| 450b GraphQL | +36.38% [+35.35, +36.63] | +23.98% [+22.79, +25.24] | +5.65% [+4.99, +5.78] |
+| 450b Exact shop | +17.26% [+10.23, +18.58] | +1.46% [−2.29, +3.75] | −0.43% [−4.64, +4.74] |
+| 450b all six apps | +59.13% [+58.87, +61.52] | +17.07% [+16.68, +17.76] | +12.63% [+12.08, +13.25] |
+
+On M6, Exact shop showed no clear CPU difference with JIT disabled. This desktop comparison cannot settle the Android choice.
+
+On 450b we also disabled the parent prefix along with loop regions. Disabling the baseline tier and remaining related paths then raised React TSX process CPU by **39.74%** [38.80, 45.32] across 20 additional rounds. This identifies a promising gap for ARM64. The x86 result cannot predict how much of that gain would transfer.
+
+A separate 80-round four-way timing of React TSX on 450b gave median execution times of **12.956 ms** for Ibex, 12.895 for baseline, 13.044 for Bun and 29.756 for Node. Ibex led both peers in **46/80** rounds. Its paired difference from Bun was −0.37% [−2.12, +0.12], still too close to call. This run used high-resolution clocks for the timed section, the existing peer bundle and the corresponding TSX directly compiled for Ibex. The [raw data](results-js-engines-20261221.json) under `armStackMethods.tiers` includes the controls and sample counts.

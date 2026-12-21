@@ -296,8 +296,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         vm.state.jit_hotness = m.jit_hotness.as_mut_ptr();
     }
 
-    // Cache env filters ONCE at install time (NOT via `std::env::var` mutex+linear-scan on every
-    // hotness trigger across 2,500+ functions in Prettier/GraphQL!).
+    // Cache filters at install time to avoid environment lookups on every hotness trigger.
     let env_max_fn: Option<u32> = std::env::var("IBEX_JIT_MAX_FN")
         .ok()
         .and_then(|s| s.parse::<u32>().ok());
@@ -418,7 +417,8 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 let readers = eligible && crate::arch::aarch64::call::readers::candidate(vm, mod_id, fn_id, code, &insts);
                 method_loop = eligible && crate::arch::aarch64::call::readers::updates(code, &insts);
                 if !recompiling && threshold.is_none() && env_max_fn.is_none() && env_only_fn.is_none()
-                    && (method_loop || readers || meta.exc_count == 0 && meta.num_ics > 32 && meta.code_len <= 1280 && crate::build_calls::factory_loop(&insts))
+                    && (method_loop || readers || eligible && crate::arch::aarch64::call::readers::partly_sampled_loop(vm, mod_id, fn_id, &insts)
+                        || meta.exc_count == 0 && meta.num_ics > 32 && meta.code_len <= 1280 && crate::build_calls::factory_loop(&insts))
                     && vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?.defer_once((mod_id, fn_id))
                 {
                     vm.modules[mod_id as usize].jit_hotness[fn_id as usize] = if method_loop { 6144 } else if readers { 384 } else { 768 };

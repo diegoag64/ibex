@@ -11,15 +11,62 @@ fn enabled() -> bool {
 // Local plan for an object-valued field. No additional VM method tag.
 const OBJECT_FIELD: u8 = 0;
 
+// @ref LLP 0032.003#2.1 — wait once when a short loop has only sampled
+// part of its method calls. Do not change the decision to compile it.
+pub(crate) fn partly_sampled_loop(
+    vm: &Vm,
+    module: u32,
+    id: u32,
+    ops: &[ibex_bc::decode::DecodedInst],
+) -> bool {
+    use DecodedOp::*;
+    if ops.len() > 48
+        || !ops
+            .iter()
+            .any(|d| d.op.jump_target().is_some_and(|p| p < d.pc))
+    {
+        return false;
+    }
+    let Some(pics) = vm.modules[module as usize].ics_storage.get(id as usize) else {
+        return false;
+    };
+    let mut total = 0;
+    let mut sampled = 0;
+    for inst in ops {
+        if let CallProp0 { ic, .. } | CallProp1 { ic, .. } = inst.op
+            && let Some(pic) = pics.get(ic as usize)
+        {
+            total += 1;
+            sampled += usize::from(pic.entries[0].shape_id != 0);
+        }
+    }
+    total >= 4 && sampled > 0 && sampled < total && stack_methods() && enabled()
+}
+
+fn stack_methods() -> bool {
+    std::env::var_os("IBEX_JIT_NO_ARM_STACK_METHODS").is_none()
+}
+
 // Readers publish their value and tests return true on success.
 // Ignore, reset and set return undefined in repeated-method callers.
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Return,
     Ignore,
+    Stack {
+        method: composition::Global,
+        push: bool,
+    },
     Reset,
-    Set { shape: u32, slot: u16 },
-    Test { shape: u32, key: u16, flag: u16 },
+    Set {
+        shape: u32,
+        slot: u16,
+    },
+    Test {
+        shape: u32,
+        key: u16,
+        flag: u16,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,10 +178,11 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
         return vec![];
     }
     let updates = h.repeated_methods && std::env::var_os("IBEX_JIT_NO_ARM_SETTER").is_none();
-    let tests = ops
+    let in_loop = ops
         .iter()
-        .any(|d| d.op.jump_target().is_some_and(|p| p < d.pc))
-        && std::env::var_os("IBEX_JIT_NO_READER_TEST").is_none();
+        .any(|d| d.op.jump_target().is_some_and(|p| p < d.pc));
+    let tests = in_loop && std::env::var_os("IBEX_JIT_NO_READER_TEST").is_none();
+    let stack = in_loop && stack_methods();
     let mut out = vec![];
     for i in h.insts.iter().filter(|i| !i.dead) {
         let HirOp::CallProp {
@@ -148,7 +196,7 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
         else {
             continue;
         };
-        let unary = (updates || tests) && args.len() == 1;
+        let unary = (updates || tests || stack) && args.len() == 1;
         if (!args.is_empty() && !unary) || bc_pc != h.deopts[deopt as usize].bc_pc {
             continue;
         }
@@ -205,6 +253,9 @@ pub(crate) fn plans(vm: &Vm, module: u32, h: &HirFunction) -> Vec<Read> {
             if selected.is_none() && tests && unary {
                 selected = Read::test(vm, module, fn_id, recv_shape_id, i.val);
             }
+            if selected.is_none() && stack {
+                selected = Read::stack(vm, module, fn_id, recv_shape_id, i.val, unary);
+            }
             if let Some(p) = selected {
                 if out.len() == 16 {
                     return out;
@@ -234,10 +285,14 @@ impl Arm64Emitter<'_> {
         let nested = plans.iter().any(|p| {
             p.result == inst.val && matches!(p.action, Action::Set { .. } | Action::Test { .. })
         });
-        if nested {
-            if !self.use_jscvt {
-                return None;
-            }
+        if nested && !self.use_jscvt {
+            return None;
+        }
+        if nested
+            || plans.iter().any(|p| {
+                p.result == inst.val && matches!(p.action, Action::Stack { push: true, .. })
+            })
+        {
             self.load_gp(8, args[0]);
         }
         self.load_gp(6, obj);
@@ -589,6 +644,70 @@ impl Read {
         Some((p.shape_id, p.slot as u16))
     }
 
+    // @ref LLP 0007.019#2.2 — the VM checked the entire wrapper including
+    // preservation of the push argument and the destination of pop.
+    #[cold]
+    fn stack(vm: &Vm, module: u32, id: u32, shape: u32, result: ValId, push: bool) -> Option<Self> {
+        let m = vm.modules.get(module as usize)?;
+        let f = m.funcs.get(id as usize)?;
+        let kind = if push {
+            Method::FIELD_PUSH
+        } else {
+            Method::FORWARD_ARRAY_READ
+        };
+        if f.pad0 != kind
+            || (!push && f.pad1 == 0)
+            || f.code.is_null()
+            || f.aot_fn.is_some()
+            || f.num_params != u16::from(push)
+            || f.flags != 0
+            || f.num_regs > 255
+            || f.num_upvalues != 0
+        {
+            return None;
+        }
+        let v = m.view();
+        let meta = v.function_meta(id)?;
+        let code = v.function_code(&meta)?;
+        let ops = decode_all(code).ok()?;
+        if meta.exc_count != 0 || !distinct_inline_caches(code, &ops) {
+            return None;
+        }
+        let [_, field, call, _] = ops.as_slice() else {
+            return None;
+        };
+        let DecodedOp::GetById { atom, ic: 0, .. } = field.op else {
+            return None;
+        };
+        let key = *m.mod_str_atoms.get(atom as usize)?;
+        if key == u32::MAX {
+            return None;
+        }
+        let p = vm.shapes.lookup(shape, key)?;
+        if p.attrs & ibex_vm::shape::PROP_ACCESSOR != 0 || p.slot >= 512 {
+            return None;
+        }
+        let name = match call.op {
+            DecodedOp::CallProp1 { atom, ic: 1, .. } if push => atom,
+            DecodedOp::CallProp0 { atom, ic: 1, .. } if !push => atom,
+            _ => return None,
+        };
+        let key = *m.mod_str_atoms.get(name as usize)?;
+        let (method, _) = composition::Global::sample(vm, vm.state.array_proto, key)?;
+        Some(Self {
+            result,
+            regs: f.num_regs,
+            epoch: vm.shapes.proto_mutation_epoch,
+            shape,
+            field: p.slot as u16,
+            kind,
+            global: None,
+            owner: 0,
+            value: 0,
+            arms: [0; 2],
+            action: Action::Stack { method, push },
+        })
+    }
     fn plan(vm: &Vm, module: u32, id: u32, shape: u32, epoch: u32, result: ValId) -> Option<Self> {
         let m = &vm.modules[module as usize];
         let v = m.view();
@@ -736,7 +855,13 @@ impl Read {
             self.shape,
             self.field.max(self.arms[0]).max(self.arms[1]),
         );
-        if matches!(self.action, Action::Reset) {
+        if let Action::Stack { method, push } = self.action {
+            #[cfg(test)]
+            STACK.set(STACK.get() | if push { 1 } else { 2 });
+            a.ldr_w(4, 0, field(self.field));
+            check_obj(a, 4);
+            stack_array(a, method, push, slow);
+        } else if matches!(self.action, Action::Reset) {
             #[cfg(test)]
             RESET.set(true);
             writable(a, 0);
@@ -821,7 +946,10 @@ impl Read {
                 Arm64Emitter::store_number(a, field(slot), slow);
             }
         }
-        if !matches!(self.action, Action::Return | Action::Test { .. }) {
+        if !matches!(
+            self.action,
+            Action::Return | Action::Test { .. } | Action::Stack { push: false, .. }
+        ) {
             a.mov_imm64(X_SCR2, VAL_ETAG_UNDEFINED);
         }
         a.sub_w_imm(
@@ -836,9 +964,146 @@ impl Read {
     }
 }
 
+// @ref LLP 0032.003#2.1 — X4 is the checked field object, X8 the
+// argument on push. Preserve X15 (fuel) through the last possible miss.
+// X12 and X13 retain the array offset and original flags for conversion.
+#[cold]
+fn stack_array(a: &mut Arm64Asm<'_>, method: composition::Global, push: bool, slow: Label) {
+    const {
+        assert!(ibex_heap::ElementsKind::PackedDouble as u32 == 0);
+        assert!(ibex_heap::ElementsKind::PackedValues as u32 == 1);
+        assert!(SV_TAG_OBJECT == 0);
+        assert!(SVA_OFF_LEN == 8 && SVA_OFF_DATA == 16);
+    }
+    use ibex_vm::builtins::BuiltinId;
+    if push {
+        a.mov_w(12, 4);
+    }
+    a.add_x_uxtw(4, X_CAGE, 4);
+    a.ldr_w(1, 4, 0);
+    // Only a push may transition from packed doubles to packed values.
+    if push {
+        a.mov_w(13, 1);
+    }
+    a.mov_imm64(
+        2,
+        u64::from(
+            (if push { 0xfffe00ff } else { 0xffff00ff })
+                | C_FLAG_FROZEN
+                | C_FLAG_ARRAY_HAS_INDEX_PROPS
+                | ibex_heap::FLAG_NON_EXTENSIBLE
+                | ibex_heap::FLAG_CELL_IS_PROTO,
+        ),
+    );
+    a.and_w(1, 1, 2);
+    a.cmp_w_const(1, 2, u32::from(CELL_ARRAY) | if push { 0 } else { 1 << 16 });
+    a.b_cond(ArmCond::Ne, slow);
+    a.ldr_w(1, 4, ARR_OFF_PROPS as u32);
+    a.cbnz_w(1, slow);
+    a.ldr_w(0, X_VM, VM_OFF_ARRAY_PROTO as u32);
+    a.ldr_w(1, 4, ARR_OFF_PROTO as u32);
+    a.cmp_w(0, 1);
+    a.b_cond(ArmCond::Ne, slow);
+    method.load_object(a, 0, slow);
+    a.add_x_uxtw(0, X_CAGE, 0);
+    a.ldrb_w(2, 0, 0);
+    a.cmp_w_imm(2, CELL_NATIVE_FN as u32);
+    a.b_cond(ArmCond::Ne, slow);
+    a.ldr_w(2, 0, 4);
+    let bid = if push {
+        BuiltinId::ArrayPush
+    } else {
+        BuiltinId::ArrayPop
+    };
+    a.cmp_w_imm(2, bid as u32);
+    a.b_cond(ArmCond::Ne, slow);
+    a.ldr_w(6, 4, 4);
+    // @ref LLP 0031.007#charge — keep deferred lookup on large arrays.
+    a.cmp_w_imm(6, 1024);
+    a.b_cond(ArmCond::Cs, slow);
+    a.ldr_w(5, 4, ARR_OFF_STORAGE as u32);
+    a.cbz_w(5, slow);
+    let done = a.buf.new_label();
+    if push {
+        a.cmp_pointer_tag(8, 2, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, slow);
+        a.cbz_w(8, slow);
+        a.ldrb_w(2, X_VM, VM_OFF_GC_STRESS as u32);
+        a.cbnz_w(2, slow);
+        a.ldr_w(2, X_VM, VM_OFF_ARRAY_PUSH_CLEAN_EPOCH as u32);
+        a.ldr_w(3, X_VM, VM_OFF_PROTO_EPOCH as u32);
+        a.cmp_w(2, 3);
+        a.b_cond(ArmCond::Ne, slow);
+        // @ref LLP 0032.002#2.4 — an old backing store needs a barrier.
+        a.ldr_w(2, X_VM, VM_OFF_NURSERY_START as u32);
+        a.ldr_w(3, X_VM, VM_OFF_NURSERY_SIZE as u32);
+        let packed = a.buf.new_label();
+        a.ldrh_w(7, 4, 2);
+        a.cbnz_w(7, packed);
+        // Replace a fresh four-slot double store on the first object.
+        a.cbnz_w(6, slow);
+        a.sub_w(2, 12, 2);
+        a.cmp_w(2, 3);
+        a.b_cond(ArmCond::Cs, slow);
+        a.add_x_uxtw(5, X_CAGE, 5);
+        a.ldr_w(2, 5, 4);
+        a.cmp_w_imm(2, 4);
+        a.b_cond(ArmCond::Ne, slow);
+        a.ldr_w(0, X_VM, VM_OFF_NURSERY_PTR as u32);
+        a.cbz_w(0, slow);
+        a.add_x_imm(1, 0, 32);
+        a.ldr_w(2, X_VM, VM_OFF_NURSERY_END as u32);
+        a.cmp_x(1, 2);
+        a.b_cond(ArmCond::Hi, slow);
+        a.add_x_uxtw(5, X_CAGE, 0);
+        a.mov_imm64(2, (4 << 32) | u64::from(CELL_SV_ARRAY));
+        a.mov_imm64(3, 1);
+        a.stp_x(2, 3, 5, 0);
+        a.mov_imm64(7, u64::from(SV_EMPTY_BITS));
+        a.stp_w(8, 7, 5, 16);
+        a.stp_w(7, 7, 5, 24);
+        a.str_w(1, X_VM, VM_OFF_NURSERY_PTR as u32);
+        a.str_w(0, 4, ARR_OFF_STORAGE as u32);
+        a.movk_x(13, 1, 16);
+        a.stp_w(13, 3, 4, 0);
+        a.b(done);
+        a.buf.bind(packed);
+        a.sub_w(2, 5, 2);
+        a.cmp_w(2, 3);
+        a.b_cond(ArmCond::Cs, slow);
+    }
+    a.add_x_uxtw(5, X_CAGE, 5);
+    a.ldr_w(2, 5, SVA_OFF_LEN as u32);
+    a.cmp_w(2, 6);
+    a.b_cond(ArmCond::Ne, slow);
+    if push {
+        a.ldr_w(2, 5, 4);
+        a.cmp_w(6, 2);
+        a.b_cond(ArmCond::Cs, slow);
+        a.add_x_lsl(7, 5, 6, 2);
+        a.str_w(8, 7, SVA_OFF_DATA as u32);
+        a.add_x_imm(6, 6, 1);
+    } else {
+        a.cbz_w(6, slow);
+        a.sub_w_imm(6, 6, 1);
+        a.add_x_lsl(7, 5, 6, 2);
+        a.ldr_w(X_SCR2, 7, SVA_OFF_DATA as u32);
+        a.cbz_w(X_SCR2, slow);
+        a.and_w_low_three(2, X_SCR2);
+        a.cbnz_w(2, slow);
+        a.movk_x(X_SCR2, (VAL_PTAG_OBJECT >> 48) as u16, 48);
+        a.mov_imm64(2, u64::from(SV_EMPTY_BITS));
+        a.str_w(2, 7, SVA_OFF_DATA as u32);
+    }
+    a.str_w(6, 5, SVA_OFF_LEN as u32);
+    a.str_w(6, 4, 4);
+    a.buf.bind(done);
+}
+
 #[cfg(test)]
 thread_local! {
     pub(super) static SAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STACK: std::cell::Cell<u8> = const {std::cell::Cell::new(0)};
     static TESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SETTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RESET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1111,5 +1376,67 @@ fn guarded_readers_replay_short_circuit_tests_before_effects() {
         .all(|k| std::env::var_os(k).is_none())
     {
         assert!(TESTED.get());
+    }
+}
+
+#[test]
+fn stack_methods_keep_values_mutations_and_fuel() {
+    use super::super::packed::tests::run;
+    let src = r#"
+        "use strict";
+        var effects=0;
+        function Bag(){this.items=[]}
+        Bag.prototype.add=function(v){this.items.push(v)};
+        Bag.prototype.take=function(){return this.items.pop()};
+        Bag.prototype.size=function(){return this.items.length};
+        function cycle(b,x) {
+            var n=0;
+            for(var i=0;i<5;i++){
+                n+=b.size();
+                var r=b.add(x);
+                if (r!==undefined) n+=100;
+                n+=b.size();
+                if (b.take()===x) n+=1;
+                n+=b.size();
+            }
+            return n;
+        }
+        var a=new Bag(), x={k:1}, sum=0;
+        for(var i=0;i<48;i++) sum+=cycle(new Bag(),x);
+        sum+=cycle(a,5)+cycle(a,null)+cycle(a,x);
+        a.items=[x,x,x,x];
+        sum+=cycle(a,x);
+        a.items.push=function(v){effects+=1};
+        sum+=cycle(a,x);
+        a.items=[];
+        var pop=Array.prototype.pop;
+        Array.prototype.pop=function(){effects+=10;return x};
+        sum+=cycle(a,x);
+        Array.prototype.pop=pop;
+        var array=[];
+        Object.defineProperty(a,'items',{get:function(){effects++;return array}});
+        sum+=cycle(a,x);
+        Bag.prototype.take=function(){effects++;return null};
+        sum+=cycle(a,x);
+        print(sum,effects,array.length);
+    "#;
+    STACK.set(0);
+    for step in [2, 7, 19, 53, u64::MAX] {
+        assert_eq!(run(src, step, true), run(src, step, false), "step {step}");
+    }
+    if enabled()
+        && stack_methods()
+        && [
+            "IBEX_JIT_NO_ARM_CALL",
+            "IBEX_JIT_NO_FIELD_ARRAY",
+            "IBEX_JIT_NO_FORWARD_ARRAY",
+            "IBEX_JIT_NO_FIELD_POP",
+            "IBEX_JIT_NO_FIELD_PUSH",
+            "IBEX_GC_STRESS",
+        ]
+        .iter()
+        .all(|k| std::env::var_os(k).is_none())
+    {
+        assert_eq!(STACK.get(), 3);
     }
 }

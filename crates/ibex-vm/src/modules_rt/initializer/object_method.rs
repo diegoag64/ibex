@@ -25,6 +25,8 @@ const FIELD_NE: u8 = 21;
 
 // @ref LLP 0007.019#2.2 — share verified method tags with the ARM64 emitter.
 impl FuncExecMeta {
+    pub const FIELD_PUSH: u8 = FIELD_PUSH;
+    pub const FORWARD_ARRAY_READ: u8 = FORWARD_ARRAY_READ;
     pub const ARRAY_READ: u8 = FIELD_ARRAY_READ;
     pub const FIELD_CHOICE: u8 = FIELD_CHOICE;
     pub const FIELD_EQ: u8 = FIELD_EQ;
