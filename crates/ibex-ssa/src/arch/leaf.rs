@@ -53,3 +53,94 @@ pub(crate) fn closure(vm: &Vm, module: u32, v: Value) -> Option<&ClosureCell> {
     let cl = unsafe { &*raw.cast::<ClosureCell>() };
     (cl.module_id == module).then_some(cl)
 }
+
+// @ref LLP 0032.002#2.4 — a method compares its original arguments and
+// returns one of them. Neither the receiver nor the test may overwrite them.
+pub(crate) fn selector(meta: &FunctionMeta, code: &[DecodedInst]) -> Option<(u8, u16)> {
+    use ibex_bc::decode::DecodedOp as Op;
+    let [start, call, branch, yes, jump, no, ret] = code else {
+        return None;
+    };
+    let Op::LoadThis(this) = start.op else {
+        return None;
+    };
+    let Op::CallProp2 {
+        obj,
+        ic,
+        atom,
+        dst,
+        a0: 0,
+        a1: 1,
+    } = call.op
+    else {
+        return None;
+    };
+    let Op::Ret(out) = ret.op else { return None };
+    if meta.num_params != 2
+        || obj != this
+        || this < 2
+        || dst < 2
+        || branch.op
+            != (Op::JFalse {
+                cond: dst,
+                target: no.pc,
+            })
+        || yes.op != (Op::Mov { dst: out, src: 0 })
+        || no.op != (Op::Mov { dst: out, src: 1 })
+        || jump.op != (Op::Jmp { target: ret.pc })
+        || std::env::var_os("IBEX_JIT_NO_CHOOSE").is_some()
+    {
+        return None;
+    }
+    Some((ic, atom))
+}
+
+// Inspect both reads in order. The first can replace its own input,
+// but the second receiver must still be the original second argument.
+pub(crate) fn compare_fields(
+    vm: &Vm,
+    module: u32,
+    child: u32,
+) -> Option<(u16, u8, u8, crate::hir::CmpOp)> {
+    use crate::hir::CmpOp;
+    use ibex_bc::decode::DecodedOp as Op;
+    let view = vm.modules.get(module as usize)?.view();
+    let callee = view.function_meta(child)?;
+    if callee.flags != 0 || callee.num_params != 2 || callee.num_upvalues != 0 {
+        return None;
+    }
+    let (slots, body) = verified_leaf(vm, module, child)?;
+    let [left, right, cmp, last] = body.as_slice() else {
+        return None;
+    };
+    let Op::GetById {
+        obj: 0,
+        ic: li,
+        dst: l,
+        ..
+    } = left.op
+    else {
+        return None;
+    };
+    let Op::GetById {
+        obj: 1,
+        ic: ri,
+        dst: r,
+        ..
+    } = right.op
+    else {
+        return None;
+    };
+    let (cc, output, x, y) = match cmp.op {
+        Op::Lt { dst, a, b } => (CmpOp::Lt, dst, a, b),
+        Op::Gt { dst, a, b } => (CmpOp::Gt, dst, a, b),
+        Op::Le { dst, a, b } => (CmpOp::Le, dst, a, b),
+        Op::Ge { dst, a, b } => (CmpOp::Ge, dst, a, b),
+        _ => return None,
+    };
+    // The first read must leave the second argument intact.
+    if li == ri || l == 1 || l == r || (x, y) != (l, r) || last.op != Op::Ret(output) {
+        return None;
+    }
+    Some((slots, li, ri, cc))
+}

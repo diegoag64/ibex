@@ -66,6 +66,8 @@ pub struct LirFunction {
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) method_cache: Option<crate::arch::aarch64::forward::roots::Method>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) choice_call: Option<crate::arch::aarch64::call::composition::choice::Site>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) readers: Vec<crate::arch::aarch64::call::readers::Read>,
     #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
     pub(crate) bit_update: Option<crate::arch::aarch64::fields::BitUpdate>,
@@ -792,6 +794,8 @@ pub fn allocate_registers_for_target(
         links: Vec::new(),
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
         method_cache: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        choice_call: None,
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
         readers: Vec::new(),
         #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]

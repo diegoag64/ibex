@@ -151,6 +151,7 @@ fn compile_with_layout(
             && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
         {
             lir.readers = arch::aarch64::call::readers::plans(vm, module, &hir);
+            lir.choice_call = arch::aarch64::call::composition::choice::site(vm, module, &hir);
             if std::env::var_os("IBEX_JIT_NO_COMPOSITE").is_none() {
                 // @ref LLP 0032.002#2.4 — recheck the evaluated callee even after
                 // unrelated properties have lost their shape specialization.
