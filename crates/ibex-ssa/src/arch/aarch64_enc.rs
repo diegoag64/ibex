@@ -72,6 +72,112 @@ impl<'a> Arm64Asm<'a> {
         self.buf.emit_u32(word);
     }
 
+    // SCR0 comes from a 32-bit load, so bits 32..47 are already clear.
+    pub(super) fn unpack_sv(&mut self, miss: Option<Label>) {
+        use super::Section;
+        use crate::abi::*;
+        let lbl_far = self.buf.new_label();
+        // @ref LLP 0032.001#2.3 — the low tag selects the high pointer bits.
+        const {
+            assert!(SV_TAG_MASK == 7 && SV_TAG_OBJECT == 0 && SV_TAG_STRING == 1);
+            assert!(VAL_PTAG_OBJECT == (!0u64 << 49));
+            assert!(VAL_PTAG_STRING == (!1u64 << 49));
+        }
+        let non_pointer = self.buf.new_label();
+        let non_object = self.buf.new_label();
+        let lbl_done = self.buf.new_label();
+        {
+            let a = &mut *self;
+            a.and_w_low_three(X_SCR1, X_SCR0);
+            a.cbnz_w(X_SCR1, non_object);
+            a.movk_x(X_SCR0, (VAL_PTAG_OBJECT >> 48) as u16, 48);
+
+            a.buf.set_section(Section::Far);
+            a.buf.bind(non_object);
+            // Checked reads defer holes, BigInts, symbols and host capabilities.
+            // None can be an object. Reuse the tag that sent us here.
+            if let Some(miss) = miss {
+                const { assert!(SV_EMPTY_BITS & SV_TAG_MASK != SV_TAG_OBJECT) }
+                a.cmp_w_imm(X_SCR0, SV_EMPTY_BITS);
+                a.b_cond(ArmCond::Eq, miss);
+                for tag in [ibex_value::value_core::STAG_BIGINT, SV_TAG_SYM_OR_CAP] {
+                    a.cmp_w_imm(X_SCR1, tag);
+                    a.b_cond(ArmCond::Eq, miss);
+                }
+            }
+            a.cmp_w_imm(X_SCR1, SV_TAG_STRING);
+            a.b_cond(ArmCond::Ne, non_pointer);
+            a.eor_w(X_SCR0, X_SCR0, X_SCR1);
+            a.movk_x(X_SCR0, (VAL_PTAG_STRING >> 48) as u16, 48);
+            a.b(lbl_done);
+            a.buf.bind(non_pointer);
+            a.cmp_w_imm(X_SCR1, SV_TAG_SMI);
+            a.b_cond(ArmCond::Ne, lbl_far);
+            a.asr_w_imm(X_SCR0, X_SCR0, 3);
+            a.scvtf_d_w(D_SCR0, X_SCR0);
+            a.fmov_x_d(X_SCR0, D_SCR0);
+            a.b(lbl_done);
+
+            a.buf.bind(lbl_far);
+            let lbl_not_bd = a.buf.new_label();
+            let lbl_imm = a.buf.new_label();
+            a.cmp_w_imm(X_SCR1, SV_TAG_BOXED_DOUBLE);
+            a.b_cond(ArmCond::Ne, lbl_not_bd);
+            a.mov_imm64(X_SCR2, (!7u32) as u64);
+            a.and_w(X_SCR0, X_SCR0, X_SCR2);
+            a.add_x(X_SCR0, X_CAGE, X_SCR0);
+            a.ldr_x(X_SCR0, X_SCR0, BD_OFF_VAL as u32);
+            a.b(lbl_done);
+
+            a.buf.bind(lbl_not_bd);
+            a.cmp_w_imm(X_SCR1, SV_TAG_IMMEDIATE);
+            a.b_cond(ArmCond::Eq, lbl_imm);
+            // @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — retain the exact tag across a slot copy.
+            let symbol_or_cap = a.buf.new_label();
+            let pointer = a.buf.new_label();
+            a.cmp_w_imm(X_SCR1, SV_TAG_SYM_OR_CAP);
+            a.b_cond(ArmCond::Eq, symbol_or_cap);
+            a.mov_imm64(X_SCR2, (!7u32) as u64);
+            a.and_w(X_SCR0, X_SCR0, X_SCR2);
+            a.mov_imm64(X_SCR2, VAL_PTAG_CELL);
+            a.cmp_w_imm(X_SCR1, SV_TAG_CELL);
+            a.b_cond(ArmCond::Eq, pointer);
+            a.mov_imm64(X_SCR2, VAL_PTAG_BIGINT);
+            a.buf.bind(pointer);
+            a.orr_x(X_SCR0, X_SCR0, X_SCR2);
+            a.b(lbl_done);
+
+            a.buf.bind(symbol_or_cap);
+            // Bit 3 becomes bit 47 of the extended immediate tag.
+            const { assert!(VAL_ETAG_SYMBOL | (1 << 47) == ibex_value::value_core::ETAG_HOST_CAP) }
+            a.mov_imm64(X_SCR1, 8);
+            a.and_w(X_SCR1, X_SCR0, X_SCR1);
+            a.lsr_w_imm(X_SCR0, X_SCR0, 4);
+            a.mov_imm64(X_SCR2, VAL_ETAG_SYMBOL);
+            a.add_x_lsl(X_SCR2, X_SCR2, X_SCR1, 44);
+            a.orr_x(X_SCR0, X_SCR0, X_SCR2);
+            a.b(lbl_done);
+
+            a.buf.bind(lbl_imm);
+            a.lsr_w_imm(X_SCR0, X_SCR0, 3);
+            let tags = [VAL_ETAG_UNDEFINED, VAL_ETAG_NULL, VAL_ETAG_FALSE, VAL_ETAG_TRUE];
+            let labels = tags.map(|_| a.buf.new_label());
+            for (i, label) in labels.into_iter().enumerate() {
+                a.cmp_w_imm(X_SCR0, i as u32 + 1);
+                a.b_cond(ArmCond::Eq, label);
+            }
+            a.mov_imm64(X_SCR0, VAL_ETAG_EMPTY);
+            a.b(lbl_done);
+            for (label, tag) in labels.into_iter().zip(tags) {
+                a.buf.bind(label);
+                a.mov_imm64(X_SCR0, tag);
+                a.b(lbl_done);
+            }
+        }
+        self.buf.set_section(Section::Hot);
+        self.buf.bind(lbl_done);
+    }
+
     pub fn ret(&mut self) {
         self.ins(0xD65F_03C0);
     }

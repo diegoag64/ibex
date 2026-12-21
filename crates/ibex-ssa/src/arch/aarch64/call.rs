@@ -8,7 +8,7 @@ pub(crate) mod composition;
 pub(crate) mod readers;
 
 // @ref LLP 0032.002#2.2 — AOT_SITE_* in dispatch_abi.h reads these four fields.
-fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
+pub(in crate::arch) fn compact_site(pc: u32, post_pc: u32, dst: u8, argc: usize) -> Option<u64> {
     let len = u8::try_from(post_pc.checked_sub(pc)?).ok()?;
     let argc = u16::try_from(argc).ok()?;
     if len == 0 {

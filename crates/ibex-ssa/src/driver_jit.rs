@@ -297,12 +297,9 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
     }
 
     // Cache filters at install time to avoid environment lookups on every hotness trigger.
-    let env_max_fn: Option<u32> = std::env::var("IBEX_JIT_MAX_FN")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok());
-    let env_only_fn: Option<u32> = std::env::var("IBEX_JIT_ONLY_FN")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok());
+    let env_fn = |name| std::env::var(name).ok()?.parse::<u32>().ok();
+    let env_max_fn = env_fn("IBEX_JIT_MAX_FN");
+    let env_only_fn = env_fn("IBEX_JIT_ONLY_FN");
     let env_trace = std::env::var_os("IBEX_JIT_TRACE").is_some();
     let filter = std::env::var_os("IBEX_JIT_NO_CALL_FILTER").is_none();
     let state_filter = threshold.is_none() && env_max_fn.is_none()
@@ -355,7 +352,8 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             if !recompiling && (matches!(insts.first()?.op, ibex_bc::decode::DecodedOp::LoadZero(_)
                 | ibex_bc::decode::DecodedOp::NewRestArray { start: 2, .. })
                 || crate::arch::ascii::candidate(&insts) || crate::arch::code_units::candidate(&insts)
-                || crate::arch::byte_reader::candidate(&insts))
+                || crate::arch::byte_reader::candidate(&insts)
+                || baseline_enabled && crate::arch::aarch64_baseline::candidate(&insts))
             {
                 let started = env_stats.then(std::time::Instant::now);
                 let (kind, entry) = if matches!(insts[0].op, ibex_bc::decode::DecodedOp::LoadZero(_)) {
@@ -366,8 +364,10 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                     ("byte reader", crate::arch::byte_reader::emit(vm, mod_id, fn_id, &insts))
                 } else if crate::arch::code_units::candidate(&insts) {
                     ("byte string", crate::arch::code_units::emit(&view, &meta, &insts))
-                } else {
+                } else if crate::arch::ascii::candidate(&insts) {
                     ("ASCII scan", crate::arch::ascii::emit(&view, &meta, &insts))
+                } else {
+                    ("ARM baseline", crate::arch::aarch64_baseline::emit(fn_id, &view, &insts))
                 };
                 if let Some(bytes) = entry {
                     let eng = vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?;

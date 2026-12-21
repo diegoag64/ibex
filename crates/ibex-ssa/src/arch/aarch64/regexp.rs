@@ -246,6 +246,20 @@ pub(crate) fn compare_records(
     view: &ibex_bc::format::ModuleView<'_>,
     code: &[ibex_bc::decode::DecodedInst],
 ) -> Option<(u32, CompiledCode)> {
+    let (pc, fields, extra, exit) = record_scan(id, view, code)?;
+    let compiled = emit_scan(id, JitHelperId::RecordCompare, pc, exit, |a| {
+        a.mov_imm64(2, fields);
+        a.mov_imm64(3, extra);
+    })?;
+    Some((pc, compiled))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn record_scan(
+    id: u32,
+    view: &ibex_bc::format::ModuleView<'_>,
+    code: &[ibex_bc::decode::DecodedInst],
+) -> Option<(u32, u64, u64, u32)> {
     use ibex_bc::{Opcode, decode::DecodedOp::*};
     if !(30..=256).contains(&code.len()) {
         return None;
@@ -279,11 +293,7 @@ pub(crate) fn compare_records(
             return None;
         }
         let pc = target.try_into().ok()?;
-        let compiled = emit_scan(id, JitHelperId::RecordCompare, pc, exit, |a| {
-            a.mov_imm64(2, fields);
-            a.mov_imm64(3, extra);
-        })?;
-        return Some((pc, compiled));
+        return Some((pc, fields, extra, exit));
     }
     None
 }
