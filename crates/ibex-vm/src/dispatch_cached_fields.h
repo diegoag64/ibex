@@ -14,7 +14,7 @@ static __attribute__((noinline)) void ibex_expand_four(const uint8_t *cage, cons
 }
 #endif
 
-#if defined(IBEX_JIT) || defined(IBEX_FAST_NUMERIC_STEPS)
+#if defined(IBEX_JIT) || defined(IBEX_ARM64_INTERP_FAST_PATHS)
 /* @ref LLP 0007.019#2.2 — return the first matching own data
  * value in packed form, or zero on a miss. The shape fixes the logical
  * slot. The live capacity fixes its location. */
