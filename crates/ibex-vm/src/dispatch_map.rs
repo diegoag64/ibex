@@ -57,10 +57,23 @@ fn disjoint_bodies(ends: &mut [usize], functions: impl Iterator<Item = (u32, u32
     true
 }
 
+// @ref LLP 0001#3.4 — one byte count after the handler array describes
+// optional module-private integer scratch. The interpreter verifies the
+// size before use. Even on admission failure leave the ordinary plan path
+// available. Avoid an outsized charge on small modules.
+const INTEGER_BYTES: usize = 1152;
+
 fn map_bytes(code_len: usize, live: usize, max_heap: usize, free: usize) -> Option<usize> {
     let cap = (max_heap / 16).min(4 * 1024 * 1024);
-    let bytes = code_len.checked_add(1)?.checked_mul(size_of::<usize>())?;
-    (code_len > 0 && bytes <= cap.saturating_sub(live) && bytes <= free / 4).then_some(bytes)
+    let available = cap.saturating_sub(live).min(free / 4);
+    let bytes = code_len.checked_add(2)?.checked_mul(size_of::<usize>())?;
+    if code_len == 0 || bytes > available {
+        return None;
+    }
+    if code_len >= INTEGER_BYTES && available - bytes >= INTEGER_BYTES {
+        return Some(bytes + INTEGER_BYTES);
+    }
+    Some(bytes)
 }
 
 impl Vm {
@@ -76,7 +89,9 @@ impl Vm {
         // or resize a live allocation while an outer dispatcher may hold it.
         match &mut m.dispatch_map {
             DispatchMap::Live(words) => {
-                return (words.len() == size + 1).then(|| (words.as_mut_ptr(), code, size));
+                let extra = *words.get(size + 1)?;
+                let actual = (words.len() - size - 2) * size_of::<usize>();
+                return (extra == actual).then(|| (words.as_mut_ptr(), code, size));
             }
             DispatchMap::Ordinary => return None,
             DispatchMap::Cold => {}
@@ -89,14 +104,16 @@ impl Vm {
         let free = max.saturating_sub(self.heap.charged_bytes());
         let bytes = map_bytes(size, self.dispatch_map_bytes, max, free)?;
         self.heap.charge_aux(bytes).ok()?;
+        let count = bytes / size_of::<usize>();
         let mut words = Vec::new();
-        if words.try_reserve_exact(size + 1).is_err() || words.capacity() != size + 1 {
+        if words.try_reserve_exact(count).is_err() || words.capacity() != count {
             self.heap.release_aux(bytes);
             return None;
         }
-        words.resize(size + 1, 0);
+        words.resize(count, 0);
+        words[size + 1] = (count - size - 2) * size_of::<usize>();
         let bodies = m.func_metas.iter().map(|f| (f.code_off, f.code_len));
-        if !disjoint_bodies(&mut words[1..], bodies) {
+        if !disjoint_bodies(&mut words[1..=size], bodies) {
             self.heap.release_aux(bytes);
             return None;
         }
@@ -220,6 +237,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn integer_plan_shares_the_map_quota() {
+        let code = 2 * INTEGER_BYTES;
+        let map = (code + 2) * size_of::<usize>();
+        let full = map + INTEGER_BYTES;
+        let quota = 4 * full;
+        let heap = 16 * quota;
+        assert_eq!(map_bytes(code, quota - full, heap, heap), Some(full));
+        assert_eq!(map_bytes(code, quota - full + 1, heap, heap), Some(map));
+        assert_eq!(map_bytes(code, 0, heap, full * 4), Some(full));
+        assert_eq!(map_bytes(code, 0, heap, full * 4 - 1), Some(map));
+        assert_eq!(map_bytes(code, 0, heap, map * 4 - 1), None);
+    }
+
+    #[test]
     fn sharing_requires_identical_bodies() {
         let valid = |ranges: &[(u32, u32)]| disjoint_bodies(&mut [0; 8], ranges.iter().copied());
         assert!(valid(&[(4, 4), (0, 4), (0, 4), (8, 0)]));
@@ -239,11 +270,12 @@ mod tests {
         assert_eq!(map_bytes(0, 0, heap, heap), None);
         assert_eq!(map_bytes(usize::MAX, 0, heap, heap), None);
         assert_eq!(map_bytes(limit / word, 0, heap, heap), None);
-        assert_eq!(map_bytes(limit / word - 1, 0, heap, heap), Some(limit));
+        assert_eq!(map_bytes(limit / word - 1, 0, heap, heap), None);
+        assert_eq!(map_bytes(limit / word - 2, 0, heap, heap), Some(limit));
         assert_eq!(map_bytes(1, limit - word, heap, heap), None);
-        assert_eq!(map_bytes(1, 0, 32 * word - 1, heap), None);
-        assert_eq!(map_bytes(1, 0, heap, 8 * word - 1), None);
-        assert_eq!(map_bytes(1, 0, heap, 8 * word), Some(2 * word));
+        assert_eq!(map_bytes(1, 0, 48 * word - 1, heap), None);
+        assert_eq!(map_bytes(1, 0, heap, 12 * word - 1), None);
+        assert_eq!(map_bytes(1, 0, heap, 12 * word), Some(3 * word));
     }
 }
 
@@ -254,6 +286,137 @@ mod active_tests {
 
     fn compile(source: &str) -> Vec<u8> {
         ibex_compile::compile_source(source, &Default::default()).unwrap()
+    }
+
+    fn integer_program(index: usize) -> Vec<u8> {
+        let source = r#"
+            (() => {
+                function scan(a, n, q, b) {
+                    let best = 0, at = -1, i = 0;
+                    for (; i < n;) {
+                        const k = (i + OFFSET) & 3;
+                        const score = (q - a[k]) & 32767;
+                        b[k] = a[k] ^ 1;
+                        if (best < score) { best = score; at = k; }
+                        i++;
+                    }
+                    return best * 32 + at;
+                }
+                let count = 0;
+                function check(Type, q) {
+                    const a = new Type(4), expected = [];
+                    for (let i = 0; i < 4; i++) {
+                        a[i] = i * 3871 - q;
+                        expected[i] = a[i];
+                    }
+                    for (let k = 0; k < 2; k++) {
+                        if (scan(a, 6, q, a) !== scan(expected, 6, q, expected)) throw 1;
+                        // XOR yields signed words. Uint32Array stores the same bits unsigned.
+                        for (let i = 0; i < 4; i++) {
+                            if ((a[i] | 0) !== (expected[i] | 0)) throw 4;
+                        }
+                    }
+                    a.buffer.transfer();
+                    if (scan(a, 6, q, a) !== -1) throw 2;
+                    return ++count;
+                }
+                CHECKS
+                [11, 12].forEach(k => check(Uint32Array, k));
+                // The two views overlap at different widths. The independent
+                // DataView model observes prior stores at each byte offset.
+                const words = new Uint16Array([4097, 4100, 13, 45000]);
+                const bytes = new Uint8Array(words.buffer, 1, 4);
+                const actual = new DataView(words.buffer);
+                const model = new DataView(words.buffer.slice(0));
+                for (let k = 0; k < 4; k++) {
+                    Object.defineProperty(actual, k, {
+                        get() { return actual.getUint16(2 * k, true); },
+                        set(v) { actual.setUint8(1 + k, v); }
+                    });
+                }
+                for (let trial = 0; trial < 3; trial++) {
+                    let best = 0, at = -1;
+                    for (let i = 0; i < 13; i++) {
+                        const k = (i + OFFSET) & 3;
+                        const x = model.getUint16(2 * k, true);
+                        const score = (7 - x) & 32767;
+                        model.setUint8(1 + k, x ^ 1);
+                        if (best < score) { best = score; at = k; }
+                    }
+                    const got = trial === 2 ? scan(actual, 13, 7, actual) : scan(words, 13, 7, bytes);
+                    if (got !== best * 32 + at) throw 5;
+                    for (let i = 0; i < 8; i++) {
+                        if (model.getUint8(i) !== actual.getUint8(i)) throw 6;
+                    }
+                }
+                globalThis.answer = count;
+            })();
+        "#;
+        // A module large enough to qualify for the optional map suffix.
+        let checks = (0..48)
+            .map(|k| {
+                let view = ["Uint8Array", "Uint16Array", "Int32Array"][k / 16];
+                format!("if (check({view}, {k}) !== {}) throw 3;\n", k + 1)
+            })
+            .collect::<String>();
+        compile(
+            &source
+                .replace("CHECKS", &checks)
+                .replace("OFFSET", &index.to_string()),
+        )
+    }
+
+    #[test]
+    fn integer_plan_rebinds_after_kind_changes_detachment_and_nested_calls() {
+        assert_same_execution(integer_program(3), 50.0);
+    }
+
+    #[test]
+    fn integer_plan_belongs_to_the_verified_module() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let load = |vm: &mut Vm, index| {
+            let code = crate::VerifiedModule::from_bytes(integer_program(index)).unwrap();
+            vm.load_verified_module_id(&code).unwrap()
+        };
+        let run = |vm: &mut Vm, id: u32| {
+            vm.activate_module(id);
+            assert!(matches!(
+                vm.run_loaded_module_stepped().unwrap(),
+                RunOutcome::Completed(_)
+            ));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(50.0));
+            let m = &vm.modules[id as usize];
+            let DispatchMap::Live(words) = &m.dispatch_map else {
+                panic!("missing map")
+            };
+            let tail = m.header.code_len as usize + 1;
+            assert_eq!(words[tail], INTEGER_BYTES, "code bytes {}", tail - 1);
+            assert!(words[tail + 1..].iter().any(|&word| word != 0));
+            words[tail + 1..].to_vec()
+        };
+
+        let first = load(&mut vm, 3);
+        let template = vm.capture_realm_template().unwrap();
+        let plan = run(&mut vm, first);
+        let size = vm.dispatch_map_bytes;
+        vm.collect_minor().unwrap();
+        vm.collect_major().unwrap();
+        assert_eq!(run(&mut vm, first), plan);
+        assert_eq!(vm.dispatch_map_bytes, size);
+
+        let second = load(&mut vm, 5);
+        let other = run(&mut vm, second);
+        assert_ne!(other, plan);
+        assert_eq!(run(&mut vm, first), plan);
+        assert_eq!(vm.collect_unused_modules(second as usize).unwrap(), 1);
+        assert_eq!(vm.dispatch_map_bytes, size);
+
+        let reused = load(&mut vm, 7);
+        assert_eq!(reused, second);
+        assert_ne!(run(&mut vm, reused), other);
+        vm.reset_from_template(&template).unwrap();
+        assert_eq!(vm.dispatch_map_bytes, 0);
+        assert_eq!(run(&mut vm, first), plan);
     }
 
     #[test]
@@ -304,7 +467,7 @@ mod active_tests {
         let old_charge = vm.heap.charged_bytes();
         let old_estimate = vm.kernel_aux_bytes_estimate();
         let row = vm.map_dispatch().unwrap();
-        let size = (row.2 + 1) * size_of::<usize>();
+        let size = (row.2 + 2) * size_of::<usize>();
         assert_eq!(vm.map_dispatch(), Some(row));
         assert_eq!(vm.dispatch_map_bytes, size);
         assert_eq!(vm.kernel_aux_bytes_estimate(), old_estimate + size);

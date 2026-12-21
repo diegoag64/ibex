@@ -5,12 +5,43 @@
  * private slots hold safe integers, two Boolean codes, or an untouched
  * marker. Borrowed views and cells never share a slot with an output. */
 enum { INT_CACHE_SPAN = 1024, INT_STEP_LIMIT = 320 };
+/* @ref LLP 0001#8 — the immutable code interval determines the masks.
+ * The cached selectors additionally depend on each view's element kind.
+ * Keep only scalars in the module. In particular, no view, cell, register
+ * or code address outlives this call. */
+typedef struct {
+    uint32_t offset, span;
+    uint64_t live, outputs, views, stores, cells;
+    uint8_t kinds[64], cache[INT_CACHE_SPAN + 1];
+} IntegerPlan;
+
+IBEX_ALWAYS_INLINE IntegerPlan *integer_plan(
+    const VmState *vm, const uint8_t *start, const uint8_t *end, uint32_t *offset
+) {
+#ifdef IBEX_WANT_DIRECT_DISPATCH
+    /* The window is cleared on module switches and template rewinds.
+     * Never retain its address across a call, collection or safepoint.
+     * The byte count follows the last code byte's handler word. */
+    _Static_assert(_Alignof(IntegerPlan) <= _Alignof(uintptr_t), "integer plan alignment");
+    uintptr_t base = vm->dispatch_window.start;
+    uintptr_t len = vm->dispatch_window.len;
+    if ((uintptr_t)start - base >= len || (uintptr_t)end - base >= len) return NULL;
+    uintptr_t *tail = (uintptr_t *)(vm->dispatch_window.bias + sizeof(uintptr_t) * (base + len));
+    if (*tail < sizeof(IntegerPlan)) return NULL;
+    *offset = (uint32_t)((uintptr_t)start - base);
+    return (IntegerPlan *)(tail + 1);
+#else
+    (void)vm; (void)start; (void)end; (void)offset;
+    return NULL;
+#endif
+}
+
 typedef struct {
     int64_t values[64];
     NumericView views[64];
     uint64_t outputs;
     uint8_t cache[INT_CACHE_SPAN + 1];
-    int cached;
+    const uint8_t *cached;
 } IntegerLoop;
 
 #define INT_SLOT(r) (UINT64_C(1) << ((r) & 63))
@@ -141,13 +172,12 @@ IBEX_ALWAYS_INLINE void integer_group(
  * live table and width checks. Keep the bounds check on every access. */
 static __attribute__((noinline)) void cache_integer_steps(
     IntegerLoop *loop, const uint8_t *start, const uint8_t *end,
-    const uint16_t *offsets, unsigned steps
+    const uint16_t *offsets, unsigned steps, uint8_t *cache
 ) {
     static const uint8_t reads[] = {
         INT_ELEMENT_U8, INT_ELEMENT_S8, INT_ELEMENT_U8, INT_ELEMENT_S16,
         INT_ELEMENT_U16, INT_ELEMENT_S32, INT_ELEMENT_U32
     };
-    uint8_t *cache = loop->cache;
     // The final jump only needs its opcode. Its successor is always start.
     memcpy(cache, start, (size_t)(end - start) + 1);
     const uint8_t *first = NULL, *prev = NULL;
@@ -177,6 +207,17 @@ static __attribute__((noinline)) int enter_integer_loop(
     const uint8_t *start = p;
     uint16_t offsets[INT_STEP_LIMIT];
     int fits = end - start <= INT_CACHE_SPAN;
+    uint32_t module_offset = 0;
+    IntegerPlan *plan = fits ? integer_plan(vm, start, end, &module_offset) : NULL;
+    int reuse = plan && plan->span == end - start && plan->offset == module_offset;
+    if (reuse) {
+        live = plan->live;
+        defined = plan->outputs;
+        views = plan->views;
+        stores = plan->stores;
+        cells = plan->cells;
+        goto bind;
+    }
     while (p < end) {
         if (join && p >= join) {
             if (p != join || logical) return 0;
@@ -279,6 +320,9 @@ static __attribute__((noinline)) int enter_integer_loop(
     if (!defined || (logical & live) || ((defined | live) & (views | cells)) || (views & cells))
         return 0;
 
+bind:
+    /* Even an identical interval can see a different activation, backing
+     * store, element kind, value or external table entry on every call. */
     memset(loop->values, 0x80, sizeof(loop->values));
     for (uint64_t mask = live; mask; mask &= mask - 1) {
         unsigned i = __builtin_ctzll(mask);
@@ -299,6 +343,10 @@ static __attribute__((noinline)) int enter_integer_loop(
             if (!fixed_writable(vm, cage, regs[i], v) || v->kind == 2) return -1;
         } else if (!fixed_view(vm, cage, regs[i], v)) return -1;
         if (v->kind > 6) return -1;
+        if (reuse && plan->kinds[i] != v->kind) {
+            plan->span = 0;
+            return -1;
+        }
     }
     for (uint64_t mask = cells; mask; mask &= mask - 1) {
         unsigned i = __builtin_ctzll(mask);
@@ -307,8 +355,27 @@ static __attribute__((noinline)) int enter_integer_loop(
         if ((value & STAG_MASK) != STAG_SMI) return -1;
         loop->values[i] = (int32_t)value >> 3;
     }
-    loop->cached = fits && views != 0;
-    if (loop->cached) cache_integer_steps(loop, start, end, offsets, steps);
+    loop->cached = NULL;
+    if (fits && views) {
+        uint8_t *cache = plan ? plan->cache : loop->cache;
+        if (!reuse) {
+            cache_integer_steps(loop, start, end, offsets, steps, cache);
+            if (plan) {
+                plan->live = live;
+                plan->outputs = defined;
+                plan->views = views;
+                plan->stores = stores;
+                plan->cells = cells;
+                for (uint64_t mask = views; mask; mask &= mask - 1) {
+                    unsigned i = __builtin_ctzll(mask);
+                    plan->kinds[i] = loop->views[i].kind;
+                }
+                plan->offset = module_offset;
+                plan->span = (uint32_t)(end - start);
+            }
+        }
+        loop->cached = cache;
+    }
     loop->outputs = defined;
     return 1;
 }
@@ -567,7 +634,7 @@ static __attribute__((noinline)) const uint8_t *run_integer_loop(
     uint32_t remaining = *budget;
     // A cached run returns a byte offset in its private copy. Translate
     // it before exposing the next instruction to the ordinary interpreter.
-    const uint8_t *code = loop.cached ? loop.cache : start;
+    const uint8_t *code = loop.cached ? loop.cached : start;
     const uint8_t *resume = execute_integer(&loop, code, code + (end - start), &remaining);
     const uint8_t *p = start + (resume - code);
     int64_t *values = loop.values;
