@@ -998,6 +998,19 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
     mod_str_id: u32,
     pic: *mut Pic4,
 ) -> i32 {
+    unsafe { ibex_slow_put_by_id_dispatch(state, obj_raw, val_raw, mod_str_id, pic, core::ptr::null_mut()) }
+}
+
+// @ref LLP 0001#8 — a non-null output lets the caller enter a selected setter itself.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_put_by_id_dispatch(
+    state: *mut VmState,
+    obj_raw: u64,
+    val_raw: u64,
+    mod_str_id: u32,
+    pic: *mut Pic4,
+    setter: *mut u64,
+) -> i32 {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     vm.slow_put_by_id_cnt += 1;
@@ -1020,7 +1033,10 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
     let was_proxy = Value(obj_raw).as_ptr().filter(|_| Value(obj_raw).is_object()).is_some_and(|p| {
         unsafe { (*(vm.heap.ptr_to_raw(p) as *const CellHeader)).kind() == Some(CellKind::Proxy) }
     });
-    let res = put_prop_with_ic(vm, Value(obj_raw), atom, Value(val_raw), if is_full { Some(&mut tmp_pic) } else { pic_ref });
+    let res = crate::object::set_property_for_dispatch(
+        vm, Value(obj_raw), atom, Value(val_raw), if is_full { Some(&mut tmp_pic) } else { pic_ref },
+        true, unsafe { setter.as_mut() },
+    );
     let live_obj = vm.root_at(saved).raw();
     vm.pop_roots(saved);
     match res {

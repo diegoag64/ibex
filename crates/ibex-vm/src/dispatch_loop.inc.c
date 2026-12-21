@@ -194,6 +194,7 @@ L_call_getter_slow: {
     NEXT_AT(slow_ret_ip);
 }
 L_call_setter_slow: {
+    if (!verify_forward_target(vm, slow_callee, fp, ip, budget)) return vm->status;
     /* @ref LLP 0007.020#21-dict-shape-op_put_by_id--op_get_by_id--createdataproperty571-dispatch_objincc-dispatch_collc-pic_cachers-builtinsrs — direct C frame push for closure setters */
     CallFrame *snxt = NULL; const uint8_t *scode = NULL;
     if (__builtin_expect(ibex_try_push_setter_frame(vm, cage, fp, regs, ics, slow_ret_ip, (uint8_t)(slow_ret_ip - ip), slow_callee, slow_this, slow_abuf[0], &snxt, &scode), 1)) {

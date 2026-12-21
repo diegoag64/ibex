@@ -45,6 +45,14 @@ pub(crate) fn reject_read_only(
 pub(crate) fn set_property(
     vm: &mut Vm, receiver: Value, atom: u32, val: Value, pic: Option<&mut Pic4>, strict: bool,
 ) -> Result<(), Value> {
+    set_property_for_dispatch(vm, receiver, atom, val, pic, strict, None)
+}
+
+// @ref LLP 0001#8 — only dispatch can resume a setter at its entry.
+pub(crate) fn set_property_for_dispatch(
+    vm: &mut Vm, receiver: Value, atom: u32, val: Value, pic: Option<&mut Pic4>, strict: bool,
+    setter: Option<&mut u64>,
+) -> Result<(), Value> {
     if !receiver.is_object() {
         if !receiver.is_null() && !receiver.is_undefined()
             && crate::es2024_ops::inherited_put(vm, receiver, atom, val, strict)?
@@ -77,10 +85,12 @@ pub(crate) fn set_property(
             if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, ptr, desc.slot);
-                    if atom != vm.wk.proto_key && !hdr.has_immutable_proto() {
-                        crate::fast_paths_w18::try_record_setter_pic(
-                            vm, shape_id, None, desc.slot, slot_val, pic,
-                        );
+                    if atom != vm.wk.proto_key && !hdr.has_immutable_proto()
+                        && crate::fast_paths_w18::try_record_setter_pic(
+                            vm, shape_id, None, desc.slot, slot_val, pic, setter,
+                        )
+                    {
+                        return Ok(());
                     }
                     return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
                 }
@@ -143,15 +153,11 @@ pub(crate) fn set_property(
                                 if atom != vm.wk.proto_key
                                     && !hdr.has_immutable_proto()
                                     && !vm.shapes.is_dict(chdr.extra)
+                                    && crate::fast_paths_w18::try_record_setter_pic(
+                                        vm, shape_id, Some(cur), desc.slot, slot_val, pic, setter,
+                                    )
                                 {
-                                    crate::fast_paths_w18::try_record_setter_pic(
-                                        vm,
-                                        shape_id,
-                                        Some(cur),
-                                        desc.slot,
-                                        slot_val,
-                                        pic,
-                                    );
+                                    return Ok(());
                                 }
                                 return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
                             }

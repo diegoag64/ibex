@@ -651,8 +651,7 @@ int ibex_aot_try_put_arr_len(
     return 1;
 }
 
-/* @ref LLP 0004#cached-setter-calls — resume at the store when its cache names a setter. */
-int ibex_aot_has_cached_setter(const uint8_t *cage, uint64_t obj, const Pic4 *pic) {
+static int has_cached_setter(const uint8_t *cage, uint64_t obj, const Pic4 *pic) {
     if ((obj & PTAG_MASK) != PTAG_OBJECT) return 0;
     uint64_t header;
     memcpy(&header, cage + (uint32_t)obj, sizeof(header));
@@ -666,6 +665,14 @@ int ibex_aot_has_cached_setter(const uint8_t *cage, uint64_t obj, const Pic4 *pi
         }
     }
     return 0;
+}
+
+/* @ref LLP 0004#cached-setter-calls — only replay a store before any effect. */
+int ibex_aot_put_by_id_or_defer(VmState *vm, uint64_t obj, uint64_t val, uint32_t atom, Pic4 *pic) {
+    if (has_cached_setter(vm->cage_base, obj, pic)) return 1;
+    uint64_t setter = 0;
+    int32_t err = ibex_slow_put_by_id_dispatch(vm, obj, val, atom, pic, &setter);
+    return err == 0 && vm->status == DISPATCH_OK && setter != 0;
 }
 
 int ibex_aot_compact_put_by_id(

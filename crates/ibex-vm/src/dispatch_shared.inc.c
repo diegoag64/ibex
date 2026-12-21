@@ -962,12 +962,19 @@ L_put_by_id_slow: {
     uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
     uint8_t ic = is8 ? ip[4] : ip[5];
     PREP_SLOW();
-    int32_t err = ibex_slow_put_by_id(vm, ov, vv, atom, &ics[ic]);
+    /* @ref LLP 0001#8 — enter a named setter identically on a cache fill and a hit. */
+    uint64_t setter = 0;
+    int32_t err = ibex_slow_put_by_id_dispatch(vm, ov, vv, atom, &ics[ic], &setter);
     cage = vm->cage_base;
     budget = vm->fuel_budget_left;
     if (__builtin_expect(err != 0, 0)) {
         if (vm->status == DISPATCH_THROW) HANDLE_THROW(vm->exception);
         return vm->status;
+    }
+    if (__builtin_expect(setter != 0, 0)) {
+        slow_callee = setter; slow_this = regs[obj_r]; slow_abuf[0] = regs[val_r];
+        slow_ret_ip = ip + OP_LENGTHS[*ip];
+        goto L_call_setter_slow;
     }
     NEXT_AT(ip + OP_LENGTHS[*ip]);
 } }

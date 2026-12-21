@@ -271,7 +271,7 @@ For direct, spread or forwarded `super()` with an object receiver, C11 code spil
 
 ### Cached setter calls
 
-When a C11 named property store misses its fast paths and the receiver shape matches a cached own or prototype setter, publish the live input registers, instruction pointer and remaining fuel. Finish the current frame in the interpreter at that store. The interpreter checks the live accessor and controls the setter entry charge, pause point, exception handling and return to the caller. A cold cache continues through ordinary property assignment.
+When a C11 named property store misses its fast paths, publish the live input registers, instruction pointer and remaining fuel. A matching setter cache entry transfers control to the interpreter at that store. On a miss, property lookup may also identify a cacheable JavaScript setter before invoking it. Transfer at the same store in that case, even if all cache entries are occupied. The interpreter checks the live accessor and owns the entry charge, pause, exception handling and return to the caller. Every other slow assignment completes or reports its error without replay.
 
 ## Android standalone arguments
 
