@@ -17,7 +17,7 @@ pub(super) struct Call {
 }
 
 impl Call {
-    fn from_hint(feedback: &FeedbackSnapshot, ic: u8) -> Option<Self> {
+    pub(super) fn from_hint(feedback: &FeedbackSnapshot, ic: u8) -> Option<Self> {
         let IcHint::ProtoJsMethod {
             recv_shape_id: shape,
             fn_id: id,

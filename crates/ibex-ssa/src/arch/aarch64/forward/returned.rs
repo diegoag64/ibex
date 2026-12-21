@@ -205,9 +205,16 @@ pub(super) struct Leaf {
 enum End {
     Relay { slot: u16, ic: u8, relay: Relay },
     Indexed(super::choice::Plan),
+    Saved(super::pending::Save),
 }
 impl Leaf {
-    pub(super) fn select(vm: &ibex_vm::Vm, module: u32, id: u32, shape: u32) -> Option<Self> {
+    pub(super) fn select(
+        vm: &ibex_vm::Vm,
+        module: u32,
+        id: u32,
+        shape: u32,
+        staged: Option<&Forward>,
+    ) -> Option<Self> {
         use crate::snapshot::{FeedbackSnapshot, IcHint::*};
         use ibex_bc::decode::{DecodedInst, DecodedOp::*, decode_all, distinct_inline_caches};
         fn nullish(body: &[DecodedInst], value: u8) -> Option<&[DecodedInst]> {
@@ -252,6 +259,21 @@ impl Leaf {
             return None;
         }
         let feedback = FeedbackSnapshot::capture_live(vm, module, id);
+        if let Some(plan) = staged {
+            if !m.jit_despec_pcs.get(id as usize)?.is_empty() {
+                return None;
+            }
+            let JNotNullish { cond: 0, target } = rest.first()?.op else { return None };
+            let path = &rest[rest.iter().position(|i| i.pc == target)?..];
+            let save = super::pending::Save::select(vm, plan, &feedback, this, shape, path)?;
+            return Some(Self {
+                id,
+                shape,
+                test: None,
+                regs: meta.num_regs.checked_add(save.regs)?,
+                end: End::Saved(save),
+            });
+        }
         if !matches!(rest.first()?.op, JNullish { .. } | JNotNullish { .. }) {
             let plan = super::choice::Plan::select(vm, module, id, shape, &feedback)?;
             return Some(Self {
@@ -359,6 +381,7 @@ impl Leaf {
         a.b_cond(ArmCond::Hi, restore);
         match self.end {
             End::Indexed(plan) => plan.emit(a, restore),
+            End::Saved(save) => save.emit(a, restore),
             End::Relay { slot, ic, relay } => {
                 a.mov_x(X_SCR0, 6);
                 a.guard_shape(

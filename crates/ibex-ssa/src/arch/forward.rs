@@ -1,5 +1,6 @@
 //! @ref LLP 0032.002#2.2 — prove the forwarding edge and any deferred
 //! updates once for both backends. No heap addresses survive selection.
+pub(super) mod counted;
 use crate::abi::*;
 use crate::snapshot::IcHint;
 use ibex_bc::decode::{DecodedInst, DecodedOp as Op};

@@ -208,7 +208,7 @@ fn integer(a: &mut Arm64Asm<'_>, r: u32, miss: Label) {
     a.cmp_w_imm(0, SV_TAG_SMI);
     a.b_cond(ArmCond::Ne, miss);
 }
-fn guard_slot_object(a: &mut Arm64Asm<'_>, shape: u32, cap: u16, miss: Label) {
+pub(super) fn guard_slot_object(a: &mut Arm64Asm<'_>, shape: u32, cap: u16, miss: Label) {
     a.cbz_w(X_SCR0, miss);
     a.and_w_low_three(0, X_SCR0);
     a.cbnz_w(0, miss);

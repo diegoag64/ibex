@@ -5,6 +5,7 @@ pub(crate) mod transfer;
 pub(crate) mod repeat;
 mod choice;
 mod returned;
+mod pending;
 pub(crate) mod roots;
 use crate::arch::forward::{Branch, Fields, Source};
 use returned::Leaf;
@@ -33,6 +34,7 @@ pub(crate) struct Forward {
     out: u8,
     fields: Option<Fields>,
     leaves: Vec<Leaf>,
+    saved: Option<Leaf>,
     children: Vec<roots::Child>,
     epoch: u32,
 }
@@ -151,36 +153,8 @@ impl Forward {
                 children: Vec::new(),
                 epoch: vm.shapes.proto_mutation_epoch,
                 fields: None,
-                // Isolate each possible prototype method for selection.
-                // Emission rechecks the actual target and receiver layout.
-                leaves: if std::env::var_os("IBEX_JIT_NO_ARM_RETURN").is_some()
-                    || std::env::var_os("IBEX_JIT_NO_ARM_BIT_UPDATE").is_some()
-                {
-                    vec![]
-                } else {
-                    pics.get(site as usize)?
-                        .entries
-                        .iter()
-                        .filter_map(|&e| {
-                            let mut p = ibex_vm::abi::Pic4::default();
-                            p.entries[0] = e;
-                            let ProtoJsMethod {
-                                recv_shape_id,
-                                fn_id,
-                                ..
-                            } = classify_live_pic(
-                                vm,
-                                &p,
-                                vm.shapes.proto_epoch & 0x00ff_ffff,
-                                vm.state.proto_epoch,
-                            )?
-                            else {
-                                return None;
-                            };
-                            Leaf::select(vm, module, fn_id, recv_shape_id)
-                        })
-                        .collect()
-                },
+                leaves: Vec::new(),
+                saved: None,
             };
             if vm.shapes.all_own_props_writable(shape)
                 && !vm.shapes.is_immutable_proto(shape)
@@ -209,6 +183,25 @@ impl Forward {
                             && f.globals <= OVERFLOW_SLOTS
                             && f.projection.1 < INLINE_SLOTS
                     });
+            }
+            // Isolate each possible prototype method for selection.
+            // Emission rechecks the actual target and receiver layout.
+            if std::env::var_os("IBEX_JIT_NO_ARM_RETURN").is_none()
+                && std::env::var_os("IBEX_JIT_NO_ARM_BIT_UPDATE").is_none()
+            {
+                for &e in &pics.get(site as usize)?.entries {
+                    let mut p = ibex_vm::abi::Pic4::default();
+                    p.entries[0] = e;
+                    let Some(ProtoJsMethod { recv_shape_id, fn_id, .. }) = classify_live_pic(
+                        vm, &p, vm.shapes.proto_epoch & 0x00ff_ffff, vm.state.proto_epoch,
+                    ) else { continue };
+                    if let Some(leaf) = Leaf::select(vm, module, fn_id, recv_shape_id, None) {
+                        plan.leaves.push(leaf);
+                    }
+                    if plan.saved.is_none() && plan.fields.is_some() {
+                        plan.saved = Leaf::select(vm, module, fn_id, recv_shape_id, Some(&plan));
+                    }
+                }
             }
             Some(plan)
         })
@@ -291,16 +284,15 @@ impl Forward {
         a.ldr_x(12, X_VM, VM_OFF_FUNCS as u32);
         a.add_x_offset(13, 12, 2, self.id * SIZE_FUNC_EXEC_META as u32);
         self.child_method(a, miss);
-        // The alternate arm stages an object and its pending stores.
-        // Leave those to the normal path. Only the literal arm can finish
-        // inside the published wrapper with no further calls.
-        if !self.leaves.is_empty() {
+        // A staged object must never enter a literal return path.
+        if !self.leaves.is_empty() || self.saved.is_some() {
             let skip = a.buf.new_label();
+            let object = self.saved.map(|_| a.buf.new_label());
             if self.fields.is_some() {
                 a.ldr_x(1, X_SP, 0);
                 a.mov_imm64(2, self.arg);
                 a.cmp_x(1, 2);
-                a.b_cond(ArmCond::Ne, skip);
+                a.b_cond(ArmCond::Ne, object.unwrap_or(skip));
             }
             for leaf in &self.leaves {
                 let next = a.buf.new_label();
@@ -323,6 +315,13 @@ impl Forward {
                 }
                 leaf.emit(a, miss, returned);
                 a.buf.bind(next);
+            }
+            if let (Some(label), Some(leaf)) = (object, self.saved) {
+                a.b(skip);
+                a.buf.bind(label);
+                a.cmp_w_const(3, 0, leaf.id);
+                a.b_cond(ArmCond::Ne, skip);
+                leaf.emit(a, miss, returned);
             }
             a.buf.bind(skip);
         }

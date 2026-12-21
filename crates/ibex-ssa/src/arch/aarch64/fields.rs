@@ -951,6 +951,35 @@ impl BitUpdate {
         a.b_cond(ArmCond::Ls, slow);
         let offset = OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.field);
         a.ldr_w(2, 0, offset);
+        self.combine(a, slow);
+        a.sub_w_imm(fuel, fuel, 1);
+        a.str_w(2, 0, offset);
+        a.str_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+    }
+
+    pub(super) fn matches_global(self, global: u32, capacity: u16) -> bool {
+        self.global == global && self.capacity == u32::from(capacity)
+    }
+
+    // @ref LLP 0032.003#2.1 — the wrapper checked the same global shape,
+    // capacity and backing store before staging the integer. No intervening
+    // calls or stores. Check the last method and the mask's own index.
+    pub(super) fn combine_pending(self, a: &mut Arm64Asm<'_>, staged: u32, slow: Label) {
+        a.cmp_w_const(3, 0, self.target);
+        a.b_cond(ArmCond::Ne, slow);
+        a.ldr_w(1, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        a.add_x_uxtw(1, X_CAGE, 1);
+        a.ldr_w(1, 1, OBJ_OFF_OVERFLOW as u32);
+        a.add_x_uxtw(1, X_CAGE, 1);
+        a.ldr_w(2, 1, SVA_OFF_LEN as u32);
+        a.cmp_w_imm(2, u32::from(self.mask));
+        a.b_cond(ArmCond::Ls, slow);
+        a.ldr_w(2, X_SP, staged);
+        self.combine(a, slow);
+    }
+
+    // W2 is the current packed field. X1 points to global overflow storage.
+    fn combine(self, a: &mut Arm64Asm<'_>, slow: Label) {
         a.ldr_w(3, 1, SVA_OFF_DATA as u32 + 4 * u32::from(self.mask));
         for reg in [2, 3] {
             a.and_w_low_three(4, reg);
@@ -967,9 +996,6 @@ impl BitUpdate {
             }
             _ => unreachable!(),
         }
-        a.sub_w_imm(fuel, fuel, 1);
-        a.str_w(2, 0, offset);
-        a.str_w(fuel, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
     }
 }
 
