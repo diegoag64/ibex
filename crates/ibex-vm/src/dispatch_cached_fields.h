@@ -329,6 +329,11 @@ const uint8_t *ibex_open_map_keys(
     VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint64_t map
 );
 #ifndef IBEX_JIT
+/* @ref LLP 0032.003#2.3 — the branch target starts a separate
+ * instruction. Only inspect its successor after matching the read. */
+IBEX_ALWAYS_INLINE int starts_nullish_row(const uint8_t *body) {
+    return *body == OP_GET_BY_VAL && body[OP_LEN_GET_BY_VAL] == OP_LOAD_NULL;
+}
 uint32_t ibex_skip_nullish_rows(const uint8_t *, uint64_t *, const uint8_t *, uint32_t);
 const uint8_t *ibex_filter_keys_interp(VmState *, uint64_t *, const uint8_t *);
 #endif

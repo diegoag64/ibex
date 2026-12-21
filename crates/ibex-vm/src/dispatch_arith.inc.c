@@ -533,7 +533,7 @@ L_add_after_one:
                             NEXT_AT(ip);
                         }
                     }
-                    if (ip[ROW_ENTER] == OP_GET_BY_VAL && ip[ROW_ENTER + OP_LEN_GET_BY_VAL] == OP_LOAD_NULL) {
+                    if (starts_nullish_row(ip + ROW_ENTER)) {
                         uint32_t left = ibex_skip_nullish_rows(cage, regs, ip, budget);
                         if (left != budget) {
                             budget = left;
