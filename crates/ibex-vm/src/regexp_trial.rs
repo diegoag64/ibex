@@ -115,25 +115,22 @@ pub(crate) fn projected_replace(
     if wide || text.len() > 512 {
         return None;
     }
-    let projection = crate::getter_fast::projectable(vm, callback, program.num_captures + 2)?;
+    // @ref LLP 0007.003#2.3 — mark before any reads, including a later bailout.
+    vm.caches_dirty |= crate::abi::ByteSlot::DIRTY;
+    let mut projection = crate::getter_fast::projectable(vm, callback, program.num_captures + 2)?;
     // Only the complete fast matcher has this fixed charge. Named groups,
     // sticky cursors and ordinary backtracking remain on the rooted path.
-    let flat = program.fast_matcher.try_exec_all_latin1(
-        RegExpInput::Latin1(text),
-        global,
-        flags,
-        program.num_captures,
-    )?;
-    if flat.len() > 64 || flat.num_captures != program.num_captures {
-        return None;
-    }
     let cost = text.len().max(1);
     let mut out = [0u8; 512];
     let mut used = 0;
     let mut end = 0;
-    for i in 0..flat.len() {
-        let (s, e) = flat.match_span(i);
-        let value = projection.read(vm, subject, text, &flat, i)?;
+    let mut applied = 0;
+    let mut add = |items: &[usize]| -> Option<()> {
+        if applied >= 64 {
+            return None;
+        }
+        let (s, e) = (items[0], items[1]);
+        let value = projection.read(vm, subject, text, items)?;
         if !value.is_string() {
             return None;
         }
@@ -149,12 +146,38 @@ pub(crate) fn projected_replace(
         out.get_mut(used..used + repl.len())?.copy_from_slice(repl);
         used += repl.len();
         end = e;
+        applied += 1;
+        Some(())
+    };
+    use crate::regexp_fast::FastMatcher;
+    if let FastMatcher::SingleClass {
+        ascii_mask,
+        non_ascii_bail,
+    } = &program.fast_matcher
+    {
+        if program.num_captures != 1 {
+            return None;
+        }
+        FastMatcher::visit_single_class(text, global, ascii_mask, *non_ascii_bail, add)?;
+    } else {
+        let flat = program.fast_matcher.try_exec_all_latin1(
+            RegExpInput::Latin1(text),
+            global,
+            flags,
+            program.num_captures,
+        )?;
+        if flat.len() > 64 || flat.num_captures != program.num_captures {
+            return None;
+        }
+        for items in flat.caps.chunks_exact(flat.num_captures * 2) {
+            add(items)?;
+        }
     }
     let tail = text.get(end..)?;
     out.get_mut(used..used + tail.len())?.copy_from_slice(tail);
     used += tail.len();
     let zero = SmallValue::from_smi(0)?;
-    let result = if flat.is_empty() {
+    let result = if applied == 0 {
         subject
     } else if used == 0 {
         (!vm.roots.empty_str.is_null()).then(|| Value::from_string(vm.roots.empty_str))?

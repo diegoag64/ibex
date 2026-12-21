@@ -1269,6 +1269,22 @@ pub struct VmCaches {
     pub(crate) json_pairs: [core::cell::Cell<JsonPair>; 1024],
     // @ref LLP 0007.011#2.1 — cleared together with json_pred.
     pub(crate) json_layout: JsonLayout,
+    // @ref LLP 0007.003#2.3 — numeric positions only. Shape zero means vacant.
+    #[cfg(not(feature = "jit"))]
+    pub(crate) byte_slots: [core::cell::Cell<ByteSlot>; 128],
+}
+
+#[cfg(not(feature = "jit"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ByteSlot {
+    pub epoch: u64,
+    pub shape: u32,
+    pub slot: u32,
+}
+
+#[cfg(not(feature = "jit"))]
+impl ByteSlot {
+    pub const DIRTY: u16 = 16384;
 }
 
 #[repr(C)]

@@ -528,6 +528,15 @@ impl CompiledRegExp {
             }
         }
         if let Some(r) = crate::regexp_dfa::try_dfa_exec_all_latin1(self, input, global, step_budget) { return r; }
+        #[cfg(not(feature = "jit"))]
+        if let RegExpInput::Latin1(bytes) = input
+            && global
+            && bytes.len() >= 512
+            && step_budget >= bytes.len()
+            && let Some(result) = self.ordered_runs(bytes, step_budget)
+        {
+            return result;
+        }
         if let RegExpInput::Latin1(bytes) = input
             && global
             && self.flags & FLAG_Y == 0
@@ -1352,26 +1361,46 @@ fn forward_trials_match_backtracking_captures_and_budget_boundaries() {
 #[test]
 fn global_word_runs_match_individual_searches_including_the_final_miss() {
     for source in [r"\b\w+\b", r"\w+\b", r"\b\w+"] {
+        check_runs(source, |c, bytes, grant| c.exec_all_flat_budgeted(RegExpInput::Latin1(bytes), true, grant));
+    }
+}
+
+#[cfg(not(feature = "jit"))]
+#[test]
+fn ordered_runs_preserve_overlaps_misses_and_budget() {
+    for source in [r"[a-z]+|\d+|\s+|.", r"\d|\w+|\s", r"\S+|[\n\r]", r"\w+|\D+", r"\d+|[a-z]|[\x80-\xff]+"] {
+        check_runs(source, |c, bytes, grant| c.ordered_runs(bytes, grant).unwrap());
+    }
+    for source in [r"\w*|\d+", r"(\w+)|\s", r"a|[a-z]+b", r"(?=x)|[xy]"] {
         let c = crate::regexp::compile_regexp(source, crate::regexp::FLAG_G).unwrap();
-        for bytes in [b"".as_slice(), b"a", b"\xe9abc 42_!z", b"7...alpha beta.", b"___a0"] {
-            let input = RegExpInput::Latin1(bytes);
-            let mut s = ExecScratch::new(2, 0);
-            let mut pos = 0;
-            let mut left = 1024;
-            let mut caps = Vec::new();
-            while c.exec_next_into(input, pos, &mut s, &mut left).unwrap() {
-                caps.extend_from_slice(&s.caps);
-                pos = s.caps[1];
-            }
-            let cost = 1024 - left;
-            for budget in 0..=cost + 1 {
-                let (res, used) = c.exec_all_flat_budgeted(input, true, budget);
-                assert_eq!(used, cost.min(budget), "{source} {bytes:?}");
-                if budget < cost {
-                    assert!(matches!(res, Err(RegExpError::BudgetExceeded)));
-                } else {
-                    assert_eq!(res.unwrap().caps, caps);
-                }
+        assert!(c.ordered_runs(b"xy", 10).is_none());
+    }
+}
+
+#[cfg(test)]
+fn check_runs(
+    source: &str,
+    scan: impl Fn(&CompiledRegExp, &[u8], usize) -> (Result<FlatMatches, RegExpError>, usize),
+) {
+    let c = crate::regexp::compile_regexp(source, crate::regexp::FLAG_G).unwrap();
+    for bytes in [b"".as_slice(), b"a", b"\xe9abc 42_!z", b"7...alpha beta.", b"___a0", b"\xa0_\t\r\n9Zz9+\xff"] {
+        let input = RegExpInput::Latin1(bytes);
+        let mut s = ExecScratch::new(2, 0);
+        let mut pos = 0;
+        let mut left = 1024;
+        let mut caps = Vec::new();
+        while c.exec_next_into(input, pos, &mut s, &mut left).unwrap() {
+            caps.extend_from_slice(&s.caps);
+            pos = s.caps[1];
+        }
+        let cost = 1024 - left;
+        for budget in 0..=cost + 1 {
+            let (res, used) = scan(&c, bytes, budget);
+            assert_eq!(used, cost.min(budget), "{source} {bytes:?}");
+            if budget < cost {
+                assert!(matches!(res, Err(RegExpError::BudgetExceeded)));
+            } else {
+                assert_eq!(res.unwrap().caps, caps);
             }
         }
     }

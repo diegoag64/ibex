@@ -10,6 +10,8 @@ pub(crate) enum Fields<'a> {
     Captures(&'a RegExpMatch),
     Global(&'a FlatMatches),
     Split(&'a [(usize, usize)]),
+    #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    Delimited(&'a [u32]),
 }
 
 impl Fields<'_> {
@@ -19,6 +21,11 @@ impl Fields<'_> {
             Self::Captures(m) => m.captures[i],
             Self::Global(matches) => Some(matches.match_span(i)),
             Self::Split(spans) => Some(spans[i]),
+            #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+            Self::Delimited(ends) => {
+                let start = if i == 0 { 0 } else { ends[i - 1] as usize + 1 };
+                Some((start, ends[i] as usize))
+            }
         }
     }
 }
@@ -44,6 +51,8 @@ pub(crate) fn materialize(vm: &mut Vm, str_ptr: HeapPtr32, fields: Fields<'_>) -
         }
         Fields::Global(matches) => (matches.len(), None),
         Fields::Split(spans) => (spans.len(), None),
+        #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+        Fields::Delimited(ends) => (ends.len(), None),
     };
     if n == 0 || n > ibex_heap::LARGE_PAYLOAD_THRESHOLD / size_of::<SmallValue>() {
         return None;
@@ -142,11 +151,7 @@ pub(crate) fn materialize(vm: &mut Vm, str_ptr: HeapPtr32, fields: Fields<'_>) -
                             0
                         };
                         (*sc).byte_len = len as u32;
-                        core::ptr::copy_nonoverlapping(
-                            src,
-                            sraw.add(core::mem::size_of::<StringInlineCell>()),
-                            len,
-                        );
+                        copy_field(src, sraw.add(size_of::<StringInlineCell>()), len);
                         cur_str_off += ibex_heap::string_inline_size(len) as u32;
                         SmallValue::from_string(sp)
                     }
@@ -223,6 +228,19 @@ mod tests {
     }
 
     #[test]
+    fn short_field_copies_preserve_both_edges() {
+        let src = (0..=255).chain([0, 1, 2, 3]).collect::<Vec<u8>>();
+        for len in 0..=257 {
+            let mut field = [0xcc; 262];
+            // SAFETY: disjoint arrays have room for all tested lengths.
+            unsafe { copy_field(src.as_ptr().add(1), field.as_mut_ptr().add(3), len) };
+            assert_eq!(&field[..3], &[0xcc; 3]);
+            assert_eq!(&field[3..3 + len], &src[1..1 + len]);
+            assert!(field[3 + len..].iter().all(|&b| b == 0xcc));
+        }
+    }
+
+    #[test]
     fn plain_regexp_arrays_preserve_offsets_prototype_and_charges() {
         let src = r#"
             const r = /(..)/g;
@@ -241,6 +259,10 @@ mod tests {
             fields[0] = "ok";
             fields.push("end");
             out.push(fields[0], fields[4]);
+            const row = "a\u00ff0123456789abc\u0000\u0000".repeat(72);
+            const cols = row.split("\u0000");
+            if (cols.length !== 145 || cols[144] !== "" || cols.join("\u0000") !== row ||
+                cols.hasOwnProperty("input") || cols.hasOwnProperty("index")) throw "split";
             globalThis.answer = out.join("|");
         "#;
         let bytes = ibex_compile::compile_source(src, &Default::default()).unwrap();
@@ -263,5 +285,35 @@ mod tests {
         );
         assert_eq!(run(u64::MAX, false), reference);
         assert_eq!(run(u64::MAX, true), reference);
+    }
+}
+
+// @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — short fields
+// have a known size class after reserving the batch. Each copy stays within
+// the payload, including unaligned UTF-16. The two writes can cover some of
+// the same bytes, in order, without reading padding or writing past the end.
+//
+// SAFETY: src and dst cover disjoint, valid ranges of len bytes.
+#[inline(always)]
+unsafe fn copy_field(src: *const u8, dst: *mut u8, len: usize) {
+    #[inline(always)]
+    unsafe fn sides<const N: usize>(src: *const u8, dst: *mut u8, len: usize) {
+        unsafe {
+            core::ptr::copy_nonoverlapping(src, dst, N);
+            core::ptr::copy_nonoverlapping(src.add(len - N), dst.add(len - N), N);
+        }
+    }
+    unsafe {
+        match len {
+            0 => {}
+            1 => *dst = *src,
+            2..=3 => sides::<2>(src, dst, len),
+            4..=7 => sides::<4>(src, dst, len),
+            8..=15 => sides::<8>(src, dst, len),
+            16..=31 => sides::<16>(src, dst, len),
+            32..=63 => sides::<32>(src, dst, len),
+            64..=127 => sides::<64>(src, dst, len),
+            _ => core::ptr::copy_nonoverlapping(src, dst, len),
+        }
     }
 }

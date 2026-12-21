@@ -924,6 +924,10 @@ impl crate::abi::VmCaches {
             self.json_layout = Default::default();
             self.json_pred.fill(crate::abi::JsonKeyPredEntry::default());
         }
+        #[cfg(not(feature = "jit"))]
+        if dirty & crate::abi::ByteSlot::DIRTY != 0 {
+            self.byte_slots.fill(core::cell::Cell::new(crate::abi::ByteSlot::default()));
+        }
         if dirty & crate::abi::JsonPair::DIRTY != 0 {
             self.json_pairs.fill(core::cell::Cell::new(crate::abi::JsonPair::EMPTY));
         }
@@ -999,6 +1003,12 @@ fn epoch_and_template_reset_clear_sparse_and_dense_lookups() {
             }
             vm.note_lookup_write(16, 255, 1023);
             vm.caches.mega_put[1023].shape_id = 255;
+            #[cfg(not(feature = "jit"))]
+            {
+                use crate::abi::ByteSlot;
+                vm.caches.byte_slots[127].set(ByteSlot { epoch: 1, shape: 23, slot: 7 });
+                vm.caches_dirty |= ByteSlot::DIRTY;
+            }
             if reset {
                 vm.reset_from_template(&template).unwrap();
             } else {
@@ -1009,6 +1019,8 @@ fn epoch_and_template_reset_clear_sparse_and_dense_lookups() {
             assert!(vm.caches.by_val_put.iter().all(|e| e.shape_id == 0));
             assert!(vm.caches.mega_get.iter().all(|e| e.shape_id == 0));
             assert!(vm.caches.mega_put.iter().all(|e| e.shape_id == 0));
+            #[cfg(not(feature = "jit"))]
+            assert_eq!(vm.caches.byte_slots[127].get().shape, 0);
             assert_eq!(vm.caches.lookup_blocks, [0; 128]);
             assert_eq!(vm.caches_dirty, 0);
         }

@@ -66,6 +66,9 @@ pub(crate) struct Projection<'a> {
     ptr: HeapPtr32,
     header: CellHeader,
     code: &'a [u8],
+    // Invariant object, shape and capture number for the last read.
+    // Valid only within this read-only replacement, before any allocation.
+    receiver: Option<(HeapPtr32, u32, usize)>,
 }
 #[cfg(not(feature = "jit"))]
 pub(crate) fn projectable(vm: &Vm, closure: Value, argc: usize) -> Option<Projection<'_>> {
@@ -110,7 +113,57 @@ pub(crate) fn projectable(vm: &Vm, closure: Value, argc: usize) -> Option<Projec
         ptr,
         header: hdr,
         code,
+        receiver: None,
     })
+}
+
+#[cfg(not(feature = "jit"))]
+fn data_slot(vm: &Vm, shape: u32, atom: u32) -> Option<u32> {
+    if atom == u32::MAX || vm.roots.atoms.is_hidden_atom(atom) {
+        return None;
+    }
+    let desc = vm.shapes.lookup(shape, atom)?;
+    (desc.attrs & PROP_ACCESSOR == 0).then_some(desc.slot)
+}
+
+// @ref LLP 0003#2 — cache a stable own data slot for a public, non-index
+// key. Check the shape and epoch on every hit. Always reload the value.
+#[cfg(not(feature = "jit"))]
+fn own_bytes(vm: &Vm, obj: HeapPtr32, shape: u32, key: &[u8]) -> Option<Value> {
+    use crate::abi::ByteSlot;
+    let use_slot = if let [c] = key
+        && *c < 128
+        && !c.is_ascii_digit()
+    {
+        let entry = &vm.caches.byte_slots[*c as usize];
+        let previous = entry.get();
+        if previous.shape != 0
+            && previous.shape == shape
+            && previous.epoch == vm.shapes.mutation_epoch
+        {
+            let value = read_own_slot(vm, obj, previous.slot);
+            return (!value.is_empty()).then_some(value);
+        }
+        Some(entry)
+    } else {
+        if key.len() > 32 || key.first().is_some_and(u8::is_ascii_digit) || !key.is_ascii() {
+            return None;
+        }
+        None
+    };
+    let atom = vm.roots.atoms.lookup(core::str::from_utf8(key).ok()?)?;
+    let slot = data_slot(vm, shape, atom)?;
+    if let Some(entry) = use_slot
+        && !vm.shapes.is_dict(shape)
+    {
+        entry.set(ByteSlot {
+            epoch: vm.shapes.mutation_epoch,
+            shape,
+            slot,
+        });
+    }
+    let value = read_own_slot(vm, obj, slot);
+    (!value.is_empty()).then_some(value)
 }
 
 // @ref LLP 0003#7 — use the same verified bytecode and current captures.
@@ -118,13 +171,22 @@ pub(crate) fn projectable(vm: &Vm, closure: Value, argc: usize) -> Option<Projec
 #[cfg(not(feature = "jit"))]
 impl Projection<'_> {
     pub(crate) fn read(
-        &self,
+        &mut self,
         vm: &Vm,
         subject: Value,
         text: &[u8],
-        flat: &crate::regexp_exec::FlatMatches,
-        index: usize,
+        items: &[usize],
     ) -> Option<Value> {
+        let capture = |i: usize| {
+            let (a, b) = (*items.get(i * 2)?, *items.get(i * 2 + 1)?);
+            (a != usize::MAX && b != usize::MAX).then_some((a, b))
+        };
+        if let Some((obj, shape, j)) = self.receiver {
+            let (a, b) = capture(j)?;
+            let key = text.get(a..b)?;
+            return own_bytes(vm, obj, shape, key);
+        }
+        let count = items.len() / 2;
         let mut ops = self.code;
         #[derive(Copy, Clone)]
         enum Operand {
@@ -143,14 +205,15 @@ impl Projection<'_> {
         use Operand::{Real, Span};
         let module = vm.modules.get(vm.active_module as usize)?;
         let mut bank = [Real(Value::UNDEFINED); 12];
-        for (j, v) in bank.get_mut(..flat.num_captures)?.iter_mut().enumerate() {
-            if flat.capture(index, j).is_some() {
+        for (j, v) in bank.get_mut(..count)?.iter_mut().enumerate() {
+            if capture(j).is_some() {
                 *v = Span(j);
             }
         }
-        *bank.get_mut(flat.num_captures)? = Real(Value::from_f64(flat.match_span(index).0 as f64));
-        *bank.get_mut(flat.num_captures + 1)? = Real(subject);
+        *bank.get_mut(count)? = Real(Value::from_f64(items[0] as f64));
+        *bank.get_mut(count + 1)? = Real(subject);
         let mut touched = false;
+        let mut dynamic = false;
         while let [op, dst, rest @ ..] = ops {
             let dst = usize::from(*dst);
             let (v, n) = match Opcode::from_u8(*op)? {
@@ -193,13 +256,23 @@ impl Projection<'_> {
                     if hdr.kind() != Some(CellKind::Object) {
                         return None;
                     }
-                    let (atom, n) = if *op == Opcode::GetById8 as u8 {
-                        (*module.mod_str_atoms.get(*rest.get(1)? as usize)?, 3)
+                    let (value, n) = if *op == Opcode::GetById8 as u8 {
+                        let atom = *module.mod_str_atoms.get(*rest.get(1)? as usize)?;
+                        (read_own_slot(vm, obj, data_slot(vm, hdr.extra, atom)?), 3)
                     } else {
                         let key = *bank.get(*rest.get(1)? as usize)?;
                         let s = match key {
                             Span(j) => {
-                                let (start, end) = flat.capture(index, j)?;
+                                // A second dynamic lookup could depend on the
+                                // first, so only reuse a single terminal read.
+                                if !dynamic
+                                    && rest.get(2..)
+                                        == Some([Opcode::Ret as u8, dst as u8].as_slice())
+                                {
+                                    self.receiver = Some((obj, hdr.extra, j));
+                                }
+                                dynamic = true;
+                                let (start, end) = capture(j)?;
                                 text.get(start..end)?
                             }
                             Real(v) if v.is_string() => {
@@ -213,23 +286,10 @@ impl Projection<'_> {
                             }
                             _ => return None,
                         };
-                        if s.len() > 32
-                            || s.first().is_some_and(u8::is_ascii_digit)
-                            || !s.is_ascii()
-                        {
-                            return None;
-                        }
-                        (vm.roots.atoms.lookup(core::str::from_utf8(s).ok()?)?, 2)
+                        (own_bytes(vm, obj, hdr.extra, s)?, 2)
                     };
-                    if atom == u32::MAX || vm.roots.atoms.is_hidden_atom(atom) {
-                        return None;
-                    }
-                    let desc = vm.shapes.lookup(hdr.extra, atom)?;
-                    if desc.attrs & PROP_ACCESSOR != 0 {
-                        return None;
-                    }
                     touched = true;
-                    (Real(read_own_slot(vm, obj, desc.slot)), n)
+                    (Real(value), n)
                 }
                 _ => return None,
             };
@@ -816,6 +876,16 @@ mod tests {
                 re.lastIndex = 8;
                 if ("a+b".replace(re, key) !== table.a + "+y" || re.lastIndex !== 0) throw "epoch";
             }
+            const other = lookup({ a: "m", b: "n" });
+            if ("baab".replace(re, other) !== "nmmn") throw "different object";
+            if ("aba".replace(re, key) !== "xyx") throw "original object";
+            if ("baab".replace(/[ab]/, other) !== "naab") throw "nonglobal";
+            const tree = { a: { a: "A", b: "B" }, b: { a: "C", b: "D" } };
+            if ("abba".replace(re, k => tree[k][k]) !== "ADDA") throw "dependent reads";
+            if ("a".repeat(65).replace(re, key) !== "x".repeat(65)) throw "restart";
+            const inherited = Object.create({ b: "v" });
+            inherited.a = "w";
+            if ("aba".replace(re, lookup(inherited)) !== "wvw") throw "prototype";
             let hits = 0;
             Object.defineProperty(table, "b", { get() {
                 if (re.lastIndex !== 0) throw "cursor";
