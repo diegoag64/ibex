@@ -36,7 +36,12 @@ pub(super) struct Layout {
 #[inline(always)]
 fn ascii_value_len(input: &[u8]) -> Option<usize> {
     let mut pos = 0;
-    #[cfg(all(target_feature = "neon", target_endian = "little", not(miri)))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+        not(miri)
+    ))]
     while pos < 64 && input.len() - pos >= 16 {
         use core::arch::aarch64::*;
         // SAFETY: this reads one complete block. Each comparison gives
@@ -55,6 +60,25 @@ fn ascii_value_len(input: &[u8]) -> Option<usize> {
         if mask != 0 {
             let i = (mask.trailing_zeros() / 4) as usize;
             return (pos + i >= 2 && input[pos + i] == b'"').then_some(pos + i);
+        }
+        pos += 16;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+    while pos < 64 && input.len() - pos >= 16 {
+        use core::arch::x86_64::*;
+        // SAFETY: the entire unaligned block is in the slice. Interpreted
+        // as signed bytes, both controls and non-ASCII bytes are below 32.
+        let mask = unsafe {
+            let b = _mm_loadu_si128(input.as_ptr().add(pos).cast());
+            let special = _mm_or_si128(
+                _mm_cmpeq_epi8(b, _mm_set1_epi8(b'"' as i8)),
+                _mm_cmpeq_epi8(b, _mm_set1_epi8(b'\\' as i8)),
+            );
+            _mm_movemask_epi8(_mm_or_si128(special, _mm_cmplt_epi8(b, _mm_set1_epi8(32))))
+        };
+        if mask != 0 {
+            let end = pos + mask.trailing_zeros() as usize;
+            return (end >= 2 && input[end] == b'"').then_some(end);
         }
         pos += 16;
     }

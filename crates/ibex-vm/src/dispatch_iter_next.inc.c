@@ -87,7 +87,7 @@ int ibex_try_iter_next_raw(
                     uint32_t sv = eslots[i];
                     if (__builtin_expect(sv != SV_EMPTY, 1)) {
                         *out_val = unpack_sv(cage, sv);
-#ifdef IBEX_JIT
+#if defined(IBEX_JIT) || defined(__aarch64__)
                         /* @ref LLP 0032.003#2.3 — no pointer or value survives the step */
                         vm->map_key_slot = i;
 #endif

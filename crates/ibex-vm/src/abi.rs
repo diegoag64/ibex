@@ -831,7 +831,7 @@ impl LiteralCache {
 }
 
 /// @ref LLP 0007.019#2.5 — two recent canonical decimal inputs, weak until heap sync.
-#[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+#[cfg(any(feature = "jit", target_arch = "aarch64"))]
 #[derive(Default)]
 #[repr(C)]
 pub(crate) struct DecimalInputs {
@@ -1056,7 +1056,7 @@ pub struct VmState {
     pub jit_hotness: *mut u16,
     #[cfg(feature = "jit")]
     pub jit_depth: u32,
-    #[cfg(feature = "jit")]
+    #[cfg(any(feature = "jit", target_arch = "aarch64"))]
     /// Last Map.keys entry index, a hint only. The packed key is rechecked on every lookup.
     pub map_key_slot: u32,
     /// @ref LLP 0032.003#2.3 — null until first publication, then num_funcs
@@ -1066,8 +1066,6 @@ pub struct VmState {
     /// @ref LLP 0024.002#2.1 — weak inline concatenations valid until the next heap sync.
     pub concat_keys: [u64; 2],
     pub concat_results: [u32; 2],
-    #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
-    pub(crate) decimals: DecimalInputs,
     #[cfg(feature = "jit")]
     pub forward_cache: ForwardCache,
     /// @ref LLP 0032.002#2.2 — weak predictions for prototype overflow reads.
@@ -1132,6 +1130,8 @@ pub struct VmState {
     /// @ref LLP 0032.002#2.4 — width key and three weak ordinary object offsets.
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub factory_owners: [[u32; 4]; 4],
+    #[cfg(any(feature = "jit", target_arch = "aarch64"))]
+    pub(crate) decimals: DecimalInputs,
     #[cfg(feature = "host-async-context")]
     pub async_context_atom: u32,
 }
@@ -1170,7 +1170,7 @@ impl VmState {
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         self.invalidate_forward_proofs();
         self.concat_keys = [0; 2];
-        #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+        #[cfg(any(feature = "jit", target_arch = "aarch64"))]
         {
             self.decimals.strings = [0; 2];
         }

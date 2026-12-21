@@ -1186,7 +1186,7 @@ L_call_prop0_body: {
 L_call_prop1_body: {
     uint8_t dst = ip[1], a0_r = ip[3];
     uint64_t ov = regs[ip[2]], a0 = regs[a0_r], callee_v = ETAG_UNDEFINED;
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
     uint64_t map_result;
     if (try_cached_map_lookup(vm, cage, ics[sh_u8].entries, ov, a0, &map_result)) {
         regs[dst] = map_result;
@@ -1283,7 +1283,7 @@ L_call_prop1_body: {
                     NEXT_AT(ret_ip);
                 }
             } else if (nbid == BID_NUMBER_TO_FIXED) {
-#if defined(__aarch64__) && !defined(IBEX_JIT)
+#if defined(IBEX_JIT) || defined(__aarch64__)
                 /* @ref LLP 0007.019#2.5 — exact bits, the native method and numeric
                  * precision. Preserve fallback if the ordinary allocation could collect. */
                 if (a0 == f64_to_u64(2.0) && !vm->gc_stress &&

@@ -801,6 +801,9 @@ impl Vm {
         #[cfg(feature = "jit")]
         {
             self.state.jit_depth = 0;
+        }
+        #[cfg(any(feature = "jit", target_arch = "aarch64"))]
+        {
             self.state.map_key_slot = 0;
         }
         self.state.proto_mutation_epoch = self.shapes.proto_mutation_epoch;

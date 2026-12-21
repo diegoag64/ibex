@@ -582,3 +582,64 @@ fn paired_appends_resume_after_the_last_completed_call() {
         assert_eq!(run(step, true), expected);
     }
 }
+
+// @ref LLP 0032.003#2.3 — the last iterator slot can belong to a different
+// map or to a pair that has moved, been deleted or been replaced.
+#[test]
+fn map_lookup_rechecks_live_keys_values_and_methods() {
+    let source = r#"
+        function probe(m, k) { print(m.has(k), m.get(k)); }
+        let a = new Map([[7,'seven'],[0,'zero'],[NaN,'nan'],['x','letter']]);
+        let b = new Map([[0,40],[7,41],['x',42]]);
+        for (const k of a.keys()) {
+            probe(a, k);
+            probe(b, k);
+            for (const other of b.keys()) probe(b, other);
+            probe(a, k);
+        }
+        for (const k of b.keys()) {
+            b.delete(k);
+            probe(b, k);
+            b.set(k, 90);
+            probe(b, k);
+            break;
+        }
+        probe(a, -0);
+        probe(a, 0.25);
+        probe(a, NaN);
+        const get = Map.prototype.get;
+        Map.prototype.get = Map.prototype.has;
+        probe(a, 'x');
+        Map.prototype.get = get;
+        a.get = b.get.bind(b);
+        probe(a, 7);
+        delete a.get;
+        let reads = 0;
+        Object.defineProperty(a, 'get', {get(){ ++reads; return get; }});
+        probe(a, 'x');
+        a.clear();
+        probe(a, 'x');
+        print('reads', reads);
+    "#;
+    // A computed key keeps the reference on ordinary lookup and CallThis.
+    let reference = source.replace(
+        "print(m.has(k), m.get(k));",
+        "let h = 'has', g = 'get'; print(m[h](k), m[g](k));",
+    );
+    let log = run(&reference, u64::MAX).0;
+    for marker in [
+        "true seven",
+        "true nan",
+        "true zero",
+        "false undefined",
+        "true 90",
+        "true true",
+        "true 41",
+        "reads 2",
+    ] {
+        assert!(log.contains(marker), "{marker}: {log}");
+    }
+    for step in [1, 2, 3, 5, 13, u64::MAX] {
+        assert_eq!(run(source, step), run(&reference, step), "step {step}");
+    }
+}

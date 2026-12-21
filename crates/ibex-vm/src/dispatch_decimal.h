@@ -25,7 +25,7 @@ IBEX_ALWAYS_INLINE int try_short_decimal(VmState *vm, uint64_t arg, uint64_t *re
     }
     /* Every integer through 99,999,999 is exactly representable. */
     *result = f64_to_u64((double)(whole * 100u + high * 10u + low) / 100.0);
-#if defined(__aarch64__) && !defined(IBEX_JIT)
+#if defined(IBEX_JIT) || defined(__aarch64__)
     /* @ref LLP 0007.019#2.5 — no leading zeroes except the single zero in 0.xx.
      * Each accepted number rounds back to its original hundredths. */
     if ((len == 4u || s[0] != '0') && !vm->gc_stress) {

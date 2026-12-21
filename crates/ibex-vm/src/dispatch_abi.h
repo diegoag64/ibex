@@ -270,14 +270,14 @@ struct VmState {
 #ifdef IBEX_JIT
     IbexAotFn *jit_fns;
     uint16_t *jit_hotness;
-    uint32_t jit_depth, map_key_slot;
+    uint32_t jit_depth;
+    uint32_t map_key_slot;
     struct JitLoop { IbexAotFn entry; uint32_t header; uint16_t misses, alternate; } *jit_loops;
+#elif defined(__aarch64__)
+    uint32_t map_key_slot;
 #endif
     uint64_t concat_keys[2];
     uint32_t concat_results[2];
-#if defined(__aarch64__) && !defined(IBEX_JIT)
-    struct { uint64_t numbers[2]; uint32_t strings[2]; } decimals;
-#endif
 #ifdef IBEX_JIT
     ForwardCache forward_cache;
     uint32_t method_hints[4][4];
@@ -308,6 +308,9 @@ struct VmState {
     LiteralCache literals;
     uint8_t forward_index, direct_view, compiled_fields;
 #endif
+#endif
+#if defined(IBEX_JIT) || defined(__aarch64__)
+    struct { uint64_t numbers[2]; uint32_t strings[2]; } decimals;
 #endif
 #ifdef IBEX_HOST_ASYNC_CONTEXT
     uint32_t async_context_atom;

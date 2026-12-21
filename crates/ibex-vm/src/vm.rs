@@ -452,12 +452,12 @@ impl Vm {
             jit_hotness: core::ptr::null_mut(),
             #[cfg(feature = "jit")]
             jit_depth: 0,
-            #[cfg(feature = "jit")]
+            #[cfg(any(feature = "jit", target_arch = "aarch64"))]
             map_key_slot: 0,
             #[cfg(feature = "jit")]
             jit_loops: core::ptr::null_mut(),
             concat_keys: [0; 2], concat_results: [0; 2],
-            #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+            #[cfg(any(feature = "jit", target_arch = "aarch64"))]
             decimals: Default::default(),
             #[cfg(feature = "jit")]
             forward_cache: crate::abi::ForwardCache::new(),

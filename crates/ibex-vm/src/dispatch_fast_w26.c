@@ -564,7 +564,7 @@ int ibex_try_coll_lookup_fast(
     return 0;
 }
 
-#ifdef IBEX_JIT
+#if defined(IBEX_JIT) || defined(__aarch64__)
 #include "dispatch_map_lookup.h"
 
 int ibex_probe_map_number(
@@ -575,7 +575,9 @@ int ibex_probe_map_number(
     memcpy(&ht, map + OFF_COLL_HT, 4);
     return coll_probe_number(cage, key, bid, ht, sl, len, 2u, out_res);
 }
+#endif
 
+#ifdef IBEX_JIT
 int ibex_jit_coll_lookup(
     VmState *vm,
     uint8_t *cage,
@@ -815,9 +817,7 @@ int ibex_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outp
     regs[right] = PTAG_STRING | value;
     if (value != wanted) return 0;
     regs[done] = ETAG_FALSE;
-#ifdef IBEX_JIT
     vm->map_key_slot = slot;
-#endif
     return 1;
 }
 

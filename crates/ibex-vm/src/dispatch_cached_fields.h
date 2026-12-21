@@ -444,7 +444,7 @@ static __attribute__((noinline)) int prepare_filter(KeyFilterPlan *plan, const u
 #endif
 #endif
 
-#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
 #include "dispatch_map_lookup.h"
 
 /* @ref LLP 0032.003#2.3 — the cache identifies a slot. Reload its current
@@ -461,11 +461,13 @@ IBEX_ALWAYS_INLINE uint32_t cached_map_method(
     memcpy(&proto, map + OFF_COLL_PROTO, 4);
     memcpy(&props, map + OFF_COLL_PROPS, 4);
     if (props || !proto || proto != vm->map_proto || proto != first->aux_u32) return 0;
+    if (first->slot >= rd_u16(cage + proto + 2)) return 0;
     memcpy(&slot, cage + proto + OFF_OBJ_SLOTS + first->slot * 4u, 4);
     if (!slot || (slot & STAG_MASK) != STAG_OBJECT) return 0;
     uint64_t header;
     memcpy(&header, cage + slot, 8);
-    return (uint8_t)header == CELL_NATIVE_FN ? (uint32_t)(header >> 32) : 0;
+    if ((uint8_t)header != CELL_NATIVE_FN || rd_u32(cage + slot + OFF_NF_BOUND_CAP)) return 0;
+    return (uint32_t)(header >> 32);
 }
 
 IBEX_ALWAYS_INLINE int try_cached_map_lookup(
@@ -478,6 +480,9 @@ IBEX_ALWAYS_INLINE int try_cached_map_lookup(
     return ibex_try_coll_lookup_fast(vm, cage, receiver, &key, (bid << 16) | 1u, result);
 }
 
+#endif
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
 /* @ref LLP 0001#3.4 — the first string would immediately replace a
  * double backing. Both cells are young and the caller checked room for
  * the larger double layout. Leave registers untouched on a miss. */
