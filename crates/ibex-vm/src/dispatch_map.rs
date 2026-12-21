@@ -62,6 +62,7 @@ fn disjoint_bodies(ends: &mut [usize], functions: impl Iterator<Item = (u32, u32
 // size before use. Even on admission failure leave the ordinary plan path
 // available. Avoid an outsized charge on small modules.
 const INTEGER_BYTES: usize = 1152;
+const THREADED_BYTES: usize = 10 * 1024;
 
 fn map_bytes(code_len: usize, live: usize, max_heap: usize, free: usize) -> Option<usize> {
     let cap = (max_heap / 16).min(4 * 1024 * 1024);
@@ -69,6 +70,11 @@ fn map_bytes(code_len: usize, live: usize, max_heap: usize, free: usize) -> Opti
     let bytes = code_len.checked_add(2)?.checked_mul(size_of::<usize>())?;
     if code_len == 0 || bytes > available {
         return None;
+    }
+    // The larger suffix can never exceed a quarter of the handler map.
+    // Under either limit, try the compact plan before the bare map.
+    if bytes >= 4 * THREADED_BYTES && available - bytes >= THREADED_BYTES {
+        return Some(bytes + THREADED_BYTES);
     }
     if code_len >= INTEGER_BYTES && available - bytes >= INTEGER_BYTES {
         return Some(bytes + INTEGER_BYTES);
@@ -251,6 +257,28 @@ mod tests {
     }
 
     #[test]
+    fn threaded_integer_plans_fall_back_within_both_budgets() {
+        let word = size_of::<usize>();
+        let map = 4 * THREADED_BYTES;
+        let code = map / word - 2;
+        let full = map + THREADED_BYTES;
+        let small = map + INTEGER_BYTES;
+        let quota = 4 * full;
+        let heap = 16 * quota;
+        assert_eq!(map_bytes(code - 1, 0, heap, heap), Some(small - word));
+        for (size, expected) in [
+            (full, full),
+            (full - 1, small),
+            (small, small),
+            (small - 1, map),
+            (map, map),
+        ] {
+            assert_eq!(map_bytes(code, quota - size, heap, heap), Some(expected));
+            assert_eq!(map_bytes(code, 0, heap, 4 * size), Some(expected));
+        }
+    }
+
+    #[test]
     fn sharing_requires_identical_bodies() {
         let valid = |ranges: &[(u32, u32)]| disjoint_bodies(&mut [0; 8], ranges.iter().copied());
         assert!(valid(&[(4, 4), (0, 4), (0, 4), (8, 0)]));
@@ -359,6 +387,10 @@ mod active_tests {
     }
 
     fn integer_program(index: usize) -> Vec<u8> {
+        typed_program(index, false)
+    }
+
+    fn typed_program(index: usize, large: bool) -> Vec<u8> {
         let source = r#"
             (() => {
                 function scan(a, n, q, b) {
@@ -429,8 +461,37 @@ mod active_tests {
                 format!("if (check({view}, {k}) !== {}) throw 3;\n", k + 1)
             })
             .collect::<String>();
+        // Exercise a long backedge and the short scan in a module large
+        // enough to retain both, even when their element kinds change.
+        let pad = if large {
+            let cold = "v = v + 1;".repeat(1600);
+            let steps = "v = (v + 1) & 255;".repeat(24);
+            format!(
+                r#"
+                globalThis.cold = function(v) {{ {cold} return v; }};
+                (() => {{
+                    function wide(a, n) {{
+                        let i = 0, v = 0;
+                        for (; i < n;) {{
+                            if (i < 3) {{ v = v + 1; }}
+                            v = v + a[i];
+                            {steps}
+                            ++i;
+                        }}
+                        return v;
+                    }}
+                    for (let view of [Uint8Array, Uint16Array, Int32Array]) {{
+                        const a = new view(8).fill(1);
+                        if (wide(a, 8) !== 203 || wide(a, 8) !== 203) throw 7;
+                    }}
+                }})();
+                "#
+            )
+        } else {
+            String::new()
+        };
         compile(
-            &source
+            &(pad + source)
                 .replace("CHECKS", &checks)
                 .replace("OFFSET", &index.to_string()),
         )
@@ -439,6 +500,37 @@ mod active_tests {
     #[test]
     fn integer_plan_rebinds_after_kind_changes_detachment_and_nested_calls() {
         assert_same_execution(integer_program(3), 50.0);
+    }
+
+    #[test]
+    fn threaded_integer_plans_rebind_after_kind_changes_detachment_and_nested_calls() {
+        let bytes = typed_program(3, true);
+        assert_same_execution(bytes.clone(), 50.0);
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let code = crate::VerifiedModule::from_bytes(bytes).unwrap();
+        let id = vm.load_verified_module_id(&code).unwrap();
+        for _ in 0..2 {
+            vm.activate_module(id);
+            assert!(matches!(
+                vm.run_loaded_module_stepped().unwrap(),
+                RunOutcome::Completed(_)
+            ));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(50.0));
+            let module = &vm.modules[id as usize];
+            let DispatchMap::Live(words) = &module.dispatch_map else {
+                panic!("missing map")
+            };
+            let tail = module.header.code_len as usize + 1;
+            assert_eq!(words[tail], THREADED_BYTES);
+            // A long plan contains labels beyond the first two compact
+            // allocations. Check the tail as well as the leading masks.
+            let plans = &words[tail + 1..];
+            let split = 2 * INTEGER_BYTES / size_of::<usize>();
+            assert!(plans[..split].iter().any(|&word| word != 0));
+            assert!(plans[split..].iter().any(|&word| word != 0));
+            vm.collect_minor().unwrap();
+            vm.collect_major().unwrap();
+        }
     }
 
     #[test]

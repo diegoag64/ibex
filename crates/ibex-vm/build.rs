@@ -121,6 +121,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_arm64_calls.h");
     println!("cargo:rerun-if-changed=src/dispatch_numeric_range.h");
     println!("cargo:rerun-if-changed=src/dispatch_integer.h");
+    println!("cargo:rerun-if-changed=src/dispatch_integer_exec.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_methods.h");
     println!("cargo:rerun-if-changed=src/dispatch_transfer.h");
     println!("cargo:rerun-if-changed=src/dispatch_ascii_prefix.h");
