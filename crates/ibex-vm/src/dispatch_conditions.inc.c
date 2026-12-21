@@ -181,6 +181,20 @@
         uintptr_t *row = dispatch_words(jt, ip);
         unsigned role = predicate_plan(ip, regs, row);
         void *hot = choices[role];
+        /* The shortest forms carry both destinations in the verified
+         * instruction. Use them only when skipping forward jumps does not
+         * change either arm. Compare both successors so the narrow path
+         * preserves the observed branch direction. */
+        if (role == PRED_IMMEDIATE || role == PRED_INT8) {
+            unsigned width = role == PRED_IMMEDIATE ? 3 : 4;
+            if (OP_LENGTHS[*ip] == width) {
+                unsigned other = ip[width - 1];
+                if (row[1] == width && row[2] == other)
+                    hot = role == PRED_IMMEDIATE ? &&L_imm_true : &&L_i8_true;
+                else if (row[2] == width && row[1] == other)
+                    hot = role == PRED_IMMEDIATE ? &&L_imm_false : &&L_i8_false;
+            }
+        }
         if (!hot) hot = pred_plain[*ip];
         *row = (uintptr_t)hot;
         goto *hot;
@@ -190,18 +204,25 @@
         *dispatch_words(jt, ip) = (uintptr_t)next;
         goto *next;
     }
+#define PRED_ARM(yes_) do { \
+    if (yes_) NEXT_AT(ip + row[2]); \
+    NEXT_AT(ip + row[1]); \
+} while (0)
+#define IMMEDIATE_GUARD (a - FIRST_TAG_BITS <= ETAG_TRUE - FIRST_TAG_BITS)
+#define IMMEDIATE_TRUTH ((a & ~ETAG_MASK) != 0)
+#define INT8_MATCH strict_eq_i8(a, (int8_t)ip[2])
 #define PRED_UNARY(name_, guard_, yes_) \
     L_pred_##name_: { \
         uint64_t a = regs[ip[1]]; \
         if (__builtin_expect(!(guard_), 0)) goto L_pred_miss; \
         uintptr_t *row = dispatch_words(jt, ip); \
-        NEXT_ARM(row[1], yes_); \
+        PRED_ARM(yes_); \
     }
-    PRED_UNARY(IMMEDIATE, a - FIRST_TAG_BITS <= ETAG_TRUE - FIRST_TAG_BITS, (a & ~ETAG_MASK) != 0)
+    PRED_UNARY(IMMEDIATE, IMMEDIATE_GUARD, IMMEDIATE_TRUTH)
     PRED_UNARY(NUMBER, a < FIRST_TAG_BITS, u64_to_f64(a) != 0. && u64_to_f64(a) == u64_to_f64(a))
     PRED_UNARY(OBJECT, a >= PTAG_OBJECT, 1)
     PRED_UNARY(TEXT, (a & PTAG_MASK) == PTAG_STRING, rd_u32(cage + (uint32_t)a + 4) != 0)
-    PRED_UNARY(INT8, 1, strict_eq_i8(a, (int8_t)ip[2]))
+    PRED_UNARY(INT8, 1, INT8_MATCH)
 #undef PRED_UNARY
 
 /* A stored comparison uses operands 2 and 3 and must leave its exact
@@ -213,8 +234,8 @@
         if (__builtin_expect(!(guard_), 0)) goto L_pred_miss; \
         int yes = (expr_); \
         uintptr_t *row = dispatch_words(jt, ip); \
-        if (store_) regs[ip[1]] = ETAG_BOOL | (uint64_t)(yes ^ ((invert_) ? row[2] : 0)); \
-        NEXT_ARM(row[1], yes); \
+        if (store_) regs[ip[1]] = ETAG_BOOL | (uint64_t)(yes ^ ((invert_) ? row[3] : 0)); \
+        PRED_ARM(yes); \
     }
 #define ORDERED (!__builtin_isunordered(u64_to_f64(a), u64_to_f64(b)))
 #define TWO_STRINGS (((a & PTAG_MASK) == PTAG_STRING) & ((b & PTAG_MASK) == PTAG_STRING))
@@ -236,12 +257,28 @@
     PRED_BINARY(CMP_LE, 1, 0, ORDERED, u64_to_f64(a) <= u64_to_f64(b))
     PRED_BINARY(CMP_GT, 1, 0, ORDERED, u64_to_f64(a) > u64_to_f64(b))
     PRED_BINARY(CMP_GE, 1, 0, ORDERED, u64_to_f64(a) >= u64_to_f64(b))
+#define FAST_BRANCH(name_, guard_, expr_, sense_, size_) \
+    L_##name_: { \
+        uint64_t a = regs[ip[1]]; \
+        if (__builtin_expect(!(guard_), 0)) goto L_pred_miss; \
+        if (!!(expr_) != sense_) NEXT_AT(ip + (size_)); \
+        NEXT_AT(ip + ip[(size_) - 1]); \
+    }
+    FAST_BRANCH(imm_true, IMMEDIATE_GUARD, IMMEDIATE_TRUTH, 1, 3)
+    FAST_BRANCH(i8_true, 1, INT8_MATCH, 1, 4)
+    FAST_BRANCH(imm_false, IMMEDIATE_GUARD, IMMEDIATE_TRUTH, 0, 3)
+    FAST_BRANCH(i8_false, 1, INT8_MATCH, 0, 4)
+#undef FAST_BRANCH
+#undef IMMEDIATE_GUARD
+#undef IMMEDIATE_TRUTH
+#undef INT8_MATCH
 #undef STRICT_GROUP
 #undef SAME_NUMBER
 #undef SAME_TEXT
 #undef TWO_STRINGS
 #undef ORDERED
 #undef PRED_BINARY
+#undef PRED_ARM
 #else
 #define BRANCH_SITE(op_)
 #define PRODUCER_SITE(op_)

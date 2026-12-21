@@ -952,6 +952,35 @@ mod active_tests {
     }
 
     #[test]
+    fn both_forward_successors_survive_reentry_and_live_value_changes() {
+        let bytes = compile(
+            r#"
+            function truth(v) { if (v) return 1; return 0; }
+            function negated(v) { if (!v) return 0; return 1; }
+            function byte(v) { if (v === -128) return 1; return 0; }
+            function other(v) { if (v !== -128) return 0; return 1; }
+            function compared(a, b) {
+                const v = a !== b;
+                if (v) return v;
+                return !v && false;
+            }
+            const values = [true, false, undefined, null, true, -0, NaN, "", -128, "-128", {}];
+            let n = 0;
+            for (let i = 0; i < values.length; ++i) {
+                const a = values[i];
+                if (truth(a) !== +!!a || negated(a) !== +!!a) throw i;
+                if (byte(a) !== +(i === 8) || other(a) !== +(i === 8)) throw i;
+                if (!compared(a, values[(i+1) % values.length])) throw i;
+                if (compared(a, a) !== Number.isNaN(a)) throw i;
+                n++;
+            }
+            globalThis.answer = n;
+        "#,
+        );
+        assert_same_execution(bytes, 11.0);
+    }
+
+    #[test]
     fn forward_condition_hints_reset_with_the_realm() {
         let initial_code = compile(
             r#"

@@ -136,8 +136,12 @@ static __attribute__((noinline)) unsigned predicate_plan(
     if (!role) return 0;
     uint32_t spans = branch_spans(ip, q, pos, invert ^ stored_invert);
     if (!spans) return 0;
-    row[1] = spans;
-    row[2] = stored_invert;
+    /* Both successor displacements are relative to the verified PC.
+     * Only a compare feeding a branch also stores an inversion flag. */
+    if (OP_LENGTHS[*ip] < (ip == q ? 3 : 4)) return 0;
+    row[1] = (uint16_t)spans;
+    row[2] = spans >> 16;
+    if (ip != q) row[3] = stored_invert;
     return role;
 }
 
