@@ -1,5 +1,7 @@
 # ARM64 interpreter and JIT results on December 21, 2026
 
+[Packed counters and Map lookups](#packed-counters-and-map-lookups) at `8ecba5fb` cut fixed EarleyBoyer CPU **2.80%** on the M6 minis and MiniSearch time **3.76%** with JIT and **2.65%** without it in paired comparisons. Since `4e00e064`, total fixed-work CPU on M6 fell **30.1%**. Application time fell **15.53%** without JIT and rose **0.23%** with JIT. The M6 JIT won **3/8 V8-v7 workloads and 4/13 applications** against both peers by majority.
+
 [Keeping record updates in registers](#keeping-record-updates-in-registers) at `1b109040` cut fixed RayTrace CPU **11.03%** from the parent on the M6 minis. Across all eight fixed workloads, M6 JIT CPU fell **29.73%** from `4e00e064`. In 63 application rounds, internal time fell **16.59%** without JIT and rose **0.90%** with JIT. The M6 JIT won **3/8 V8-v7 workloads and 4/13 applications** against both peers by majority.
 
 [Compiling complete comparison loops on ARM64](#compiling-complete-comparison-loops-on-arm64) at `670a7acf` cut React TSX internal time **4.68%** from its parent. Since `4e00e064`, the 13 applications took **16.17% less time without JIT** and about the same time with JIT. Ibex won a majority against both peers on **3/8 V8-v7 workloads and 5/13 applications** with JIT on M6.
@@ -2036,3 +2038,98 @@ The biggest durable application gain is still in the interpreter. The ARM64 JIT 
 Further work is worthwhile if it expands the set of whole functions and loops that can stay in native code across calls. On ARM64 the next measurement should count how often a hot caller returns to dispatch for a method, allocation or property access. On the interpreter, prioritize verified loops that can amortize those checks across many iterations. The field-read experiments give little reason to keep adding small checks to common opcode handlers.
 
 The [raw results](results-js-engines-20261221.json) under `armRecordUpdates` include hashes, feature controls, test results, diagnostic counts, machine loads and all the rotations above.
+
+## Packed counters and Map lookups
+
+This comparison starts at `31c8de23`. It includes the counter change at `de44be18` and the Map change at `8ecba5fb`. The cumulative baseline remains `4e00e064`. [Bun 1.5.0](https://github.com/oven-sh/bun/releases/tag/bun-v1.5.0) and [Node 26.15.1](https://nodejs.org/dist/v26.15.1/) were still the latest stable versions on December 21. The three M6 minis ran macOS. The x86-64 results are from 450b.
+
+### Which work still runs in the interpreter
+
+Four fixed programs showed how much work each backend left in the interpreter. On the starting build, counting each executed interpreter instruction gave the following results. This counts bytecodes, so one exit from compiled code can add many counts. Instrumented builds checked answers and fuel. Timing runs used separate release builds.
+
+| Fixed program | M6 D | 450b | M6 / 450b |
+|---|---:|---:|---:|
+| DeltaBlue | 53,855,158 | 3,125,255 | 17.2× |
+| EarleyBoyer | 61,756,629 | 4,799,843 | 12.9× |
+| RayTrace | 15,421,119 | 1,050,153 | 14.7× |
+| Richards | 4,185,560 | 914,912 | 4.6× |
+
+On 450b, disabling individual optimizations increased EarleyBoyer CPU by 88% for inlined instance tests, 63% for direct visitor entry and 35% for traversal reuse. These effects overlap. Each comparison covered one 12-way rotation. An ARM64 experiment that admitted the instance test alone saved less than 1% of instructions and showed no CPU gain. The next useful unit of work is the complete path from the caller through the test, recursive visit and return. A comparison between processors cannot establish how either peer implements it.
+
+### What the two changes saved
+
+On macOS ARM64, a checked small integer in overflow storage can stay packed through an addition and store. Signed overflow returns to the ordinary conversion and boxing path before any write. Both backends now use the same test for values needed by the continuation or by a replay. On D and F the **108 paired EarleyBoyer rounds** gave −2.80% [−3.81%, −1.68%] CPU against the parent and −2.49% [−4.09%, −1.69%] against the same executable with the optimization disabled. Both versions of the compiler bookkeeping produced identical ARM64 binaries.
+
+On 450b, the first implementation scanned the instructions twice. Fixed CPU rose 0.48% and application CPU rose 0.48%. Reusing the existing counts put the final checks at +0.04% [−0.23%, +0.19%] and −0.22% [−0.67%, +0.41%]. The access log still took 0.66% longer internally in 128 additional rounds. The ARM64 Map change had no effect on the x86-64 executable hash.
+
+The ARM64 dispatcher can now use a matching key for an indexed string comparison followed by a lookup in the same Map. It rechecks both live native methods and keeps iterator cleanup on the ordinary path. The differential test exercised 117 successful extensions with keys of one through three characters, plus partial matches, replaced methods, getters, exceptions and pauses.
+
+MiniSearch internal time changed by **−3.76% [−3.95%, −3.32%]** with JIT against the counter-only build in 72 rounds. The interpreter measured **−2.65% [−2.93%, −2.46%]** against its parent in a separate 72-round comparison. The final MiniSearch JIT won 11 of 72 rounds against both peers. A promising result in an earlier trial did not hold across machines.
+
+The first combined build slowed RayTrace by about 2% with less than 0.02% change in retired instructions on F. Giving the macOS ARM64 JIT dispatcher 4,096-byte alignment changed RayTrace CPU by −1.56% [−1.84%, −0.95%] against that build and −0.14% [−0.15%, +0.22%] against the starting build on F. Only those JIT builds received the alignment change. In a separate 20-round confirmation against the starting build on F, RayTrace changed by −0.77% [−1.19%, −0.02%], NavierStokes by −0.19% [−2.52%, +0.07%] and RegExp by +0.22% [−0.53%, +0.84%]. Code placement is a source of variation even when the executed operations barely change.
+
+The release compiler suites passed 271 library and 10 integration tests on ARM64 and 888 library and 11 integration tests on x86-64. The VM suites passed 252 tests on ARM64 without JIT, 310 on ARM64 with JIT and 304 on x86-64 with JIT. Each VM configuration also passed the focused GC stress, opcode width and out-of-memory checks. The final release builds matched the measured binaries byte for byte.
+
+### The same amount of work since 4e00e064
+
+Each mini ran five rounds with five executables, including both intermediate builds. This is one rotation per machine. Treat these numbers as descriptive. Each percentage is the median paired change in process CPU time. Total uses the ratio of sums in each round. The 450b runs used six rounds of three executables.
+
+| Fixed program | M6 vs 4e00e064 | M6 vs 31c8de23 | 450b vs 4e00e064 |
+|---|---:|---:|---:|
+| Richards | −43.76% | −1.13% | +0.70% |
+| DeltaBlue | −56.39% | +0.17% | −0.18% |
+| Crypto | −8.06% | −1.54% | −0.50% |
+| RayTrace | −28.50% | −0.58% | −1.06% |
+| EarleyBoyer | −18.16% | −2.75% | +0.02% |
+| RegExp | +0.59% | +0.66% | −0.96% |
+| Splay | −6.87% | −0.93% | +0.23% |
+| NavierStokes | +0.61% | +0.21% | +0.54% |
+| **Total** | −30.11% | −1.79% | −0.34% |
+
+### Scores and application wins
+
+Each host ran one rotation of the upstream timer across three rounds with one run per engine in each round. The following table uses median M6 scores. Higher scores win. A win requires a higher score than both peers in the same round. The overall score is separate.
+
+| V8-v7 | Ibex | Bun | Node | M6 wins / 9 | 450b wins / 3 |
+|---|---:|---:|---:|---:|---:|
+| Richards | 20,906 | 84,086 | 75,705 | 0 | 2 |
+| DeltaBlue | 24,636 | 95,686 | 156,078 | 0 | 3 |
+| Crypto | 34,219 | 94,618 | 66,348 | 0 | 3 |
+| RayTrace | 40,585 | 243,234 | 206,753 | 0 | 0 |
+| EarleyBoyer | 23,238 | 116,534 | 144,890 | 0 | 0 |
+| RegExp | 41,731 | 31,366 | 20,659 | 8 | 3 |
+| Splay | 51,812 | 43,671 | 43,370 | 6 | 3 |
+| NavierStokes | 82,131 | 56,336 | 52,778 | 8 | 3 |
+| Score | 34,375 | 75,567 | 73,312 | 0 | 3 |
+
+For applications, the table counts rounds with lower internal time than both peers. The three minis ran 24 rounds each and 450b ran 30. Each execution checked its answer, and Ibex also checked fuel. The same application sources, clocks and fixed baseline were used throughout.
+
+| Application | M6 JIT / 72 | M6 interpreter / 72 | 450b JIT / 30 |
+|---|---:|---:|---:|
+| React TSX | 7 | 10 | 16 |
+| React DOM SSR | 3 | 4 | 0 |
+| Hono | 63 | 63 | 3 |
+| GraphQL | 2 | 2 | 16 |
+| MiniSearch | 11 | 6 | 5 |
+| PostCSS | 0 | 0 | 0 |
+| Prettier | 0 | 0 | 0 |
+| Async SSE | 2 | 4 | 0 |
+| MessagePack, XML and CSV | 1 | 0 | 0 |
+| Delaunay and RBush | 1 | 0 | 0 |
+| Exact shop | 61 | 70 | 19 |
+| Access log | 65 | 66 | 29 |
+| Position feed | 67 | 4 | 0 |
+
+By majority, Ibex won **3/8 and 4/13** on the M6 JIT, **3/13** applications on the M6 interpreter, and **6/8 and 4/13** on the x86-64 JIT. The minis were shared. The highest one-minute load sampled before a timer run was 29.5. The win counts describe these runs.
+
+Across applications, paired internal time since the fixed baseline changed by +0.23% [+0.15%, +0.29%] with JIT on M6, −15.53% [−15.59%, −15.31%] without JIT on M6 and +0.53% [+0.40%, +0.93%] with JIT on 450b. Intervals use 4,000 bootstrap samples of complete rotations within each host. These describe run variability on the sampled machines.
+
+Small differences on 450b changed with the run. In 96 additional rounds the final build used 0.11% less internal time than the fixed baseline and 0.10% less than the starting build. Two labels for identical executable bytes differed by 0.27%. The access log again took 0.55% longer than the starting build. These checks do not establish an overall x86-64 application speedup.
+
+Against its immediate parent the M6 JIT changed by −0.61% [−0.80%, −0.41%]. Without JIT, the earlier parent comparison put the 13 applications at +0.06% [−0.06%, +0.32%] and Exact shop at +0.05% [−0.56%, +0.38%]. The cumulative change for Exact shop without JIT was −10.90% [−11.81%, −10.33%]. The changed C files were cross-compiled for iOS and Android ARM64 without JIT. No mobile device timings are included.
+
+### Where a larger gain would have to come from
+
+On the minis the faster peer scored 6.34× Ibex on DeltaBlue, 6.24× on EarleyBoyer and 5.99× on RayTrace. These large ARM64 deficits remain in code that crosses method and allocation boundaries. I would prioritize keeping a complete hot caller and its callees in compiled code, beginning with DeltaBlue. Count the remaining interpreted bytecodes and time the full workload. For the interpreter, reducing total application time is a better gate than a speedup on one collection pattern. The latest Map improvement leaves the aggregate near its parent.
+
+The [raw results](results-js-engines-20261221.json) under `armPackedCounters` include the builds, input checks, call diagnostics, feature controls, test results and individual measurements.
