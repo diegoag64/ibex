@@ -261,6 +261,10 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0x0B00_0000 | (rm << 16) | (rn << 5) | rd);
     }
 
+    pub fn adds_w(&mut self, rd: u32, rn: u32, rm: u32) {
+        self.ins(0x2B00_0000 | (rm << 16) | (rn << 5) | rd);
+    }
+
     pub fn sub_x(&mut self, rd: u32, rn: u32, rm: u32) {
         self.ins(0xCB00_0000 | (rm << 16) | (rn << 5) | rd);
     }

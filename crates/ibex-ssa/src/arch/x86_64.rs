@@ -96,6 +96,10 @@ pub(super) fn for_body<'a>(hir: &'a HirFunction, lir: &'a LirFunction, capture: 
     let (spill_base_off, fixed_locals) = if ta_cache.reserved() { (OFF_SPILL_BASE, 216) } else { (-160, 120) };
     let frame_bytes = ((fixed_locals + total_spills * 8 + 15) & !15) + 8;
     let (mut val_inst_deopt_uses, val_term_uses) = hir.value_use_counts();
+    // @ref LLP 0032.001#2.3 — reuse the instruction counts before the
+    // conservative pass adds every map, including unused ones.
+    #[cfg(feature = "jit")]
+    let packed_uses = X64Emitter::packed_uses(hir, &val_inst_deopt_uses);
     for &(_, v) in hir.deopts.iter().flat_map(|d| &d.reg_map) {
         val_inst_deopt_uses[v.0 as usize] += 1;
     }
@@ -138,7 +142,7 @@ pub(super) fn for_body<'a>(hir: &'a HirFunction, lir: &'a LirFunction, capture: 
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] forwarded_result: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] unit_resume: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))] carry_read: None,
-        #[cfg(feature = "jit")] packed_uses: X64Emitter::packed_uses(hir),
+        #[cfg(feature = "jit")] packed_uses,
         direct_float: std::env::var_os("IBEX_JIT_NO_DIRECT_FLOAT").is_none(),
         forward_loads: std::env::var_os("IBEX_JIT_NO_REG_FORWARD").is_none(),
     }

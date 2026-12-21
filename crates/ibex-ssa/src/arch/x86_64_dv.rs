@@ -1060,179 +1060,25 @@ impl<'a> X64Emitter<'a> {
 impl X64Emitter<'_> {
     // Count each live replay site separately. Two instructions can share
     // the same exit map, and removed instructions can leave unused maps.
-    pub(super) fn packed_uses(h: &crate::hir::HirFunction) -> Vec<u32> {
+    pub(super) fn packed_uses(h: &crate::hir::HirFunction, direct: &[u32]) -> Vec<u32> {
         use crate::hir::HirOp::{StoreCell, StoreObjOverflowSlot};
         if !h.insts.iter().any(|i| {
             !i.dead && matches!(i.op, StoreCell { .. } | StoreObjOverflowSlot { .. })
         }) {
             return Vec::new();
         }
-        Self::snapshot_uses(h)
-    }
-
-    pub(super) fn snapshot_uses(h: &crate::hir::HirFunction) -> Vec<u32> {
-        use crate::hir::Terminator;
-        let mut uses = vec![0u32; h.val_to_inst.len()];
-        let snapshot = |d: u32, uses: &mut [u32]| {
-            for &(_, v) in &h.deopts[d as usize].reg_map {
-                uses[v.0 as usize] += 1;
-            }
-        };
-        for inst in h.insts.iter().filter(|i| !i.dead) {
-            inst.op.for_each_use(|v| uses[v.0 as usize] += 1);
-            if let Some(d) = crate::rules::inst_deopt_id(&inst.op) {
-                snapshot(d, &mut uses);
-            }
-        }
-        for b in &h.blocks {
-            if let Terminator::Deopt { deopt } = b.term {
-                snapshot(deopt, &mut uses);
-            }
-        }
+        let mut uses = direct.to_vec();
+        super::packed::add_snapshots(h, &mut uses);
         uses
     }
 
-    // @ref LLP 0032.001#2.3 — the only uses of a skipped temporary
-    // must be inside the fast path or on its own fallback edge.
-    fn packed_window(&self, ids: &[crate::hir::InstId]) -> Option<(usize, PackedPlace, PackedOp)> {
-        use crate::hir::{HirOp::*, NumBinOp};
-        if self.packed_uses.is_empty() {
-            return None;
+    pub(super) fn snapshot_uses(h: &crate::hir::HirFunction) -> Vec<u32> {
+        let mut uses = vec![0u32; h.val_to_inst.len()];
+        for inst in h.insts.iter().filter(|i| !i.dead) {
+            inst.op.for_each_use(|v| uses[v.0 as usize] += 1);
         }
-        let local = |v: ValId, snapshot: Option<u32>| {
-            let count = snapshot.map_or(0, |d| {
-                self.hir.deopts[d as usize]
-                    .reg_map
-                    .iter()
-                    .filter(|(_, r)| *r == v)
-                    .count()
-            });
-            self.val_term_uses[v.0 as usize] == 0
-                && self.packed_uses[v.0 as usize] == 1 + count as u32
-        };
-        let mut live = ids.iter().enumerate().filter_map(|(n, id)| {
-            let i = &self.hir.insts[id.0 as usize];
-            (!i.dead).then_some((n + 1, i))
-        });
-        let destination = |cell: ValId| {
-            let Loc::RematUpval(uv) = self.lir.val_loc[cell.0 as usize] else {
-                return None;
-            };
-            std::env::var_os("IBEX_JIT_NO_CELL_FLOW")
-                .is_none()
-                .then_some(uv)
-        };
-        let (_, read) = live.next()?;
-        let place = match read.op {
-            // @ref LLP 0032.001#2.3 — the guarded byte read produces 0..=255.
-            // Keep the original integer live for any later comparisons.
-            I32ToF64(code) if matches!(self.hir.inst(code).op, InlineStrCharCode { .. }) => {
-                let (_, bx) = live.next()?;
-                let (last, store) = live.next()?;
-                let StoreCell { cell, val, deopt } = store.op else {
-                    return None;
-                };
-                if !matches!(bx.op, BoxF64(v) if v == read.val)
-                    || val != bx.val || !local(read.val, None) || !local(val, Some(deopt))
-                {
-                    return None;
-                }
-                let place = PackedPlace::Cell(destination(cell)?);
-                return Some((last, place, PackedOp::Byte(code)));
-            }
-            LoadCell(cell) => {
-                let Loc::RematUpval(uv) = self.lir.val_loc[cell.0 as usize] else {
-                    return None;
-                };
-                if std::env::var_os("IBEX_JIT_NO_PACKED_CELLS").is_some() {
-                    return None;
-                }
-                PackedPlace::Cell(uv)
-            }
-            LoadObjOverflowSlot { obj, ov_slot, .. } => {
-                let GuardObjShape { shape_id, .. } = self.hir.inst(obj).op else {
-                    return None;
-                };
-                self.hir.overflow_caps.get(&shape_id)?;
-                PackedPlace::Overflow(obj, ov_slot)
-            }
-            _ => return None,
-        };
-        let (end, mut guard) = live.next()?;
-        if let StoreCell { cell, val, deopt } = guard.op
-            && matches!(place, PackedPlace::Cell(_))
-            && val == read.val
-            && local(val, Some(deopt))
-        {
-            return Some((end, place, PackedOp::Transfer(destination(cell)?, 0)));
-        }
-        let constant = if matches!(guard.op, ConstF64(_)) {
-            let id = guard.val;
-            guard = live.next()?.1;
-            Some(id)
-        } else {
-            None
-        };
-        let GuardNum { val, deopt } = guard.op else {
-            return None;
-        };
-        if val != read.val || !local(read.val, Some(deopt)) || !local(guard.val, None) {
-            return None;
-        }
-        let (n, op) = live.next()?;
-        if let GuardIndex { val, .. } = op.op {
-            return (matches!(place, PackedPlace::Cell(_))
-                && constant.is_none()
-                && val == guard.val)
-                .then_some((n, place, PackedOp::Index(op.val)));
-        }
-        let F64Bin {
-            op: NumBinOp::Add,
-            a,
-            b,
-        } = op.op
-        else {
-            return None;
-        };
-        let ConstF64(bits) = self.hir.inst(b).op else {
-            return None;
-        };
-        let delta = f64::from_bits(bits);
-        if a != guard.val || delta != f64::from(delta as i16) || constant.is_some_and(|v| v != b) {
-            return None;
-        }
-        let shared = constant.filter(|&v| !local(v, Some(deopt)));
-        let (_, bx) = live.next()?;
-        let (last, store) = live.next()?;
-        let BoxF64(t) = bx.op else { return None };
-        let delta = (delta as i32) << 3;
-        let (val, deopt, action) = match (place, &store.op) {
-            (PackedPlace::Cell(_), StoreCell { cell, val, deopt }) if shared.is_none() => {
-                let action = if matches!(read.op, LoadCell(c) if c == *cell) {
-                    PackedOp::Add(delta, None)
-                } else {
-                    PackedOp::Transfer(destination(*cell)?, delta)
-                };
-                (*val, *deopt, action)
-            }
-            (
-                PackedPlace::Overflow(base, slot),
-                StoreObjOverflowSlot {
-                    obj,
-                    ov_slot,
-                    val,
-                    deopt,
-                },
-            ) if base == *obj
-                && slot == *ov_slot
-                && std::env::var_os("IBEX_JIT_NO_PACKED_OVERFLOW").is_none() =>
-            {
-                (*val, *deopt, PackedOp::Add(delta, shared))
-            }
-            _ => return None,
-        };
-        (t == op.val && val == bx.val && local(op.val, Some(deopt)) && local(bx.val, Some(deopt)))
-            .then_some((last, place, action))
+        super::packed::add_snapshots(h, &mut uses);
+        uses
     }
 
     fn packed_cell(a: &mut X64Asm<'_>, uv: u8, miss: super::Label) {
@@ -1251,7 +1097,10 @@ impl X64Emitter<'_> {
         &mut self,
         ids: &[crate::hir::InstId],
     ) -> Result<Option<usize>, String> {
-        let Some((n, place, op)) = self.packed_window(ids) else {
+        use super::packed::{PackedOp, PackedPlace, window};
+        let Some((n, place, op)) =
+            window(self.hir, self.lir, &self.packed_uses, &self.val_term_uses, ids)
+        else {
             return self.try_regexp(ids);
         };
         let miss = self.buf.new_label();
@@ -1323,20 +1172,6 @@ impl X64Emitter<'_> {
         Ok(Some(n))
     }
 }
-#[cfg(feature = "jit")]
-#[derive(Copy, Clone)]
-enum PackedPlace {
-    Cell(u8),
-    Overflow(ValId, u16),
-}
-#[cfg(feature = "jit")]
-enum PackedOp {
-    Byte(ValId),
-    Transfer(u8, i32),
-    Index(ValId),
-    Add(i32, Option<ValId>),
-}
-
 #[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
 #[test]
 fn captured_indices_and_additions_replay_nonintegers_and_overflow() {
@@ -1404,9 +1239,11 @@ fn captured_indices_and_additions_replay_nonintegers_and_overflow() {
     });
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 #[test]
 fn packed_overflow_updates_keep_shared_constants_and_replay_misses() {
+    #[cfg(target_arch = "aarch64")]
+    super::aarch64::COUNTER_EMITTED.set(false);
     use crate::hir::HirOp;
     // The branch separates the store's exit from the loop guard. The
     // loop reuses the 1.0 defined between the field read and the store.
@@ -1464,4 +1301,6 @@ fn packed_overflow_updates_keep_shared_constants_and_replay_misses() {
                 && h.value_use_counts().0[i.val.0 as usize] > 1)
             })
     });
+    #[cfg(target_arch = "aarch64")]
+    assert!(super::aarch64::COUNTER_EMITTED.get());
 }

@@ -72,6 +72,8 @@ pub(crate) mod x86_64_method;
 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
 pub(crate) mod x86_64_update;
 pub mod x86_64_cold_stubs;
+#[cfg(feature = "jit")]
+mod packed;
 pub mod x86_64_dv;
 pub mod x86_64_enc;
 pub mod x86_64_exits;

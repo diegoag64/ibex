@@ -1007,3 +1007,75 @@ fn copied_fields_keep_private_numbers_and_resume_before_setters() {
         assert!(COPY_FIELD.get());
     }
 }
+
+#[cfg(target_os = "macos")]
+impl Arm64Emitter<'_> {
+    // @ref LLP 0032.001#2.3 — the object guard proves the exact inline
+    // capacity. Check the current backing store and integer at each use.
+    pub(super) fn try_counter(&mut self, ids: &[InstId]) -> Option<(InstId, Label)> {
+        use crate::arch::packed::{self, PackedOp, PackedPlace};
+        let h = self.hir;
+        let (uses, terms) = self.counter_uses.get_or_insert_with(|| {
+            let (mut uses, terms) = h.value_use_counts();
+            packed::add_snapshots(h, &mut uses);
+            (uses, terms)
+        });
+        let (n, PackedPlace::Overflow(obj, slot), PackedOp::Add(delta, constant)) =
+            packed::window(h, self.lir, uses, terms, ids)?
+        else {
+            return None;
+        };
+        let end = ids[n - 1];
+        let HirOp::StoreObjOverflowSlot { deopt, .. } = h.insts[end.0 as usize].op else {
+            return None;
+        };
+        if !self.can_store_field(deopt) {
+            return None;
+        }
+        #[cfg(test)]
+        COUNTER_EMITTED.set(true);
+        let miss = self.buf.new_label();
+        let done = self.buf.new_label();
+        self.load_gp(X_SCR0, obj);
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
+        a.ldr_w(X_SCR1, X_SCR2, 0);
+        a.mov_imm64(
+            X_SCR3,
+            u64::from(C_FLAG_FROZEN | ibex_heap::FLAG_IMMUTABLE_PROTO),
+        );
+        a.and_w(X_SCR1, X_SCR1, X_SCR3);
+        a.cbnz_w(X_SCR1, miss);
+        a.ldr_w(X_SCR0, X_SCR2, OBJ_OFF_OVERFLOW as u32);
+        a.cbz_w(X_SCR0, miss);
+        a.add_x(X_SCR0, X_CAGE, X_SCR0);
+        a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
+        a.cmp_w_const(X_SCR1, X_SCR3, u32::from(slot));
+        a.b_cond(ArmCond::Ls, miss);
+        let offset = SVA_OFF_DATA as u32 + 4 * u32::from(slot);
+        a.ldr_w(X_SCR1, X_SCR0, offset);
+        a.and_w_low_three(X_SCR2, X_SCR1);
+        a.cmp_w_imm(X_SCR2, SV_TAG_SMI);
+        a.b_cond(ArmCond::Ne, miss);
+        // Adding an aligned delta preserves the low tag. Signed overflow
+        // detects both ends of the packed range before the sole store.
+        a.mov_imm64(X_SCR3, u64::from(delta as u32));
+        a.adds_w(X_SCR1, X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Vs, miss);
+        a.str_w(X_SCR1, X_SCR0, offset);
+        // Constants shared with the continuation need their allocated
+        // location, but it may overlap an input on the miss path.
+        if let Some(v) = constant {
+            let HirOp::ConstF64(bits) = self.hir.inst(v).op else {
+                unreachable!()
+            };
+            a.mov_imm64(X_SCR0, bits);
+            a.fmov_d_x(D_SCR0, X_SCR0);
+            self.store_fp(v, D_SCR0);
+        }
+        Arm64Asm::new(&mut self.buf).b(done);
+        self.buf.bind(miss);
+        self.last_store = None;
+        Some((end, done))
+    }
+}

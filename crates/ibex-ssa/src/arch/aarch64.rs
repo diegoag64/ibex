@@ -102,6 +102,8 @@ struct Arm64Emitter<'a> {
     boxes_first: bool,
     #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
     copy_uses: Option<Vec<u32>>,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    counter_uses: Option<(Vec<u32>, Vec<u32>)>,
 }
 
 /// Emit AArch64 machine code (`use_jscvt = true` emits ARMv8.3 `FJCVTZS` for Apple Silicon).
@@ -132,6 +134,8 @@ pub fn emit_aarch64(
         last_store: None,
         #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
         copy_uses: None,
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        counter_uses: None,
         use_jscvt,
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         boxes_first: super::prefer_boxed_fields(hir),
@@ -536,6 +540,10 @@ impl<'a> Arm64Emitter<'a> {
                 #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
                 if matches!(inst.op, HirOp::LoadObjSlot { .. }) {
                     copy = self.try_copy_field(&inst, &inst_ids[at + 1..]);
+                }
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if chain.is_none() && matches!(inst.op, HirOp::LoadObjOverflowSlot { .. }) {
+                    chain = self.try_counter(&inst_ids[at..]);
                 }
                 #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
                 if chain.is_none() && matches!(inst.op, HirOp::Call { .. }) {
@@ -1406,4 +1414,9 @@ mod int32_tests {
             }
         }
     }
+}
+
+#[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+thread_local! {
+    pub(super) static COUNTER_EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
