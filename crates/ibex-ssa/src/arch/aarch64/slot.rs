@@ -115,16 +115,24 @@ impl Arm64Emitter<'_> {
         let mut a = Arm64Asm::new(buf);
         let slow = a.buf.new_label();
         let other = a.buf.new_label();
-        let hit = a.buf.new_label();
         a.ldr_w(X_SCR3, X_SCR2, 4);
-        let [(first, left), (second, right)] = pair;
-        a.mov_imm64(4, u64::from(left));
-        a.cmp_w_const(X_SCR3, X_TMP, first);
-        a.b_cond(ArmCond::Eq, hit);
-        a.mov_imm64(4, u64::from(right));
-        a.cmp_w_const(X_SCR3, X_TMP, second);
-        a.b_cond(ArmCond::Ne, slow);
-        a.buf.bind(hit);
+        if let Some(layout) = fields::Adjacent::select(&pair) {
+            layout.difference(&mut a, 4, X_SCR3, slow);
+            if layout.shift != 0 {
+                a.lsr_w_imm(4, 4, layout.shift);
+            }
+            a.add_x_imm(4, 4, u32::from(layout.slot));
+        } else {
+            let hit = a.buf.new_label();
+            let [(first, left), (second, right)] = pair;
+            a.mov_imm64(4, u64::from(left));
+            a.cmp_w_const(X_SCR3, X_TMP, first);
+            a.b_cond(ArmCond::Eq, hit);
+            a.mov_imm64(4, u64::from(right));
+            a.cmp_w_const(X_SCR3, X_TMP, second);
+            a.b_cond(ArmCond::Ne, slow);
+            a.buf.bind(hit);
+        }
         a.cmp_w(4, X_SCR1);
         a.b_cond(ArmCond::Cs, slow);
         a.add_x_imm(X_SCR2, X_SCR2, OBJ_OFF_SLOTS as u32);

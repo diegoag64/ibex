@@ -198,6 +198,7 @@ pub(super) struct Leaf {
     pub(super) shape: u32,
     pub(super) test: Option<u16>,
     pub(super) regs: u16,
+    pub(super) alternate: Option<Alternate>,
     pub(super) take: Option<Box<super::take::Take>>,
     end: End,
 }
@@ -211,14 +212,15 @@ enum End {
 impl Leaf {
     pub(super) fn select(
         vm: &ibex_vm::Vm,
-        module: u32,
+        parent: &Forward,
         id: u32,
         shape: u32,
         cfg: &crate::CompileConfig,
-        staged: Option<&Forward>,
+        staged: bool,
     ) -> Option<Self> {
         use crate::snapshot::{FeedbackSnapshot, IcHint::*};
         use crate::arch::forward::indexed::null_path;
+        let module = parent.module;
         use ibex_bc::decode::{DecodedOp::*, decode_all, distinct_inline_caches};
         let m = vm.modules.get(module as usize)?;
         let v = m.view();
@@ -249,17 +251,18 @@ impl Leaf {
             return None;
         }
         let feedback = FeedbackSnapshot::capture_live(vm, module, id);
-        if let Some(plan) = staged {
+        if staged {
             if !m.jit_despec_pcs.get(id as usize)?.is_empty() {
                 return None;
             }
             let JNotNullish { cond: 0, target } = rest.first()?.op else { return None };
             let path = &rest[rest.iter().position(|i| i.pc == target)?..];
-            let save = super::pending::Save::select(vm, plan, &feedback, this, shape, path)?;
+            let save = super::pending::Save::select(vm, parent, &feedback, this, shape, path)?;
             return Some(Self {
                 id,
                 shape,
                 test: None,
+                alternate: None,
                 take: None,
                 regs: meta.num_regs.checked_add(save.regs)?,
                 end: End::Saved(save),
@@ -271,6 +274,7 @@ impl Leaf {
                 id,
                 shape,
                 test: None,
+                alternate: None,
                 take: None,
                 regs: meta.num_regs.checked_add(plan.regs)?,
                 end: End::Indexed(plan),
@@ -346,11 +350,15 @@ impl Leaf {
             id,
             shape,
             test,
+            alternate: None,
             take: None,
             regs,
             end: End::Relay { slot, ic, relay },
         };
         if let Some(path) = other {
+            if std::env::var_os("IBEX_JIT_NO_LEAF_RECHECK").is_none() {
+                leaf.alternate = Alternate::select(vm, parent, &leaf, &feedback, this, path, get.pc);
+            }
             leaf.take = super::take::Take::select(vm, module, &leaf, &feedback, this, path, cfg)
                 .map(Box::new);
         }
@@ -401,6 +409,163 @@ impl Leaf {
         a.mov_x(14, 8);
         a.b(miss);
         a.buf.set_section(Section::Hot);
+    }
+}
+
+// @ref LLP 0032.002#2.2 — two read-only paths can share one verified return.
+#[derive(Clone, Debug)]
+pub(super) struct Alternate {
+    pub(super) shape: u32,
+    field: u16,
+    limit: u16,
+    other: u16,
+}
+impl Alternate {
+    fn select(
+        vm: &ibex_vm::Vm,
+        parent: &Forward,
+        leaf: &Leaf,
+        feedback: &crate::snapshot::FeedbackSnapshot,
+        this: u8,
+        path: &[ibex_bc::decode::DecodedInst],
+        join: usize,
+    ) -> Option<Self> {
+        use crate::arch::forward::indexed::null_path;
+        use crate::snapshot::IcHint::*;
+        use ibex_bc::decode::DecodedOp::*;
+        let [base, read, global, test, rest @ ..] = path else {
+            return None;
+        };
+        let GetById {
+            obj,
+            dst: node,
+            ic: key,
+            ..
+        } = base.op
+        else {
+            return None;
+        };
+        let GetById {
+            obj: child,
+            dst: left,
+            ic: member,
+            ..
+        } = read.op
+        else {
+            return None;
+        };
+        let GetGlobalById {
+            dst: right,
+            ic: root,
+            ..
+        } = global.op
+        else {
+            return None;
+        };
+        let JLess { a, b, target } = test.op else {
+            return None;
+        };
+        if obj != this
+            || child != node
+            || [node, left, right].contains(&this)
+            || left == right
+            || (a, b) != (left, right)
+        {
+            return None;
+        }
+        let next = &rest[rest.iter().position(|i| i.pc == target)?..];
+        let (load, branch) = next.split_first()?;
+        let GetById { obj, dst, ic, .. } = load.op else {
+            return None;
+        };
+        if obj != this || dst == this {
+            return None;
+        }
+        let (empty, _) = null_path(branch, dst)?;
+        let end = empty.first()?;
+        if end.pc != join && !matches!(end.op, Jmp { target } if target == join && target > end.pc)
+        {
+            return None;
+        }
+        let slot = |i| {
+            crate::arch::forward::indexed::inline(feedback, leaf.shape, i)
+                .filter(|&n| n < INLINE_SLOTS)
+        };
+        let MonoOwnInline {
+            shape_id: shape,
+            slot: field,
+        } = *feedback.ic_hints.get(&member)?
+        else {
+            return None;
+        };
+        let MonoOwnInline {
+            shape_id: global,
+            slot: limit,
+        } = *feedback.ic_hints.get(&root)?
+        else {
+            return None;
+        };
+        // The parent already checked the global object and its capacity.
+        if slot(key)? != leaf.test?
+            || !vm.shapes.is_valid_id(shape)
+            || vm.shapes.is_dict(shape)
+            || field >= INLINE_SLOTS
+            || global != parent.global
+            || limit >= parent.capacity.min(INLINE_SLOTS)
+        {
+            return None;
+        }
+        Some(Self {
+            shape,
+            field,
+            limit,
+            other: slot(ic)?,
+        })
+    }
+
+    // W0 is the first field. Preserve the child call on every miss.
+    // Both destinations recheck the receiver before any effect. The
+    // parent checked the global object and layout without an intervening
+    // call, so just reload the live numeric limit here.
+    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, ok: Label, skip: Label, replace: Label) {
+        let field = |n: u16| OBJ_OFF_SLOTS as u32 + 4 * u32::from(n);
+        a.cbz_w(0, skip);
+        a.and_w_low_three(2, 0);
+        a.cbnz_w(2, skip);
+        a.add_x_uxtw(0, X_CAGE, 0);
+        a.ldrb_w(2, 0, 0);
+        a.cmp_w_imm(2, u32::from(CELL_OBJECT));
+        a.b_cond(ArmCond::Ne, skip);
+        a.ldr_w(2, 0, 4);
+        a.cmp_w_const(2, 4, self.shape);
+        a.b_cond(ArmCond::Ne, skip);
+        a.ldrh_w(2, 0, 2);
+        a.cmp_w_imm(2, u32::from(self.field));
+        a.b_cond(ArmCond::Ls, skip);
+        a.ldr_w(0, 0, field(self.field));
+        a.ldr_w(1, X_VM, VM_OFF_GLOBAL_OBJ as u32);
+        a.add_x(1, X_CAGE, 1);
+        a.ldr_w(1, 1, field(self.limit));
+        for n in [0, 1] {
+            a.and_w_low_three(2, n);
+            a.cmp_w_imm(2, SV_TAG_SMI);
+            a.b_cond(ArmCond::Ne, skip);
+        }
+        // Equally tagged small integers preserve signed ordering.
+        a.cmp_w(0, 1);
+        a.b_cond(ArmCond::Ge, replace);
+        a.add_x_uxtw(1, X_CAGE, 6);
+        a.ldrh_w(0, 1, 2);
+        a.cmp_w_imm(0, u32::from(self.other));
+        a.b_cond(ArmCond::Ls, skip);
+        a.ldr_w(0, 1, field(self.other));
+        a.cmp_w_const(0, 1, SV_UNDEFINED_BITS);
+        a.b_cond(ArmCond::Eq, ok);
+        a.cmp_w_const(0, 1, ibex_value::SmallValue::NULL.0);
+        a.b_cond(ArmCond::Ne, skip);
+        if replace != skip {
+            a.b(ok);
+        }
     }
 }
 

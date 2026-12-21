@@ -199,11 +199,11 @@ impl Forward {
                     let Some(ProtoJsMethod { recv_shape_id, fn_id, .. }) = classify_live_pic(
                         vm, &p, vm.shapes.proto_epoch & 0x00ff_ffff, vm.state.proto_epoch,
                     ) else { continue };
-                    if let Some(leaf) = Leaf::select(vm, module, fn_id, recv_shape_id, cfg, None) {
+                    if let Some(leaf) = Leaf::select(vm, &plan, fn_id, recv_shape_id, cfg, false) {
                         plan.leaves.push(leaf);
                     }
                     if plan.saved.is_none() && plan.fields.is_some() {
-                        plan.saved = Leaf::select(vm, module, fn_id, recv_shape_id, cfg, Some(&plan));
+                        plan.saved = Leaf::select(vm, &plan, fn_id, recv_shape_id, cfg, true);
                     }
                 }
             }
@@ -429,9 +429,18 @@ impl Forward {
                     a.cmp_w_const(0, 1, SV_UNDEFINED_BITS);
                     a.b_cond(ArmCond::Eq, ok);
                     a.cmp_w_const(0, 1, ibex_value::SmallValue::NULL.0);
-                    if let Some(take) = &leaf.take {
+                    if leaf.alternate.is_some() || leaf.take.is_some() {
                         a.b_cond(ArmCond::Eq, ok);
-                        take.emit(a, miss, returned, deferred);
+                        if let Some(route) = &leaf.alternate {
+                            let replace = leaf.take.as_ref().map(|_| a.buf.new_label());
+                            route.emit(a, ok, skip, replace.unwrap_or(skip));
+                            if let Some(label) = replace {
+                                a.buf.bind(label);
+                            }
+                        }
+                        if let Some(take) = &leaf.take {
+                            take.emit(a, miss, returned, deferred);
+                        }
                     } else {
                         a.b_cond(ArmCond::Ne, skip);
                     }

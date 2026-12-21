@@ -278,6 +278,13 @@ impl<'a> Arm64Asm<'a> {
         self.ins(0xF250_F81F | (tmp << 5));
     }
 
+    // TST Wn, #!(1 << bit). Rotate 31 contiguous ones until the
+    // missing high bit reaches the requested position.
+    pub fn tst_except_bit(&mut self, rn: u32, bit: u32) {
+        debug_assert!(bit < 32);
+        self.ins(0x7200_781f | ((31 - bit) << 16) | (rn << 5));
+    }
+
     // ANDS WZR, Wn, Wm
     pub fn tst_w(&mut self, rn: u32, rm: u32) {
         self.ins(0x6A00_001F | (rm << 16) | (rn << 5));
@@ -731,5 +738,16 @@ fn materialize_sparse_constants() {
         }
         assert_eq!(decoded, value);
         assert_eq!(buf.hot.len(), (mask as usize).count_ones().max(1) as usize * 4);
+    }
+}
+
+#[test]
+fn single_bit_difference_masks_match_the_expected_shift() {
+    for bit in 0..32 {
+        let mut buf = CodeBuf::new();
+        Arm64Asm::new(&mut buf).tst_except_bit(11, bit);
+        let word = u32::from_le_bytes(buf.hot[..].try_into().unwrap());
+        assert_eq!(word & !0x1f_0000, 0x7200_797f);
+        assert_eq!(0x7fff_ffff_u32.rotate_right((word >> 16) & 31), !(1u32 << bit));
     }
 }
