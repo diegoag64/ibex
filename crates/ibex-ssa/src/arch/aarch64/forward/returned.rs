@@ -151,7 +151,7 @@ impl Relay {
         let fuel = 15;
         #[cfg(test)]
         EMITTED_RETURN.set(EMITTED_RETURN.get() | (1 << extra));
-        // The outer caller paid for the published wrapper. The delegated
+        // The outer caller paid for the wrapper. The delegated
         // path owes one more call in addition to the two calls checked here.
 
         a.cmp_w_const(fid, 0, self.wrapper);
@@ -197,7 +197,7 @@ pub(super) struct Leaf {
     pub(super) id: u32,
     pub(super) shape: u32,
     pub(super) test: Option<u16>,
-    regs: u16,
+    pub(super) regs: u16,
     pub(super) take: Option<Box<super::take::Take>>,
     end: End,
 }
@@ -356,14 +356,16 @@ impl Leaf {
         }
         Some(leaf)
     }
-    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label, returned: Label) {
-        // X7 and X8 save the installed wrapper entry and its published frame.
+    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label, returned: Label, reserved: bool) {
+        // X7 and X8 save the installed wrapper entry and its reserved frame.
         // The shallow update and the two live method lookups never use them.
 
         let restore = a.buf.new_label();
         a.mov_x(7, 11);
         a.mov_x(8, 14);
-        reserve(a, 3, self.regs, restore);
+        if !reserved {
+            reserve(a, 3, self.regs, restore);
+        }
         match self.end {
             End::Indexed(plan) => plan.emit(a, restore),
             End::Saved(save) => save.emit(a, restore),

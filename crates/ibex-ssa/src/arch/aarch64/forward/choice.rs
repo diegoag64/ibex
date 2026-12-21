@@ -1,5 +1,5 @@
 //! @ref LLP 0032.003#2.1 — keep a forwarded bit-selected indexed update
-//! in the published wrapper until all three nested entries are proved.
+//! in the reserved wrapper until all three nested entries are proved.
 use super::*;
 use crate::arch::index_choice::{self, Indexed};
 use crate::snapshot::FeedbackSnapshot;

@@ -172,7 +172,7 @@ impl Save {
         a.add_w(16, 1, 0);
         a.cmp_w(16, 1);
         a.b_cond(if by > 0 { ArmCond::Lt } else { ArmCond::Gt }, miss);
-        // X8 still names the published frame. Only its exact receiver may
+        // X8 still names the reserved frame. Only its exact receiver may
         // read the staged value instead of the current heap slot.
         a.ldr_x(6, 8, FP_OFF_THIS_VAL as u32);
         a.ldr_w(1, 14, field(self.current));

@@ -12,7 +12,7 @@ pub(super) struct Take {
     base: u16,
     slot: u16,
     ic: u8,
-    regs: u16,
+    pub(super) regs: u16,
     call: indexed::Call,
 }
 impl Take {
@@ -70,11 +70,16 @@ impl Take {
             call,
         })
     }
-    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label, returned: Label) {
+    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, miss: Label, returned: Label, reserved: bool) {
         #[cfg(test)]
-        EMITTED.set(true);
+        {
+            EMITTED.set(true);
+            DEFERRED.set(reserved);
+        }
         let offset = |n: u16| OBJ_OFF_SLOTS as u32 + 4 * u32::from(n);
-        returned::reserve(a, 4, self.regs, miss);
+        if !reserved {
+            returned::reserve(a, 4, self.regs, miss);
+        }
         // The nested update uses the wrapper entry and frame registers.
         // Keep both plus the original receiver live until the last guard.
         // This arm has no staged stores, so SP+0..24 is available.
@@ -135,6 +140,7 @@ impl Take {
 
 #[cfg(test)]
 thread_local! {
+    static DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static EMITTED:std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -198,9 +204,12 @@ sink.wait=a;
 try{via(s);}catch(e){print(e,calls,sink.wait);}
 Object.freeze(sink);
 print(via(s)===other,calls);
+Session.prototype.send=function(){calls++;return this;};
+print(via(s)===s,calls);
 "#,
     );
     EMITTED.set(false);
+    DEFERRED.set(false);
     for step in [1, 2, 3, 4, 5, 6, 7, 11, 19, 23, 67, u64::MAX] {
         assert_eq!(
             run(&source, step, false),
@@ -226,5 +235,6 @@ print(via(s)===other,calls);
         .all(|k| std::env::var_os(k).is_none())
     {
         assert!(EMITTED.get());
+        assert_eq!(DEFERRED.get(), std::env::var_os("IBEX_JIT_NO_VIRTUAL_WRAPPER").is_none());
     }
 }

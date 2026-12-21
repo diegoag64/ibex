@@ -496,6 +496,15 @@ impl Arm64Emitter<'_> {
             selected = Some(ready);
         }
         let mut a = Arm64Asm::new(&mut self.buf);
+        #[cfg(target_os = "macos")]
+        if let Some(p) = self.lir.delegate.as_ref().filter(|p| p.pc == pc && argc == 0 && p.can_defer()) {
+            let returned = a.buf.new_label();
+            debug_assert_eq!(space, 32);
+            p.defer(&mut a, returned, slow, self.hir.fn_id, next, dst);
+            Self::invoke(&mut a, None);
+            a.buf.bind(returned);
+            return selected;
+        }
         a.ldr_w(REGS, X_VM, VM_OFF_NUM_FUNCS as u32);
         a.cmp_w(FID, REGS);
         a.b_cond(ArmCond::Cs, slow);
@@ -596,18 +605,25 @@ impl Arm64Emitter<'_> {
         a.str_w(FUEL, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
         a.add_x_imm(X_SCR1, X_SCR1, 1);
         a.str_w(X_SCR1, X_VM, VM_OFF_JIT_DEPTH as u32);
-        #[cfg(target_os = "macos")]
         let returned = a.buf.new_label();
         #[cfg(target_os = "macos")]
         if let Some(p) = self.lir.delegate.as_ref().filter(|p| p.pc == pc && argc == 0) {
-            p.emit(&mut a, paired, returned);
+            p.emit(&mut a, paired, returned, false);
         }
+        Self::invoke(&mut a, Some(returned));
+        selected
+    }
+
+    // A folded call with a published frame still owes the native depth
+    // decrement. A deferred one joins after this whole sequence instead.
+    fn invoke(a: &mut Arm64Asm<'_>, returned: Option<Label>) {
         a.mov_x(0, X_VM);
-        a.mov_x(1, CHILD);
+        a.mov_x(1, 14);
         a.add_x_imm(2, X_SP, 24);
-        a.blr(ENTRY);
-        #[cfg(target_os = "macos")]
-        a.buf.bind(returned);
+        a.blr(X_SCR2);
+        if let Some(label) = returned {
+            a.buf.bind(label);
+        }
         a.ldr_x(X_CAGE, X_VM, VM_OFF_CAGE_BASE as u32);
         a.ldr_w(1, X_VM, VM_OFF_JIT_DEPTH as u32);
         a.sub_w_imm(1, 1, 1);
@@ -618,7 +634,6 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Eq, paused);
         a.str_x(X_FP, X_VM, VM_OFF_FP as u32);
         a.buf.bind(paused);
-        selected
     }
 
     fn compact_call(&mut self, inst: &crate::hir::HirInst, miss: Label) -> bool {

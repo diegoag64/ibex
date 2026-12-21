@@ -196,7 +196,7 @@ impl Method {
 }
 
 impl Forward {
-    // At this point the wrapper is published. A miss can still enter it
+    // The wrapper has reserved its frame. A miss can still enter it
     // with its original receiver and fuel. Never retain a native entry.
     pub(super) fn child_method(&self, a: &mut Arm64Asm<'_>, miss: Label) {
         let ready = a.buf.new_label();

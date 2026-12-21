@@ -1,4 +1,4 @@
-//! @ref LLP 0032.002#2.2 — keep both frames but enter the child directly.
+//! @ref LLP 0032.002#2.2 — preserve both frames on entry to a forwarded child.
 use super::*;
 pub(crate) mod indexed;
 pub(crate) mod transfer;
@@ -18,6 +18,7 @@ const OVERFLOW_SLOTS: u16 = (4096 - SVA_OFF_DATA / 4) as u16;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Forward {
+    count: u16,
     pub(super) pc: u32,
     module: u32,
     id: u32,
@@ -137,6 +138,7 @@ impl Forward {
             }
             let capacity = u16::try_from(pics[right as usize].entries[0].aux_u32).ok()?;
             let mut plan = Self {
+                count: meta.num_regs,
                 pc: *bc_pc,
                 module,
                 id,
@@ -209,17 +211,132 @@ impl Forward {
         })
     }
 
-    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, paired: bool, returned: Label) {
-        // enter_installed has published the wrapper. W3 holds its id, X6
+    pub(super) fn can_defer(&self) -> bool {
+        (!self.leaves.is_empty() || self.saved.is_some())
+            && std::env::var_os("IBEX_JIT_NO_VIRTUAL_WRAPPER").is_none()
+    }
+
+    // @ref LLP 0032.002#2.2 — reserve the largest inlined path before
+    // charging the wrapper. Both depth checks include it and up to four
+    // nested calls. A miss still has the incoming closure and receiver.
+    pub(super) fn defer(
+        &self,
+        a: &mut Arm64Asm<'_>,
+        returned: Label,
+        slow: Label,
+        caller: u32,
+        next: u32,
+        dst: u8,
+    ) {
+        // The module and id select immutable, verified, zero-parameter
+        // metadata with no flags. Recheck the live code and entry tables.
+        a.cmp_w_imm(10, C_AOT_MAX_DEPTH - 4);
+        a.b_cond(ArmCond::Cs, slow);
+        a.cmp_w_const(3, 0, self.id);
+        a.b_cond(ArmCond::Ne, slow);
+        a.cmp_w_const(9, 0, self.module);
+        a.b_cond(ArmCond::Ne, slow);
+        a.ldr_x(11, X_VM, VM_OFF_JIT_FNS as u32);
+        a.cbz_x(11, slow);
+        a.ldr_x_scaled(11, 11, 3);
+        a.cbz_x(11, slow);
+        a.ldr_x(12, X_VM, VM_OFF_FUNCS as u32);
+        a.add_x_offset(13, 12, 2, self.id * SIZE_FUNC_EXEC_META as u32);
+        a.ldr_x(2, 13, FM_OFF_CODE as u32);
+        a.cbz_x(2, slow);
+        a.ldr_x(2, 13, FM_OFF_AOT_FN as u32);
+        a.cbnz_x(2, slow);
+        a.ldr_w(2, X_VM, VM_OFF_AOT_DEPTH as u32);
+        a.cmp_w_imm(2, C_AOT_MAX_DEPTH - 4);
+        a.b_cond(ArmCond::Cs, slow);
+        a.ldr_w(15, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+        a.cmp_w_imm(15, 1);
+        a.b_cond(ArmCond::Ls, slow);
+        a.add_x_imm(14, X_FP, SIZE_CALL_FRAME as u32);
+        a.ldr_x(2, X_VM, VM_OFF_FRAMES_END as u32);
+        a.add_x_imm(1, 14, 4 * SIZE_CALL_FRAME as u32);
+        a.cmp_x(1, 2);
+        a.b_cond(ArmCond::Cs, slow);
+        a.ldr_x(4, X_FP, FP_OFF_REGS as u32);
+        a.ldrh_w(2, X_FP, FP_OFF_NUM_REGS as u32);
+        a.add_x_lsl(7, 4, 2, 3);
+        let extra = self
+            .leaves
+            .iter()
+            .chain(&self.saved)
+            .map(|p| p.regs.max(p.take.as_ref().map_or(0, |t| t.regs)))
+            .max()
+            .unwrap_or_default();
+        a.add_x_offset(1, 7, 2, 8 * (u32::from(self.count) + u32::from(extra)));
+        a.ldr_x(2, X_VM, VM_OFF_REG_STACK_END as u32);
+        a.cmp_x(1, 2);
+        a.b_cond(ArmCond::Hi, slow);
+
+        // Only the forwarder sees these fields. The VM still points at
+        // the caller and there is no safepoint before return or publish.
+        a.sub_x_imm(X_SP, X_SP, 32);
+        a.stp_x(5, 6, 14, FP_OFF_CLOSURE as u32);
+        a.str_x(7, 14, FP_OFF_REGS as u32);
+        a.movk_x(3, self.count, 32);
+        a.movk_x(3, u16::from(dst), 48);
+        a.str_x(3, 14, FP_OFF_FN_ID as u32);
+        a.sub_w_imm(15, 15, 1);
+        a.str_w(15, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+
+        let paired = std::env::var_os("IBEX_JIT_NO_ARM_FILL").is_none();
+        self.emit(a, paired, returned, true);
+        self.publish(a, caller, next, paired);
+    }
+
+    fn publish(&self, a: &mut Arm64Asm<'_>, caller: u32, next: u32, paired: bool) {
+        // X14 names either the wrapper on a guard miss, or its initialized
+        // child. Fill the wrapper window in both cases. Keep X11 and X14.
+        a.add_x_imm(3, X_FP, SIZE_CALL_FRAME as u32);
+        a.ldr_x(7, 3, FP_OFF_REGS as u32);
+        a.mov_imm64(8, u64::from(self.count));
+        a.add_x_offset(13, 7, 2, u32::from(self.count) * 8);
+        super::call::fill_unused(a, 7, 8, 13, 0, paired);
+        a.ldr_x(12, X_VM, VM_OFF_FUNCS as u32);
+        let offset = u64::from(caller) * SIZE_FUNC_EXEC_META as u64;
+        if let Ok(off) = u32::try_from(offset) {
+            a.add_x_offset(12, 12, 2, off);
+        } else {
+            a.mov_imm64(2, offset);
+            a.add_x(12, 12, 2);
+        }
+        a.ldp_x(0, 1, 12);
+        a.add_x_offset(2, 0, 2, next);
+        a.ldr_x(4, X_FP, FP_OFF_REGS as u32);
+        a.stp_x(2, 4, 3, FP_OFF_SAVED_IP as u32);
+        a.stp_x(1, 7, 3, FP_OFF_SAVED_ICS as u32);
+        a.mov_imm64(1, u64::from(self.module));
+        a.stp_w(X_ZR, 1, 3, FP_OFF_ARGC as u32);
+        // The child path has already installed the nested call PC.
+        let done = a.buf.new_label();
+        a.cmp_x(3, 14);
+        a.b_cond(ArmCond::Ne, done);
+        a.add_x_offset(0, 0, 2, self.pc);
+        a.str_x(0, X_VM, VM_OFF_CUR_IP as u32);
+        a.buf.bind(done);
+        a.str_x(14, X_VM, VM_OFF_FP as u32);
+        a.ldr_w(10, X_VM, VM_OFF_JIT_DEPTH as u32);
+        a.add_x_imm(10, 10, 1);
+        a.str_w(10, X_VM, VM_OFF_JIT_DEPTH as u32);
+    }
+
+    pub(super) fn emit(&self, a: &mut Arm64Asm<'_>, paired: bool, returned: Label, deferred: bool) {
+        // The wrapper has paid its tick. W3 holds its id, X6
         // its receiver, W9 the module, W10 the depth and W15 the fuel.
         // Preserve X11 and X14 up to the last guard. A miss enters the wrapper.
         let miss = a.buf.new_label();
-        a.cmp_w_const(3, 0, self.id);
-        a.b_cond(ArmCond::Ne, miss);
-        a.cmp_w_const(9, 0, self.module);
-        a.b_cond(ArmCond::Ne, miss);
-        a.cmp_w_imm(10, C_AOT_MAX_DEPTH);
-        a.b_cond(ArmCond::Cs, miss);
+        if !deferred {
+            a.cmp_w_const(3, 0, self.id);
+            a.b_cond(ArmCond::Ne, miss);
+            a.cmp_w_const(9, 0, self.module);
+            a.b_cond(ArmCond::Ne, miss);
+            a.cmp_w_imm(10, C_AOT_MAX_DEPTH);
+            a.b_cond(ArmCond::Cs, miss);
+        }
         a.cmp_w_imm(15, 1);
         a.b_cond(ArmCond::Ls, miss);
         a.cmp_pointer_tag(6, 0, VAL_PTAG_OBJECT);
@@ -277,7 +394,7 @@ impl Forward {
             a.b_cond(other, miss);
         }
         // X6 now becomes the child receiver. The wrapper's receiver
-        // and closure are safe in its initialized frame on every miss.
+        // and closure are safe in its reserved frame on every miss.
         a.ldr_w(6, 0, OBJ_OFF_SLOTS as u32 + 4 * u32::from(self.target));
         a.cbz_w(6, miss);
         a.and_w_low_three(1, 6);
@@ -314,13 +431,13 @@ impl Forward {
                     a.cmp_w_const(0, 1, ibex_value::SmallValue::NULL.0);
                     if let Some(take) = &leaf.take {
                         a.b_cond(ArmCond::Eq, ok);
-                        take.emit(a, miss, returned);
+                        take.emit(a, miss, returned, deferred);
                     } else {
                         a.b_cond(ArmCond::Ne, skip);
                     }
                     a.buf.bind(ok);
                 }
-                leaf.emit(a, miss, returned);
+                leaf.emit(a, miss, returned, deferred);
                 a.buf.bind(next);
             }
             if let (Some(label), Some(leaf)) = (object, &self.saved) {
@@ -328,7 +445,7 @@ impl Forward {
                 a.buf.bind(label);
                 a.cmp_w_const(3, 0, leaf.id);
                 a.b_cond(ArmCond::Ne, skip);
-                leaf.emit(a, miss, returned);
+                leaf.emit(a, miss, returned, deferred);
             }
             a.buf.bind(skip);
         }
@@ -379,7 +496,9 @@ impl Forward {
         a.stp_w(2, 1, 12, FP_OFF_ARGC as u32);
         a.add_x_imm(0, 0, self.call);
         a.str_x(0, X_VM, VM_OFF_CUR_IP as u32);
-        a.str_x(12, X_VM, VM_OFF_FP as u32);
+        if !deferred {
+            a.str_x(12, X_VM, VM_OFF_FP as u32);
+        }
         a.sub_w_imm(15, 15, 1);
         a.str_w(15, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
         // Share the caller's native return path. On a pause both guest
