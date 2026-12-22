@@ -179,6 +179,37 @@ pub(super) fn desc_has_prop(vm: &mut Vm, desc: Value, name: &str) -> bool {
     has_prop_by_atom(vm, desc, a)
 }
 
+// @ref LLP 0003#1 — only a guest descriptor can inherit its fields.
+enum DescriptorSource {
+    Stored,
+    Trap,
+}
+
+impl DescriptorSource {
+    fn is_accessor(&self, vm: &mut Vm, desc: Value) -> bool {
+        match self {
+            // FromPropertyDescriptor always writes both fields for an accessor.
+            Self::Stored => matches!(
+                crate::object_fast::fast_own_prop_desc(vm, desc, vm.wk.get),
+                crate::object_fast::FastOwnProp::Data { .. }
+            ),
+            Self::Trap => desc_has_prop(vm, desc, "get") || desc_has_prop(vm, desc, "set"),
+        }
+    }
+}
+
+fn invariant_descriptor(
+    vm: &mut Vm,
+    target: Value,
+    atom: u32,
+    key: Value,
+) -> Result<(Value, DescriptorSource), Value> {
+    if is_proxy(vm, target) {
+        return proxy_reflect::proxy_descriptor(vm, target.as_ptr().unwrap(), atom);
+    }
+    Ok((target_get_own_desc(vm, target, key)?, DescriptorSource::Stored))
+}
+
 /// ES2024 §10.5.8 `[[Get]](P, Receiver)`
 pub fn proxy_get(
     vm: &mut Vm,
@@ -254,15 +285,13 @@ pub(crate) fn verify_proxy_get_invariants(
     }
     let mut scope = vm.root_scope();
     let h_res = scope.root(result);
-    let td = target_get_own_desc(scope.vm(), target, key)?;
+    let (td, source) = invariant_descriptor(scope.vm(), target, atom, key)?;
     if td.is_object() {
         let h_td = scope.root(td);
         let configurable = desc_prop_bool(scope.vm(), td, "configurable");
         if !configurable {
             let td = scope.get(h_td);
-            let is_acc =
-                desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
-            if !is_acc {
+            if !source.is_accessor(scope.vm(), td) {
                 let writable = desc_prop_bool(scope.vm(), td, "writable");
                 if !writable {
                     let a_val = scope.vm().roots.atoms.intern("value");
@@ -355,13 +384,12 @@ pub(crate) fn verify_proxy_set_invariants(
         return Ok(());
     }
     let (tv, kv) = (scope.get(h_t), scope.get(h_k));
-    let td = target_get_own_desc(scope.vm(), tv, kv)?;
+    let (td, source) = invariant_descriptor(scope.vm(), tv, atom, kv)?;
     if td.is_object() {
         let h_td = scope.root(td);
         if !desc_prop_bool(scope.vm(), td, "configurable") {
             let td = scope.get(h_td);
-            let is_acc = desc_has_prop(scope.vm(), td, "get") || desc_has_prop(scope.vm(), td, "set");
-            if !is_acc {
+            if !source.is_accessor(scope.vm(), td) {
                 if !desc_prop_bool(scope.vm(), td, "writable") {
                     let a_val = scope.vm().roots.atoms.intern("value");
                     let tval = get_prop_by_atom(scope.vm(), td, a_val);

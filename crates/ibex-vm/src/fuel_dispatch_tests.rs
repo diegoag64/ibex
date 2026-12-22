@@ -187,6 +187,60 @@ fn proxy_get_checks_original_target_and_key_after_trap_returns() {
 }
 
 #[test]
+fn proxy_get_returns_to_constructor_without_inheriting_new_target() {
+    let source = r#"
+        function Box(p) { this.value = p.x; }
+        const p = new Proxy({}, {get() { return new.target === undefined ? 1 : 0; }});
+        print(new Box(p).value, new Box(p).value);
+    "#;
+    for step in [1, u64::MAX] {
+        assert_eq!(run(source, step).0.trim(), "1 1");
+    }
+}
+
+#[test]
+fn proxy_invariants_distinguish_stored_and_inherited_descriptors() {
+    let source = r#"
+        let reads = 0, writes = 0, errors = 0;
+        function test(t, wrap) {
+            Object.defineProperty(t, "x", {value: 7});
+            let target = wrap ? new Proxy(t, {}) : t;
+            let value = 7;
+            const p = new Proxy(target, {get() { return value; }, set() { return true; }});
+            for (const name of ["get", "set"]) {
+                Object.prototype[name] = function () {};
+                try {
+                    if (p.x === 7) ++reads;
+                    if (Reflect.set(p, "x", 7)) ++writes;
+                    value = 8;
+                    try { p.x; } catch (e) { if (e instanceof TypeError) ++errors; }
+                    try { Reflect.set(p, "x", 8); } catch (e) { if (e instanceof TypeError) ++errors; }
+                } finally {
+                    delete Object.prototype[name];
+                    value = 7;
+                }
+            }
+        }
+        test([], false);
+        test([], true);
+        test(function() {}, false);
+        test(new Uint8Array(1), false);
+
+        let trapCount = 0;
+        const target = Object.defineProperty({}, "x", {get() { return 1; }});
+        const desc = Object.create({get: Object.getOwnPropertyDescriptor(target, "x").get});
+        const q = new Proxy(target, {getOwnPropertyDescriptor() { ++trapCount; return desc; }});
+        const proxy = new Proxy(q, {get() { return 9; }});
+        print(reads, writes, errors, proxy.x, trapCount);
+    "#;
+    for grant in [1, 5, u64::MAX] {
+        let actual = run(source, grant);
+        assert_eq!(actual.0.trim(), "8 8 16 9 1");
+        assert_eq!(actual, run_with_hints(source, grant, true));
+    }
+}
+
+#[test]
 fn interval_search_preserves_order_bounds_and_fuel_pauses() {
     // All midpoints here are small integers. The extra conversion keeps
     // the reference loop on ordinary dispatch without changing its fuel.

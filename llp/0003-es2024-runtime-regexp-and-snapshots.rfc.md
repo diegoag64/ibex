@@ -30,6 +30,8 @@ To keep `dispatch.c`'s hot paths untouched and zero-overhead, new runtime types 
 | `RegExp` (`20`) | `source: HeapPtr32`, `flags: u32`, `last_index: SmallValue` (ES2024 writable property via `ToLength`/`Set`, never raw `u32`), `compiled_id: u32` (deduplicated per realm). |
 | `Proxy` (`21`) | `target: HeapPtr32`, `handler: HeapPtr32`, `revoked: u32`. Checked ONLY on `ibex_slow_*` paths — normal `CELL_OBJECT` PICs never see a `Proxy` (**0.0% overhead**); installing a `Proxy` as a prototype bumps `proto_epoch` so `PIC_PROTO_INLINE` cannot bypass traps; enforces `immutable_prototype` / `frozen` invariants. |
 
+When checking a Proxy read or write, a descriptor built from the target’s own storage has a complete set of fields. Only an own `get` marks it as an accessor. Ignore extra fields inherited from `Object.prototype`. A descriptor returned by a `getOwnPropertyDescriptor` trap can supply inherited fields. A forwarding Proxy preserves this distinction.
+
 `Float16Array` uses the existing typed array cell with element tag 11.
 Keep tags 0 through 10 stable. Each element occupies two native-endian bytes.
 Use relaxed 16-bit accesses on shared backing stores. Indexed operations,
