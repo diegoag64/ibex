@@ -738,6 +738,8 @@ impl<'a> Analysis<'a> {
             if !matches!(
                 node.kind(),
                 AstKind::IdentifierReference(_)
+                    | AstKind::JSXElement(_)
+                    | AstKind::JSXFragment(_)
                     | AstKind::CallExpression(_)
                     | AstKind::NewExpression(_)
                     | AstKind::Function(_)
@@ -764,8 +766,18 @@ impl<'a> Analysis<'a> {
                 continue;
             };
             match node.kind() {
-                AstKind::IdentifierReference(id) => {
-                    if let Some(sym) = self.symbol(id) {
+                AstKind::IdentifierReference(_) | AstKind::JSXElement(_) | AstKind::JSXFragment(_) => {
+                    // @ref LLP 0001#3.5 — the implicit JSX factory is a read by
+                    // the synthetic field closure just like an explicit reference.
+                    let (symbol, name) = match node.kind() {
+                        AstKind::IdentifierReference(id) => (self.symbol(id), id.name.as_str()),
+                        _ if self.jsx_runtime_mod.is_some() => {
+                            modules_arr_fns.insert(field_fn);
+                            continue;
+                        }
+                        _ => (self.jsx_react_symbols.get(&span.start).copied(), "React"),
+                    };
+                    if let Some(sym) = symbol {
                         if self.module_imports.contains_key(&sym) {
                             modules_arr_fns.insert(field_fn);
                         } else if let Some(&sym_owner) = self.owners.get(&sym)
@@ -774,9 +786,9 @@ impl<'a> Analysis<'a> {
                         {
                             sym_captures.push((field_fn, class_owner, sym));
                         }
-                    } else if self.injected_globals.contains_key(id.name.as_str()) {
+                    } else if self.injected_globals.contains_key(name) {
                         modules_arr_fns.insert(field_fn);
-                    } else if let Some(binding) = self.cjs_binding(id.name.as_str()) {
+                    } else if let Some(binding) = self.cjs_binding(name) {
                         self.capture_synth(field_fn, binding);
                     }
                 }

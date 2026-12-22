@@ -376,6 +376,68 @@ fn pairs(ir: &mut Ir) {
 }
 
 impl Ir {
+    // @ref LLP 0007.014#2.4 — the synchronous reader's reserved registers
+    // hold immutable snapshots. A successful identity check proves the value
+    // initialized for the rest of this invocation, including subsequent trips
+    // around a loop. Join all paths on which a check could still be needed.
+    pub(crate) fn remove_repeated_checks(&mut self, pairs: impl Iterator<Item = (u8, u8)>) {
+        let mut markers = [None; 256];
+        let mut all = Registers::default();
+        for (value, marker) in pairs {
+            markers[value as usize] = Some(marker);
+            all.insert(value);
+        }
+        let mut incoming = vec![Registers::default(); self.labels];
+        for &(_, _, handler, _) in &self.handlers {
+            incoming[handler.0] = all;
+        }
+        let mut redundant = Vec::new();
+        // Monotone union. Leave the IR alone if the graph needs more passes.
+        for _ in 0..8 {
+            let mut changed = false;
+            let mut unchecked = all;
+            redundant.clear();
+            for (i, inst) in self.instructions.iter().enumerate() {
+                match inst {
+                    Instruction::Label(l) => unchecked.union(incoming[l.0]),
+                    Instruction::Branch { op, regs, target, .. } => {
+                        let mut taken = unchecked;
+                        if *op == JStrictNeq
+                            && let &[value, marker] = regs.as_slice()
+                            && markers[value as usize] == Some(marker)
+                        {
+                            if !unchecked.contains(value) {
+                                redundant.push(i);
+                            }
+                            taken.remove(value);
+                        }
+                        let slot = &mut incoming[target.0];
+                        let old = *slot;
+                        slot.union(taken);
+                        changed |= old != *slot;
+                        if *op == Jmp {
+                            unchecked = Registers::default();
+                        }
+                    }
+                    Instruction::Bytes(b) if matches!(
+                        b.first().and_then(|&op| Opcode::from_u8(op)),
+                        Some(Ret | RetUndef | Throw | ThrowError | ThrowError8)
+                    ) => unchecked = Registers::default(),
+                    _ => {}
+                }
+            }
+            if !changed {
+                for &i in &redundant {
+                    if let Instruction::Branch { op, regs, .. } = &mut self.instructions[i] {
+                        *op = Jmp;
+                        regs.clear();
+                    }
+                }
+                return;
+            }
+        }
+    }
+
     pub(super) fn predicates(&mut self) {
         if self.instructions.len() > 20_000 {
             return;

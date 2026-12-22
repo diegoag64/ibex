@@ -165,6 +165,21 @@ fn read_cell(a: &mut X64Asm<'_>, regs: Gpr, cell: u8, miss: Label) {
     forward::load_cell(a, miss);
 }
 
+// @ref LLP 0001#3.5 — identify the check, never assume it succeeds.
+fn initialization_guard(code: &[DecodedInst]) -> Option<(u8, u8)> {
+    use ibex_bc::spec::ERROR_KIND_REFERENCE;
+    let [test, error, next, ..] = code else {
+        return None;
+    };
+    let Op::JStrictNeq { a, b, target } = test.op else {
+        return None;
+    };
+    let Op::ThrowError { kind, .. } = error.op else {
+        return None;
+    };
+    (target == next.pc && kind == ERROR_KIND_REFERENCE).then_some((a, b))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scan {
     Bits,
@@ -350,8 +365,13 @@ impl<'m> Baseline<'m> {
             .iter()
             .any(|d| matches!(d.op, Op::JStrictEq { .. } | Op::JStrictNeq { .. }));
         // Leave pure chains of strict comparisons to the string switch region.
+        let guarded = matches!(self.scan, Some(Scan::Bits | Scan::RegExp(_)))
+            && code.iter().enumerate().all(|(i, d)| {
+                !matches!(d.op, Op::JStrictEq { .. } | Op::JStrictNeq { .. })
+                    || initialization_guard(&code[i..]).is_some()
+            });
         if strict
-            && (!(inline || tail.is_some() || fields || self.scan == Some(Scan::RowSlice))
+            && (!(inline || tail.is_some() || fields || self.scan == Some(Scan::RowSlice) || guarded)
                 || std::env::var_os("IBEX_JIT_NO_CALLBACKS").is_some())
         {
             return None;
@@ -862,6 +882,15 @@ impl<'m> Baseline<'m> {
                     continue;
                 }
                 Op::StoreCell { .. } if tail.is_none() => return None,
+                // @ref LLP 0032.003#2.3 — the predicate has not committed its
+                // call. Retry it with the caller's previous pop still visible.
+                Op::ThrowError { .. }
+                    if inline && self.scan.is_none() && pos > 0
+                        && initialization_guard(&code[pos - 1..]).is_some() =>
+                {
+                    a.jmp(retry?);
+                    continue;
+                }
                 Op::StoreCell { .. } | Op::ThrowError { .. } if !inline => {
                     self.exits += 1;
                     let target =

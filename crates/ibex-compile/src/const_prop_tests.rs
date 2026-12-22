@@ -1102,3 +1102,305 @@ function benchMain() {
 "#;
     assert_eq!(run_script(source).unwrap(), "undefined/7|9|undefined|3|2|10|12");
 }
+
+#[test]
+fn root_lexicals_keep_the_tdz_across_indirect_calls() {
+    let script = r#"enter();
+var early;
+const value = 9;
+function enter() { try { early = get()(); } catch (e) { early = e.name; } }
+function get() { return read; }
+function read() { return value; }
+function benchMain() { return early + ":" + get()(); }
+"#;
+    assert_eq!(run_script(script).unwrap(), "ReferenceError:9");
+
+    let module = r#"
+let mark;
+try { enter(); } catch (e) { mark = e.name; }
+let value = 7;
+export function enter() { write(); }
+function write() { value = 19; }
+const initial = value;
+enter();
+globalThis.__RESULT = [mark, initial, value].join(":");
+"#;
+    assert_eq!(run_esm_graph(module, &[]).unwrap(), "ReferenceError:7:19");
+}
+
+#[test]
+fn static_initializers_expose_only_the_inner_class_name() {
+    let source = r#"
+function benchMain() {
+  const log = [];
+  function observe(read) {
+    try { log.push(read()); } catch (e) { log.push(e.name); }
+  }
+  const read = () => typeof Stage;
+  class Stage {
+    static field = observe(read);
+    static { observe(read); log.push(Stage === this); }
+  }
+  observe(read);
+  let outer, inner;
+  try {
+    outer = () => typeof Broken;
+    class Broken { static { inner = () => typeof Broken; throw 17; } }
+  } catch (e) { log.push(e); }
+  observe(outer);
+  observe(inner);
+  return log.join(":");
+}"#;
+    assert_eq!(
+        run_script(source).unwrap(),
+        "ReferenceError:ReferenceError:true:function:17:ReferenceError:function"
+    );
+}
+
+#[test]
+fn root_constant_distinguishes_early_access_from_undefined() {
+    let script = r#"
+let log = [];
+function read() { return () => value; }
+function observer() {
+  let before = "unchanged";
+  try { before = read()(); } catch (err) { log.push(err.name); }
+  log.push(String(before));
+}
+const value = (observer(), undefined);
+observer();
+function benchMain() { return log.join(":"); }
+"#;
+    assert_eq!(
+        run_script(script).unwrap(),
+        "ReferenceError:unchanged:undefined"
+    );
+}
+
+#[test]
+fn initialization_marker_checks_follow_effects_and_exceptional_joins() {
+    let source = r#"
+const events = [];
+function read(n) {
+  for (let i = 0; i < n; i++) {
+    events.push("start");
+    try { events.push(first, first); } catch (err) { events.push(err.name); }
+    try { events.push(first, second); } catch (err) { events.push(err.name); }
+  }
+}
+const first = (read(0), read(1), null);
+const second = (read(1), 7);
+function benchMain() { read(1); return JSON.stringify(events); }
+"#;
+    assert_eq!(
+        run_script(source).unwrap(),
+        r#"["start","ReferenceError","ReferenceError","start",null,null,"ReferenceError","start",null,null,null,7]"#
+    );
+}
+
+#[test]
+fn a_checked_capture_stays_initialized_across_backedges_but_not_bypass_paths() {
+    let source = r#"
+const trace = [];
+function sum(n) {
+  if (!n) return 0;
+  const length = items.length;
+  let s = 0;
+  for (let i = 0; i < n && i < length; ++i) s += items[i];
+  return s;
+}
+function pick(first) {
+  if (first) trace.push(items[0]);
+  return items[1];
+}
+for (const f of [() => sum(0), () => sum(2), () => pick(false), () => pick(true)]) {
+  try { trace.push(f()); } catch (e) { trace.push(e.name); }
+}
+const items = [6, 9];
+function benchMain() {
+  trace.push(sum(2), pick(false), pick(true));
+  return trace.join(":");
+}
+"#;
+    assert_eq!(
+        run_script(source).unwrap(),
+        "0:ReferenceError:ReferenceError:ReferenceError:6:15:9:9"
+    );
+    let bytes = compile_and_verify(source);
+    let checks = |name| {
+        fn_opcodes(&bytes, name)
+            .into_iter()
+            .filter(|op| matches!(op, Opcode::ThrowError | Opcode::ThrowError8))
+            .count()
+    };
+    assert_eq!(checks("sum"), 1);
+    assert_eq!(checks("pick"), 2);
+}
+
+#[test]
+fn cycle_reaches_a_private_binding_through_an_exported_function() {
+    let entry = r#"
+import { before } from "./probe.mjs";
+const token = 41;
+export function entry() { return local()(); }
+function local() { return read; }
+function read() { return token; }
+globalThis.__RESULT = [before, entry()].join("|");
+"#;
+    let probe = r#"
+import { entry } from "./entry.mjs";
+let before;
+try { before = entry(); } catch (e) { before = e.name; }
+export { before };
+"#;
+    assert_eq!(
+        run_esm_graph(entry, &[("probe.mjs", probe)]).unwrap(),
+        "ReferenceError|41"
+    );
+}
+
+#[test]
+fn root_constants_share_initialization_state_with_packed_and_direct_readers() {
+    let mut source = String::from("let mark; try { all(); } catch(e) { mark = e.name; }\n");
+    for i in 0..152 {
+        source.push_str(&format!("const a{i} = choose({i});\n"));
+    }
+    source.push_str("function choose(x){return x;} function all(){let s=0;\n");
+    for i in 0..152 {
+        source.push_str(&format!("s+=a{i};\n"));
+    }
+    source.push_str("return s;} function benchMain(){return [mark,all(),a0,a151].join('|');}");
+    assert_eq!(run_script(&source).unwrap(), "ReferenceError|11476|0|151");
+}
+
+#[test]
+fn numeric_arguments_can_be_replaced_by_later_defaults() {
+    let source = r#"
+function replace(x, y = (x = "s")) { return x; }
+function benchMain() {
+  let effects = "";
+  const adapt = (x, y = (x = { valueOf() { effects += "v"; return "z"; } })) => x;
+  const sum = adapt(8) + 1000;
+  return [replace(1) + 300, replace(1, 0) + 300, sum, typeof sum, effects].join(":");
+}"#;
+    assert_eq!(run_script(source).unwrap(), "s300:301:z1000:string:v");
+}
+
+#[test]
+fn expression_consumers_preserve_order_errors_and_values() {
+    for (body, expected) in [
+        (r#"
+            let log = "";
+            const tick = (k,v) => (log += k, v);
+            tick("a",0) ? tick("b") : tick("c",1) && (tick("d"), tick("e"));
+            tick("f",null) ?? tick("g");
+            tick("h",0) ?? tick("i");
+            const o = { get f() { log += "j"; return v => log += v; } };
+            o.f(!tick("k",0));
+            return log;
+        "#, "acdefghjktrue"),
+        (r#"
+            let i = 0, log = "";
+            for (void (log += "s"); (log += i, i < 3 ? i !== 2 : false); i++) {}
+            try { !x, log += "bad"; } catch(e) { log += e.name; }
+            let x = 2;
+            return (x++, log + x);
+        "#, "s012ReferenceError3"),
+        (r#"
+            let n = 1n, count = 0;
+            const o = { valueOf() { count++; return 1; } };
+            void o, !o, +o, -o, ~o;
+            n++, n += 2n;
+            try { n += 1, count++; } catch(e) { return [n, count, e.name].join(); }
+        "#, "4,3,TypeError"),
+        (r#"
+            const f = function self() {
+                "use strict";
+                try { true ? (self += "", 0) : 1; } catch(e) { return e.name; }
+            };
+            const a = [!0, void 0, !1];
+            return [f(), a[0], a[1] === void 0, 1 in a, a[2]].join();
+        "#, "TypeError,true,true,true,false"),
+        (r#"
+            function* f() { let n = 1; true ? (n += yield 3, n++) : 0; return n; }
+            const it = f();
+            return [it.next().value, it.next(5).value].join();
+        "#, "3,7"),
+    ] {
+        let script = format!("function benchMain(){{{body}}}");
+        assert_eq!(run_script(&script).unwrap(), expected, "{body}");
+    }
+}
+
+#[test]
+fn expression_consumers_keep_checked_casts() {
+    let source = r#"
+        function benchMain() {
+            let n = 0;
+            try { void (("bad" as unknown) as number); } catch { n++; }
+            try { return { flag: !(("bad" as unknown) as number) }; } catch { n++; }
+            return n;
+        }
+    "#;
+    let bytes = compile_source(source, &CompileOptions {
+        is_typescript: true,
+        check_boundaries: true,
+        boundary_cast_scope: crate::BoundaryCastScope::AllConcrete,
+        ..Default::default()
+    }).unwrap();
+    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig::default()).unwrap();
+    vm.run_module(bytes).unwrap();
+    let bench = vm.get_global("benchMain");
+    let answer = vm.call_value(bench, ibex_value::Value::UNDEFINED, &[]).unwrap();
+    assert_eq!(vm.format_value(answer), "2");
+}
+
+#[test]
+fn class_name_typeof_in_a_shared_script_uses_the_inner_binding() {
+    let source = r#"
+        class Stage {
+            static field = typeof Stage;
+            static { this.block = typeof Stage; }
+            static kind() { return typeof Stage; }
+        }
+        const saved = Stage;
+        Stage = 1;
+        [saved.field, saved.block, saved.kind(), typeof Stage, typeof missing].join(",");
+    "#;
+    let bytes = compile_source(source, &CompileOptions::classic_script()).unwrap();
+    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig::default()).unwrap();
+    let answer = vm.run_module(bytes).unwrap();
+    assert_eq!(vm.format_value(answer), "function,function,function,number,undefined");
+}
+
+#[test]
+fn class_name_jsx_tags_read_the_inner_binding() {
+    let source = r#"
+        const React = { Fragment: "frag", createElement(type) { return type; } };
+        class Stage {
+            static self = <Stage />;
+            static child = 3;
+            static nested = <Stage.child />;
+            inner = <><Stage /></>;
+            static tags() { return [<Stage />, <Stage.child />]; }
+        }
+        const saved = Stage;
+        Stage = { child: 5 };
+        const [tag, nested] = saved.tags();
+        globalThis.answer =
+            [saved.self === saved, saved.nested, tag === saved, nested, new saved().inner].join(",");
+    "#;
+    let opts = CompileOptions {
+        filename: "class-name.jsx".into(),
+        ..Default::default()
+    };
+    let bytes = compile_source(source, &opts).unwrap();
+    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
+        lockdown: false,
+        ..Default::default()
+    })
+    .unwrap();
+    vm.run_module(bytes).unwrap();
+    let answer = vm.get_global("answer");
+    assert_eq!(vm.format_value(answer), "true,3,true,3,frag");
+}

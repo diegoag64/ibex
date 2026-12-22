@@ -209,7 +209,12 @@ pub(super) fn regexp_return(
     }
     // Compile only forward edges within the prefix. Registers remain in
     // the guest frame, including any cells needed by the continuation.
-    for d in &code[..pos] {
+    for (i, d) in code[..pos].iter().enumerate() {
+        if initialization_guard(&code[i..=pos]).is_some()
+            || (i > 0 && initialization_guard(&code[i - 1..=pos]).is_some())
+        {
+            continue;
+        }
         if d.op
             .jump_target()
             .is_some_and(|t| t <= d.pc || t > code[pos].pc)

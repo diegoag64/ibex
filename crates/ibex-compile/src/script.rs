@@ -171,7 +171,20 @@ impl<'a> Lower<'_, '_, 'a> {
         self.lower_script_body(program)
     }
 
+    // @ref LLP 0001#3.5 — class names in value positions, including JSX,
+    // denote the inner binding even when the outer declaration lives in the realm.
+    pub(crate) fn read_name_value(&mut self, id: &IdentifierReference<'_>, dst: u8) -> Result<()> {
+        if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
+            self.load_const_class_name(dst, cid, id.name.as_str())
+        } else {
+            self.read_identifier(id, dst, None, false)
+        }
+    }
+
     fn is_global_name(&self, id: &IdentifierReference<'_>) -> bool {
+        if self.analysis.class_inner_refs.contains_key(&id.span.start) {
+            return false;
+        }
         let name = id.name.as_str();
         self.analysis.symbol(id).is_none_or(|s| {
             !self.analysis.owners.contains_key(&s) && !self.analysis.module_imports.contains_key(&s)

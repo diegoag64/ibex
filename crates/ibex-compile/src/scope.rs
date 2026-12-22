@@ -1306,11 +1306,34 @@ impl<'a> Analysis<'a> {
             .is_some_and(|&cid| self.classes[cid as usize].has_heritage)
     }
 
+    // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — a script-private
+    // captured constant starts with an inaccessible marker. The initializing store
+    // replaces it. Forward the same marker through every direct capture. Array-backed
+    // spill slots, resumables and module exports keep their independent flag.
+    pub(crate) fn uses_initialization_marker(&self, symbol: SymbolId) -> bool {
+        self.needs_tdz(symbol)
+            && !self.is_module
+            && !self.is_cjs
+            && !self.realm_bindings
+            && self.scoping.symbol_scope_id(symbol) == self.scoping.root_scope_id()
+            && self.scoping.symbol_flags(symbol).is_const_variable()
+            && self.owners.get(&symbol) == Some(&0)
+            && self.is_cell(symbol)
+            && !self.array_boxed_cells.contains(&symbol)
+            && !self.resumable.contains_key(&0)
+            && !self.exported_local_syms.contains(&symbol)
+    }
+
     pub fn needs_tdz(&self, symbol: SymbolId) -> bool {
         self.tdz.contains(&symbol)
     }
 
-    pub(crate) fn compute_tdz(&mut self, nodes: &oxc_semantic::AstNodes<'a>, earliest: &[u32]) {
+    pub(crate) fn compute_tdz(
+        &mut self,
+        nodes: &oxc_semantic::AstNodes<'a>,
+        earliest: &[u32],
+        parents: &[Option<u16>],
+    ) {
         let root = self.scoping.root_scope_id();
         fn collect_pat_syms(pat: &BindingPattern<'_>, out: &mut Vec<SymbolId>) {
             match pat {
@@ -1383,95 +1406,46 @@ impl<'a> Analysis<'a> {
             }
         }
         for (symbol, (init_done_pos, in_switch, in_fn_body)) in decl_info {
-            let scope = self.scoping.symbol_scope_id(symbol);
-            if scope == root {
-                // Global script bindings carry their own TDZ across entry points.
-                if !self.owners.contains_key(&symbol) { continue; }
-                let mut needs = self.module_exports.iter().any(|(e, _)| {
-                    matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol)
-                });
-                if !needs {
-                    for r in self.scoping.get_resolved_references(symbol) {
-                        let r_span = nodes.kind(r.node_id()).span();
-                        let r_fn = self.owner(r.scope_id());
-                        if r_fn == 0 {
-                            if r_span.start < init_done_pos {
-                                needs = true;
-                                break;
-                            }
-                        } else if let Unit::Function(f) = self.functions[r_fn as usize]
-                            && let Some(fn_sym) = f.id.as_ref().and_then(|id| id.symbol_id.get())
-                            && self
-                                .all_refs
-                                .get(&fn_sym)
-                                .is_some_and(|refs| refs.iter().any(|s| s.start < init_done_pos))
-                        {
-                            needs = true;
-                            break;
-                        } else if match self.functions[r_fn as usize] {
-                            Unit::Arrow(f) => f.span.start < init_done_pos,
-                            Unit::Function(f) => f.span.start < init_done_pos,
-                            _ => false,
-                        } {
-                            needs = true;
-                            break;
-                        }
-                    }
-                }
-                if needs {
-                    self.tdz.insert(symbol);
-                    if !in_switch {
-                        self.tdz_init_done.insert(symbol, init_done_pos);
-                    }
-                }
-                continue;
-            }
+            // Classic global bindings maintain their TDZ across separate script entries.
             let Some(&owner) = self.owners.get(&symbol) else {
                 continue;
             };
-            let mut needs = self.module_exports.iter().any(|(e, _)| {
-                matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol)
-            });
-            for r in self.scoping.get_resolved_references(symbol) {
-                if in_switch {
-                    needs = true;
-                    break;
-                }
-                let r_span = nodes.kind(r.node_id()).span();
-                let r_fn = self.owner(r.scope_id());
-                if r_fn == owner {
-                    if r_span.start < init_done_pos {
-                        needs = true;
-                        break;
+            let in_root = self.scoping.symbol_scope_id(symbol) == root;
+            let exported = self
+                .module_exports
+                .iter()
+                .any(|(e, _)| matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol));
+            let needs = exported
+                || self.scoping.get_resolved_references(symbol).any(|r| {
+                    if in_switch {
+                        return true;
                     }
-                } else {
-                    let mut cur = r_fn;
-                    while cur != owner {
-                        let before_or_hoisted = match self.functions[cur as usize] {
-                            Unit::Function(f) => {
-                                f.span.start < init_done_pos
-                                    || (f.r#type == FunctionType::FunctionDeclaration
-                                        && (!in_fn_body || earliest[cur as usize] < init_done_pos))
-                            }
-                            Unit::Arrow(f) => f.span.start < init_done_pos,
-                            _ => true,
-                        };
-                        if before_or_hoisted {
-                            needs = true;
-                            break;
-                        }
-                        let fn_scope = match self.functions[cur as usize] {
-                            Unit::Function(f) => f.scope_id.get().unwrap(),
-                            Unit::Arrow(f) => f.scope_id.get().unwrap(),
-                            _ => break,
-                        };
-                        cur = self.owner(self.scoping.scope_parent_id(fn_scope).unwrap());
+                    let pos = nodes.kind(r.node_id()).span().start;
+                    let reader = self.owner(r.scope_id());
+                    if reader == owner {
+                        return pos < init_done_pos;
                     }
-                    if needs {
-                        break;
+                    if self.class_inner_refs.contains_key(&pos) {
+                        return false;
                     }
-                }
-            }
+                    // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — a
+                    // transitive caller can reach the reader before its declaration. Zero
+                    // includes both an externally callable declaration and a use at byte 0.
+                    let Some(child) = crate::const_prop::direct_child_unit(parents, reader, owner)
+                    else {
+                        return true;
+                    };
+                    if let Unit::Function(f) = self.functions[child as usize]
+                        && f.r#type == FunctionType::FunctionDeclaration
+                    {
+                        // Nested declarations can close over a later local class or
+                        // block binding. Keep its guard even if the first named use is later.
+                        return (!in_root && (!in_fn_body || f.span.start < init_done_pos))
+                            || earliest[child as usize] < init_done_pos;
+                    }
+                    self.non_hoisted_unit_span(child)
+                        .is_none_or(|span| span.start < init_done_pos)
+                });
             if needs {
                 self.tdz.insert(symbol);
                 if !in_switch {

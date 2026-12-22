@@ -186,7 +186,11 @@ impl FieldSpanIndex {
     }
 }
 
-fn direct_child_unit(parent_fn: &[Option<u16>], mut cur: u16, ancestor: u16) -> Option<u16> {
+pub(crate) fn direct_child_unit(
+    parent_fn: &[Option<u16>],
+    mut cur: u16,
+    ancestor: u16,
+) -> Option<u16> {
     let mut steps = 0usize;
     while steps < parent_fn.len() {
         let parent = parent_fn[cur as usize]?;
@@ -228,7 +232,7 @@ impl<'a> Analysis<'a> {
             match node.kind() {
                 AstKind::WithStatement(_) => {
                     // Dynamic lookup can reach any hoisted declaration immediately.
-                    self.compute_tdz(nodes, &vec![0; self.functions.len()]);
+                    self.compute_tdz(nodes, &[], &[]);
                     self.finalize_class_field_captures(nodes)?;
                     return Ok(Vec::new());
                 }
@@ -258,12 +262,13 @@ impl<'a> Analysis<'a> {
         let parent_fn = field_idx.build_parent_map(self);
         let earliest_reach =
             self.compute_hoisted_earliest_reach(nodes, &declarations, &field_idx, &parent_fn);
-        self.compute_tdz(nodes, &earliest_reach);
+        self.compute_tdz(nodes, &earliest_reach, &parent_fn);
         self.finalize_class_field_captures(nodes)?;
 
         // Collect literal candidates in program, function and block scopes.
         let mut initialized_aliases = Vec::new();
         let mut candidates = Vec::<ConstCandidate<'a>>::new();
+        let mut initialized_at_entry = Vec::new();
         for node in nodes.iter() {
             let (owner_fn, block_scope, owner_fn_scope, block_span, stmts, is_program, is_fn_body) =
                 match node.kind() {
@@ -358,7 +363,12 @@ impl<'a> Analysis<'a> {
                 &declarations,
                 &tainted_scopes,
                 &mut candidates,
+                &mut initialized_at_entry,
             );
+        }
+        for sym in initialized_at_entry {
+            self.tdz.remove(&sym);
+            self.tdz_init_done.remove(&sym);
         }
 
         // Defer hoisting of FunctionDeclarations that are direct statements of a non-resumable
@@ -500,6 +510,7 @@ impl<'a> Analysis<'a> {
         declarations: &FxHashMap<SymbolId, usize>,
         tainted_scopes: &FxHashSet<ScopeId>,
         out: &mut Vec<ConstCandidate<'a>>,
+        initialized_at_entry: &mut Vec<SymbolId>,
     ) {
         let mut prefix_pure = true;
         if is_program {
@@ -527,6 +538,14 @@ impl<'a> Analysis<'a> {
             if let Some(vd) = var_decl {
                 if vd.declare {
                     continue;
+                }
+                if !matches!(
+                    vd.kind,
+                    VariableDeclarationKind::Const
+                        | VariableDeclarationKind::Let
+                        | VariableDeclarationKind::Var
+                ) {
+                    prefix_pure = false;
                 }
                 for decl in &vd.declarations {
                     if let BindingPattern::BindingIdentifier(id) = &decl.id
@@ -568,6 +587,21 @@ impl<'a> Analysis<'a> {
                                 expr_is_tdz_pure(e, self, &prefix_initialized, &prefix_prims)
                             }) {
                             prefix_initialized.insert(sym);
+                            // Until the first possible callback, an externally visible
+                            // function cannot re-enter this script and read the binding.
+                            if is_program
+                                && !self.is_module
+                                && !self.realm_bindings
+                                && !tainted_scopes.contains(&block_scope)
+                                && !self.exported_local_syms.contains(&sym)
+                                && matches!(
+                                    vd.kind,
+                                    VariableDeclarationKind::Const | VariableDeclarationKind::Let
+                                )
+                                && declarations.get(&sym) == Some(&1)
+                            {
+                                initialized_at_entry.push(sym);
+                            }
                             if vd.kind == VariableDeclarationKind::Const
                                 && declarations.get(&sym) == Some(&1)
                                 && self.writes.get(&sym).is_none_or(Vec::is_empty)
@@ -769,7 +803,7 @@ impl<'a> Analysis<'a> {
 
     /// Span of a non-hoisted child unit (`Arrow`, `FunctionExpression`/method/ctor, or class unit).
     /// Returns `None` for hoisted `FunctionDeclaration`s and helper/driver units.
-    fn non_hoisted_unit_span(&self, unit_id: u16) -> Option<Span> {
+    pub(crate) fn non_hoisted_unit_span(&self, unit_id: u16) -> Option<Span> {
         match self.functions[unit_id as usize] {
             Unit::Arrow(f) => Some(f.span),
             Unit::Function(f) if f.r#type != FunctionType::FunctionDeclaration => Some(f.span),

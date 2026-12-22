@@ -1211,3 +1211,44 @@ fn branch_dependent_captures_preserve_cells_and_exception_paths() {
     assert!(count(&visit, Opcode::GetUpvals) >= 1);
     assert_eq!(crate::oracle::evaluate(&module, "benchMain"), 180.0);
 }
+
+#[test]
+fn expression_consumers_avoid_unused_results() {
+    for (statements, expressions) in [
+        ("if(a){if(b){c(1);c(2)}}", "a&&b&&(c(1),c(2))"),
+        ("if(a)b(true);else c(false)", "a?b(!0):c(!1)"),
+        ("a();if(b)c()", "if(a(),b)c()"),
+        ("if(a==null)c()", "if(a==void 0)c()"),
+        ("return a.m(true)", "return a.m(!0)"),
+        ("return {b:true,c:false}", "return {b:!0,c:!1}"),
+    ] {
+        let lower = |body| code(&compile(&format!("function f(a,b,c){{{body}}}")), "f");
+        assert_eq!(lower(expressions), lower(statements), "{expressions}");
+    }
+}
+
+#[test]
+fn expression_consumers_preserve_classic_script_lookup_and_completion() {
+    let source = r#"
+        function read() {
+            let x = 2, a = 1, b = 2, log = "";
+            const obj = {
+                x: 4, undefined: 9,
+                a: { valueOf() { log += "a"; return 1; } },
+                b: { valueOf() { log += "b"; return 2; } }
+            };
+            with (obj) {
+                if (x++, undefined == 9) x += 2;
+                if (0, a > b) x++;
+            }
+            return log + (x * 10 + obj.x);
+        }
+        let before = 1;
+        (before++, before ? read() : 0);
+        var after;
+    "#;
+    let bytes = crate::compile_source(source, &crate::CompileOptions::classic_script()).unwrap();
+    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig::default()).unwrap();
+    let answer = vm.run_module(bytes).unwrap();
+    assert_eq!(vm.format_value(answer), "ab27");
+}
