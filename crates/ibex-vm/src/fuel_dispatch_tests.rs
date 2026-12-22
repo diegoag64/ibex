@@ -38,6 +38,10 @@ const SEARCH: &str = r#"
 "#;
 
 fn run(source: &str, step: u64) -> (String, Vec<(u64, usize)>) {
+    run_with_hints(source, step, false)
+}
+
+fn run_with_hints(source: &str, step: u64, clear: bool) -> (String, Vec<(u64, usize)>) {
     let code = ibex_compile::compile_source(source, &Default::default()).unwrap();
     let mut vm = Vm::new(VmConfig {
         lockdown: false,
@@ -53,11 +57,133 @@ fn run(source: &str, step: u64) -> (String, Vec<(u64, usize)>) {
     while matches!(outcome, RunOutcome::OutOfFuel) {
         stops.push((vm.fuel_spent(), lines.lock().unwrap().len()));
         assert!(stops.len() < 2000);
+        if clear {
+            vm.clear_proxy_handlers();
+        }
         outcome = vm.resume_with_fuel(step).unwrap();
     }
     assert!(matches!(outcome, RunOutcome::Completed(_)));
     stops.push((vm.fuel_spent(), lines.lock().unwrap().len()));
     (lines.lock().unwrap().clone(), stops)
+}
+
+#[test]
+fn proxy_get_entry_cost_is_independent_of_key_encoding() {
+    let source = r#"
+        let hits = 0;
+        let p = new Proxy({}, { get() { ++hits; } });
+        p.x; p.x; p.length; p[7]; p[999]; p[1.25]; p[-1]; p[null];
+        print(hits);
+    "#;
+    for grant in [1, 3, u64::MAX] {
+        let (out, steps) = run(source, grant);
+        assert_eq!(out.trim(), "8");
+        assert_eq!(steps.last().unwrap().0, 8);
+        assert_eq!((out, steps), run_with_hints(source, grant, true));
+    }
+}
+
+#[test]
+fn proxy_get_coerces_key_before_lookup_and_never_repeats_effects() {
+    let source = r#"
+        let seen = "";
+        let pair = Proxy.revocable({}, {
+            get get() {
+                seen += "g";
+                return function(t, k) { seen += k; };
+            }
+        });
+        const read = pair.proxy, key = {
+            toString() { seen += "c"; return "x"; }
+        };
+        read[key];
+        try { read[{ toString() { seen += "r"; pair.revoke(); return "y"; } }]; }
+        catch (e) { if (e instanceof TypeError) seen += "!"; }
+        print(seen);
+    "#;
+    for grant in [1, 2, 5, u64::MAX] {
+        assert_eq!(run_with_hints(source, grant, true).0.trim(), "cgxr!");
+    }
+}
+
+// @ref LLP 0001#8 — an evicted shape or a first materialized key adds no fuel difference
+#[test]
+fn proxy_get_entry_preserves_effects_and_fuel_with_cold_handler_slots() {
+    let source = r#"
+        let hits = 0, lookups = 0;
+        function read(t, k, r) {
+            ++hits;
+            if (this.tag !== 42 || arguments.length !== 3 || new.target !== undefined) throw 1;
+            print(k);
+            return t[k];
+        }
+        let t = { a: 7, 11: 9 };
+        let p = new Proxy(t, { get: read, tag: 42 });
+        let q = new Proxy(t, { get get() { ++lookups; return read; }, tag: 42 });
+        let sum = 0, key = 11;
+        for (let i = 0; i < 4; ++i) sum += p.a + p[key] + q.a;
+        print("total", sum, hits, lookups);
+    "#;
+    let (out, steps) = run(source, u64::MAX);
+    assert!(out.contains("total 92 12 4"), "{out}");
+    for grant in [1, 2, 3, 5, 7, 13] {
+        let warm = run(source, grant);
+        assert_eq!(warm.0, out);
+        assert_eq!(warm.1.last(), steps.last());
+        assert_eq!(warm, run_with_hints(source, grant, true), "grant={grant}");
+    }
+}
+
+#[test]
+fn proxy_get_checks_original_target_and_key_after_trap_returns() {
+    let source = r#"
+        let hits = 0, caught = 0;
+        function exercise(target, key, mode) {
+            let first = true;
+            let pair = Proxy.revocable(target, { get(t, k) {
+                ++hits;
+                if (first) { first = false; return t[k]; }
+                pair.revoke();
+                if (mode === 0) Object.freeze(t);
+                if (mode === 1) Object.defineProperty(t, k, { get: undefined, configurable: false });
+                if (mode === 2) Object.defineProperty(t, k, { value: 17, writable: false, configurable: false });
+                t = {}; k = "different";
+                if (mode === 2) return;
+                return 8;
+            }});
+            let p = pair.proxy;
+            for (let i = 0; i < 2; ++i) {
+                try { print(p[key]); } catch (e) {
+                    if (!(e instanceof TypeError)) throw e;
+                    ++caught;
+                }
+            }
+        }
+        exercise({ x: 7 }, "x", 0);
+        exercise([7], 0, 1);
+        exercise({ 11: 7 }, 11, 2);
+        const k = Symbol();
+        exercise({ [k]: 7 }, k, 0);
+        let count = 0, t = { x: -0 };
+        let p = new Proxy(t, { get(t, k) {
+            if (++count === 2) Object.freeze(t);
+            return count === 3 ? 0 : -0;
+        }});
+        for (let i = 0; i < 3; ++i) {
+            try { print(1 / p.x); } catch (e) {
+                if (!(e instanceof TypeError)) throw e;
+                ++caught;
+            }
+        }
+        print("done", hits, count, caught);
+    "#;
+    let expected = run(source, u64::MAX).0;
+    assert!(expected.contains("done 8 3 5"), "{expected}");
+    for grant in [1, 2, 7] {
+        let result = run(source, grant);
+        assert_eq!(result.0, expected);
+        assert_eq!(result, run_with_hints(source, grant, true));
+    }
 }
 
 #[test]

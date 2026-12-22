@@ -35,3 +35,26 @@ fn enumerable_record_comparison_guards_and_fuel() {
         &[(&[], expected), (&["--no-lockdown"], &unlocked)],
     );
 }
+
+// @ref LLP 0004#proxy-reads — each shape of read is the first one in its compiled caller.
+#[test]
+fn proxy_get_selected_callers_preserve_fuel_and_handler_effects() {
+    let ibc = compile_js(r#"
+        let hits = 0, lookups = 0;
+        function read(t, k) { ++hits; return t[k]; }
+        function field(p) { return p.x; }
+        function index(p) { return p[11]; }
+        function size(p) { return p.length; }
+        function computed(p, key) { return p[key]; }
+        const p = new Proxy({ x: 1, 11: 2, length: 4 }, {
+            get get() { ++lookups; return read; }
+        });
+        const sum = field(p) + index(p) + size(p) + computed(p, "x");
+        console.log(sum, hits, lookups);
+    "#);
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"field", b"index", b"size", b"computed", b"read"],
+        &[(&[], "8 4 4")],
+    );
+}

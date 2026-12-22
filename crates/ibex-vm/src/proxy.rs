@@ -186,6 +186,25 @@ pub fn proxy_get(
     atom: u32,
     receiver: Value,
 ) -> Result<Value, Value> {
+    match begin_proxy_get(vm, proxy_ptr, atom, receiver)? {
+        ProxyGet::Done(v) => Ok(v),
+        ProxyGet::Trap(call) => call_proxy_get(vm, atom, call),
+    }
+}
+
+pub(crate) enum ProxyGet {
+    Done(Value),
+    Trap([Value; 5]),
+}
+
+/// Resolve the handler and property key exactly once, including any getter effects.
+/// @ref LLP 0001#8 — cold and cached reads can transfer to the same trap frame
+pub(crate) fn begin_proxy_get(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    atom: u32,
+    receiver: Value,
+) -> Result<ProxyGet, Value> {
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
     let mut scope = vm.root_scope();
     let h_t = scope.root(Value::from_object(target));
@@ -197,32 +216,45 @@ pub fn proxy_get(
         let t = scope.get(h_t);
         let r = scope.get(h_r);
         if is_proxy(scope.vm_ref(), t) {
-            return proxy_get(scope.vm(), t.as_ptr().unwrap(), atom, r);
+            return proxy_get(scope.vm(), t.as_ptr().unwrap(), atom, r).map(ProxyGet::Done);
         }
         let kv = key_val_from_atom(scope.vm(), atom)?;
         let t = scope.get(h_t);
         let r = scope.get(h_r);
-        return builtin_reflect(scope.vm(), 0, &[t, kv, r]);
+        return builtin_reflect(scope.vm(), 0, &[t, kv, r]).map(ProxyGet::Done);
     };
     let h_trap = scope.root(trap);
     let hv_cache = scope.get(h_h);
     crate::object_fast::record_proxy_get_handler_shape(scope.vm(), hv_cache, trap);
     let key_v = key_val_from_atom(scope.vm(), atom)?;
     let h_key = scope.root(key_v);
-    let tr = scope.get(h_trap);
-    let hv = scope.get(h_h);
-    let tv = scope.get(h_t);
-    let kv = scope.get(h_key);
-    let rv = scope.get(h_r);
-    let res = scope.vm().call_value(tr, hv, &[tv, kv, rv])?;
-    let h_res = scope.root(res);
-    // Invariant checks against target own property descriptor (zero-alloc fast path for Object/Array).
-    let (tv, rv_res) = (scope.get(h_t), scope.get(h_res));
-    if crate::object_fast::check_proxy_get_fast(scope.vm(), tv, atom, rv_res)? {
-        return Ok(scope.get(h_res));
+    Ok(ProxyGet::Trap([h_trap, h_h, h_t, h_key, h_r].map(|h| scope.get(h))))
+}
+
+pub(crate) fn call_proxy_get(vm: &mut Vm, atom: u32, call: [Value; 5]) -> Result<Value, Value> {
+    let [trap, handler, target, key, receiver] = call;
+    let mut scope = vm.root_scope();
+    let h_t = scope.root(target);
+    let h_key = scope.root(key);
+    let res = scope.vm().call_value(trap, handler, &[target, key, receiver])?;
+    let (target, key) = (scope.get(h_t), scope.get(h_key));
+    verify_proxy_get_invariants(scope.vm(), target, atom, key, res)
+}
+
+/// ES2024 §10.5.8 checks the descriptor *after* a successful trap.
+pub(crate) fn verify_proxy_get_invariants(
+    vm: &mut Vm,
+    target: Value,
+    atom: u32,
+    key: Value,
+    result: Value,
+) -> Result<Value, Value> {
+    if crate::object_fast::check_proxy_get_fast(vm, target, atom, result)? {
+        return Ok(result);
     }
-    let kv = scope.get(h_key);
-    let td = target_get_own_desc(scope.vm(), tv, kv)?;
+    let mut scope = vm.root_scope();
+    let h_res = scope.root(result);
+    let td = target_get_own_desc(scope.vm(), target, key)?;
     if td.is_object() {
         let h_td = scope.root(td);
         let configurable = desc_prop_bool(scope.vm(), td, "configurable");
