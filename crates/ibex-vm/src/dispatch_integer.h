@@ -72,6 +72,7 @@ typedef struct {
     const uint8_t *cached;
     uint16_t offsets[INT_STEP_LIMIT];
     unsigned steps;
+    uint8_t lhs, rhs;
     IntegerPlan *plan;
     void **threaded;
 } IntegerLoop;
@@ -149,7 +150,7 @@ enum {
     INT_CELL_SHIFT, INT_AND_XOR, INT_DELTA_MASK,
     INT_ELEMENT_U8, INT_ELEMENT_S8, INT_ELEMENT_S16, INT_ELEMENT_U16,
     INT_ELEMENT_S32, INT_ELEMENT_U32,
-    INT_WRITE_8, INT_WRITE_16, INT_WRITE_32
+    INT_REPEAT_LT, INT_WRITE_8, INT_WRITE_16, INT_WRITE_32
 };
 _Static_assert(INT_WRITE_32 <= UINT8_MAX, "integer selector range");
 _Static_assert(OP_LEN_SHL_I8 == 4 && OP_LEN_USHR_I8 == 4 && OP_LEN_BIT_OR == 4 &&
@@ -210,8 +211,9 @@ static __attribute__((noinline)) void cache_integer_steps(
         INT_ELEMENT_U8, INT_ELEMENT_S8, INT_ELEMENT_U8, INT_ELEMENT_S16,
         INT_ELEMENT_U16, INT_ELEMENT_S32, INT_ELEMENT_U32
     };
-    // The final jump only needs its opcode. Its successor is always start.
+    // The last slot holds one selector. Its operands stay with the activation.
     memcpy(cache, start, (size_t)(end - start) + 1);
+    if (*end != OP_JMP8 && *end != OP_JMP) cache[end - start] = INT_REPEAT_LT;
     const uint8_t *first = NULL, *prev = NULL;
     for (unsigned i = 0; i < steps; ++i) {
         unsigned off = offsets[i];
@@ -246,6 +248,11 @@ static __attribute__((noinline)) int enter_integer_loop(
     IntegerPlan *plan = fits
         ? integer_plan(vm, start, end, &module_offset, &compact, &loop->threaded) : NULL;
     loop->plan = plan;
+    const int repeat_lt = *end != OP_JMP8 && *end != OP_JMP;
+    if (repeat_lt) {
+        loop->lhs = end[1];
+        loop->rhs = end[2];
+    }
     int reuse = plan && plan->span == end - start && plan->offset == module_offset;
     if (reuse) {
         live = plan->live;
@@ -353,6 +360,15 @@ static __attribute__((noinline)) int enter_integer_loop(
         p += offset;
     }
     if (join && (join != end || logical)) return 0;
+    /* @ref LLP 0001#8 — a bottom test may read a register written
+     * only on the optional arm. Require its incoming value on a skip,
+     * even when the join is the comparison itself. */
+    if (repeat_lt) {
+        if (!fits || !views || loop->lhs >= 64 || loop->rhs >= 64) return 0;
+        uint64_t reads = INT_SLOT(loop->lhs) | INT_SLOT(loop->rhs);
+        if (logical & reads) return 0;
+        live |= reads & ~(join ? saved : defined);
+    }
     defined |= optional;
     if (!defined || (logical & live) || ((defined | live) & (views | cells)) || (views & cells))
         return 0;
@@ -473,6 +489,23 @@ static __attribute__((noinline)) const uint8_t *run_integer_loop(
     *budget = remaining;
     return p;
 }
+/* Only a verified backwards comparison can name the terminal operands.
+ * Preserve the ordinary short loops and their specialized handlers. */
+#ifdef IBEX_WANT_DIRECT_DISPATCH
+static inline unsigned integer_repeat_span(const uint8_t *ip) {
+    int32_t rel;
+    switch (*ip) {
+    case OP_JLESS8: case OP_JLESS_N8: rel = (int8_t)ip[3]; break;
+    case OP_JLESS: case OP_JLESS_N: rel = rd_i16(ip + 3); break;
+    default: return 0;
+    }
+    if (rel >= -32 || rel < -INT_CACHE_SPAN || !integer_candidate(ip[rel])) return 0;
+    /* The narrow comparison also owns interval and parent walks. */
+    if ((*ip == OP_JLESS8 || *ip == OP_JLESS_N8) &&
+        (ip[rel] == OP_SUB || ip[rel] == OP_SHR_I8 || ip[rel] == OP_USHR_I8)) return 0;
+    return (unsigned)-rel;
+}
+#endif
 #undef INT_SLOT
 #undef INT_BOOLEAN
 #undef INT_UNTOUCHED

@@ -498,6 +498,37 @@ mod active_tests {
     }
 
     #[test]
+    fn integer_backedge_reads_the_incoming_bound_on_a_skipped_last_arm() {
+        // @ref LLP 0001#8 — one call skips every write to the bound.
+        // The second shortens it on lap six, with the same live storage.
+        let bytes = compile(
+            r#"
+            (() => {
+                function scan(a, n, cut) {
+                    let i = 0, sum = 0;
+                    for (; i < n;) {
+                        const value = (a[i] + 21) & 65535;
+                        a[i] = value;
+                        sum += value;
+                        i++;
+                        if (cut < i) {
+                            n = (i + 5) & 255;
+                            cut = n + 2;
+                        }
+                    }
+                    return sum * 32 + i;
+                }
+                const a = new Uint16Array(24).fill(1);
+                const first = scan(a, 19, 99);
+                const second = scan(a, 19, 5);
+                globalThis.answer = first + second + a[10] - a[11];
+            })();
+            "#,
+        );
+        assert_same_execution(bytes, 28563.0);
+    }
+
+    #[test]
     fn integer_plan_rebinds_after_kind_changes_detachment_and_nested_calls() {
         assert_same_execution(integer_program(3), 50.0);
     }

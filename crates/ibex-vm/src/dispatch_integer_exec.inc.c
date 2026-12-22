@@ -1,4 +1,4 @@
-/* @ref LLP 0001#8 — enter after charging one unconditional backedge.
+/* @ref LLP 0001#8 — enter after charging one taken backedge.
  * No safepoint or user call is possible here. Leave one tick for the
  * generic dispatcher, even on the last iteration of a successful loop.
  * The caller commits the precise prefix and retries the unconsumed op. */
@@ -26,6 +26,7 @@ static __attribute__((noinline)) const uint8_t *INTEGER_EXECUTE(
         [OP_MUL] = &&multiply,
         [OP_MUL_N] = &&multiply,
         [OP_MOD] = &&remainder,
+        [INT_REPEAT_LT] = &&repeat_lt,
         [OP_JMP8] = &&jump,
         [OP_JMP] = &&jump,
         [INT_LEFT_MERGE] = &&integer_left_merge,
@@ -244,6 +245,8 @@ write_element: {
         else memcpy(a, &value, 4);
         INT_STEP(OP_LEN_PUT_BY_VAL);
     }
+repeat_lt:
+    if (values[loop->lhs] >= values[loop->rhs]) goto done;
 jump:
     if (p == end) {
         p = start;

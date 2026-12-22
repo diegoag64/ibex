@@ -197,10 +197,45 @@
             }
         }
 #endif
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        if (!hot) {
+            unsigned span = integer_repeat_span(ip);
+            if (span) {
+                row[1] = span;
+                row[2] = 0;
+                hot = &&L_repeat_lt;
+            }
+        }
+#endif
         if (!hot) hot = pred_plain[*ip];
         *row = (uintptr_t)hot;
         goto *hot;
     }
+#ifdef IBEX_FAST_NUMERIC_STEPS
+    /* @ref LLP 0001#8 — pay the first taken edge exactly as JLess
+     * does. A false test carries no charge, including on loop exit. */
+    L_repeat_lt: {
+        uint64_t a = regs[ip[1]], b = regs[ip[2]];
+        if (!numeric_pair(a, b) || vm->gc_stress) goto *pred_plain[*ip];
+        if (!(u64_to_f64(a) < u64_to_f64(b))) NEXT_AT(ip + OP_LENGTHS[*ip]);
+        uintptr_t *row = dispatch_words(jt, ip);
+        if (row[2] && --row[2]) goto *pred_plain[*ip];
+        const uint8_t *start = ip - row[1];
+        if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(start); }
+        uint32_t work = budget;
+        uintptr_t miss = 0;
+        uint8_t retries;
+        const uint8_t *next = run_integer_loop(vm, cage, regs, start, ip, &work, &miss, &retries);
+        /* A one-lap completion returns the false test without spending
+         * another tick. Only immutable bytecode can retire this handler. */
+        if (miss && next != ip) {
+            if (retries) row[2] = retries;
+            else *row = (uintptr_t)pred_plain[*ip];
+        }
+        budget = work;
+        NEXT_AT(next);
+    }
+#endif
     L_pred_miss: {
         void *next = pred_plain[*ip];
         *dispatch_words(jt, ip) = (uintptr_t)next;
