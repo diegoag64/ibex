@@ -139,6 +139,7 @@ fn shim_test(src:&str)->String {
     let module=|source:&str,name:&str|source.replacen("export function init(", &format!("function {name}("), 1);
     let mut result=module(include_str!("../js/cli_buffer.js"),"buffers");
     result.push_str(&module(include_str!("../js/cli_events.js"),"events"));
+    result.push_str(&module(include_str!("../js/cli_env.js"),"envNames"));
     result.push_str(&module(include_str!("../js/cli_core.js"),"core"));
     result.push_str(&module(include_str!("../js/cli_fs_path.js"),"files"));
     result.push_str(&module(include_str!("../js/cli_url.js"),"urls"));
@@ -147,7 +148,7 @@ function init(host,handle) {
   host.setTimeZone=()=>{};
   host.signalWatch ??= ()=>{};
   host.constants=()=>({O_RDONLY:0});
-  if (!handle) return core(host,true,buffers(true),events());
+  if (!handle) return core(host,true,buffers(true),events(),envNames());
   const c=handle._ctx;
   c.proc.cwd ||= host.cwd;
   c.proc.platform ||= c.getOsInfo().platform;

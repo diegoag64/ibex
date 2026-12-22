@@ -122,6 +122,7 @@ static CLI_STACK_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_stac
 static CLI_ASYNC_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_async.ibc"));
 static CLI_CLONE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_clone.ibc"));
 static CLI_STREAMS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_streams.ibc"));
+static CLI_ENV_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_env.ibc"));
 static CLI_CORE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_core.ibc"));
 static CLI_UTILS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_utils.ibc"));
 #[cfg(feature = "crypto")]
@@ -1157,11 +1158,14 @@ fn install_cli_host_inner(
     )
     .inspect_err(|_| vm.pop_roots(r_b))?;
     let r_events = vm.push_root(events);
+    let env_names = run_shim_init(vm, CLI_ENV_IBC, &[]).inspect_err(|_| vm.pop_roots(r_b))?;
+    let r_env_names = vm.push_root(env_names);
     let args = [
         vm.root_at(r_b),
         Value::from_bool(standalone),
         vm.root_at(r_buffers),
         vm.root_at(r_events),
+        vm.root_at(r_env_names),
     ];
     let handle_val = run_shim_init(vm, CLI_CORE_IBC, &args).inspect_err(|_| vm.pop_roots(r_b))?;
     vm.pop_roots(r_buffers);

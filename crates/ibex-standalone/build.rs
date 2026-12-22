@@ -94,6 +94,7 @@ fn main() {
     compile_shim(&out_dir, "js/cli_v8.js", "cli_v8.ibc");
     compile_shim(&out_dir, "js/cli_buffer.js", "cli_buffer.ibc");
     compile_shim(&out_dir, "js/cli_events.js", "cli_events.ibc");
+    compile_shim(&out_dir, "js/cli_env.js", "cli_env.ibc");
     compile_shim(&out_dir, "js/cli_core.js", "cli_core.ibc");
     compile_shim(&out_dir, "js/cli_timers.js", "cli_timers.ibc");
     compile_shim(&out_dir, "js/cli_pipe.js", "cli_pipe.ibc");
