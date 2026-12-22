@@ -1240,6 +1240,30 @@ impl<'a> Oracle<'a> {
                         }
                         Some((dst, Value::Array(Rc::new(RefCell::new(out)))))
                     }
+                    CallBuiltin {
+                        dst,
+                        bid: 586,
+                        base,
+                        ..
+                    } => {
+                        // Single-entry script declarations model only own global
+                        // properties. Shared realm lexicals require the VM.
+                        let Value::String(list) = r(base) else {
+                            panic!("expected script declaration list")
+                        };
+                        let Value::Object(globals) = &self.globals else {
+                            unreachable!()
+                        };
+                        for declaration in list.split('\0') {
+                            let (kind, name) = declaration.split_at(1);
+                            assert!(matches!(kind, "v" | "f") && !name.is_empty());
+                            let own = globals.borrow().properties.iter().any(|(k, _)| k == name);
+                            if !own || kind == "f" {
+                                Self::put(&self.globals, name, Value::Undefined);
+                            }
+                        }
+                        Some((dst, Value::Undefined))
+                    }
                     CallBuiltin { .. } => panic!("oracle has no implicit runtime builtins"),
                 };
                 if let Some((dst, value)) = assign {

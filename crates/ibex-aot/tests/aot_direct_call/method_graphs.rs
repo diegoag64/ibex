@@ -5,8 +5,12 @@ fn compile_script(source: &str) -> Vec<u8> {
 }
 
 /// Ordinary code, for a graph that is too large next to its own small script.
+pub(super) fn graph_context(copies: usize) -> String {
+    format!("function unused(o) {{ {} }}", "o.a = o.b + o.c; if (o.a > o.d) o.b = o.e;".repeat(copies))
+}
+
 fn unused() -> String {
-    format!("function unused(o) {{ {} }}", "o.a = o.b + o.c; if (o.a > o.d) o.b = o.e;".repeat(40))
+    graph_context(40)
 }
 
 fn roots(source: &str) -> usize {
@@ -123,7 +127,8 @@ fn method_graph_guards_an_argument_that_shares_a_register_with_this() {
 // @ref LLP 0024#11-typed-tier-2026-12-12 — `put` writes to the prototype that supplies `step`
 #[test]
 fn method_graph_without_checks_reads_the_method_before_its_argument() {
-    let source = r#"
+    // Keep the checked graph inside its code budget with compact global declarations.
+    let source = &(graph_context(6) + r#"
         function A() { this.x = 1; this.y = null; }
         A.prototype.f = function(v) { return v; };
         function B() { this.y = null; this.x = 2; }
@@ -143,7 +148,7 @@ fn method_graph_without_checks_reads_the_method_before_its_argument() {
             if (k == 3) Object.defineProperty(B.prototype, 'f', { get: function() { console.log("lookup"); throw 9; } });
             try { console.log(r.run()); } catch (e) { console.log(e, r.i); }
         }
-    "#;
+    "#);
     assert!(ibex_aot::emit_c_module(&compile_script(source)).unwrap().contains(" TyRet tycr_"));
     check_graph("graph_certified", source, 3, 0);
 }

@@ -252,7 +252,8 @@ fn bound_and_overridden_instance_checks() {
 fn revalidate_instanceof_after_mutation_and_register_reuse() {
     compare(
         "live_instance",
-        r#"
+        // Keep the graph eligible even with the compact script prologue.
+        &(method_graphs::graph_context(6) + r#"
         function probe(h,p,n){
             var r, v;
             while(n>0){
@@ -276,7 +277,7 @@ fn revalidate_instanceof_after_mutation_and_register_reuse() {
         var seen=0;
         Object.defineProperty(Pair, Symbol.hasInstance, {value:function(v){seen++;return v===1}});
         print(probe(h,fresh,4),seen);
-    "#,
+    "#),
         &["probe"],
     );
 }

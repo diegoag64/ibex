@@ -1252,3 +1252,44 @@ fn expression_consumers_preserve_classic_script_lookup_and_completion() {
     let answer = vm.run_module(bytes).unwrap();
     assert_eq!(vm.format_value(answer), "ab27");
 }
+
+#[test]
+fn script_declarations_do_not_call_user_code_before_lexical_initialization() {
+    let setup = r#"
+        globalThis.calls = 0;
+        Object.defineProperty(globalThis, "install", {
+            configurable: true, set(value) { globalThis.calls++; }
+        });
+        Object.hasOwn = function (obj, key) {
+            globalThis.calls++;
+            if (key === "install") read();
+            return false;
+        };
+    "#;
+    let source = r#"
+        const n = 42;
+        function read() { return n; }
+        function install() { return read(); }
+        var created;
+        [calls, install(), Object.getOwnPropertyDescriptor(globalThis, "created").configurable,
+         Object.getOwnPropertyDescriptor(globalThis, "install").configurable].join(",");
+    "#;
+    for shared_script_realm in [false, true] {
+        let opts = crate::CompileOptions {
+            is_script: true,
+            shared_script_realm,
+            ..Default::default()
+        };
+        let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        vm.run_module(crate::compile_source(setup, &opts).unwrap())
+            .unwrap();
+        let value = vm
+            .run_module(crate::compile_source(source, &opts).unwrap())
+            .unwrap();
+        assert_eq!(vm.format_value(value), "0,42,false,false");
+    }
+}

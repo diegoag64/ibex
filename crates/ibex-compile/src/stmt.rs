@@ -73,87 +73,6 @@ impl<'a> Lower<'_, '_, 'a> {
         self.analysis.strict_function(self.id)
     }
 
-    pub fn emit_script_var_hoists(&mut self) -> Result<()> {
-        let root_scope = self.analysis.scoping.root_scope_id();
-        // ES2024 GlobalDeclarationInstantiation step 5: reject root lexical declarations colliding
-        // with restricted (non-configurable) global properties (`undefined`, `NaN`, `Infinity`).
-        for (name, &sym) in self.analysis.scoping.get_bindings(root_scope) {
-            let flags = self.analysis.scoping.symbol_flags(sym);
-            let is_lex = !flags.is_function_scoped_declaration() && !flags.is_function();
-            if is_lex && matches!(name.as_str(), "undefined" | "NaN" | "Infinity") {
-                self.throw_error(
-                    "SyntaxError",
-                    &format!("Identifier '{name}' has already been declared"),
-                )?;
-                return Ok(());
-            }
-        }
-        let mut names: Vec<String> = self
-            .analysis
-            .scoping
-            .get_bindings(root_scope)
-            .iter()
-            .filter_map(|(name, &sym)| {
-                let flags = self.analysis.scoping.symbol_flags(sym);
-                if !self.analysis.owners.contains_key(&sym)
-                    && flags.is_function_scoped_declaration()
-                    && !flags.is_function()
-                {
-                    Some(name.to_string())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        names.sort();
-        if names.is_empty() {
-            return Ok(());
-        }
-        let mark = self.mark();
-        let g = self.alloc()?;
-        let k = self.alloc()?;
-        let has = self.alloc()?;
-        let undef = self.alloc()?;
-        self.emit(Opcode::LoadGlobal, &[g]);
-        self.emit(Opcode::LoadUndef, &[undef]);
-        let needs_non_cfg_global = names.iter().any(|n| n == "__proto__")
-            || self.analysis.has_delete
-            || self.analysis.atoms.iter().any(|s| {
-                matches!(
-                    s.as_str(),
-                    "getOwnPropertyDescriptor"
-                        | "getOwnPropertyDescriptors"
-                        | "defineProperty"
-                        | "defineProperties"
-                )
-            });
-        if needs_non_cfg_global {
-            let obj_c = self.alloc()?;
-            let has_own = self.alloc()?;
-            self.get_global(obj_c, "Object")?;
-            self.get_id(has_own, obj_c, "hasOwn")?;
-            for name in names {
-                let skip = self.ir.label();
-                self.string(k, &name);
-                self.call_registers(has, has_own, Some(obj_c), &[g, k])?;
-                self.ir.branch(Opcode::JTrue, &[has], skip);
-                self.define_class_prop_cfg(g, k, "value", undef, true, false, Some(true))?;
-                self.ir.bind(skip);
-            }
-        } else {
-            for name in names {
-                let skip = self.ir.label();
-                self.string(k, &name);
-                self.emit(Opcode::In, &[has, k, g]);
-                self.ir.branch(Opcode::JTrue, &[has], skip);
-                self.put_global(undef, &name)?;
-                self.ir.bind(skip);
-            }
-        }
-        self.release(mark);
-        Ok(())
-    }
-
     pub fn hoist_statements(&mut self, statements: &[Statement<'a>]) -> Result<()> {
         let mark = self.mark();
         for statement in statements {
@@ -270,45 +189,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.analysis.function_ids[&function.scope_id.get().unwrap()],
         )?;
         if let Some(binding) = &function.id {
-            let sym = binding.symbol_id.get();
-            let is_global_func = !self.analysis.realm_bindings && !self.analysis.is_module
-                && self.id == 0
-                && (binding.name.as_str() == "__proto__"
-                    || self.analysis.has_delete
-                    || self.analysis.atoms.iter().any(|s| {
-                        matches!(
-                            s.as_str(),
-                            "getOwnPropertyDescriptor"
-                                | "getOwnPropertyDescriptors"
-                                | "defineProperty"
-                                | "defineProperties"
-                        )
-                    }))
-                && sym.is_none_or(|s| !self.analysis.owners.contains_key(&s));
-            if is_global_func {
-                let mark = self.mark();
-                let g = self.alloc()?;
-                let k = self.alloc()?;
-                let obj_c = self.alloc()?;
-                let has_own = self.alloc()?;
-                let has = self.alloc()?;
-                let exists = self.ir.label();
-                let done = self.ir.label();
-                self.emit(Opcode::LoadGlobal, &[g]);
-                self.string(k, binding.name.as_str());
-                self.get_global(obj_c, "Object")?;
-                self.get_id(has_own, obj_c, "hasOwn")?;
-                self.call_registers(has, has_own, Some(obj_c), &[g, k])?;
-                self.ir.branch(Opcode::JTrue, &[has], exists);
-                self.define_class_prop_cfg(g, k, "value", value, true, false, Some(true))?;
-                self.ir.jump(done);
-                self.ir.bind(exists);
-                self.put_global(value, binding.name.as_str())?;
-                self.ir.bind(done);
-                self.release(mark);
-            } else {
-                self.init_binding(sym, binding.name.as_str(), value)?;
-            }
+            self.init_binding(binding.symbol_id.get(), binding.name.as_str(), value)?;
         }
         Ok(())
     }

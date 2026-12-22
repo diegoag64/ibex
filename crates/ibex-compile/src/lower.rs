@@ -326,11 +326,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                             self.emit_module_dep_prologue()?;
                             self.statements_non_hoisted(&program.body)?;
                         }
-                    } else if self.analysis.realm_bindings {
-                        fell_through = self.classic_script(program)?;
                     } else {
-                        self.emit_script_var_hoists()?;
-                        fell_through = self.lower_script_body(program)?;
+                        fell_through = self.classic_script(program)?;
                     }
                     if self.analysis.is_cjs {
                         self.emit_cjs_export_bridge()?;
