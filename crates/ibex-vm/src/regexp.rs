@@ -3,7 +3,7 @@
 //! Operates directly on `ibex-vm`'s native 1-byte Latin-1 and 2-byte UTF-16 string
 //! buffers without UTF-8 conversion, with a literal-prefix fast prefilter, bounded
 //! backtrack stack, step budget, lookahead/lookbehind, named capture groups, and
-//! full `gimsuy` flag semantics.
+//! Unicode code point sets under `v`.
 //!
 //! @ref LLP 0003#2-pure-rust-regexp-engine-cratesibex-vmsrcregexprs — UTF-16/Latin-1 RegExp VM
 
@@ -18,6 +18,9 @@ pub const FLAG_S: u32 = 1 << 3;
 pub const FLAG_U: u32 = 1 << 4;
 pub const FLAG_Y: u32 = 1 << 5;
 pub const FLAG_D: u32 = 1 << 6;
+// FLAG_U selects code-point execution for both u and v. FLAG_V additionally
+// selects the set grammar and determines which public flag is reported.
+pub const FLAG_V: u32 = 1 << 7;
 
 pub(crate) const MAX_BACKTRACK_STEPS: usize = 4_000_000;
 pub(crate) const MAX_BT_STACK: usize = 65_536;
@@ -33,6 +36,7 @@ pub fn parse_flags(flags: &str) -> Result<u32, String> {
             'm' => FLAG_M,
             's' => FLAG_S,
             'u' => FLAG_U,
+            'v' => FLAG_V,
             'y' => FLAG_Y,
             'd' => FLAG_D,
             _ => return Err(format!("Invalid RegExp flag '{ch}'")),
@@ -42,35 +46,16 @@ pub fn parse_flags(flags: &str) -> Result<u32, String> {
         }
         mask |= bit;
     }
+    if mask & FLAG_V != 0 {
+        if mask & FLAG_U != 0 {
+            return Err("Cannot combine RegExp flags 'u' and 'v'".into());
+        }
+        mask |= FLAG_U;
+    }
     Ok(mask)
 }
 
-/// Canonical alphabetically sorted JS flag string (`dgimsuy`).
-pub fn flags_to_string(flags: u32) -> String {
-    let mut out = String::with_capacity(7);
-    if (flags & FLAG_D) != 0 {
-        out.push('d');
-    }
-    if (flags & FLAG_G) != 0 {
-        out.push('g');
-    }
-    if (flags & FLAG_I) != 0 {
-        out.push('i');
-    }
-    if (flags & FLAG_M) != 0 {
-        out.push('m');
-    }
-    if (flags & FLAG_S) != 0 {
-        out.push('s');
-    }
-    if (flags & FLAG_U) != 0 {
-        out.push('u');
-    }
-    if (flags & FLAG_Y) != 0 {
-        out.push('y');
-    }
-    out
-}
+pub use crate::subsystems::flags_to_string;
 
 /// Native code-unit input view (zero-copy over heap string bytes).
 #[derive(Copy, Clone)]
@@ -98,6 +83,23 @@ impl<'a> RegExpInput<'a> {
         match self {
             Self::Latin1(b) => b[idx] as u16,
             Self::Utf16(b) => u16::from_le_bytes([b[idx * 2], b[idx * 2 + 1]]),
+        }
+    }
+
+    /// In Unicode mode a start index inside a surrogate pair names the whole code point
+    /// (`RegExpBuiltinExec` indexes code points), so matching begins at the pair's first unit.
+    #[inline]
+    pub fn align_start(&self, idx: usize, unicode: bool) -> usize {
+        if unicode
+            && matches!(self, Self::Utf16(_))
+            && idx > 0
+            && idx < self.len()
+            && (0xDC00..=0xDFFF).contains(&self.unit(idx))
+            && (0xD800..=0xDBFF).contains(&self.unit(idx - 1))
+        {
+            idx - 1
+        } else {
+            idx
         }
     }
 
@@ -153,6 +155,10 @@ pub struct CharClass {
     pub ascii_bits: [u64; 2], // Fast 128-bit ASCII lookup table!
     pub ranges: Vec<(u16, u16)>,
     pub astral_ranges: Vec<(u32, u32)>,
+    /// Sorted, disjoint canonical code-point ranges (`>= 128`) built once at compile time for `/i` and `/iu`.
+    ///
+    /// @ref LLP 0035#23-exact-ecma-262-222282-canonicalize-sound-charclass-wb-p-and-backref-regexp_unicoders-regexprs-regexp_execrs — compile-time canonicalized CharClass ranges
+    pub folded_ranges: Vec<(u32, u32)>,
     pub specials: u8, // bit0=\d, bit1=\D, bit2=\w, bit3=\W, bit4=\s, bit5=\S
     pub unicode_props: Vec<(UnicodeProperty, bool)>,
 }
@@ -164,9 +170,39 @@ impl CharClass {
             ascii_bits: [0, 0],
             ranges: Vec::new(),
             astral_ranges: Vec::new(),
+            folded_ranges: Vec::new(),
             specials: 0,
             unicode_props: Vec::new(),
         }
+    }
+
+    /// Precompute exact canonical image `{ canonicalize_cp(c, unicode) | c in ranges/astral_ranges }`
+    /// once at parse time when `icase == true`, preserving all identity code points.
+    pub(crate) fn finalize_icase(&mut self, icase: bool, unicode: bool) {
+        if !icase || (self.ranges.is_empty() && self.astral_ranges.is_empty()) {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.ranges.len() + self.astral_ranges.len());
+        for &(lo, hi) in &self.ranges {
+            crate::regexp_canon::push_canonicalized_range(
+                lo as u32,
+                hi as u32,
+                unicode,
+                &mut self.ascii_bits,
+                &mut out,
+            );
+        }
+        for &(lo, hi) in &self.astral_ranges {
+            crate::regexp_canon::push_canonicalized_range(
+                lo,
+                hi,
+                unicode,
+                &mut self.ascii_bits,
+                &mut out,
+            );
+        }
+        crate::regexp_canon::normalize_ranges(&mut out);
+        self.folded_ranges = out;
     }
 
     pub(crate) fn add_cp(&mut self, cp: u32, icase: bool) {
@@ -230,16 +266,15 @@ impl CharClass {
 
     #[inline]
     fn matches_non_ascii_mode(&self, u: u16, icase: bool, unicode: bool) -> bool {
-        let cu = if icase { fold_unit(u, unicode) } else { u };
-        self.ranges.iter().any(|&(lo, hi)| {
-            if icase {
-                (u >= lo && u <= hi)
-                    || (lo == hi && cu == fold_unit(lo, unicode))
-                    || (lo < hi && cu >= fold_unit(lo, unicode) && cu <= fold_unit(hi, unicode))
-            } else {
-                u >= lo && u <= hi
+        if icase {
+            if self.folded_ranges.is_empty() {
+                return false;
             }
-        })
+            let fc = crate::regexp_canon::canonicalize_cp(u as u32, unicode);
+            crate::regexp_canon::ranges_contains(&self.folded_ranges, fc)
+        } else {
+            self.ranges.iter().any(|&(lo, hi)| u >= lo && u <= hi)
+        }
     }
 
     #[inline]
@@ -248,31 +283,40 @@ impl CharClass {
     }
 
     #[inline]
-    fn matches_mode(&self, u: u16, icase: bool, unicode: bool) -> bool {
-        let mut hit = if u < 128 {
-            let b = u as u8;
-            let direct = ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0;
-            direct || (unicode && icase && self.matches_non_ascii_mode(u, true, true))
-        } else {
+    fn ascii_member(&self, b: u8) -> bool {
+        ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0
+    }
+
+    #[inline]
+    pub(crate) fn matches_mode(&self, u: u16, icase: bool, unicode: bool) -> bool {
+        // @ref LLP 0003#2 — keep the common bitmap probe inside the matcher.
+        if u < 128 {
+            let hit = self.ascii_member(u as u8);
+            if hit || (self.specials == 0 && self.unicode_props.is_empty()) {
+                return hit != self.negated;
+            }
+        }
+        self.matches_extended(u, icase, unicode)
+    }
+
+    #[inline(never)]
+    fn matches_extended(&self, u: u16, icase: bool, unicode: bool) -> bool {
+        let mut hit = u >= 128 && {
             let direct = self.matches_non_ascii_mode(u, icase, unicode);
             if !direct && unicode && icase {
-                let fu = fold_unit(u, true);
-                if fu < 128 {
-                    let b = fu as u8;
-                    ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0
-                } else {
-                    false
-                }
+                let fu = crate::regexp_canon::canonicalize_cp(u as u32, true);
+                fu < 128 && self.ascii_member(fu as u8)
             } else {
                 direct
             }
         };
         if !hit && self.specials != 0 {
             let s = self.specials;
+            let w = crate::regexp_canon::is_word_cp_mode(u as u32, icase, unicode);
             hit = ((s & 1) != 0 && is_digit(u))
                 || ((s & 2) != 0 && !is_digit(u))
-                || ((s & 4) != 0 && is_word(u))
-                || ((s & 8) != 0 && !is_word(u))
+                || ((s & 4) != 0 && w)
+                || ((s & 8) != 0 && !w)
                 || ((s & 16) != 0 && is_space(u))
                 || ((s & 32) != 0 && !is_space(u));
         }
@@ -299,13 +343,30 @@ impl CharClass {
         // so only \D (bit 1), \W (bit 3), \S (bit 5) or Unicode properties match before negation.
         let mut hit = (self.specials & (2 | 8 | 32)) != 0;
         if !hit && !self.astral_ranges.is_empty() {
-            hit = self.astral_ranges.iter().any(|&(lo, hi)| cp >= lo && cp <= hi);
+            hit = if icase {
+                let fc = crate::regexp_canon::canonicalize_cp(cp, true);
+                crate::regexp_canon::ranges_contains(&self.folded_ranges, fc)
+            } else {
+                self.astral_ranges.iter().any(|&(lo, hi)| cp >= lo && cp <= hi)
+            };
         }
         if !hit && !self.unicode_props.is_empty() {
             hit = self.matches_unicode_props(cp, icase);
         }
         if self.negated { !hit } else { hit }
     }
+}
+
+// Sorted by code point so a prefix narrows to a contiguous slice without allocations.
+pub(crate) type StringSet = Arc<[Box<[u32]>]>;
+
+fn set_bytes(ops: &[Op]) -> usize {
+    ops.iter().fold(0usize, |n, op| match op {
+        Op::Strings(words) => words.iter().fold(n, |bytes, word| {
+            bytes.saturating_add(size_of_val(word)).saturating_add(size_of_val(&**word))
+        }),
+        _ => n,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -315,6 +376,7 @@ pub(crate) enum Op {
     LitBytes(Vec<u8>), // fast multi-byte ASCII literal run
     Dot,
     Class(u16),
+    Strings(StringSet),
     Digit(bool),
     Word(bool),
     Space(bool),
@@ -348,6 +410,131 @@ pub(crate) enum Op {
     PossessiveDot(usize),
 }
 
+/// Compile-time bounded interior required ASCII literal (`LLP 0035` §2.1).
+///
+/// @ref LLP 0035#21-shared-budget-admitted-latin-1-start-filter--bounded-requiredliteral-regexp_fast_analyzers-regexp_dfars-regexp_exec_fastrs — RequiredLiteral & SmallStartBytes
+#[derive(Clone, Debug)]
+pub(crate) struct RequiredLiteral {
+    pub(crate) bytes: Box<[u8]>,
+    pub(crate) min_off: u32,
+    pub(crate) max_off: u32, // u32::MAX if unbounded
+}
+
+/// Up to 3 exact ASCII start bytes for SIMD 1/2/3-byte start-set scanning (only valid when `!non_ascii_bail`).
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct SmallStartBytes {
+    pub(crate) bytes: [u8; 3],
+    pub(crate) count: u8, // 0 = disabled, 1..=3 = exact ASCII start set
+}
+
+impl SmallStartBytes {
+    pub(crate) fn from_mask(mask: [u64; 2]) -> Self {
+        let cnt = mask[0].count_ones() + mask[1].count_ones();
+        if cnt == 0 || cnt > 3 {
+            return Self::default();
+        }
+        let mut bytes = [0u8; 3];
+        let mut n = 0usize;
+        for (half, &word) in mask.iter().enumerate() {
+            let mut m = word;
+            while m != 0 {
+                let tz = m.trailing_zeros() as u8;
+                bytes[n] = (half as u8) * 64 + tz;
+                n += 1;
+                m &= m - 1;
+            }
+        }
+        Self { bytes, count: n as u8 }
+    }
+
+    /// Budget-admitted SIMD scan for the next byte in `hay[pos..]` matching this 1/2/3-byte set.
+    #[inline]
+    pub(crate) fn find_in(
+        self,
+        hay: &[u8],
+        pos: usize,
+        steps_left: &mut usize,
+    ) -> Result<Option<usize>, RegExpError> {
+        let rem = &hay[pos..];
+        if rem.is_empty() {
+            return Ok(None);
+        }
+        let max_scan = (*steps_left).saturating_mul(32);
+        let lim = rem.len().min(max_scan);
+        let slice = &rem[..lim];
+        let hit = match self.count {
+            1 => crate::simd::find_byte_simd(slice, self.bytes[0]),
+            2 => crate::simd::find_byte2_simd(slice, self.bytes[0], self.bytes[1]),
+            3 => crate::simd::find_byte3_swar(slice, self.bytes[0], self.bytes[1], self.bytes[2]),
+            _ => return Ok(Some(pos)),
+        };
+        if let Some(off) = hit {
+            let cost = ((off + 1) / 32).max(1);
+            if *steps_left < cost {
+                *steps_left = 0;
+                return Err(RegExpError::BudgetExceeded);
+            }
+            *steps_left -= cost;
+            Ok(Some(pos + off))
+        } else if lim < rem.len() {
+            *steps_left = 0;
+            Err(RegExpError::BudgetExceeded)
+        } else {
+            let cost = (rem.len() / 32).max(1);
+            if *steps_left < cost {
+                *steps_left = 0;
+                return Err(RegExpError::BudgetExceeded);
+            }
+            *steps_left -= cost;
+            Ok(None)
+        }
+    }
+}
+
+/// Budget-admitted SIMD substring search for `needle` in `hay[from..end_bound]`.
+/// Strictly caps the scanned window to `steps_left * 32` BEFORE calling `find_bytes_index_of`.
+#[inline]
+pub(crate) fn find_bytes_budgeted(
+    hay: &[u8],
+    from: usize,
+    end_bound: usize,
+    needle: &[u8],
+    steps_left: &mut usize,
+) -> Result<Option<usize>, RegExpError> {
+    let nlen = needle.len();
+    let end = end_bound.min(hay.len());
+    if from >= end || end - from < nlen {
+        return Ok(None);
+    }
+    let max_scan = (*steps_left).saturating_mul(32);
+    let max_end = from.saturating_add(max_scan).saturating_add(nlen.saturating_sub(1));
+    let lim = end.min(max_end);
+    if lim - from < nlen {
+        *steps_left = 0;
+        return Err(RegExpError::BudgetExceeded);
+    }
+    if let Some(off) = crate::string::find_bytes_index_of(&hay[from..lim], needle, 0) {
+        let cost = ((off + 1) / 32).max(1);
+        if *steps_left < cost {
+            *steps_left = 0;
+            return Err(RegExpError::BudgetExceeded);
+        }
+        *steps_left -= cost;
+        Ok(Some(from + off))
+    } else if lim < end {
+        *steps_left = 0;
+        Err(RegExpError::BudgetExceeded)
+    } else {
+        let cost = ((end - from) / 32).max(1);
+        if *steps_left < cost {
+            *steps_left = 0;
+            return Err(RegExpError::BudgetExceeded);
+        }
+        *steps_left -= cost;
+        Ok(None)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CompiledRegExp {
     pub source: String,
@@ -363,15 +550,116 @@ pub struct CompiledRegExp {
     pub(crate) literal_prefix: Vec<u8>, // case-sensitive ASCII prefix for fast scanning
     pub(crate) first_ascii_mask: [u64; 2],
     pub(crate) has_first_ascii_mask: bool,
+    pub(crate) required_literal: Option<RequiredLiteral>,
+    pub(crate) small_start_bytes: SmallStartBytes,
     pub(crate) fast_matcher: crate::regexp_fast::FastMatcher,
     pub(crate) required_ascii_byte: Option<u8>,
     pub(crate) dfa: Option<crate::regexp_dfa::AsciiDfa>,
+    #[cfg(not(feature = "jit"))]
+    pub(crate) alphabet: Option<alphabet::Alphabet>,
 }
 
 impl CompiledRegExp {
     #[inline(always)]
     pub(crate) fn first_ascii_allows(&self, b: u8) -> bool {
         (self.first_ascii_mask[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+    }
+
+    /// Sticky/anchored bounded required-literal reject for Latin-1 input (`max_off < u32::MAX`).
+    /// Never moves `pos`; returns `Ok(false)` if the required literal cannot appear in the valid window.
+    #[inline]
+    pub(crate) fn check_required_literal_at_latin1(
+        &self,
+        hay: &[u8],
+        pos: usize,
+        steps_left: &mut usize,
+    ) -> Result<bool, RegExpError> {
+        let Some(ref lit) = self.required_literal else {
+            return Ok(true);
+        };
+        let min_off = lit.min_off as usize;
+        let from = pos.saturating_add(min_off);
+        if from.saturating_add(lit.bytes.len()) > hay.len() {
+            return Ok(false);
+        }
+        if lit.max_off == u32::MAX {
+            return Ok(true);
+        }
+        let win_end = pos
+            .saturating_add(lit.max_off as usize)
+            .saturating_add(lit.bytes.len())
+            .min(hay.len());
+        Ok(find_bytes_budgeted(hay, from, win_end, &lit.bytes, steps_left)?.is_some())
+    }
+
+    /// Shared unanchored Latin-1 candidate-start filter for BOTH `AsciiDfa::find_latin1` and `exec_next_into`.
+    /// Uses bounded `required_literal` jumping (with cached hit position) and 1/2/3-byte SIMD start scanning.
+    #[inline]
+    pub(crate) fn advance_latin1_start(
+        &self,
+        hay: &[u8],
+        mut pos: usize,
+        cached_lit: &mut Option<usize>,
+        allow_small_start: bool,
+        steps_left: &mut usize,
+    ) -> Result<Option<usize>, RegExpError> {
+        let len = hay.len();
+        if let Some(ref lit) = self.required_literal
+            && lit.max_off < u32::MAX
+        {
+            let min_off = lit.min_off as usize;
+            let max_off = lit.max_off as usize;
+            let need_from = pos.saturating_add(min_off);
+            let lit_pos = match *cached_lit {
+                Some(p) if p >= need_from => p,
+                _ => {
+                    let Some(found) =
+                        find_bytes_budgeted(hay, need_from, len, &lit.bytes, steps_left)?
+                    else {
+                        return Ok(None);
+                    };
+                    *cached_lit = Some(found);
+                    found
+                }
+            };
+            if lit_pos > pos.saturating_add(max_off) {
+                pos = lit_pos - max_off;
+            }
+        }
+        if allow_small_start && self.small_start_bytes.count > 0 {
+            if pos >= len {
+                return Ok(None);
+            }
+            let Some(next_pos) = self.small_start_bytes.find_in(hay, pos, steps_left)? else {
+                return Ok(None);
+            };
+            pos = next_pos;
+            // If small_start jumped past our cached literal, re-sync bounded literal once.
+            if let Some(ref lit) = self.required_literal
+                && lit.max_off < u32::MAX
+                && let Some(lp) = *cached_lit
+                && lp < pos.saturating_add(lit.min_off as usize)
+            {
+                let need_from = pos.saturating_add(lit.min_off as usize);
+                let Some(found) =
+                    find_bytes_budgeted(hay, need_from, len, &lit.bytes, steps_left)?
+                else {
+                    return Ok(None);
+                };
+                *cached_lit = Some(found);
+                if found > pos.saturating_add(lit.max_off as usize) {
+                    let jumped = found - (lit.max_off as usize);
+                    return self.advance_latin1_start(
+                        hay,
+                        jumped,
+                        cached_lit,
+                        true,
+                        steps_left,
+                    );
+                }
+            }
+        }
+        Ok(Some(pos))
     }
 }
 
@@ -478,12 +766,19 @@ impl RegExpCache {
                     .capacity()
                     .saturating_mul(core::mem::size_of::<Op>()),
             )
+            .saturating_add(set_bytes(&compiled.ops))
+            .saturating_add(compiled.sub_progs.iter().fold(0usize, |n, p| n.saturating_add(set_bytes(&p.ops))))
             .saturating_add(compiled.classes.capacity().saturating_mul(64))
             .saturating_add(compiled.sub_progs.capacity().saturating_mul(48))
             .saturating_add(compiled.named_groups.capacity().saturating_mul(32))
             .saturating_add(compiled.literal_prefix.capacity())
             .saturating_add(compiled.dfa.as_ref().map_or(0, |d| d.tracked_bytes()))
             .saturating_add(128);
+        // @ref LLP 0003#2 — reconcile the optional alphabet with the program cache.
+        #[cfg(not(feature = "jit"))]
+        let prog_bytes = prog_bytes
+            .saturating_add(size_of_val(&compiled.alphabet))
+            .saturating_add(compiled.alphabet.as_ref().map_or(0, alphabet::Alphabet::bytes));
         let id = self.programs.len() as u32;
         self.fast_table
             .push(crate::fast_paths_w21::build_regexp_fast_entry_w21(&compiled, &mut self.packed_lits));
@@ -512,38 +807,7 @@ pub(crate) fn ascii_flip_case(b: u8) -> u8 {
 
 #[inline(always)]
 fn fold_unit(u: u16, unicode: bool) -> u16 {
-    if (b'A' as u16..=b'Z' as u16).contains(&u) {
-        u + 32
-    } else if u >= 128 {
-        if unicode {
-            match u {
-                0x017F => return b's' as u16,
-                0x212A => return b'k' as u16,
-                0x1FD3 => return 0x0390,
-                0x1FE3 => return 0x03B0,
-                0xFB06 => return 0xFB05,
-                _ => {}
-            }
-        }
-        let Some(c) = char::from_u32(u as u32) else {
-            return u;
-        };
-        let mut it = c.to_lowercase();
-        let (Some(c1), None) = (it.next(), it.next()) else {
-            return u;
-        };
-        let folded = c1 as u32;
-        if folded > 0xFFFF {
-            return u;
-        }
-        // ES2024 §22.2.2.8.2: non-Unicode Canonicalize never folds non-ASCII (>= 128) to ASCII (< 128).
-        if !unicode && folded < 128 {
-            return u;
-        }
-        folded as u16
-    } else {
-        u
-    }
+    crate::regexp_canon::canonicalize_unit(u, unicode)
 }
 
 #[inline(always)]
@@ -577,11 +841,6 @@ pub(crate) fn is_word(u: u16) -> bool {
         || (b'A' as u16..=b'Z' as u16).contains(&u)
         || (b'0' as u16..=b'9' as u16).contains(&u)
         || u == b'_' as u16
-}
-
-#[inline(always)]
-pub(crate) fn is_word_cp(cp: u32) -> bool {
-    cp <= 0xFFFF && is_word(cp as u16)
 }
 
 #[inline(always)]
@@ -628,6 +887,17 @@ impl Compiler {
             Ast::Empty => {}
             Ast::Lit(u) => ops.push(Op::Lit(*u)),
             Ast::Dot => ops.push(Op::Dot),
+            Ast::Strings(words) => {
+                let mut ordered = words.clone();
+                if reverse {
+                    let data = Arc::make_mut(&mut ordered);
+                    for word in data.iter_mut() {
+                        word.reverse();
+                    }
+                    data.sort_unstable();
+                }
+                ops.push(Op::Strings(ordered));
+            }
             Ast::Class(cc) => {
                 let id = self.classes.len() as u16;
                 self.classes.push(cc.clone());
@@ -1090,6 +1360,8 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         parser.num_captures,
         &literal_prefix,
     );
+    let required_literal = crate::regexp_fast::extract_required_literal(&ast, flags);
+    let small_start_bytes = crate::regexp_fast::extract_small_start_bytes(&ast, flags);
 
     let mut compiled = CompiledRegExp {
         source: source.to_string(),
@@ -1105,11 +1377,19 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         literal_prefix,
         first_ascii_mask,
         has_first_ascii_mask,
+        required_literal,
+        small_start_bytes,
         fast_matcher,
         required_ascii_byte,
         dfa: None,
+        #[cfg(not(feature = "jit"))]
+        alphabet: None,
     };
     compiled.dfa = crate::regexp_dfa::build_ascii_dfa(&compiled);
+    #[cfg(not(feature = "jit"))]
+    {
+        compiled.alphabet = alphabet::Alphabet::build(&compiled);
+    }
     Ok(compiled)
 }
 
@@ -1117,6 +1397,7 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
 /// next non-`Save` opcode is provably disjoint (so backtracking can never succeed!).
 fn optimize_possessive(ops: &mut [Op], classes: &[CharClass], flags: u32) {
     let icase = (flags & FLAG_I) != 0;
+    let unicode = (flags & FLAG_U) != 0;
     let dot_all = (flags & FLAG_S) != 0;
     for i in 0..ops.len() {
         let mut j = i + 1;
@@ -1131,8 +1412,8 @@ fn optimize_possessive(ops: &mut [Op], classes: &[CharClass], flags: u32) {
                 let cc = &classes[cid as usize];
                 let disjoint = match &ops[j] {
                     Op::Match => true,
-                    Op::Lit(u) => !cc.matches(*u, icase),
-                    Op::LitBytes(b) => !b.is_empty() && !cc.matches(b[0] as u16, icase),
+                    Op::Lit(u) => !cc.matches_mode(*u, icase, unicode),
+                    Op::LitBytes(b) => !b.is_empty() && !cc.matches_mode(b[0] as u16, icase, unicode),
                     _ => false,
                 };
                 if disjoint {
@@ -1154,6 +1435,10 @@ fn optimize_possessive(ops: &mut [Op], classes: &[CharClass], flags: u32) {
         }
     }
 }
+
+#[cfg(not(feature = "jit"))]
+#[path = "regexp_alphabet.rs"]
+mod alphabet;
 
 #[cfg(test)]
 #[path = "regexp_tests.rs"]

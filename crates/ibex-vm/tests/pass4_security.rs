@@ -203,7 +203,7 @@ fn eval_budget_exceeded_cannot_be_swallowed_by_try_catch() {
         ..VmConfig::default()
     })
     .unwrap();
-    vm.eval_compiler = Some(Box::new(|vm, src| {
+    vm.eval_compiler = Some(|vm, src| {
         let ibc = compile_source(src, &CompileOptions::default())
             .map_err(|e| vm.make_syntax_error(&e.to_string()))?;
         vm.run_module(ibc).map_err(|e| match e {
@@ -218,7 +218,7 @@ fn eval_budget_exceeded_cannot_be_swallowed_by_try_catch() {
             }
             other => vm.make_type_error(&other.to_string()),
         })
-    }));
+    });
     let ibc = compile(
         r#"
         globalThis.__caught = false;

@@ -7,6 +7,7 @@
 
 pub mod abi;
 pub mod aot_rt;
+pub mod aot_typed_rt;
 pub mod array;
 pub mod array_generic;
 pub mod aux_budget;
@@ -17,6 +18,7 @@ pub mod builtins_extra;
 pub mod callbacks;
 pub mod cap_table;
 pub mod cap_table_core;
+mod classic;
 pub mod coerce;
 pub mod collection_hash;
 pub mod collections;
@@ -25,9 +27,14 @@ pub mod dataview;
 pub mod date;
 pub mod descriptor;
 pub mod diagnostics;
+#[cfg(ibex_direct_dispatch)]
+mod dispatch_map;
 pub mod es2024_ops;
 pub mod es2024_wave;
 mod es2024_wave2;
+pub mod es2025_core;
+#[cfg(feature = "host-native-state")]
+pub use es2024_wave2::{construct_value, to_property_key_atom};
 pub mod fast_host;
 pub mod fast_host_desc;
 pub mod fast_host_str;
@@ -49,6 +56,7 @@ pub mod interrupt;
 #[cfg(feature = "intl")]
 pub mod intl_bridge;
 pub mod intrinsics;
+pub mod iter_helpers;
 pub mod iter_ops;
 pub mod jit_exit;
 pub mod jit_rt;
@@ -58,6 +66,11 @@ pub mod json_stringify;
 pub mod lockdown;
 pub(crate) mod pic_cache;
 pub mod modules_rt;
+#[cfg(all(target_arch = "aarch64", any(not(feature = "jit"), target_os = "macos")))]
+#[doc(hidden)]
+pub mod rest_index;
+#[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+mod record_diff;
 pub mod object;
 pub mod object_es2024;
 mod object_fast;
@@ -66,6 +79,7 @@ pub mod promise_es2024;
 pub mod proxy;
 pub mod realm_template;
 pub mod regexp;
+pub(crate) mod regexp_canon;
 pub(crate) mod regexp_dfa;
 pub mod regexp_es2024;
 pub mod regexp_exec;
@@ -73,8 +87,10 @@ mod regexp_exec_fast;
 mod regexp_fast;
 pub mod regexp_js;
 pub mod regexp_parse;
+mod regexp_trial;
 pub mod regexp_unicode;
 pub mod root;
+pub mod set_es2025;
 pub mod shape;
 pub mod simd;
 #[cfg(all(feature = "laser-vm-simd", not(miri)))]
@@ -448,6 +464,7 @@ pub mod typed_array_es2024;
 pub mod typed_array_methods;
 #[cfg(feature = "shared-memory")]
 pub mod typed_array_shared;
+pub mod uint8_encoding;
 pub mod verified_module;
 pub mod verify_hooks;
 pub mod vm;

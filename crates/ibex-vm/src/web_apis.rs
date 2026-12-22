@@ -6,6 +6,9 @@
 //! `VmRoots::host_slots`, so GC compaction and `VmSnapshotTemplate` resets need no external
 //! side table.
 
+pub(crate) mod finalizers;
+mod legacy;
+
 use crate::builtin_ids::BuiltinId;
 use crate::coerce::to_string_val;
 use crate::collections::{SYM_ITERATOR, SYM_TO_STRING_TAG};
@@ -86,6 +89,7 @@ const PROTO_TEXT_DECODER: usize = 2;
 const PROTO_USP: usize = 3;
 const PROTO_URL: usize = 4;
 const PROTO_HEADERS: usize = 5;
+const PROTO_FINALIZERS: usize = 6;
 
 fn def_wa_method(vm: &mut Vm, target: HeapPtr32, name: &str, cap: u32) -> Result<(), OutOfMemory> {
     let saved = vm.push_root(Value::from_object(target));
@@ -151,7 +155,8 @@ fn install_class(
 
 /// Register `TextEncoder`, `TextDecoder`, `URLSearchParams`, `URL`, and `Headers` on `globalThis`.
 pub fn init_web_api_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
-    let protos = alloc_array(vm, 6, ElementsKind::PackedValues)?;
+    legacy::install(vm)?;
+    let protos = alloc_array(vm, 7, ElementsKind::PackedValues)?;
     let r_protos = vm.push_root(Value::from_object(protos));
     let tag = Value::from_i32(PROTOS_RECORD);
     array_push(vm, vm.root_at(r_protos).as_ptr().unwrap(), tag)?;
@@ -263,6 +268,8 @@ pub fn init_web_api_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         Some(WA_HEADERS_ENTRIES),
     )?;
     keep(vm, proto)?;
+    let finalizers = finalizers::install(vm)?;
+    keep(vm, finalizers)?;
     let global = Value::from_object(vm.roots.intrinsics.global_obj);
     let protos = vm.root_at(r_protos);
     vm.pop_roots(r_protos);
@@ -334,6 +341,11 @@ pub fn dispatch_web_api(
     let r_a0 = vm.push_root(args.first().copied().unwrap_or(Value::UNDEFINED));
     let r_a1 = vm.push_root(args.get(1).copied().unwrap_or(Value::UNDEFINED));
     let res = match cap {
+        finalizers::FIRST..=finalizers::LAST => {
+            let token = vm.push_root(args.get(2).copied().unwrap_or(Value::UNDEFINED));
+            finalizers::dispatch(vm, cap, r_this, r_a0, r_a1, token)
+        }
+        legacy::FIRST..=legacy::LAST => legacy::dispatch(vm, cap, r_this, r_a0),
         WA_TEXT_ENCODER_CTOR => text_encoder_ctor(vm),
         WA_TEXT_ENCODER_ENCODE => text_encoder_encode(vm, r_a0),
         WA_TEXT_ENCODER_ENCODE_INTO => text_encoder_encode_into(vm, r_a0, r_a1),

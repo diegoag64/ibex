@@ -1269,6 +1269,7 @@ fn check_stepped(ibc: &[u8], name: &str, ubsan: bool) {
     for (step, stress) in [
         (None, false),
         (Some("1"), false),
+        (Some("3"), true),
         (Some("17"), false),
         (Some("17"), true),
     ] {
@@ -1380,3 +1381,110 @@ fn numeric_indexed_append_respects_integrity_and_inherited_setters() {
     "#);
     check_stepped(&ibc, "numeric-append-guards", true);
 }
+
+#[test]
+fn indexed_loops_replay_only_uncommitted_iterations() {
+    let ibc = compile_js(r#"
+function indirect(a,b,p,n) {
+  for (let i=1;i<=n;++i) {
+    let v=b[++p];
+    if (v<0) v=0;
+    a[p]=a[v]+a[p];
+  }
+  return p+"|"+a.join(",");
+}
+for (const key of [NaN,-0,0.25,Infinity,4294967296,1]) {
+  print(indirect(new Float64Array([1,2,3,4]),new Float64Array([1,0,key,2]),-1,4));
+}
+// Packed doubles, aliased storage and a short input must retain scalar semantics.
+print(indirect([1.25,2.25,3.25,4.25],[0,0,1,0],-1,4));
+let alias = new Float64Array([1,0,2,1]);
+print(indirect(alias,alias,-1,4));
+print(indirect(new Float64Array(4),new Float64Array([0,1,2]),-1,4));
+// A fallible read after a write precludes replay, even when its result is dead.
+function afterStore(a,b,n) {
+  for (let i=1;i<=n;++i) {
+    let v=a[i];
+    if (v<0) v=0;
+    a[i]=v+1;
+    v=b[i];
+  }
+  return a.join(",");
+}
+let reads = 0;
+const b = {get 1() { ++reads; return 0; }};
+print(afterStore(new Float64Array([1,2,3]),b,2), reads);
+"#);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(code.matches("/* indexed array loop */").count(), 1);
+    check_stepped(&ibc, "indexed", true);
+}
+
+#[test]
+fn indexed_cursor_stops_at_short_storage_and_overwritten_copies() {
+    let ibc = compile_js(r#"
+function sample(out, data, xs, n, pos, hi, stride) {
+  function run(out, data, xs, n, pos, hi) {
+    for (var i = 1; i <= n; ++i) {
+      var x = xs[++pos];
+      if (x < 0) x = 7;
+      else if (x > hi) x = hi;
+      var k = x | 0;
+      out[pos] = data[k * stride] + data[k * stride + 1];
+    }
+    return i + "|" + pos + "|" + out.join(",");
+  }
+  stride = stride + 0;
+  return run(out, data, xs, n, pos, hi);
+}
+var data = new Float64Array([1.25,2.25,3.25,4.25,5.25,6.25,7.25,8.25,9.25,10.25]);
+var xs = new Float64Array([0.25,1.25,-2.25,3.75,NaN,-0,4294967297]);
+for (const hi of [2.75, NaN, -1, 65535, Infinity])
+  print(sample(new Float64Array(7),data,xs,7,-1,hi,1));
+for (const step of [2,0.5,-1,0,65534,4294967297])
+  print(sample(new Float64Array(3),data,xs,5,-1,2.5,step));
+for (const start of [-1.25, -2, 0, -0, 4294967295, NaN])
+  print(sample(new Float64Array(3),data,xs,3,start,2.5,1));
+print(sample(data,data,xs,5,-1,2.5,1));
+// Different shortest arrays, repeated aliases and a conditional cursor rewrite.
+function mix(a,b,c,n,p) {
+  for (let i=1;i<=n;++i) {
+    let v=b[++p]+c[p];
+    if (v<0) v=0;
+    a[p]=v;
+  }
+  return p+"|"+a.join(",");
+}
+for (const short of [0,1,2]) {
+  const a = new Float64Array([1,2,3,4]);
+  const b = a.subarray(0,2);
+  print(mix(short===0?b:a,short===1?b:a,short===2?b:a,4,-1));
+}
+function rewrite(a,b,n,p) {
+  for (let i=1;i<=n;++i) {
+    let v=b[++p];
+    if (v<0) p=0;
+    a[p]=v+b[p];
+  }
+  return p+"|"+a.join(",");
+}
+print(rewrite(new Float64Array(4),new Float64Array([1,2,-3,4]),4,-1));
+"#);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert_eq!(code.matches("/* indexed array loop */").count(), 3);
+    // The sample reuses the increment temporary for k * stride before the data load.
+    // Only xs and out share its cursor. All three mix accesses share one, rewrite has none.
+    assert_eq!(code.matches("uint32_t idx = _pos").count(), 5);
+    check_stepped(&ibc, "indexed-cursor", true);
+}
+
+#[path = "aot_fastpaths/in_op.rs"]
+mod in_op;
+#[path = "aot_fastpaths/lazy_captures.rs"]
+mod lazy_captures;
+#[path = "aot_fastpaths/deep_calls.rs"]
+mod deep_calls;
+#[path = "aot_fastpaths/prop_access.rs"]
+mod prop_access;
+#[path = "aot_fastpaths/rest_window.rs"]
+mod rest_window;

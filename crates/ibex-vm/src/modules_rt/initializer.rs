@@ -1,6 +1,7 @@
 //! @ref LLP 0007.019#2.2 — recognize forwarding constructors and field initializers
 //! independently. Only the live property caches can connect them at a construction.
 
+use super::constructor::{DIRECT, FIELDS, FORWARD, fields, forward};
 use crate::abi::FuncExecMeta;
 use crate::builtin_ids::BuiltinId;
 use ibex_bc::{
@@ -9,9 +10,6 @@ use ibex_bc::{
 };
 
 // Keep these in sync with FuncExecMeta in dispatch_abi.h.
-const FORWARD: u8 = 1;
-const FIELDS: u8 = 2;
-const DIRECT: u8 = 3;
 const NESTED: u8 = 4;
 const ARGUMENT_FOLD: u8 = 5;
 const RECORD_UPDATES: u8 = 7;
@@ -23,6 +21,46 @@ const APPEND_CALLS: u8 = 11;
 const PARENT_CALL: u8 = 12;
 const RETURN_APPEND: u8 = 13;
 const UNARY_PREDICATE: u8 = 14;
+
+// @ref LLP 0007.019#2.2 — calling either body with the wrong arity,
+// or fetching an accessor in place of a data field, requires a real frame.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const FIELD_ARRAY_READ: u8 = 17;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const FORWARD_ARRAY_READ: u8 = 18;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const FIELD_CHOICE: u8 = 19;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const FIELD_NOT: u8 = 22;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const FIELD_PUSH: u8 = 23;
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+mod object_method;
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn short_read(ins: &[DecodedInst], params: u16, caches: u16) -> Option<u8> {
+    let [load, field, read, ret] = ins else { return None };
+    let LoadThis(this) = load.op else { return None };
+    let GetById { dst: value, obj, ic: 0, .. } = field.op else { return None };
+    let Ret(out) = ret.op else { return None };
+    // An indexed read or forwarding call still needs the original argument.
+    if obj != this || (params == 1 && (this == 0 || value == 0)) {
+        return None;
+    }
+    let (kind, base, result) = match (params, caches, &read.op) {
+        (0, 1, Not { dst, src }) => (FIELD_NOT, src, dst),
+        (0, 1, GetLength { dst, obj }) | (1, 1, GetByVal { dst, obj, key: 0 }) => {
+            (FIELD_ARRAY_READ, obj, dst)
+        }
+        (0, 2, CallProp0 { dst, obj, ic: 1, .. })
+        | (1, 2, CallProp1 { dst, obj, a0: 0, ic: 1, .. }) => {
+            (FORWARD_ARRAY_READ, obj, dst)
+        }
+        _ => return None,
+    };
+    (*base == value && *result == out).then_some(kind)
+}
 
 // @ref LLP 0007.019#2.2 — no effects other than the two potentially
 // observable operations. Both have to hit the ordinary read-only caches.
@@ -77,12 +115,70 @@ fn unary_predicate(ins: &[DecodedInst]) -> Option<u32> {
 }
 
 pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
-    if code.len() > 192 || f.flags & !ibex_bc::FUNC_FLAG_NEEDS_ARGC != 0 || f.num_ics == 0 {
+    if code.len() > 192 || f.num_ics == 0 {
         return;
     }
     let Some(op) = code.first().and_then(|b| Opcode::from_u8(*b)) else {
         return;
     };
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    if op == Opcode::LoadThis && object_method::limit_guard(f, code) {
+        f.pad0 = object_method::LIMIT_GUARD;
+        return;
+    }
+    if f.flags & !ibex_bc::FUNC_FLAG_NEEDS_ARGC != 0 {
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    if op == Opcode::LoadThis && code.len() <= 29 && f.flags == 0 && f.num_upvalues == 0
+        && f.num_params <= 1 && f.num_ics <= 2
+        && let Some(ins) = object_method::decode(code)
+    {
+        if f.num_params == 1 && f.num_ics == 2 && append_wrapper(&ins)
+            && std::env::var_os("IBEX_JIT_NO_FIELD_PUSH").is_none()
+        {
+            f.pad0 = FIELD_PUSH;
+            f.pad1 = u32::from(std::env::var_os("IBEX_JIT_NO_SAVED_PUSH").is_none());
+            return;
+        }
+        if let Some(kind) = short_read(&ins, f.num_params, f.num_ics)
+            && (kind == FIELD_NOT || std::env::var_os("IBEX_JIT_NO_FIELD_ARRAY").is_none())
+            && (kind != FIELD_NOT || std::env::var_os("IBEX_JIT_NO_FIELD_NOT").is_none())
+            && (kind != FORWARD_ARRAY_READ || std::env::var_os("IBEX_JIT_NO_FORWARD_ARRAY").is_none())
+        {
+            f.pad0 = kind;
+            if kind == FORWARD_ARRAY_READ && f.num_params == 0 {
+                f.pad1 = u32::from(std::env::var_os("IBEX_JIT_NO_FIELD_POP").is_none());
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    if op == Opcode::LoadThis && f.flags == 0 && f.num_upvalues == 0
+        && f.num_params == 0 && matches!(f.num_ics, 3 | 5) && code.len() <= 61
+        && let Some(ins) = object_method::decode(code)
+        && let Some(kind) = object_method::comparison(&ins, f.num_ics)
+    {
+        let disable = if kind == FIELD_CHOICE {
+            "IBEX_JIT_NO_FIELD_CHOICE"
+        } else {
+            "IBEX_JIT_NO_FIELD_COMPARE"
+        };
+        if std::env::var_os(disable).is_none() {
+            f.pad0 = kind;
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    if f.num_params == 2 && f.num_upvalues == 0 && f.flags == 0 && code.len() <= 45
+        && matches!(op, Opcode::GetById8 | Opcode::GetById | Opcode::LoadThis)
+        && let Some(ins) = object_method::decode(code)
+        && let Some(kind) = object_method::select(&ins, f.num_ics)
+        && std::env::var_os("IBEX_JIT_NO_ARG_SELECT").is_none()
+    {
+        f.pad0 = kind;
+        return;
+    }
     let plan = match op {
         Opcode::GetGlobalById8 | Opcode::GetGlobalById | Opcode::JNullish8 | Opcode::JNullish
             if f.num_ics == 1 && f.num_params == 1 && f.num_upvalues == 0 && f.flags == 0 =>
@@ -138,7 +234,8 @@ pub(super) fn classify(f: &mut FuncExecMeta, code: &[u8], heap_limit: usize) {
                 nested(&ins, f.num_ics as u8)
                     .map(|bits| (NESTED, bits))
                     .or_else(|| {
-                        if !cfg!(target_arch = "x86_64") { return None }
+                        if !cfg!(any(target_arch = "x86_64",
+                            all(target_arch = "aarch64", target_os = "macos"))) { return None }
                         append_calls(&ins, code).map(|bits| {
                             let kind = if bits >> 24 == 0 { APPEND_CALLS } else { RETURN_APPEND };
                             (kind, bits)
@@ -862,204 +959,6 @@ fn record_prefix(prefix: &[DecodedInst], n: usize) -> Option<u8> {
     u8::try_from(keys.len()).ok()
 }
 
-fn forward(ins: &[DecodedInst]) -> Option<u32> {
-    let [rest, this, copy, tag, method, apply, call, ret] = ins else {
-        return None;
-    };
-    let NewRestArray {
-        dst: array,
-        start: 0,
-    } = rest.op
-    else {
-        return None;
-    };
-    let LoadThis(receiver) = this.op else {
-        return None;
-    };
-    let Mov { dst: base, src } = copy.op else {
-        return None;
-    };
-    let CallBuiltin {
-        dst: args,
-        bid,
-        base: b,
-        argc: 1,
-    } = tag.op
-    else {
-        return None;
-    };
-    let GetById {
-        dst: fun,
-        obj,
-        atom: key,
-        ic: 0,
-    } = method.op
-    else {
-        return None;
-    };
-    let GetById {
-        dst: callee,
-        obj: owner,
-        atom,
-        ic: 1,
-    } = apply.op
-    else {
-        return None;
-    };
-    let CallThis2 {
-        callee: target,
-        this_r,
-        a0,
-        a1,
-        ..
-    } = call.op
-    else {
-        return None;
-    };
-    if array == receiver
-        || src != array
-        || base == receiver
-        || b != base
-        || bid != BuiltinId::TagArgumentsObj as u16
-        || args == receiver
-        || obj != receiver
-        || [receiver, args].contains(&fun)
-        || owner != fun
-        || [receiver, args, fun].contains(&callee)
-        || (target, this_r, a0, a1) != (callee, fun, receiver, args)
-        || !matches!(ret.op, RetUndef)
-    {
-        return None;
-    }
-    Some(u32::from(key) | (u32::from(atom) << 16))
-}
-
-// Accept ordered stores of incoming parameters, optionally defaulted with
-// `x || 0`. Preserve all later parameters across writes to temporary slots.
-fn fields(ins: &[DecodedInst], n: u8) -> Option<u32> {
-    let mut next = 0;
-    // Scheduling can hoist several LoadThis instructions ahead of stores.
-    let mut receiver = [false; 256];
-    let mut defaults = 0;
-    let mut i = 0;
-    while i < ins.len() {
-        match ins[i].op {
-            LoadThis(r) if r >= n => receiver[r as usize] = true,
-            JTrue { cond, target }
-                if cond >= next
-                    && cond < n
-                    && matches!(ins.get(i + 1)?.op, LoadZero(d) if d == cond)
-                    && target == ins.get(i + 2)?.pc =>
-            {
-                defaults |= 1 << cond;
-                i += 1;
-            }
-            PutById { obj, val, ic, .. }
-                if receiver[obj as usize] && ic == next && val == ic && ic < n =>
-            {
-                next += 1;
-            }
-            Mov { dst, src } if src == next && next < n && dst >= n && !receiver[dst as usize] => {
-                let JTrue { cond, target } = ins.get(i + 1)?.op else {
-                    return None;
-                };
-                let PutById { obj, val, ic, .. } = ins.get(i + 3)?.op else {
-                    return None;
-                };
-                if cond != dst
-                    || target != ins[i + 3].pc
-                    || !matches!(ins[i+2].op, LoadZero(d) if d == dst)
-                    || !receiver[obj as usize]
-                    || val != dst
-                    || ic != next
-                {
-                    return None;
-                }
-                next += 1;
-                defaults |= 1 << ic;
-                i += 3;
-            }
-            JFalse { cond, target } if cond == next && cond < n => {
-                let Mov { dst, src } = ins.get(i + 1)?.op else {
-                    return None;
-                };
-                let Jmp { target: end } = ins.get(i + 2)?.op else {
-                    return None;
-                };
-                let PutById { obj, val, ic, .. } = ins.get(i + 4)?.op else {
-                    return None;
-                };
-                if src != cond
-                    || dst < n
-                    || receiver[dst as usize]
-                    || target != ins[i + 3].pc
-                    || !matches!(ins[i+3].op, LoadZero(d) if d == dst)
-                    || end != ins[i + 4].pc
-                    || !receiver[obj as usize]
-                    || val != dst
-                    || ic != cond
-                {
-                    return None;
-                }
-                next += 1;
-                defaults |= 1 << ic;
-                i += 4;
-            }
-            RetUndef if i + 1 == ins.len() && next == n => return Some(defaults),
-            _ => return None,
-        }
-        i += 1;
-    }
-    None
-}
-
-#[test]
-fn forwarding_requires_the_live_method_receiver_and_arguments() {
-    fn check(dst: u8, this: u8, receiver: u8, arg: u8) -> Option<u32> {
-        let [lo, hi] = (BuiltinId::TagArgumentsObj as u16).to_le_bytes();
-        #[rustfmt::skip]
-        let code = [
-            Opcode::NewRestArray as u8, 0, 0,
-            Opcode::LoadThis as u8, 7,
-            Opcode::Mov as u8, 2, 0,
-            Opcode::CallBuiltin as u8, 1, lo, hi, 2, 1,
-            Opcode::GetById8 as u8, dst, 7, 12, 0,
-            Opcode::GetById8 as u8, 4, dst, 15, 1,
-            Opcode::CallThis2 as u8, 2, 4, this, receiver, arg,
-            Opcode::RetUndef as u8,
-        ];
-        forward(&decode_all(&code).unwrap())
-    }
-    assert_eq!(check(3, 3, 7, 1), Some(12 | (15 << 16)));
-    assert_eq!(check(1, 1, 7, 1), None);
-    assert_eq!(check(3, 2, 7, 1), None);
-    assert_eq!(check(3, 3, 3, 1), None);
-    assert_eq!(check(3, 3, 7, 0), None);
-}
-
-#[test]
-fn the_default_arm_must_rejoin_before_the_store_without_clobbering_inputs() {
-    fn check(dst: u8, skip: u8, end: u8) -> Option<u32> {
-        #[rustfmt::skip]
-        let code = [
-            Opcode::LoadThis as u8, 2,
-            Opcode::JFalse8 as u8, 0, skip,
-            Opcode::Mov as u8, dst, 0,
-            Opcode::Jmp8 as u8, end,
-            Opcode::LoadZero as u8, dst,
-            Opcode::PutById8 as u8, 2, dst, 3, 0,
-            Opcode::PutById8 as u8, 2, 1, 4, 1,
-            Opcode::RetUndef as u8,
-        ];
-        fields(&decode_all(&code).unwrap(), 2)
-    }
-    assert_eq!(check(3, 8, 4), Some(1));
-    assert_eq!(check(1, 8, 4), None);
-    assert_eq!(check(2, 8, 4), None);
-    assert_eq!(check(3, 10, 4), None);
-    assert_eq!(check(3, 8, 9), None);
-}
-
 #[test]
 fn mixed_fields_reject_clobbered_inputs_and_reused_caches() {
     #[rustfmt::skip]
@@ -1354,5 +1253,46 @@ fn parent_method_needs_private_writes_and_a_preserved_receiver() {
         let mut bad = code;
         bad[offset] = register;
         assert_eq!(check(&bad), None, "byte {offset}");
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn field_reads_need_the_original_inputs_and_both_return_paths() {
+    use Opcode as Op;
+    let indexed = [
+        Op::LoadThis as u8, 3,
+        Op::GetById8 as u8, 2, 3, 0, 0,
+        Op::GetByVal as u8, 1, 2, 0,
+        Op::Ret as u8, 1,
+    ];
+    let check = |code: &[u8]| short_read(&decode_all(code).unwrap(), 1, 1);
+    assert_eq!(check(&indexed), Some(FIELD_ARRAY_READ));
+    for (offset, register) in [(1, 0), (3, 0), (4, 0), (9, 3), (10, 2), (12, 3)] {
+        let mut bad = indexed;
+        bad[offset] = register;
+        assert_eq!(check(&bad), None, "byte {offset}");
+    }
+    let choice = [
+        Op::LoadThis as u8, 4,
+        Op::GetById8 as u8, 1, 4, 0, 0,
+        Op::GetGlobalById8 as u8, 3, 1, 1,
+        Op::GetById8 as u8, 2, 3, 2, 2,
+        Op::Eq as u8, 1, 1, 2,
+        Op::JFalse8 as u8, 1, 10,
+        Op::GetById8 as u8, 0, 4, 3, 3,
+        Op::Jmp8 as u8, 7,
+        Op::GetById8 as u8, 0, 4, 4, 4,
+        Op::Ret as u8, 0,
+    ];
+    let plan = |code: &[u8]| object_method::comparison(&decode_all(code).unwrap(), 5);
+    assert_eq!(plan(&choice), Some(FIELD_CHOICE));
+    for (offset, value) in [
+        (3, 4), (8, 1), (12, 1), (12, 4), (15, 1), (17, 4), (21, 2),
+        (22, 3), (24, 2), (25, 1), (29, 2), (31, 2), (32, 1), (36, 4),
+    ] {
+        let mut bad = choice;
+        bad[offset] = value;
+        assert_eq!(plan(&bad), None, "byte {offset}");
     }
 }

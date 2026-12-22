@@ -27,6 +27,8 @@ pub(crate) const OP_SAB_CTOR: u16 = 1;
 pub(crate) const OP_SAB_SPECIES: u16 = 2;
 pub(crate) const OP_SAB_BYTE_LENGTH: u16 = 3;
 pub(crate) const OP_SAB_SLICE: u16 = 4;
+pub(crate) const OP_SAB_MAX_BYTE_LENGTH: u16 = 5;
+pub(crate) const OP_SAB_GROWABLE: u16 = 6;
 
 pub(crate) const OP_ATOMICS_LOAD: u16 = 10;
 pub(crate) const OP_ATOMICS_STORE: u16 = 11;
@@ -97,7 +99,9 @@ fn dispatch_shared_mem(
     match op_id {
         OP_SAB_CTOR => sab::builtin_sab_ctor(vm, args),
         OP_SAB_SPECIES => Ok(this_val),
-        OP_SAB_BYTE_LENGTH => sab::builtin_sab_byte_length(vm, this_val),
+        OP_SAB_BYTE_LENGTH => sab::builtin_sab_size(vm, this_val, "byteLength"),
+        OP_SAB_MAX_BYTE_LENGTH => sab::builtin_sab_size(vm, this_val, "maxByteLength"),
+        OP_SAB_GROWABLE => sab::builtin_sab_size(vm, this_val, "growable"),
         OP_SAB_SLICE => sab::builtin_sab_slice(vm, this_val, args),
         OP_ATOMICS_LOAD => atomics::builtin_atomics_load(vm, args),
         OP_ATOMICS_STORE => atomics::builtin_atomics_store(vm, args),

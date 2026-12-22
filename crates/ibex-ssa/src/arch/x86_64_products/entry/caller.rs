@@ -1,18 +1,10 @@
 //! @ref LLP 0032.003#2.2 — bounded products at a saved-method call.
 use super::*;
+use crate::arch::products::entry::{Array, array};
 use crate::arch::x86_64::F_SCR1;
 use crate::{CompileConfig, snapshot::FeedbackSnapshot};
 use ibex_vm::Vm;
 mod matrix;
-
-#[derive(Clone, Copy, Debug)]
-struct Array {
-    arg: Option<u8>,
-    shape: u32,
-    alternate: u32,
-    cap: u16,
-    slot: u16,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProductCall {
@@ -28,39 +20,6 @@ pub(crate) struct ProductCall {
     masked: bool,
     carry_max: i32,
     pub(in crate::arch) single: bool,
-}
-
-// Resolve the child's own slots now. A caller's live IC table belongs to
-// a different function and must never be indexed with the child's sites.
-fn array(h: &HirFunction, field: Field) -> Option<Array> {
-    let (shape, alternate, slot, cap) = match field.slot {
-        Slot::Guarded {
-            shape,
-            alternate,
-            cap,
-            slot,
-        } => (shape, alternate, slot, cap),
-        Slot::Cached { site, result } => {
-            let slots = if let Some((_, slots)) = h.soft_reads.iter().find(|p| p.0 == result) {
-                slots.entries()
-            } else {
-                &h.inline_pairs.iter().find(|p| p.0 == site)?.1[..]
-            };
-            let &(shape, slot) = slots.first()?;
-            let &(alternate, other) = slots.get(1).unwrap_or(&slots[0]);
-            if slot != other || slots.len() > 2 {
-                return None;
-            }
-            (shape, alternate, slot, slot.checked_add(1)?)
-        }
-    };
-    Some(Array {
-        arg: field.arg,
-        shape,
-        alternate,
-        cap,
-        slot,
-    })
 }
 
 impl ProductCall {

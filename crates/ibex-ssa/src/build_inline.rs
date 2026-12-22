@@ -101,6 +101,12 @@ pub(crate) fn run_post_ssa_leaf_inlining(
                 {
                     let saved_len = hir.blocks[bi].insts.len();
                     if needs_guard {
+                        // @ref LLP 0032.003#2.1 — reserve room for the omitted
+                        // predicate frame before any of its work is charged.
+                        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                        if args.len() == 2 && snap.mono_callees.get(&post_pc) == Some(&cfid) {
+                            hir.type_frames.push((cfid, meta.num_regs));
+                        }
                         hir.emit(
                             bb,
                             bc_pc,
@@ -352,7 +358,7 @@ pub(crate) fn try_inline_proto_pure_leaf(
     }
     // @ref LLP 0032.003#2.1 — direct field reads in a collection search.
     // The index argument must survive both LoadThis and the field load.
-    if cfg!(all(unix, feature = "jit", target_arch = "x86_64")) && snap.live_realm
+    if cfg!(all(unix, feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))) && snap.live_realm
         && !hir.has_exc_handlers && meta.flags == 0 && meta.num_upvalues == 0
         && meta.num_params as usize == arg_vals.len() && hir.num_ics <= 32
         && let Some(op) = crate::build_inline_helpers::field_result(&insts, snap, callee_fn_id)
@@ -569,6 +575,24 @@ pub(crate) fn try_inline_pure_leaf(
             HirOp::GuardClosureFn { val: callee_val, fn_id: callee_fn_id, deopt });
         let result = hir.emit(bb, call_pc, ValueType::UNBOXED_BOOL,
             HirOp::TaggedInstanceOf { lhs: *lhs, rhs, inline_regs: meta.num_regs, deopt });
+        hir.emit(bb, call_pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 1, deopt });
+        return Some(result);
+    }
+    // @ref LLP 0032.003#2.1 — reserve the same guest frame as an ordinary
+    // call. No conversion or user code can run in the predicate.
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    if snap.live_realm && !hir.has_exc_handlers && meta.flags == 0
+        && meta.num_upvalues == 0 && meta.num_params == 1
+        && let [arg] = arg_vals
+        && hir.val_ty(*arg).repr == Repr::Tagged
+        && snap.mono_callees.values().any(|&id| id == callee_fn_id)
+        && let Some((_, tag)) = type_predicate(view, &insts)
+    {
+        hir.type_frames.push((callee_fn_id, meta.num_regs));
+        hir.emit(bb, call_pc, ValueType::VOID,
+            HirOp::GuardClosureFn { val: callee_val, fn_id: callee_fn_id, deopt });
+        let result = hir.emit(bb, call_pc, ValueType::UNBOXED_BOOL,
+            HirOp::TaggedIsTypeOf { val: *arg, tag });
         hir.emit(bb, call_pc, ValueType::VOID, HirOp::ChargeCallFuel { count: 1, deopt });
         return Some(result);
     }
@@ -885,4 +909,63 @@ pub(crate) fn instance_leaf(code: &[ibex_bc::decode::DecodedInst]) -> Option<u8>
     let DecodedOp::GetGlobalById { dst: ctor, ic, .. } = get.op else { return None };
     let DecodedOp::InstanceOf { lhs: 0, rhs, dst } = test.op else { return None };
     (ctor != 0 && rhs == ctor && matches!(ret.op, DecodedOp::Ret(v) if v == dst)).then_some(ic)
+}
+
+// @ref LLP 0032.003#2.1 — the literal must already be a module root.
+// Sampling an own data slot predicts the target, never the result.
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn type_predicates(
+    vm: &ibex_vm::Vm,
+    module: u32,
+    body: &[ibex_bc::decode::DecodedInst],
+) -> std::collections::HashMap<u32, u32> {
+    use ibex_bc::decode::DecodedOp::{Call1, GetGlobalById};
+    let m = &vm.modules[module as usize];
+    let view = m.view();
+    let mut hints = std::collections::HashMap::new();
+    for pair in body.windows(2) {
+        let GetGlobalById { dst, atom, .. } = pair[0].op else { continue };
+        let Call1 { callee, .. } = pair[1].op else { continue };
+        if callee == dst
+            && let Some((_, id)) = crate::snapshot::static_target(vm, module, u32::from(atom), None)
+            && m.verified.get(id as usize) == Some(&true)
+            && let Some(meta) = view.function_meta(id)
+            && meta.code_len <= 15
+            && let Some(code) = view.function_code(&meta)
+            && let Ok(ins) = decode_all(code)
+            && let Some((sid, _)) = type_predicate(&view, &ins)
+            && !vm.roots.mod_strings[module as usize][sid as usize].is_null()
+            && std::env::var_os("IBEX_JIT_NO_ARM_TYPE_LEAF").is_none()
+        {
+            hints.insert((pair[1].pc + pair[1].len) as u32, id);
+        }
+    }
+    hints
+}
+
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+fn type_predicate(
+    view: &ModuleView<'_>,
+    body: &[ibex_bc::decode::DecodedInst],
+) -> Option<(u32, u8)> {
+    use ibex_bc::decode::DecodedOp::*;
+    let [get, load, test, ret] = body else { return None };
+    let TypeOf { src: 0, dst: ty } = get.op else { return None };
+    let LoadStr { sid, dst: lit } = load.op else { return None };
+    let (a, b, result, negate) = match test.op {
+        StrictEq { a, b, dst } => (a, b, dst, 0),
+        StrictNeq { a, b, dst } => (a, b, dst, ibex_bc::spec::TYPEOF_TAG_NEGATE),
+        _ => return None,
+    };
+    if ty == lit || !((a == ty && b == lit) || (b == ty && a == lit))
+        || !matches!(ret.op, Ret(r) if r == result)
+    {
+        return None;
+    }
+    let s = view.string_entry(sid)?;
+    if s.is_two_byte {
+        return None;
+    }
+    let tag = ibex_bc::spec::typeof_tag(std::str::from_utf8(s.raw).ok()?)?;
+    Some((sid, tag | negate))
 }

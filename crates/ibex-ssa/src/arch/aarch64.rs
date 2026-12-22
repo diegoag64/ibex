@@ -3,7 +3,6 @@
 //!
 //! Calling convention (AAPCS64, exact `IbexAotFn` signature):
 //!   `extern "C" fn(vm: *mut VmState [x0], fp: *mut CallFrame [x1], out_ret: *mut u64 [x2]) -> i32 [w0]`
-//!
 //! Pinned callee-saved registers:
 //! - `x19` = `vm: *mut VmState`
 //! - `x20` = `fp: *mut CallFrame`
@@ -14,26 +13,52 @@
 //! - `d8..=d13` = `ALLOC_FP[0..6]` (ALL 6 allocatable FP registers are CALLEE-SAVED on ARM64!)
 //! - `x9..=x15` = scratch GP registers (`SCR0=x9, SCR1=x10, SCR2=x11, SCR3=x12`)
 //! - `d0, d1` = scratch FP registers (`F_SCR0=d0, F_SCR1=d1`)
-
 use super::aarch64_enc::{
     ALLOC_FP, ALLOC_GP, Arm64Asm, ArmCond, D_SCR0, D_SCR1, X_CAGE, X_FP, X_FP_REG, X_FP_REGS,
     X_LR, X_OUT, X_ROOTS, X_SCR0, X_SCR1, X_SCR2, X_SCR3, X_SP, X_TMP, X_VM, X_ZR,
 };
 use super::{CodeBuf, CompiledCode, Label, Section, TargetArch};
 use crate::abi::*;
-use crate::hir::{CmpOp, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, Terminator, ValId};
+use crate::hir::{CmpOp, HirFunction, HirInst, HirOp, InstId, IntBinOp, NumBinOp, Repr, Terminator, ValId};
 use crate::lir::{LirFunction, Loc, ParMove, resolve_parcopy};
 use ibex_vm::jit_rt::JitHelperId;
 
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod packed;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-mod call;
+mod numeric;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod products;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod stencil;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod bilinear;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+pub(crate) mod regexp;
+#[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+pub(crate) mod filter;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+pub(crate) mod call;
+#[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+pub(crate) mod forward;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
 mod indexed;
 #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-mod fields;
+pub(crate) mod fields;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod iteration;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod compare;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod distance;
 mod exit;
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+mod slot;
+mod type_test;
+mod typed;
+mod math;
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+mod predicate;
 
 pub(crate) fn packed_doubles() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -41,15 +66,44 @@ pub(crate) fn packed_doubles() -> bool {
         && *ENABLED.get_or_init(|| std::env::var_os("IBEX_JIT_NO_ARM_DOUBLES").is_none())
 }
 
+#[cfg(all(test, unix, feature = "jit", target_arch = "aarch64"))]
+thread_local! {
+    static EQ_EMITTED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy)]
+enum StoreSource {
+    Gp(u32),
+    Fp(u32),
+}
+
 struct Arm64Emitter<'a> {
     hir: &'a HirFunction,
     lir: &'a LirFunction,
     buf: CodeBuf,
     bb_labels: Vec<Label>,
-    deopt_stubs: Vec<(Label, u32, u8)>,
+    deopt_stubs: Vec<exit::ExitLabels>,
     frame_bytes: u32,
+    saved: exit::SavedPairs,
+    forward_loads: bool,
+    last_store: Option<(ValId, StoreSource, (usize, usize))>,
     use_jscvt: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    result_branch: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     cold_calls: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    indexed_calls: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    direct_stores: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    iterators: bool,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    boxes_first: bool,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    copy_uses: Option<Vec<u32>>,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    counter_uses: Option<(Vec<u32>, Vec<u32>)>,
 }
 
 /// Emit AArch64 machine code (`use_jscvt = true` emits ARMv8.3 `FJCVTZS` for Apple Silicon).
@@ -66,24 +120,54 @@ pub fn emit_aarch64(
     let bb_labels: Vec<Label> = (0..hir.blocks.len()).map(|_| buf.new_label()).collect();
     let total_spills = (lir.num_int_stack as u32) + (lir.num_fp_stack as u32);
     let frame_bytes = (32 + total_spills * 8 + 15) & !15;
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    let result_branch = crate::build_cfg::rebuild::branches_on_result(hir);
     let mut em = Arm64Emitter {
         hir,
         lir,
         buf,
         bb_labels,
-        deopt_stubs: Vec::new(),
+        deopt_stubs: vec![exit::ExitLabels::default(); hir.deopts.len()],
         frame_bytes,
+        saved: exit::SavedPairs::new(&lir.val_loc, lir.used_fp_mask),
+        forward_loads: std::env::var_os("IBEX_JIT_NO_REG_FORWARD").is_none(),
+        last_store: None,
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        copy_uses: None,
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        counter_uses: None,
         use_jscvt,
-        cold_calls: packed_doubles()
-            && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))
-            && std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none(),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        boxes_first: super::prefer_boxed_fields(hir),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        direct_stores: slot::enabled() && !hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::ChargeCallFuel { .. })),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        iterators: hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::IterNext { .. }))
+            && std::env::var_os("IBEX_JIT_NO_ARM_ITERATORS").is_none(),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        indexed_calls: indexed::adds_call_result(hir),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        result_branch,
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        cold_calls: std::env::var_os("IBEX_JIT_NO_ARM_COLD").is_none()
+            && (result_branch || indexed::reads_call_result(hir)
+                || hir.factory_loop && crate::build_calls::nested_calls(hir)
+                // @ref LLP 0032.002#2.1 — saved calls in construction and collection loops.
+                || cfg!(target_os = "macos") && (crate::build_calls::returns_derived_record(hir)
+                    || hir.repeated_methods
+                    || hir.num_ics >= 4 && crate::build_calls::repeated_collection_reads(hir))
+                || crate::build_cfg::compares_records(hir)
+                || crate::build_cfg::updates_fields(hir) || crate::build_cfg::rebuilds_pair(hir)
+                || packed_doubles() && hir.insts.iter().any(|i| matches!(i.op, HirOp::StorePackedDoubleElem { .. }))),
     };
     em.emit_prologue();
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    em.try_product_entry();
+    let nullish = type_test::nullish_branches(hir);
     for bi in 0..hir.blocks.len() {
-        em.emit_block(bi)?;
+        em.emit_block(bi, nullish.get(bi).copied().flatten())?;
     }
-    em.emit_all_deopt_stubs();
-    let deopt_stubs = em.deopt_stubs.len();
+    let deopt_stubs = em.emit_all_deopt_stubs();
     let (bytes, hot_len) = em.buf.finish()?;
     Ok(CompiledCode {
         arch: TargetArch::Aarch64,
@@ -144,26 +228,13 @@ impl<'a> Arm64Emitter<'a> {
         let nroots = self.lir.num_root_slots as u32;
         let frame_bytes = self.frame_bytes;
         let mut a = Arm64Asm::new(&mut self.buf);
-        // Save frame/link + callee-saved x19..x28 + d8..d13 (16-byte aligned).
-        a.stp_x_pre(X_FP_REG, X_LR, X_SP, -16);
-        a.add_x_imm(X_FP_REG, X_SP, 0); // mov x29, sp (ORR uses XZR for reg 31!)
-        a.stp_x_pre(19, 20, X_SP, -16);
-        a.stp_x_pre(21, 22, X_SP, -16);
-        a.stp_x_pre(23, 24, X_SP, -16);
-        a.stp_x_pre(25, 26, X_SP, -16);
-        a.stp_x_pre(27, 28, X_SP, -16);
-        a.stp_d_pre(8, 9, X_SP, -16);
-        a.stp_d_pre(10, 11, X_SP, -16);
-        a.stp_d_pre(12, 13, X_SP, -16);
-        if frame_bytes > 0 {
-            a.sub_x_imm(X_SP, X_SP, frame_bytes);
-        }
+        self.saved.enter(&mut a, frame_bytes);
         a.mov_x(X_VM, 0);
         a.mov_x(X_FP, 1);
         a.mov_x(X_OUT, 2);
         a.ldr_x(X_CAGE, X_VM, VM_OFF_CAGE_BASE as u32);
-        a.ldr_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
         if nroots > 0 {
+            a.ldr_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
             let need = nroots * 8;
             a.add_x_imm(X_SCR0, X_ROOTS, need);
             a.ldr_x(X_SCR1, X_VM, VM_OFF_JIT_ROOT_END as u32);
@@ -183,46 +254,64 @@ impl<'a> Arm64Emitter<'a> {
             let mut a = Arm64Asm::new(&mut self.buf);
             a.str_x(X_SCR0, X_VM, VM_OFF_JIT_ROOT_SP as u32);
             a.mov_imm64(X_SCR1, VAL_ETAG_UNDEFINED);
-            for s in 0..nroots {
+            // @ref LLP 0029#3.1 — STP accepts pair offsets through 504 bytes.
+            let pairs = (nroots / 2).min(32);
+            for i in 0..pairs {
+                a.stp_x(X_SCR1, X_SCR1, X_ROOTS, i * 16);
+            }
+            for s in pairs * 2..nroots {
                 a.str_x(X_SCR1, X_ROOTS, s * 8);
             }
         }
     }
 
-    fn emit_epilogue_return_w0(&mut self) {
-        let nroots = self.lir.num_root_slots as u32;
-        let clobber = self.lir.clobber_dead;
-        let mut a = Arm64Asm::new(&mut self.buf);
-        if nroots > 0 {
-            if clobber {
-                a.mov_imm64(X_SCR1, CLOBBER_DEAD_SENTINEL);
-                for s in 0..nroots {
-                    a.str_x(X_SCR1, X_ROOTS, s * 8);
-                }
-            }
-            a.str_x(X_ROOTS, X_VM, VM_OFF_JIT_ROOT_SP as u32);
+    // @ref LLP 0032.002#2.2 — no intervening instruction or label. The store
+    // of the tagged value can use X_TMP for addressing, but preserves X_SCR2.
+    fn checked_address(&self, obj: ValId) -> Option<u32> {
+        if !matches!(self.adjacent_store(obj), Some(StoreSource::Gp(X_SCR0)))
+            || !matches!(self.hir.inst(obj).op, HirOp::GuardObjShape { .. })
+        {
+            return None;
         }
-        self.restore_frame();
+        #[cfg(all(test, unix, feature = "jit", target_arch = "aarch64"))]
+        fields::EMITTED.set(fields::EMITTED.get() | 128);
+        Some(X_SCR2)
     }
 
-    fn restore_frame(&mut self) {
+    fn load_field_bits(&mut self, obj: ValId, slot: u16, overflow: Option<Label>) {
+        let address = self.checked_address(obj).unwrap_or_else(|| {
+            self.load_gp(X_SCR0, obj);
+            Arm64Asm::new(&mut self.buf).add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
+            X_SCR0
+        });
         let mut a = Arm64Asm::new(&mut self.buf);
-        if self.frame_bytes > 0 {
-            a.add_x_imm(X_SP, X_SP, self.frame_bytes);
-        }
-        a.ldp_d_post(12, 13, X_SP, 16);
-        a.ldp_d_post(10, 11, X_SP, 16);
-        a.ldp_d_post(8, 9, X_SP, 16);
-        a.ldp_x_post(27, 28, X_SP, 16);
-        a.ldp_x_post(25, 26, X_SP, 16);
-        a.ldp_x_post(23, 24, X_SP, 16);
-        a.ldp_x_post(21, 22, X_SP, 16);
-        a.ldp_x_post(19, 20, X_SP, 16);
-        a.ldp_x_post(X_FP_REG, X_LR, X_SP, 16);
-        a.ret();
+        let (base, offset) = if let Some(miss) = overflow {
+            a.ldr_w(X_SCR0, address, OBJ_OFF_OVERFLOW as u32);
+            a.cbz_w(X_SCR0, miss);
+            a.add_x(X_SCR0, X_CAGE, X_SCR0);
+            a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
+            a.cmp_w_const(X_SCR1, X_SCR2, u32::from(slot));
+            a.b_cond(ArmCond::Ls, miss);
+            (X_SCR0, SVA_OFF_DATA)
+        } else {
+            (address, OBJ_OFF_SLOTS)
+        };
+        a.ldr_w(X_SCR0, base, offset as u32 + 4 * u32::from(slot));
+    }
+
+    // @ref LLP 0032.002#2.2 — always store the value, including any traced root.
+    // A call changes the offset. A bound label changes the cursor even at the same offset.
+    fn adjacent_store(&self, v: ValId) -> Option<StoreSource> {
+        let (stored, src, cursor) = self.last_store?;
+        (v == stored && self.buf.active == Section::Hot && cursor == self.buf.hot_cursor())
+            .then_some(src)
     }
 
     fn load_gp(&mut self, dst: u32, v: ValId) {
+        if let Some(StoreSource::Gp(src)) = self.adjacent_store(v) {
+            Arm64Asm::new(&mut self.buf).mov_x(dst, src);
+            return;
+        }
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as u32;
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -246,11 +335,19 @@ impl<'a> Arm64Emitter<'a> {
             Loc::IntStack(s) => a.str_x(src, X_SP, 16 + (s as u32) * 8),
             Loc::FpReg(r) => a.fmov_d_x(ALLOC_FP[r as usize], src),
             Loc::FpStack(s) => a.str_x(src, X_SP, 16 + (nis + s as u32) * 8),
-            Loc::RematUpval(_) | Loc::None => {}
+            Loc::RematUpval(_) | Loc::None => return,
+        }
+        // A large store offset may have used X_TMP to form the address.
+        if self.forward_loads && self.buf.active == Section::Hot && src != X_TMP {
+            self.last_store = Some((v, StoreSource::Gp(src), self.buf.hot_cursor()));
         }
     }
 
     fn load_fp(&mut self, dst: u32, v: ValId) {
+        if let Some(StoreSource::Fp(src)) = self.adjacent_store(v) {
+            Arm64Asm::new(&mut self.buf).fmov_d(dst, src);
+            return;
+        }
         let loc = self.lir.val_loc[v.0 as usize];
         let nis = self.lir.num_int_stack as u32;
         let mut a = Arm64Asm::new(&mut self.buf);
@@ -274,7 +371,10 @@ impl<'a> Arm64Emitter<'a> {
             Loc::GpReg(r) => a.fmov_x_d(ALLOC_GP[r as usize], src),
             Loc::RootSlot(s) => a.str_d(src, X_ROOTS, (s as u32) * 8),
             Loc::IntStack(s) => a.str_d(src, X_SP, 16 + (s as u32) * 8),
-            Loc::RematUpval(_) | Loc::None => {}
+            Loc::RematUpval(_) | Loc::None => return,
+        }
+        if self.forward_loads && self.buf.active == Section::Hot {
+            self.last_store = Some((v, StoreSource::Fp(src), self.buf.hot_cursor()));
         }
     }
 
@@ -355,6 +455,20 @@ impl<'a> Arm64Emitter<'a> {
         }
     }
 
+    fn guard_native(&mut self, callee: u32, builtin_id: u32, miss: Label) {
+        let mut a = Arm64Asm::new(&mut self.buf);
+        a.cmp_pointer_tag(callee, X_SCR2, VAL_PTAG_OBJECT);
+        a.b_cond(ArmCond::Ne, miss);
+        a.add_x_uxtw(X_SCR2, X_CAGE, callee);
+        a.ldrb_w(X_SCR1, X_SCR2, 0);
+        a.cmp_w_imm(X_SCR1, CELL_NATIVE_FN as u32);
+        a.b_cond(ArmCond::Ne, miss);
+        a.ldr_w(X_SCR1, X_SCR2, 4);
+        a.mov_imm64(X_SCR3, u64::from(builtin_id));
+        a.cmp_w(X_SCR1, X_SCR3);
+        a.b_cond(ArmCond::Ne, miss);
+    }
+
     fn materialize_val_to_scr0(&mut self, v: ValId) {
         let ty = self.hir.val_ty(v);
         match ty.repr {
@@ -390,104 +504,65 @@ impl<'a> Arm64Emitter<'a> {
         }
     }
 
-    fn emit_unpack_sv_scr0(&mut self) {
-        let lbl_far = self.buf.new_label();
-        let lbl_not_smi = self.buf.new_label();
-        let lbl_not_obj = self.buf.new_label();
-        let lbl_done = self.buf.new_label();
-        {
-            let mut a = Arm64Asm::new(&mut self.buf);
-            a.mov_imm64(X_SCR1, SV_TAG_MASK as u64);
-            a.and_w(X_SCR1, X_SCR0, X_SCR1);
-            a.cmp_w_imm(X_SCR1, SV_TAG_SMI);
-            a.b_cond(ArmCond::Ne, lbl_not_smi);
-            a.asr_w_imm(X_SCR0, X_SCR0, 3);
-            a.scvtf_d_w(D_SCR0, X_SCR0);
-            a.fmov_x_d(X_SCR0, D_SCR0);
-            a.b(lbl_done);
-
-            a.buf.bind(lbl_not_smi);
-            a.cmp_w_imm(X_SCR1, SV_TAG_OBJECT);
-            a.b_cond(ArmCond::Ne, lbl_not_obj);
-            a.mov_imm64(X_SCR2, (!7u32) as u64);
-            a.and_w(X_SCR0, X_SCR0, X_SCR2);
-            a.mov_imm64(X_SCR2, VAL_PTAG_OBJECT);
-            a.orr_x(X_SCR0, X_SCR0, X_SCR2);
-            a.b(lbl_done);
-
-            a.buf.bind(lbl_not_obj);
-            a.cmp_w_imm(X_SCR1, SV_TAG_STRING);
-            a.b_cond(ArmCond::Ne, lbl_far);
-            a.mov_imm64(X_SCR2, (!7u32) as u64);
-            a.and_w(X_SCR0, X_SCR0, X_SCR2);
-            a.mov_imm64(X_SCR2, VAL_PTAG_STRING);
-            a.orr_x(X_SCR0, X_SCR0, X_SCR2);
-        }
-        self.buf.set_section(Section::Far);
-        self.buf.bind(lbl_far);
-        {
-            let mut a = Arm64Asm::new(&mut self.buf);
-            let lbl_not_bd = a.buf.new_label();
-            let lbl_imm = a.buf.new_label();
-            a.cmp_w_imm(X_SCR1, SV_TAG_BOXED_DOUBLE);
-            a.b_cond(ArmCond::Ne, lbl_not_bd);
-            a.mov_imm64(X_SCR2, (!7u32) as u64);
-            a.and_w(X_SCR0, X_SCR0, X_SCR2);
-            a.add_x(X_SCR0, X_CAGE, X_SCR0);
-            a.ldr_x(X_SCR0, X_SCR0, BD_OFF_VAL as u32);
-            a.b(lbl_done);
-
-            a.buf.bind(lbl_not_bd);
-            a.cmp_w_imm(X_SCR1, SV_TAG_IMMEDIATE);
-            a.b_cond(ArmCond::Eq, lbl_imm);
-            a.mov_imm64(X_SCR2, (!7u32) as u64);
-            a.and_w(X_SCR0, X_SCR0, X_SCR2);
-            a.mov_imm64(X_SCR2, VAL_PTAG_CELL);
-            a.orr_x(X_SCR0, X_SCR0, X_SCR2);
-            a.b(lbl_done);
-
-            a.buf.bind(lbl_imm);
-            a.lsr_w_imm(X_SCR0, X_SCR0, 3);
-            let l1 = a.buf.new_label();
-            let l2 = a.buf.new_label();
-            let l3 = a.buf.new_label();
-            let l4 = a.buf.new_label();
-            a.cmp_w_imm(X_SCR0, 1);
-            a.b_cond(ArmCond::Eq, l1);
-            a.cmp_w_imm(X_SCR0, 2);
-            a.b_cond(ArmCond::Eq, l2);
-            a.cmp_w_imm(X_SCR0, 3);
-            a.b_cond(ArmCond::Eq, l3);
-            a.cmp_w_imm(X_SCR0, 4);
-            a.b_cond(ArmCond::Eq, l4);
-            a.mov_imm64(X_SCR0, VAL_ETAG_EMPTY);
-            a.b(lbl_done);
-            a.buf.bind(l1);
-            a.mov_imm64(X_SCR0, VAL_ETAG_UNDEFINED);
-            a.b(lbl_done);
-            a.buf.bind(l2);
-            a.mov_imm64(X_SCR0, VAL_ETAG_NULL);
-            a.b(lbl_done);
-            a.buf.bind(l3);
-            a.mov_imm64(X_SCR0, VAL_ETAG_FALSE);
-            a.b(lbl_done);
-            a.buf.bind(l4);
-            a.mov_imm64(X_SCR0, VAL_ETAG_TRUE);
-            a.b(lbl_done);
-        }
-        self.buf.set_section(Section::Hot);
-        self.buf.bind(lbl_done);
+    fn emit_unpack_sv_scr0(&mut self, miss: Option<Label>) {
+        Arm64Asm::new(&mut self.buf).unpack_sv(miss);
     }
-
-    fn emit_block(&mut self, bi: usize) -> Result<(), String> {
+    fn emit_block(&mut self, bi: usize, nullish: Option<ValId>) -> Result<(), String> {
         self.buf.set_section(Section::Hot);
         let lbl = self.bb_labels[bi];
         self.buf.bind(lbl);
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.emit_batch(bi);
+            self.emit_copy_walk(bi);
+            self.emit_predicate_walk(bi);
+        }
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        if let Some(product) = super::products::select(self.hir, bi)
+            && std::env::var_os("IBEX_JIT_NO_WIDE_PRODUCTS").is_none()
+        {
+            self.wide_product(bi, product);
+        }
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        if let Some(row) = super::distance::select(self.hir, bi)
+            && std::env::var_os("IBEX_JIT_NO_DISTANCE").is_none()
+        {
+            self.distance_row(row);
+        }
         let inst_ids = self.hir.blocks[bi].insts.clone();
-        for iid in inst_ids {
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        let mut copy = None;
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        let mut chain = None;
+        for (at, iid) in inst_ids.iter().enumerate() {
             let inst = self.hir.insts[iid.0 as usize].clone();
-            if !inst.dead {
-                self.emit_inst(&inst)?;
+            if !inst.dead && Some(inst.val) != nullish {
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if matches!(inst.op, HirOp::LoadObjSlot { .. }) {
+                    copy = self.try_copy_field(&inst, &inst_ids[at + 1..]);
+                }
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if chain.is_none() && matches!(inst.op, HirOp::LoadObjOverflowSlot { .. }) {
+                    chain = self.try_counter(&inst_ids[at..]);
+                }
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if chain.is_none() && matches!(inst.op, HirOp::Call { .. }) {
+                    chain = self.try_record_updates(*iid, &inst, &inst_ids[at + 1..]);
+                }
+                self.emit_inst(&inst, &inst_ids[..at])?;
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if let Some((end, done)) = chain && *iid == end {
+                    self.buf.bind(done);
+                    self.last_store = None;
+                    chain = None;
+                }
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if let Some((store, done)) = copy && store == *iid {
+                    self.buf.bind(done);
+                    copy = None;
+                }
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                if matches!(inst.op, HirOp::CallProp { .. } | HirOp::Call { .. }) { self.try_cursor(bi, at + 1, inst.val); }
             }
         }
         match self.hir.blocks[bi].term.clone() {
@@ -501,6 +576,15 @@ impl<'a> Arm64Emitter<'a> {
                 self.emit_epilogue_return_w0();
             }
             Terminator::Jump { target, args, .. } => {
+                #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+                {
+                    self.try_bilinear(bi);
+                    if let Some(s) = super::stencil::select(self.hir, bi)
+                        && std::env::var_os("IBEX_JIT_NO_STENCIL").is_none()
+                    {
+                        self.emit_stencil(&s);
+                    }
+                }
                 self.emit_edge_moves(target.0 as usize, &args);
                 let tlbl = self.bb_labels[target.0 as usize];
                 Arm64Asm::new(&mut self.buf).b(tlbl);
@@ -514,16 +598,19 @@ impl<'a> Arm64Emitter<'a> {
                 then_backedge,
                 else_backedge,
             } => {
-                self.load_gp(X_SCR0, cond);
                 let lbl_else = self.buf.new_label();
-                Arm64Asm::new(&mut self.buf).cbz_w(X_SCR0, lbl_else);
+                if nullish == Some(cond) {
+                    self.branch_if_present(cond, lbl_else);
+                } else {
+                    self.load_gp(X_SCR0, cond);
+                    Arm64Asm::new(&mut self.buf).cbz_w(X_SCR0, lbl_else);
+                }
                 self.emit_edge_moves(then_bb.0 as usize, &then_args);
                 if then_backedge {
                     let target_pc = self.hir.blocks[then_bb.0 as usize].bc_pc;
                     self.emit_backedge_fuel(target_pc, then_bb.0 as usize);
                 }
-                let tlbl = self.bb_labels[then_bb.0 as usize];
-                Arm64Asm::new(&mut self.buf).b(tlbl);
+                Arm64Asm::new(&mut self.buf).b(self.bb_labels[then_bb.0 as usize]);
 
                 self.buf.bind(lbl_else);
                 self.emit_edge_moves(else_bb.0 as usize, &else_args);
@@ -531,8 +618,7 @@ impl<'a> Arm64Emitter<'a> {
                     let target_pc = self.hir.blocks[else_bb.0 as usize].bc_pc;
                     self.emit_backedge_fuel(target_pc, else_bb.0 as usize);
                 }
-                let elbl = self.bb_labels[else_bb.0 as usize];
-                Arm64Asm::new(&mut self.buf).b(elbl);
+                Arm64Asm::new(&mut self.buf).b(self.bb_labels[else_bb.0 as usize]);
             }
             Terminator::Deopt { deopt } => {
                 let dlbl = self.alloc_deopt_stub(deopt);
@@ -542,7 +628,7 @@ impl<'a> Arm64Emitter<'a> {
         Ok(())
     }
 
-    fn emit_inst(&mut self, inst: &crate::hir::HirInst) -> Result<(), String> {
+    fn emit_inst(&mut self, inst: &HirInst, _prefix: &[InstId]) -> Result<(), String> {
         let dst = inst.val;
         match &inst.op {
             HirOp::EntryReg(r) => {
@@ -562,8 +648,7 @@ impl<'a> Arm64Emitter<'a> {
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
                     a.ldr_w(X_SCR0, X_VM, VM_OFF_GLOBAL_OBJ as u32);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.orr_x(X_SCR0, X_SCR0, X_SCR1);
+                    a.movk_x(X_SCR0, (VAL_PTAG_OBJECT >> 48) as u16, 48);
                 }
                 self.store_gp(dst, X_SCR0);
             }
@@ -600,22 +685,38 @@ impl<'a> Arm64Emitter<'a> {
                 self.store_fp(dst, D_SCR0);
             }
             HirOp::BoxF64(val) => {
-                self.load_fp(D_SCR0, *val);
-                let ok = self.buf.new_label();
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.fmov_x_d(X_SCR0, D_SCR0);
-                    a.mov_imm64(X_SCR1, VAL_FIRST_TAG_BITS);
-                    a.cmp_x(X_SCR0, X_SCR1);
-                    a.b_cond(ArmCond::Cc, ok);
-                    a.mov_imm64(X_SCR0, VAL_CANONICAL_NAN);
-                    a.buf.bind(ok);
-                }
+                self.materialize_val_to_scr0(*val);
                 self.store_gp(dst, X_SCR0);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardNumericStorage { arr, writable, deopt } => {
+                self.numeric_storage(dst, *arr, *writable, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadNumericElem { arr, idx, deopt } => {
+                self.numeric_element(dst, *arr, *idx, *deopt, false);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::StoreIntegerElem { arr, idx, val, deopt } => {
+                self.numeric_element(*val, *arr, *idx, *deopt, true);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardUnsignedInt { val, max, truncate, deopt } => {
+                self.unsigned_int(dst, *val, *max, *truncate, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::GuardPackedDoubleArr { val, deopt } if packed_doubles() => {
-                self.guard_packed(dst, *val, *deopt);
+                self.guard_packed(dst, *val, *deopt, false);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardObjectEq { a, b, neq, deopt } => self.object_eq(dst, *a, *b, *neq, *deopt),
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardPackedValuesArr { val, deopt } => {
+                self.guard_packed(dst, *val, *deopt, true);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadPackedValuesElem { arr, idx, deopt } => {
+                self.packed_value(dst, *arr, *idx, *deopt);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::LoadPackedDoubleElem { arr, idx, deopt } if packed_doubles() => {
@@ -678,13 +779,9 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *val);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_STRING);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_STRING);
                     a.b_cond(ArmCond::Ne, dlbl);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR1, X_SCR2, 0);
                     a.mov_imm64(X_SCR3, (0xFF | C_FLAG_TWO_BYTE) as u64);
                     a.and_w(X_SCR1, X_SCR1, X_SCR3);
@@ -705,33 +802,10 @@ impl<'a> Arm64Emitter<'a> {
             } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_gp(X_SCR0, *val);
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.cmp_x(X_SCR2, X_SCR1);
-                    a.b_cond(ArmCond::Ne, dlbl);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
-                    a.ldr_w(X_SCR1, X_SCR2, 0);
-                    a.mov_imm64(X_SCR3, 0xFF);
-                    a.and_w(X_SCR3, X_SCR1, X_SCR3);
-                    a.cmp_w_imm(X_SCR3, CELL_OBJECT as u32);
-                    a.b_cond(ArmCond::Ne, dlbl);
-                    a.lsr_w_imm(X_SCR1, X_SCR1, 16);
-                    if let Some(&cap) = self.hir.overflow_caps.get(shape_id) {
-                        a.mov_imm64(X_SCR3, u64::from(cap));
-                        a.cmp_w(X_SCR1, X_SCR3);
-                        a.b_cond(ArmCond::Ne, dlbl);
-                    }
-                    a.cmp_w_imm(X_SCR1, *min_inline_cap as u32);
-                    a.b_cond(ArmCond::Cc, dlbl);
-                    a.ldr_w(X_SCR1, X_SCR2, 4);
-                    a.mov_imm64(X_SCR3, *shape_id as u64);
-                    a.cmp_w(X_SCR1, X_SCR3);
-                    a.b_cond(ArmCond::Ne, dlbl);
-                }
+                let exact = self.hir.overflow_caps.get(shape_id).copied();
+                let global = matches!(self.hir.inst(*val).op, HirOp::LoadGlobal);
+                Arm64Asm::new(&mut self.buf).guard_shape(*shape_id, *min_inline_cap, exact, global, dlbl);
+                // Keep the tagged value in X_SCR0 and the checked address in X_SCR2.
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::GuardBounds { idx, len, deopt } => {
@@ -749,28 +823,13 @@ impl<'a> Arm64Emitter<'a> {
             } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
                 self.load_gp(X_SCR0, *val);
-                let mut a = Arm64Asm::new(&mut self.buf);
-                a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                a.cmp_x(X_SCR2, X_SCR1);
-                a.b_cond(ArmCond::Ne, dlbl);
-                a.mov_w(X_SCR2, X_SCR0);
-                a.add_x(X_SCR2, X_CAGE, X_SCR2);
-                a.ldrb_w(X_SCR1, X_SCR2, 0);
-                a.cmp_w_imm(X_SCR1, CELL_NATIVE_FN as u32);
-                a.b_cond(ArmCond::Ne, dlbl);
-                a.ldr_w(X_SCR1, X_SCR2, 4);
-                a.mov_imm64(X_SCR3, *builtin_id as u64);
-                a.cmp_w(X_SCR1, X_SCR3);
-                a.b_cond(ArmCond::Ne, dlbl);
+                self.guard_native(X_SCR0, *builtin_id, dlbl);
             }
             HirOp::InlineStrLen(s) => {
                 self.load_gp(X_SCR0, *s);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, 4);
                 }
                 self.store_gp(dst, X_SCR0);
@@ -782,8 +841,7 @@ impl<'a> Arm64Emitter<'a> {
                 let lbl_done = self.buf.new_label();
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldrb_w(X_SCR3, X_SCR2, 0);
                     a.cmp_w_imm(X_SCR3, CELL_STRING_INLINE as u32);
                     a.b_cond(ArmCond::Ne, lbl_ext);
@@ -817,6 +875,37 @@ impl<'a> Arm64Emitter<'a> {
                 self.store_gp(dst, X_SCR0);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::CallProp { obj, atom, ic, args, deopt, bc_pc, .. } if self.iterators
+                && (args.is_empty() || args.len() == 1 && iteration::calls()
+                    && *bc_pc == self.hir.deopts[*deopt as usize].bc_pc) => {
+                self.iterator_method(dst, *obj, *atom, *ic, args.first().copied(), *deopt);
+            }
+            #[cfg(all(target_os = "macos", feature = "jit", target_arch = "aarch64"))]
+            HirOp::TaggedAdd { a, b, deopt, .. } if self.lir.repeated.is_some() && matches!(self.hir.inst(*a).op, HirOp::LoadStr(_)) => {
+                self.iterator_add(dst, *a, *b, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::TaggedAdd { a, b, deopt, .. } if self.iterators && iteration::calls() => {
+                self.iterator_add(dst, *a, *b, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::TaggedAdd { a, b, deopt, can_speculate: true } if self.indexed_calls => {
+                self.indexed_add(dst, *a, *b, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::CallBuiltinOp { bid, args, deopt, .. } if self.indexed_calls && args.len() == 1
+                && *bid == ibex_vm::builtin_ids::BuiltinId::ToPropertyKey as u16 => {
+                self.numeric_key(dst, args[0], *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::IterOpen { src, deopt } if self.iterators => {
+                self.open_iterator(dst, *src, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::IterNext { iter, next, deopt } if self.iterators => {
+                self.step_iterator(dst, *iter, *next, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             HirOp::GetById { obj, atom, ic, deopt, .. } if fields::enabled() => {
                 self.cached_field(dst, *obj, *atom, *ic, *deopt);
             }
@@ -824,33 +913,25 @@ impl<'a> Arm64Emitter<'a> {
             HirOp::LoadObjSlotPoly { obj, slots, deopt } if fields::enabled() => {
                 self.inline_field(dst, *obj, slots, *deopt);
             }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardInlineSlots { val, slots, last, deopt } => self.slot_base(dst, *val, slots, *last, *deopt),
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadObjSlotF64 { obj, slot, deopt } => {
+                self.numeric_field(dst, *obj, *slot, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadObjSlotI32 { obj, slot, overflow, deopt } => {
+                self.integer_field(dst, *obj, *slot, *overflow, *deopt);
+            }
             HirOp::LoadObjSlot { obj, slot } => {
-                self.load_gp(X_SCR0, *obj);
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
-                    a.ldr_w(X_SCR0, X_SCR0, (OBJ_OFF_SLOTS + (*slot as usize) * 4) as u32);
-                }
-                self.emit_unpack_sv_scr0();
+                self.load_field_bits(*obj, *slot, None);
+                self.emit_unpack_sv_scr0(None);
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::LoadObjOverflowSlot { obj, ov_slot, deopt } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
-                self.load_gp(X_SCR0, *obj);
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
-                    a.ldr_w(X_SCR0, X_SCR0, OBJ_OFF_OVERFLOW as u32);
-                    a.cbz_w(X_SCR0, dlbl);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
-                    a.ldr_w(X_SCR1, X_SCR0, SVA_OFF_LEN as u32);
-                    a.cmp_w_imm(X_SCR1, (*ov_slot as u32) + 1);
-                    a.b_cond(ArmCond::Cc, dlbl);
-                    a.ldr_w(X_SCR0, X_SCR0, (SVA_OFF_DATA + (*ov_slot as usize) * 4) as u32);
-                }
-                self.emit_unpack_sv_scr0();
+                self.load_field_bits(*obj, *ov_slot, Some(dlbl));
+                self.emit_unpack_sv_scr0(None);
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::GetUpval(idx) => {
@@ -860,18 +941,38 @@ impl<'a> Arm64Emitter<'a> {
                     a.add_x(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, (CL_OFF_UPVALS + (*idx as usize) * 4) as u32);
                 }
-                self.emit_unpack_sv_scr0();
+                self.emit_unpack_sv_scr0(None);
                 self.store_gp(dst, X_SCR0);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::StoreCell { cell, val, deopt } if self.direct_stores => {
+                self.store_cell(*cell, *val, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::StoreObjSlot { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
+                self.store_field(*obj, *slot, *val, *deopt, false, _prefix);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::StoreObjSlotI32 { obj, slot, val, deopt } if self.can_store_field(*deopt) => {
+                self.store_field(*obj, *slot, *val, *deopt, true, _prefix);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::PutById { obj, atom, ic, val, deopt }
+                if self.can_cache_store(*deopt) => {
+                self.cached_store(*obj, *atom, *ic, *val, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::StoreObjOverflowSlot { obj, ov_slot, val, deopt } if self.can_store_field(*deopt) => {
+                self.store_overflow(*obj, *ov_slot, *val, *deopt);
             }
             HirOp::LoadCell(cell) => {
                 self.load_gp(X_SCR0, *cell);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, UPVAL_OFF_VALUE as u32);
                 }
-                self.emit_unpack_sv_scr0();
+                self.emit_unpack_sv_scr0(None);
                 self.store_gp(dst, X_SCR0);
             }
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
@@ -889,13 +990,9 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *obj);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_STRING);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_STRING);
                     a.b_cond(ArmCond::Ne, lbl_slow);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, 4);
                     a.scvtf_d_w(D_SCR0, X_SCR0);
                     a.fmov_x_d(X_SCR0, D_SCR0);
@@ -925,28 +1022,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.buf.bind(lbl_done);
                 self.store_gp(dst, X_SCR0);
             }
-            HirOp::F64Bin { op, a: va, b: vb } => {
-                self.load_fp(D_SCR0, *va);
-                self.load_fp(D_SCR1, *vb);
-                match op {
-                    NumBinOp::Add => Arm64Asm::new(&mut self.buf).fadd_d(D_SCR0, D_SCR0, D_SCR1),
-                    NumBinOp::Sub => Arm64Asm::new(&mut self.buf).fsub_d(D_SCR0, D_SCR0, D_SCR1),
-                    NumBinOp::Mul => Arm64Asm::new(&mut self.buf).fmul_d(D_SCR0, D_SCR0, D_SCR1),
-                    NumBinOp::Div => Arm64Asm::new(&mut self.buf).fdiv_d(D_SCR0, D_SCR0, D_SCR1),
-                    NumBinOp::Mod => {
-                        {
-                            let mut a = Arm64Asm::new(&mut self.buf);
-                            a.mov_x(0, X_VM);
-                            a.mov_imm64(1, 4);
-                            a.fmov_x_d(2, D_SCR0);
-                            a.fmov_x_d(3, D_SCR1);
-                        }
-                        self.emit_call_helper(JitHelperId::SlowNumBinop);
-                        Arm64Asm::new(&mut self.buf).fmov_d_x(D_SCR0, 0);
-                    }
-                }
-                self.store_fp(dst, D_SCR0);
-            }
+            HirOp::F64Bin { op, a, b } => self.float_binary(dst, *op, *a, *b),
             HirOp::F64Neg(v) => {
                 self.load_fp(D_SCR0, *v);
                 Arm64Asm::new(&mut self.buf).fneg_d(D_SCR0, D_SCR0);
@@ -983,8 +1059,7 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *ta);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR0, X_SCR0);
-                    a.add_x(X_SCR0, X_CAGE, X_SCR0);
+                    a.add_x_uxtw(X_SCR0, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR0, X_SCR0, 4);
                 }
                 self.store_gp(dst, X_SCR0);
@@ -994,13 +1069,9 @@ impl<'a> Arm64Emitter<'a> {
                 self.load_gp(X_SCR0, *val);
                 {
                     let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
                     a.b_cond(ArmCond::Ne, dlbl);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldr_w(X_SCR1, X_SCR2, 0);
                     a.mov_imm64(X_SCR3, 0xFF);
                     a.and_w(X_SCR3, X_SCR1, X_SCR3);
@@ -1013,172 +1084,42 @@ impl<'a> Arm64Emitter<'a> {
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::LoadTaDataPtr { ta, deopt } => {
-                let dlbl = self.alloc_deopt_stub(*deopt);
-                self.load_gp(X_SCR0, *ta);
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
-                    a.ldr_w(X_SCR3, X_SCR2, TA_OFF_EPT as u32);
-                    a.mov_imm64(X_SCR1, ibex_heap::ept_core::EPT_ARENA_BIT as u64);
-                    a.and_w(X_SCR1, X_SCR3, X_SCR1);
-                    a.cbnz_w(X_SCR1, dlbl);
-                    a.mov_imm64(X_SCR1, ibex_heap::ept_core::EPT_INDEX_MASK as u64);
-                    a.and_w(X_SCR1, X_SCR3, X_SCR1);
-                    a.ldr_w(X_SCR0, X_VM, VM_OFF_EPT_LEN as u32);
-                    a.cmp_w(X_SCR1, X_SCR0);
-                    a.b_cond(ArmCond::Cs, dlbl);
-                    a.ldr_x(X_SCR0, X_VM, VM_OFF_EPT_ENTRIES as u32);
-                    a.add_x_lsl(X_SCR0, X_SCR0, X_SCR1, 4); // &ept_entries[idx]
-                    // Verify gen & kind == EPT_KIND_BUFFER
-                    a.lsr_w_imm(X_SCR3, X_SCR3, ibex_heap::ept_core::EPT_GEN_SHIFT);
-                    a.cbz_w(X_SCR3, dlbl);
-                    a.lsl_w_imm(X_SCR3, X_SCR3, 16);
-                    a.mov_imm64(X_SCR1, ibex_heap::ept_core::EPT_KIND_BUFFER as u64);
-                    a.orr_w(X_SCR3, X_SCR3, X_SCR1);
-                    a.ldr_w(X_SCR1, X_SCR0, 12);
-                    a.mov_imm64(X_TMP, 0x00FF_00FF);
-                    a.and_w(X_SCR1, X_SCR1, X_TMP);
-                    a.cmp_w(X_SCR1, X_SCR3);
-                    a.b_cond(ArmCond::Ne, dlbl);
-                    // Bounds check `byte_offset + byte_len <= ept.len`
-                    a.ldr_w(X_SCR3, X_SCR2, TA_OFF_BYTE_OFFSET as u32);
-                    a.ldr_w(X_SCR1, X_SCR2, TA_OFF_BYTE_LEN as u32);
-                    a.add_x(X_SCR1, X_SCR1, X_SCR3);
-                    a.ldr_w(X_TMP, X_SCR0, 8);
-                    a.cmp_x(X_TMP, X_SCR1);
-                    a.b_cond(ArmCond::Cc, dlbl);
-                    a.ldr_x(X_SCR0, X_SCR0, 0);
-                    a.add_x(X_SCR0, X_SCR0, X_SCR3);
-                }
+                let miss = self.alloc_deopt_stub(*deopt);
+                self.resolve_view(*ta, miss);
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::LoadTaElemFast { data_ptr, idx, kind } => {
                 self.load_gp(X_SCR2, *data_ptr);
                 self.load_gp(X_SCR3, *idx);
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR3, X_SCR3);
-                    match *kind {
-                        8 => {
-                            a.add_x_lsl(X_SCR2, X_SCR2, X_SCR3, 3);
-                            a.ldr_d(D_SCR0, X_SCR2, 0);
-                        }
-                        5 => {
-                            a.add_x_lsl(X_SCR2, X_SCR2, X_SCR3, 2);
-                            a.ldr_w(X_SCR0, X_SCR2, 0);
-                            a.scvtf_d_w(D_SCR0, X_SCR0);
-                        }
-                        6 => {
-                            a.add_x_lsl(X_SCR2, X_SCR2, X_SCR3, 2);
-                            a.ldr_w(X_SCR0, X_SCR2, 0);
-                            a.ucvtf_d_w(D_SCR0, X_SCR0);
-                        }
-                        0 => {
-                            a.add_x(X_SCR2, X_SCR2, X_SCR3);
-                            a.ldrb_w(X_SCR0, X_SCR2, 0);
-                            a.scvtf_d_w(D_SCR0, X_SCR0);
-                        }
-                        _ => {
-                            a.mov_imm64(X_SCR0, 0);
-                            a.fmov_d_x(D_SCR0, X_SCR0);
-                        }
-                    }
-                }
-                self.store_fp(dst, D_SCR0);
+                self.read_view(dst, *kind)?;
             }
-            HirOp::StoreTaElemFast {
-                data_ptr,
-                idx,
-                val,
-                kind,
-                deopt,
-            } => {
-                let dlbl = self.alloc_deopt_stub(*deopt);
+            HirOp::StoreTaElemFast { data_ptr, idx, val, kind, deopt } => {
+                let miss = self.alloc_deopt_stub(*deopt);
                 self.load_gp(X_SCR2, *data_ptr);
                 self.load_gp(X_SCR3, *idx);
-                self.load_fp(D_SCR0, *val);
-                let use_jscvt = self.use_jscvt;
-                let mut a = Arm64Asm::new(&mut self.buf);
-                a.mov_w(X_SCR3, X_SCR3);
-                match *kind {
-                    8 => {
-                        a.add_x_lsl(X_SCR2, X_SCR2, X_SCR3, 3);
-                        a.str_d(D_SCR0, X_SCR2, 0);
-                    }
-                    5 | 6 => {
-                        a.add_x_lsl(X_SCR2, X_SCR2, X_SCR3, 2);
-                        emit_to_int32(&mut a, use_jscvt);
-                        a.str_w(X_SCR0, X_SCR2, 0);
-                    }
-                    0 => {
-                        a.add_x(X_SCR2, X_SCR2, X_SCR3);
-                        emit_to_int32(&mut a, use_jscvt);
-                        a.strb_w(X_SCR0, X_SCR2, 0);
-                    }
-                    _ => a.b(dlbl),
-                }
+                self.write_view(*val, *kind, miss);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadTypedArrayElem { ta, idx, kind, deopt } if matches!(*kind, 0 | 5 | 6 | 8) => {
+                let miss = self.alloc_deopt_stub(*deopt);
+                #[cfg(test)]
+                typed::EMITTED.set(typed::EMITTED.get() | 1);
+                self.checked_view(*ta, *idx, *kind, miss);
+                self.read_view(dst, *kind)?;
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::StoreTypedArrayElem { ta, idx, val, kind, deopt } if matches!(*kind, 0 | 5 | 6 | 8) => {
+                let miss = self.alloc_deopt_stub(*deopt);
+                #[cfg(test)]
+                typed::EMITTED.set(typed::EMITTED.get() | 2);
+                self.checked_view(*ta, *idx, *kind, miss);
+                self.write_view(*val, *kind, miss);
             }
             HirOp::StoreTaElemSilentOob { ta, idx, val, kind } => {
-                // Non-deopting TypedArray store on ARM64: resolves EPT & bounds-checks inline,
-                // silently skipping on OOB or detached buffer (exact ES semantics).
-                self.load_gp(X_SCR2, *ta);
-                self.load_gp(X_SCR3, *idx);
-                self.load_fp(D_SCR0, *val);
-                let use_jscvt = self.use_jscvt;
-                let lbl_done = self.buf.new_label();
-                {
-                    let mut a = Arm64Asm::new(&mut self.buf);
-                    a.mov_w(X_SCR2, X_SCR2);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
-                    a.ldr_w(X_SCR0, X_SCR2, 4); // len
-                    a.mov_w(X_SCR3, X_SCR3);
-                    a.cmp_w(X_SCR3, X_SCR0);
-                    a.b_cond(ArmCond::Cs, lbl_done);
-                    a.ldr_w(X_SCR0, X_SCR2, TA_OFF_EPT as u32);
-                    a.mov_imm64(X_SCR1, ibex_heap::ept_core::EPT_ARENA_BIT as u64);
-                    a.and_w(X_SCR1, X_SCR0, X_SCR1);
-                    a.cbnz_w(X_SCR1, lbl_done);
-                    a.mov_imm64(X_SCR1, ibex_heap::ept_core::EPT_INDEX_MASK as u64);
-                    a.and_w(X_SCR1, X_SCR0, X_SCR1);
-                    a.ldr_x(X_TMP, X_VM, VM_OFF_EPT_ENTRIES as u32);
-                    a.add_x_lsl(X_TMP, X_TMP, X_SCR1, 4);
-                    a.lsr_w_imm(X_SCR0, X_SCR0, ibex_heap::ept_core::EPT_GEN_SHIFT);
-                    a.cbz_w(X_SCR0, lbl_done);
-                    a.lsl_w_imm(X_SCR0, X_SCR0, 16);
-                    a.mov_imm64(X_SCR1, ibex_heap::ept_core::EPT_KIND_BUFFER as u64);
-                    a.orr_w(X_SCR0, X_SCR0, X_SCR1);
-                    a.ldr_w(X_SCR1, X_TMP, 12);
-                    a.mov_imm64(X_SCR2, 0x00FF_00FF);
-                    a.and_w(X_SCR1, X_SCR1, X_SCR2);
-                    a.cmp_w(X_SCR1, X_SCR0);
-                    a.b_cond(ArmCond::Ne, lbl_done);
-                    a.ldr_x(X_SCR0, X_TMP, 0);
-                }
-                self.load_gp(X_SCR2, *ta);
-                let mut a = Arm64Asm::new(&mut self.buf);
-                a.mov_w(X_SCR2, X_SCR2);
-                a.add_x(X_SCR2, X_CAGE, X_SCR2);
-                a.ldr_w(X_SCR1, X_SCR2, TA_OFF_BYTE_OFFSET as u32);
-                a.add_x(X_SCR2, X_SCR0, X_SCR1);
-                match *kind {
-                    8 => {
-                        a.add_x_lsl(X_SCR2, X_SCR2, X_SCR3, 3);
-                        a.str_d(D_SCR0, X_SCR2, 0);
-                    }
-                    5 | 6 => {
-                        a.add_x_lsl(X_SCR2, X_SCR2, X_SCR3, 2);
-                        emit_to_int32(&mut a, use_jscvt);
-                        a.str_w(X_SCR0, X_SCR2, 0);
-                    }
-                    0 => {
-                        a.add_x(X_SCR2, X_SCR2, X_SCR3);
-                        emit_to_int32(&mut a, use_jscvt);
-                        a.strb_w(X_SCR0, X_SCR2, 0);
-                    }
-                    _ => {}
-                }
-                a.buf.bind(lbl_done);
+                let done = self.buf.new_label();
+                self.checked_view(*ta, *idx, *kind, done);
+                self.write_view(*val, *kind, done);
+                self.buf.bind(done);
             }
             HirOp::AsciiCodeToStr { code, deopt } => {
                 let dlbl = self.alloc_deopt_stub(*deopt);
@@ -1204,13 +1145,9 @@ impl<'a> Arm64Emitter<'a> {
                     let mut a = Arm64Asm::new(&mut self.buf);
                     let lbl_false = a.buf.new_label();
                     let lbl_done = a.buf.new_label();
-                    a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                    a.and_x(X_SCR2, X_SCR0, X_SCR1);
-                    a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                    a.cmp_x(X_SCR2, X_SCR1);
+                    a.cmp_pointer_tag(X_SCR0, X_SCR2, VAL_PTAG_OBJECT);
                     a.b_cond(ArmCond::Ne, lbl_false);
-                    a.mov_w(X_SCR2, X_SCR0);
-                    a.add_x(X_SCR2, X_CAGE, X_SCR2);
+                    a.add_x_uxtw(X_SCR2, X_CAGE, X_SCR0);
                     a.ldrb_w(X_SCR1, X_SCR2, 0);
                     a.cmp_w_imm(X_SCR1, CELL_ARRAY as u32);
                     a.b_cond(ArmCond::Ne, lbl_false);
@@ -1232,15 +1169,10 @@ impl<'a> Arm64Emitter<'a> {
                 }
                 self.store_gp(dst, X_SCR0);
             }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::GuardClosureFn { val, fn_id, deopt } => self.guard_closure(*val, *fn_id, *deopt),
             HirOp::ChargeCallFuel { count, deopt } => {
-                let c = (*count).max(1) as u32;
-                let dlbl = self.alloc_deopt_stub(*deopt);
-                let mut a = Arm64Asm::new(&mut self.buf);
-                a.ldr_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
-                a.cmp_w_imm(X_SCR0, c);
-                a.b_cond(ArmCond::Ls, dlbl);
-                a.sub_w_imm(X_SCR0, X_SCR0, c);
-                a.str_w(X_SCR0, X_VM, VM_OFF_FUEL_BUDGET_LEFT as u32);
+                self.charge_call_fuel(*count, *deopt);
             }
             HirOp::F64Cmp { op, a: va, b: vb } => {
                 self.load_fp(D_SCR0, *va);
@@ -1318,52 +1250,16 @@ impl<'a> Arm64Emitter<'a> {
                 self.emit_call_helper(JitHelperId::SlowTypeof);
                 self.store_gp(dst, 0);
             }
-            HirOp::TaggedIsTypeOf { val, tag } => {
-                use ibex_bc::spec::*;
-                let negate = (*tag & TYPEOF_TAG_NEGATE) != 0;
-                let base_tag = *tag & !TYPEOF_TAG_NEGATE;
-                self.load_gp(X_SCR0, *val);
-                let mut a = Arm64Asm::new(&mut self.buf);
-                match base_tag {
-                    TYPEOF_TAG_NUMBER => {
-                        a.mov_imm64(X_SCR1, VAL_FIRST_TAG_BITS);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Cs } else { ArmCond::Cc });
-                    }
-                    TYPEOF_TAG_UNDEFINED => {
-                        a.mov_imm64(X_SCR1, VAL_ETAG_UNDEFINED);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    TYPEOF_TAG_BOOLEAN => {
-                        a.mov_imm64(X_SCR1, !1u64);
-                        a.and_x(X_SCR0, X_SCR0, X_SCR1);
-                        a.mov_imm64(X_SCR1, VAL_ETAG_FALSE);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    TYPEOF_TAG_STRING => {
-                        a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                        a.and_x(X_SCR0, X_SCR0, X_SCR1);
-                        a.mov_imm64(X_SCR1, VAL_PTAG_STRING);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    TYPEOF_TAG_IS_OBJECT => {
-                        a.mov_imm64(X_SCR1, VAL_PTAG_MASK);
-                        a.and_x(X_SCR0, X_SCR0, X_SCR1);
-                        a.mov_imm64(X_SCR1, VAL_PTAG_OBJECT);
-                        a.cmp_x(X_SCR0, X_SCR1);
-                        a.cset_w(X_SCR0, if negate { ArmCond::Ne } else { ArmCond::Eq });
-                    }
-                    _ => a.mov_imm64(X_SCR0, u64::from(negate)),
-                }
-                self.store_gp(dst, X_SCR0);
-            }
+            HirOp::TaggedIsTypeOf { val, tag } => self.type_test(dst, *val, *tag),
             HirOp::TaggedStrictEq { a: va, b: vb } | HirOp::TaggedStrictNeq { a: va, b: vb } => {
                 let is_neq = matches!(inst.op, HirOp::TaggedStrictNeq { .. });
                 self.load_gp(1, *va);
                 self.load_gp(2, *vb);
+                #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+                if self.direct_eq(*va, *vb, is_neq) {
+                    self.store_gp(dst, 0);
+                    return Ok(());
+                }
                 Arm64Asm::new(&mut self.buf).mov_x(0, X_VM);
                 self.emit_call_helper(JitHelperId::SlowStrictEq);
                 if is_neq {
@@ -1376,17 +1272,17 @@ impl<'a> Arm64Emitter<'a> {
             HirOp::TaggedIsNullish(val) => {
                 self.load_gp(X_SCR0, *val);
                 let mut a = Arm64Asm::new(&mut self.buf);
-                a.mov_imm64(X_SCR1, VAL_ETAG_UNDEFINED);
-                a.cmp_x(X_SCR0, X_SCR1);
-                a.cset_w(X_SCR2, ArmCond::Eq);
-                a.mov_imm64(X_SCR1, VAL_ETAG_NULL);
-                a.cmp_x(X_SCR0, X_SCR1);
+                a.test_nullish(X_SCR0, X_SCR1);
                 a.cset_w(X_SCR0, ArmCond::Eq);
-                a.orr_w(X_SCR0, X_SCR0, X_SCR2);
                 self.store_gp(dst, X_SCR0);
             }
             HirOp::ToTruthy(val) => {
                 self.load_gp(1, *val);
+                #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+                if self.direct_truth() {
+                    self.store_gp(dst, 0);
+                    return Ok(());
+                }
                 Arm64Asm::new(&mut self.buf).mov_x(0, X_VM);
                 self.emit_call_helper(JitHelperId::SlowToBool);
                 self.store_gp(dst, 0);
@@ -1395,15 +1291,44 @@ impl<'a> Arm64Emitter<'a> {
                 let registers = &self.hir.deopts[*deopt as usize].reg_map;
                 self.emit_fuel_check(*target_pc, registers);
             }
-            // @ref LLP 0032.001#2.2 — calling out is a planned exit,
-            // independent of speculation at the array guards.
-            HirOp::Call { deopt, .. } if self.cold_calls => {
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::TaggedInstanceOf { lhs, rhs, inline_regs: 0, deopt } => {
+                self.instance_of(dst, *lhs, *rhs, *deopt);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::LoadStr(sid) => self.load_string(dst, *sid),
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            // An unsupported operation after a step says nothing about the iterator guards.
+            HirOp::CallProp { deopt, .. } | HirOp::AllocArr { deopt, .. } if self.iterators => {
                 let miss = self.exit_stub(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
-                #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-                if self.compact_call(inst, miss) {
-                    return Ok(());
-                }
                 Arm64Asm::new(&mut self.buf).b(miss);
+            }
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            HirOp::Call { deopt, .. } | HirOp::CallProp { deopt, .. } | HirOp::Construct { deopt, .. } => {
+                self.guest_call(inst, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            HirOp::AllocObjBuf { tid, deopt } if self.direct_stores && self.cold_calls
+                && std::env::var_os("IBEX_JIT_NO_ARM_TEMPLATE").is_none() => {
+                self.allocate_template(dst, *tid, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            // @ref LLP 0032.002#2.4 — a branch can populate its cache after compilation.
+            HirOp::GetGlobalById { ic, deopt, .. }
+                if fields::enabled() && u16::from(*ic) < self.hir.num_ics
+                    && std::env::var_os("IBEX_JIT_NO_LIVE_GLOBAL").is_none()
+                    && (!self.result_branch || std::env::var_os("IBEX_JIT_NO_RESULT_GLOBAL").is_none()) => {
+                self.cached_global(dst, *ic, *deopt);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            HirOp::GetGlobalById { deopt, .. } if self.result_branch => {
+                let miss = self.exit_stub(*deopt, ibex_vm::jit_exit::JIT_EXIT_REASON_COLD_OP);
+                Arm64Asm::new(&mut self.buf).b(miss);
+            }
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            HirOp::CallBuiltinOp { bid, args, deopt, .. } if args.len() == 1
+                && *bid == ibex_vm::builtin_ids::BuiltinId::MathLog as u16 => {
+                self.unary_log(dst, args[0], *deopt);
             }
             HirOp::ArrayPushRet { deopt, .. }
             | HirOp::CallBuiltinOp { deopt, .. }
@@ -1454,9 +1379,8 @@ mod int32_tests {
 
     #[test]
     fn jscvt_is_optional_in_cross_target_code() {
-        let has_jscvt = |bytes: &[u8]| {
-            bytes.as_chunks::<4>().0.contains(&0x1e7e_0009_u32.to_le_bytes())
-        };
+        let jscvt = 0x1e7e_0009_u32.to_le_bytes();
+        let has_jscvt = |bytes: &[u8]| bytes.as_chunks::<4>().0.contains(&jscvt);
         assert!(!has_jscvt(&conversion(false)));
         assert!(has_jscvt(&conversion(true)));
         assert_eq!(crate::CompileConfig::default().aarch64_jscvt, ibex_vm::simd::has_hw_jscvt());
@@ -1490,4 +1414,9 @@ mod int32_tests {
             }
         }
     }
+}
+
+#[cfg(all(test, feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+thread_local! {
+    pub(super) static COUNTER_EMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

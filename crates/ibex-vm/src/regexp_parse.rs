@@ -11,6 +11,7 @@ pub(crate) enum Ast {
     Lit(u16),
     Dot,
     Class(CharClass),
+    Strings(crate::regexp::StringSet),
     Digit(bool),
     Word(bool),
     Space(bool),
@@ -168,6 +169,7 @@ impl Parser {
                     let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
                     let mut cc = CharClass::new(false);
                     cc.add_cp(cp, self.icase());
+                    cc.finalize_icase(self.icase(), self.unicode());
                     Ast::Class(cc)
                 } else {
                     Ast::Lit(u)
@@ -298,6 +300,9 @@ impl Parser {
     }
 
     fn parse_class(&mut self) -> Result<Ast, String> {
+        if self.flags & crate::regexp::FLAG_V != 0 {
+            return self.parse_unicode_set(0);
+        }
         self.pos += 1; // '['
         let negated = if self.peek() == Some(b'^' as u16) {
             self.pos += 1;
@@ -317,6 +322,7 @@ impl Parser {
                 if let Some(p) = pending {
                     cc.add_cp(p, icase);
                 }
+                cc.finalize_icase(icase, unicode);
                 return Ok(Ast::Class(cc));
             }
             if u == b'-' as u16
@@ -424,6 +430,11 @@ impl Parser {
             c if c == b'B' as u16 => Ok(Ast::WordBoundary(true)),
             c if c == b'p' as u16 || c == b'P' as u16 => {
                 if self.unicode() || self.peek() == Some(b'{' as u16) {
+                    if self.flags & crate::regexp::FLAG_V != 0
+                        && let Some(strings) = self.string_property(c == b'P' as u16)?
+                    {
+                        return Ok(strings.into_ast());
+                    }
                     let (prop, neg) = self.parse_unicode_property(c == b'P' as u16)?;
                     let mut cc = CharClass::new(false);
                     cc.unicode_props.push((prop, neg));
@@ -456,6 +467,7 @@ impl Parser {
                 } else {
                     let mut cc = CharClass::new(false);
                     cc.add_cp(cp, self.icase());
+                    cc.finalize_icase(self.icase(), self.unicode());
                     Ok(Ast::Class(cc))
                 }
             }
@@ -681,3 +693,5 @@ fn hex_digit(u: u16) -> Option<u32> {
         _ => None,
     }
 }
+
+mod sets;

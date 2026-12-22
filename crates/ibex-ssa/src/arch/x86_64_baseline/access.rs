@@ -676,40 +676,7 @@ fn sample_choice(
     code: &[DecodedInst],
     this_value: ibex_value::Value,
 ) -> Option<Choice> {
-    let [start, call, branch, yes, jump, no, ret] = code else {
-        return None;
-    };
-    let Op::LoadThis(this) = start.op else {
-        return None;
-    };
-    let Op::CallProp2 {
-        obj,
-        ic,
-        dst,
-        a0: 0,
-        a1: 1,
-        ..
-    } = call.op
-    else {
-        return None;
-    };
-    let Op::Ret(out) = ret.op else { return None };
-    if meta.num_params != 2
-        || obj != this
-        || this < 2
-        || dst < 2
-        || branch.op
-            != (Op::JFalse {
-                cond: dst,
-                target: no.pc,
-            })
-        || yes.op != (Op::Mov { dst: out, src: 0 })
-        || no.op != (Op::Mov { dst: out, src: 1 })
-        || jump.op != (Op::Jmp { target: ret.pc })
-        || std::env::var_os("IBEX_JIT_NO_CHOOSE").is_some()
-    {
-        return None;
-    }
+    let (ic, _) = crate::arch::leaf::selector(meta, code)?;
     let method = ObjectSlot::own(vm, module, id, ic)?;
     // A closure stores its named properties on a separate ordinary object.
     // Sample only the target ID. Generated code reloads the live method.
@@ -737,44 +704,15 @@ fn sample_choice(
 }
 
 fn comparator(vm: &Vm, module: u32, child: u32) -> Option<(u16, ObjectSlot, ObjectSlot, Cc)> {
-    let view = vm.modules.get(module as usize)?.view();
-    let callee = view.function_meta(child)?;
-    if callee.flags != 0 || callee.num_params != 2 || callee.num_upvalues != 0 {
-        return None;
-    }
-    let (slots, body) = verified_leaf(vm, module, child)?;
-    let [left, right, cmp, last] = body.as_slice() else {
-        return None;
-    };
-    let Op::GetById {
-        obj: 0,
-        ic: li,
-        dst: l,
-        ..
-    } = left.op
-    else {
-        return None;
-    };
-    let Op::GetById {
-        obj: 1,
-        ic: ri,
-        dst: r,
-        ..
-    } = right.op
-    else {
-        return None;
-    };
-    let (cc, output, x, y) = match cmp.op {
-        Op::Lt { dst, a, b } => (Cc::L, dst, a, b),
-        Op::Gt { dst, a, b } => (Cc::G, dst, a, b),
-        Op::Le { dst, a, b } => (Cc::Le, dst, a, b),
-        Op::Ge { dst, a, b } => (Cc::Ge, dst, a, b),
+    use crate::hir::CmpOp;
+    let (slots, li, ri, op) = crate::arch::leaf::compare_fields(vm, module, child)?;
+    let cc = match op {
+        CmpOp::Lt => Cc::L,
+        CmpOp::Le => Cc::Le,
+        CmpOp::Gt => Cc::G,
+        CmpOp::Ge => Cc::Ge,
         _ => return None,
     };
-    // The first read must leave the second argument intact.
-    if li == ri || l == 1 || l == r || (x, y) != (l, r) || last.op != Op::Ret(output) {
-        return None;
-    }
     let lhs = ObjectSlot::own(vm, module, child, li)?;
     let rhs = ObjectSlot::own(vm, module, child, ri)?;
     Some((slots, lhs, rhs, cc))

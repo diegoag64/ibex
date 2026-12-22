@@ -2,28 +2,72 @@
 //!
 //! Organizes host operations into pay-for-what-you-use feature modules:
 //! - Always in `cli`: `event_loop`, `proc_ops`, `fs_ops`
-//! - `#[cfg(feature = "zlib")]`: `zlib_ops` (`node:zlib` over already-linked `flate2`)
+//! - `#[cfg(feature = "zlib")]`: `zlib_ops` (gzip, deflate, Brotli and Zstandard)
 //! - `#[cfg(feature = "crypto")]`: `crypto_ops` (`node:crypto` + `ibex-web-core/subtle-crypto`)
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
+mod bytes;
+mod child_io;
+mod ports;
+#[cfg(any(feature = "builder", feature = "wasm"))]
+mod native_state;
+#[cfg(unix)]
+mod ipc;
+#[cfg(unix)]
+pub use ipc::capture_parent_channel;
+mod child_ops;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod os_ops;
+#[cfg(feature = "workers")]
+mod workers;
+#[cfg(feature = "workers")]
+pub use workers::install_source_host;
+#[cfg(all(feature = "builder", not(feature = "workers")))]
+pub use source_loader::install_source_host;
+pub(crate) mod constants;
 #[cfg(feature = "crypto")]
 pub mod crypto_ops;
+#[cfg(all(feature = "net", unix))]
+mod dns_ops;
+#[cfg(feature = "net")]
+mod dgram_ops;
 pub mod event_loop;
+mod fs_io;
 pub mod fs_ops;
+mod fs_watch;
+#[cfg(feature = "net")]
+mod http_client_ops;
+#[cfg(feature = "net")]
+mod http2_ops;
 #[cfg(feature = "net")]
 pub mod http_server_ops;
 #[cfg(feature = "net")]
 pub mod net_ops;
+#[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+mod node_api;
 pub mod proc_ops;
 #[cfg(windows)]
 mod windows_console;
+mod time_zone;
+mod strings;
+#[cfg(feature = "builder")]
+mod source_loader;
+#[cfg(feature = "builder")]
+mod script_context;
+#[cfg(feature = "wasm")]
+mod wasm;
+#[cfg(feature = "wasm")]
+pub use wasm::install as install_wasm;
+#[cfg(feature = "net")]
+mod tcp_ops;
+#[cfg(feature = "builder")]
+pub use source_loader::{install_command_loader, install_source_loader, install_source_loader_with_preloads, install_test_loader};
 #[cfg(feature = "sqlite")]
 pub mod sqlite_ops;
 #[cfg(feature = "net")]
 pub mod ws_ops;
 #[cfg(feature = "zlib")]
 pub mod zlib_ops;
-
 use crate::vfs::EmbeddedVfs;
 use event_loop::{EventLoop, HostEvent, attach_signal_bridge, ignore_sigpipe_once};
 use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, ElementsKind, TypedArrayCell, TypedArrayKind};
@@ -61,7 +105,7 @@ pub struct EmbeddedHostConfig {
     /// Allow spawning the fd-0 stdin reader thread (`false` when parent owns TTY;
     /// `true` when fd 0 is piped and parent opened `/dev/tty` for interactive input).
     pub allow_stdin: bool,
-    /// Allow `process.stdin.setRawMode` to change terminal input mode (`false` when parent owns TTY).
+    /// Allow `process.stdin.setRawMode` to mutate `termios` (`false` when parent owns TTY).
     pub allow_raw_mode: bool,
     /// Install raw `SIGINT`/`SIGTERM` signal bridge (`false` when parent owns signals/RawGuard).
     pub install_signal_bridge: bool,
@@ -73,28 +117,31 @@ pub struct EmbeddedHostConfig {
     pub on_invalidate: Option<InvalidateHook>,
 }
 
+static CLI_CONSOLE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_console.ibc"));
+static CLI_STACK_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_stack.ibc"));
+static CLI_ASYNC_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_async.ibc"));
+static CLI_CLONE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_clone.ibc"));
+static CLI_STREAMS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_streams.ibc"));
+static CLI_ENV_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_env.ibc"));
 static CLI_CORE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_core.ibc"));
-static CLI_FS_PATH_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_path.ibc"));
 static CLI_UTILS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_utils.ibc"));
-#[cfg(any(feature = "zlib", feature = "crypto"))]
+#[cfg(feature = "crypto")]
 static CLI_EXTRAS_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_extras.ibc"));
 #[cfg(feature = "sqlite")]
 static CLI_SQLITE_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_sqlite.ibc"));
-#[cfg(feature = "net")]
-static CLI_HTTP_SERVER_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_server.ibc"));
 
 thread_local! {
     pub(crate) static CLI_ARGV: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     pub(crate) static START_INSTANT: RefCell<Option<Instant>> = const { RefCell::new(None) };
     pub(crate) static EXPLICIT_EXIT: RefCell<Option<i32>> = const { RefCell::new(None) };
     pub(crate) static EVENT_LOOP: RefCell<EventLoop> = RefCell::new(EventLoop::new());
-    pub(crate) static EMBEDDED_VFS: RefCell<EmbeddedVfs> = RefCell::new(EmbeddedVfs::new());
+    pub(crate) static EMBEDDED_VFS: RefCell<Arc<EmbeddedVfs>> = RefCell::new(Arc::new(EmbeddedVfs::new()));
     pub(crate) static EMBEDDED_CONFIG: RefCell<Option<EmbeddedHostConfig>> = const { RefCell::new(None) };
 }
 
 /// Mount an [`EmbeddedVfs`] for transparent `node:fs` reads inside this process.
 pub fn set_embedded_vfs(vfs: EmbeddedVfs) {
-    EMBEDDED_VFS.with(|cell| *cell.borrow_mut() = vfs);
+    EMBEDDED_VFS.with(|cell| *cell.borrow_mut() = Arc::new(vfs));
 }
 
 /// Return freed small/medium malloc magazines back to OS footprint accounting on sustained idle
@@ -120,101 +167,111 @@ fn purge_allocator_pages() {
     }
 }
 
-fn reset_event_loop(vm: &mut Vm, install_signals: bool) {
-    EVENT_LOOP.with(|el| el.borrow_mut().reset());
-    let intr = vm.interrupt_handle().cloned().unwrap_or_else(|| {
-        let h = ibex_vm::InterruptHandle::new();
-        vm.set_interrupt_handle(Some(h.clone()));
-        h
-    });
-    if install_signals && !cfg!(windows) {
-        attach_signal_bridge(EVENT_LOOP.with(|el| el.borrow().sender()), intr);
-    }
-}
-
 /// Handle returned by [`install_cli_host`] or [`attach_restored_cli_host`].
 pub struct CliHostHandle {
-    #[cfg(windows)]
-    _signals: Option<windows_console::SignalBridge>,
     root_idx: usize,
     #[cfg_attr(not(feature = "net"), allow(dead_code))]
     http_server_root_idx: Option<usize>,
     idle_since: Cell<Option<Instant>>,
     last_idle_ext_epoch: Cell<u64>,
+    #[cfg(windows)]
+    _signals: Option<windows_console::SignalBridge>,
+    last_registry_major: Cell<u64>,
 }
 
 impl Drop for CliHostHandle {
     fn drop(&mut self) {
         let _ = EVENT_LOOP.try_with(|el| {
             if let Ok(mut el) = el.try_borrow_mut() {
-                el.shutdown_http_servers();
+                el.ports.clear();
+                el.broadcasts = Default::default();
+                el.children.clear();
+                #[cfg(unix)]
+                el.channels.clear();
+                el.watches = Default::default();
+                el.shutdown_network();
             }
         });
+        #[cfg(feature = "workers")]
+        workers::shutdown();
     }
 }
 
 impl CliHostHandle {
-    fn new(root_idx: usize, http_server_root_idx: Option<usize>, _install_signals: bool) -> Self {
+    fn new(root_idx: usize, http_server_root_idx: Option<usize>, _signals:bool) -> Self {
         Self {
-            #[cfg(windows)]
-            _signals: if _install_signals {
-                EVENT_LOOP.with(|el| {
-                    let el = el.borrow();
-                    el.console.attach_signals(el.sender())
-                })
-            } else {
-                None
-            },
             root_idx,
             http_server_root_idx,
             idle_since: Cell::new(None),
             last_idle_ext_epoch: Cell::new(0),
+            #[cfg(windows)]
+            _signals: if _signals { EVENT_LOOP.with_borrow(|el|el.console.attach_signals(el.sender())) } else {None},
+            last_registry_major: Cell::new(0),
         }
     }
 
     /// Drive the unified single-threaded EventLoop until all `ref`'d timers, streaming `stdin`,
-    /// async child processes, and in-flight `fetch()` requests complete.
+    /// async child processes, sockets, servers and in-flight `fetch()` requests complete.
     pub fn run_until_idle(&self, vm: &mut Vm) -> Result<(), VmError> {
+        EVENT_LOOP.with_borrow_mut(|el| {
+            el.loop_start_ms.get_or_insert_with(|| vm.perf_now_ms());
+        });
         const IDLE_RECLAIM_DELAY: Duration = Duration::from_millis(250);
         const IDLE_RECLAIM_THRESHOLD_BYTES: usize = 256 * 1024;
 
         loop {
-            // 1. Drain microtasks first
-            vm.drain_microtasks()?;
+            #[cfg(feature = "workers")]
+            workers::checkpoint(vm)?;
+            // 1. Finish the previous turn before selecting timers.
+            self.drain_jobs(vm)?;
 
-            // 2. Fire all due timers
-            let due = EVENT_LOOP.with(|el| el.borrow_mut().pop_due_timers());
+            // @ref LLP 0019.003#4-scheduling — an unref'ed immediate
+            // alone cannot start a turn, even if its deadline has passed.
+            let due = if has_active_work(vm) {
+                EVENT_LOOP.with(|el| el.borrow_mut().pop_due_timers())
+            } else {
+                Vec::new()
+            };
             let mut progressed = !due.is_empty();
             for id in due {
                 self.call_hook(vm, "onTimer", &[Value::from_f64(id as f64)])?;
-                vm.drain_microtasks()?;
+                self.drain_jobs(vm)?;
             }
 
-            // 3. Drain all queued HostEvents without blocking.
+            // 3. Bound each burst so continuously ready sockets cannot starve timers.
             // Pull one event at a time so each chunk/message runs its microtask handler
             // (and releases short-lived external buffers) before allocating the next chunk.
-            while let Some(ev) = EVENT_LOOP.with(|el| el.borrow().try_recv_event()) {
+            for _ in 0..64 {
+                let Some(ev) = EVENT_LOOP.with(|el| el.borrow().try_recv_event()) else {
+                    break;
+                };
                 progressed = true;
-                self.dispatch_event(vm, ev)?;
-                vm.drain_microtasks()?;
+                self.dispatch_turn(vm, ev)?;
             }
 
+            #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+            let progressed = node_api::pump(self, vm)? || progressed;
             if progressed {
                 self.idle_since.set(None);
             }
-
             // 4. Exit when no active handles remain
-            let active = EVENT_LOOP.with(|el| el.borrow().has_active_work());
+            let mut active = has_active_work(vm);
+            if self.sweep_weak_refs(vm, !active)? {
+                self.drain_jobs(vm)?;
+                active = has_active_work(vm);
+            }
             if !active {
                 let code = self.exit_code(vm);
-                let _ = self.call_hook(vm, "onBeforeExit", &[Value::from_f64(code as f64)]);
-                vm.drain_microtasks()?;
-                let still_active = EVENT_LOOP.with(|el| el.borrow().has_active_work());
+                self.call_hook(vm, "onBeforeExit", &[Value::from_f64(code as f64)])?;
+                self.drain_jobs(vm)?;
+                let still_active = has_active_work(vm);
                 if !still_active {
                     let final_code = self.exit_code(vm);
-                    let _ = self.call_hook(vm, "onExit", &[Value::from_f64(final_code as f64)]);
-                    return Ok(());
+                    // Exit listeners often perform final assertions. Surface a throw
+                    // just like a failure in any other synchronous host callback.
+                    return self.call_hook(vm, "onExit", &[Value::from_f64(final_code as f64)]);
                 }
+                EVENT_LOOP.with_borrow_mut(|el| el.resume_broadcasts());
                 continue;
             }
 
@@ -253,67 +310,88 @@ impl CliHostHandle {
                 };
                 if let Some(ev) = ev {
                     self.idle_since.set(None);
-                    self.dispatch_event(vm, ev)?;
-                    vm.drain_microtasks()?;
+                    self.dispatch_turn(vm, ev)?;
                 }
             }
         }
     }
 
-    fn dispatch_event(&self, vm: &mut Vm, ev: HostEvent) -> Result<(), VmError> {
+    /// @ref LLP 0019.003#48-standalone-finalizers — use the same between-turn
+    /// weak pass as native resources. Registration alone never keeps a loop alive.
+    fn sweep_weak_refs(&self, vm: &mut Vm, idle: bool) -> Result<bool, VmError> {
+        #[cfg(any(feature = "builder", feature = "wasm"))]
+        let native_sweep = native_state::NativeState::sweep(vm, idle)?;
+        #[cfg(not(any(feature = "builder", feature = "wasm")))]
+        let native_sweep = false;
+        let epoch = vm.reclaim_telemetry().3;
+        if !idle && !native_sweep && epoch == self.last_registry_major.get() {
+            return Ok(false);
+        }
+        self.last_registry_major.set(epoch);
+        let atom = vm.roots.atoms.intern("onFinalize");
+        if !get_prop_by_atom(vm, vm.root_at(self.root_idx), atom).is_object() {
+            return Ok(native_sweep);
+        }
+        if !native_sweep {
+            vm.clear_weak_refs()?;
+            self.last_registry_major.set(vm.reclaim_telemetry().3);
+        }
+        self.call_hook(vm, "onFinalize", &[])?;
+        Ok(true)
+    }
+
+    fn dispatch_turn(&self, vm: &mut Vm, ev: HostEvent) -> Result<(), VmError> {
         match ev {
             HostEvent::StdinChunk(bytes) => {
                 let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
-                let result = self.call_hook(vm, "onStdinChunk", &[v]);
-                #[cfg(windows)]
-                EVENT_LOOP.with(|el| el.borrow().console.resume_reader());
-                result
+                self.call_hook(vm, "onStdinChunk", &[v])
             }
+            #[cfg(feature = "workers")]
+            HostEvent::Worker(event) => workers::deliver(self, vm, event),
+            HostEvent::MessagePort(id) => self.call_hook(vm, "onPortEvent", &[Value::from_f64(id as f64)]),
+            HostEvent::Broadcast => ports::deliver_broadcast(self, vm),
+            HostEvent::Fs(event) => fs_ops::deliver(self, vm, *event),
+            #[cfg(feature = "crypto")]
+            HostEvent::Crypto(id, result) => crypto_ops::deliver(self, vm, id, result),
+            HostEvent::FsWatch(event) => fs_watch::deliver(self, vm, *event),
             HostEvent::StdinEof => {
                 EVENT_LOOP.with(|el| el.borrow_mut().mark_stdin_eof());
                 self.call_hook(vm, "onStdinEof", &[])
             }
-            HostEvent::ChildStdout(id, bytes) => {
-                let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
-                self.call_hook(
-                    vm,
-                    "onChildEvent",
-                    &[Value::from_f64(id as f64), Value::from_f64(1.0), v],
-                )
+            #[cfg(unix)]
+            HostEvent::Ipc(id, event) => ipc::deliver(self, vm, id, event),
+            HostEvent::ChildRead(id, fd, bytes) => {
+                let data = if bytes.is_empty() {
+                    Value::NULL
+                } else {
+                    alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?
+                };
+                self.call_hook(vm, "onChildEvent", &[
+                    Value::from_f64(id as f64), Value::from_f64(fd as f64), data,
+                ])
             }
-            HostEvent::ChildStderr(id, bytes) => {
-                let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
-                self.call_hook(
-                    vm,
-                    "onChildEvent",
-                    &[Value::from_f64(id as f64), Value::from_f64(2.0), v],
-                )
+            HostEvent::ChildWritten(id, fd, error) => {
+                child_ops::finish_write(id, fd);
+                let result = error.map_or(Value::NULL, |kind| throw_errno(vm, &kind.into(), "write", None));
+                self.call_hook(vm, "onChildEvent", &[
+                    Value::from_f64(id as f64), Value::from_f64(-(fd as f64)), result,
+                ])
             }
-            HostEvent::ChildExit(id, code) => {
-                EVENT_LOOP.with(|el| el.borrow_mut().children.remove(&id));
-                self.call_hook(
-                    vm,
-                    "onChildEvent",
-                    &[
-                        Value::from_f64(id as f64),
-                        Value::from_f64(3.0),
-                        Value::from_f64(code as f64),
-                    ],
-                )
-            }
-            HostEvent::ChildError(id, msg) => {
-                EVENT_LOOP.with(|el| el.borrow_mut().children.remove(&id));
-                let v = alloc_str_val(vm, &msg).map_err(|_| VmError::OutOfMemory)?;
-                self.call_hook(
-                    vm,
-                    "onChildEvent",
-                    &[Value::from_f64(id as f64), Value::from_f64(4.0), v],
-                )
-            }
+            HostEvent::ChildExit(id, code) => self.call_hook(vm, "onChildEvent", &[
+                Value::from_f64(id as f64), Value::from_f64(3.0), Value::from_f64(code as f64),
+            ]),
             HostEvent::Signal(sig) => {
                 let v = alloc_str_val(vm, sig).map_err(|_| VmError::OutOfMemory)?;
                 self.call_hook(vm, "onSignal", &[v])
             }
+            #[cfg(feature = "net")]
+            HostEvent::Tcp(ev) => tcp_ops::deliver(self, vm, ev),
+            #[cfg(feature = "net")]
+            HostEvent::Datagram(ev) => dgram_ops::deliver(self, vm, ev),
+            #[cfg(feature = "net")]
+            HostEvent::Http2(ev) => http2_ops::deliver(self, vm, ev),
+            #[cfg(all(feature = "net", unix))]
+            HostEvent::Dns(ev) => dns_ops::deliver(vm, ev),
             #[cfg(feature = "net")]
             HostEvent::Net(net_ev) => net_ops::handle_net_event(vm, net_ev),
             #[cfg(feature = "net")]
@@ -322,8 +400,20 @@ impl CliHostHandle {
             HostEvent::HttpServer(srv_ev) => {
                 http_server_ops::handle_http_server_event(vm, self.http_server_root_idx, srv_ev)
             }
+            #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+            HostEvent::NativeWork(id) => node_api::complete(vm, id),
+            // @ref LLP 0019.003#4-scheduling — the preceding turn already
+            // drained jobs. A flush only releases the loop's liveness count.
+            #[cfg(feature = "net")]
+            HostEvent::HttpResponseFlushed => {
+                EVENT_LOOP.with_borrow_mut(|el| {
+                    el.in_flight_http_requests = el.in_flight_http_requests.saturating_sub(1);
+                });
+                return Ok(());
+            }
             HostEvent::Wake => Ok(()),
-        }
+        }?;
+        self.drain_jobs(vm)
     }
 
     /// Clone a sender for waking or posting events into this thread's `EventLoop`.
@@ -336,15 +426,17 @@ impl CliHostHandle {
     ///
     /// Returns `Ok(true)` if any timer, microtask, or event was processed.
     pub fn pump_once(&self, vm: &mut Vm, wait: Option<Duration>) -> Result<bool, VmError> {
-        vm.drain_microtasks()?;
-
+        EVENT_LOOP.with_borrow_mut(|el| {
+            el.loop_start_ms.get_or_insert_with(|| vm.perf_now_ms());
+        });
+        self.drain_jobs(vm)?;
         let mut progressed = false;
         let due = EVENT_LOOP.with(|el| el.borrow_mut().pop_due_timers());
         if !due.is_empty() {
             progressed = true;
             for id in due {
                 self.call_hook(vm, "onTimer", &[Value::from_f64(id as f64)])?;
-                vm.drain_microtasks()?;
+                self.drain_jobs(vm)?;
             }
         }
 
@@ -352,32 +444,65 @@ impl CliHostHandle {
         if !queued.is_empty() {
             progressed = true;
             for ev in queued {
-                self.dispatch_event(vm, ev)?;
-                vm.drain_microtasks()?;
+                self.dispatch_turn(vm, ev)?;
             }
         }
-
+        #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+        let mut progressed = node_api::pump(self, vm)? || progressed;
         if !progressed
             && let Some(max_wait) = wait
             && let Some(ev) = EVENT_LOOP.with(|el| el.borrow_mut().wait_next_bounded(max_wait))
         {
             progressed = true;
-            self.dispatch_event(vm, ev)?;
-            vm.drain_microtasks()?;
+            self.dispatch_turn(vm, ev)?;
         }
 
         Ok(progressed)
     }
 
+    /// @ref LLP 0019.003#4-scheduling — each host callback ends a turn. A promise
+    /// reaction can enqueue ticks, and those ticks can in turn schedule more jobs.
+    pub fn drain_jobs(&self, vm: &mut Vm) -> Result<(), VmError> {
+        self.call_hook(vm, "drainTicks", &[])?;
+        loop {
+            vm.drain_microtasks()?;
+            if self.invoke_hook(vm, "drainTicks", &[Value::TRUE])?.as_bool() == Some(true) {
+                continue;
+            }
+            // A tick can still attach a catch. After each batch of reports
+            // give ticks and reactions the same opportunity before timers.
+            let reported = vm.drain_rejection_events(|vm, promise, reason, context| {
+                let handled = Value::from_bool(reason.is_none());
+                let args = [promise, handled, reason.unwrap_or(Value::UNDEFINED), context];
+                self.call_hook(vm, "onRejection", &args)
+            })?;
+            if !reported {
+                #[cfg(feature = "builder")]
+                vm.finish_gc_job();
+                return Ok(());
+            }
+            self.call_hook(vm, "drainTicks", &[])?;
+        }
+    }
+
+    /// Inline entries lack the source loader that normally installs execArgv.
+    pub fn runtime_flags(&self, vm: &mut Vm, flags: &[String]) -> Result<(), VmError> {
+        let args = alloc_str_array(vm, flags).map_err(|_| VmError::OutOfMemory)?;
+        self.call_hook(vm, "runtimeFlags", &[args])
+    }
+
     fn call_hook(&self, vm: &mut Vm, name: &str, args: &[Value]) -> Result<(), VmError> {
+        self.invoke_hook(vm, name, args).map(|_| ())
+    }
+
+    fn invoke_hook(&self, vm: &mut Vm, name: &str, args: &[Value]) -> Result<Value, VmError> {
         let obj = vm.root_at(self.root_idx);
         let atom = vm.roots.atoms.intern(name);
         let fn_val = get_prop_by_atom(vm, obj, atom);
         if !fn_val.is_object() {
-            return Ok(());
+            return Ok(Value::UNDEFINED);
         }
         vm.call_value(fn_val, Value::UNDEFINED, args)
-            .map(|_| ())
             .map_err(|exc| VmError::Thrown(vm.format_value(exc)))
     }
 
@@ -400,8 +525,12 @@ impl CliHostHandle {
         EXPLICIT_EXIT.with(|c| *c.borrow())
     }
 
-    /// Reject `--snapshot` capture if any live EventLoop handles exist.
+    /// Reject `--snapshot` capture if any live host handles exist.
     pub fn check_snapshot_clean() -> Result<(), String> {
+        #[cfg(feature = "sqlite")]
+        if sqlite_ops::has_open_databases() {
+            return Err("cannot capture --snapshot with an open SQLite database".into());
+        }
         EVENT_LOOP.with(|el| el.borrow().check_snapshot_clean())
     }
 }
@@ -432,13 +561,23 @@ fn attach_restored_cli_host_inner(
     argv: Vec<String>,
     embedded: Option<EmbeddedHostConfig>,
 ) -> Result<CliHostHandle, VmError> {
-    let install_signals = embedded.as_ref().is_none_or(|c| c.install_signal_bridge);
+    crate::capabilities::start_host()?;
+    if embedded.is_none() {
+        vm.enable_rejection_events();
+    }
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
+        && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
+        && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
     let has_invalidate = embedded.as_ref().is_some_and(|c| c.on_invalidate.is_some());
     EMBEDDED_CONFIG.with(|cell| *cell.borrow_mut() = embedded);
 
     ignore_sigpipe_once();
     fs_ops::reset_fd_table();
+    #[cfg(feature = "crypto")]
+    crypto_ops::reset();
+    #[cfg(feature = "zlib")]
+    zlib_ops::reset();
     #[cfg(feature = "sqlite")]
     sqlite_ops::reset_sqlite_conns();
     #[cfg(feature = "net")]
@@ -446,7 +585,19 @@ fn attach_restored_cli_host_inner(
     CLI_ARGV.with(|cell| *cell.borrow_mut() = argv);
     START_INSTANT.with(|cell| *cell.borrow_mut() = Some(Instant::now()));
     EXPLICIT_EXIT.with(|cell| *cell.borrow_mut() = None);
-    reset_event_loop(vm, install_signals);
+    let tx = EVENT_LOOP.with(|el| {
+        let mut el = el.borrow_mut();
+        el.reset();
+        el.sender()
+    });
+    let intr = vm.interrupt_handle().cloned().unwrap_or_else(|| {
+        let h = ibex_vm::InterruptHandle::new();
+        vm.set_interrupt_handle(Some(h.clone()));
+        h
+    });
+    if install_signals {
+        attach_signal_bridge(tx, intr);
+    }
     if let Some(sink) = output_sink {
         vm.host_env.console = Some(HostConsole::new(move |level, msg| {
             let is_err = matches!(level, ConsoleLevel::Warn | ConsoleLevel::Error);
@@ -487,11 +638,7 @@ fn attach_restored_cli_host_inner(
     vm.call_value(refresh_fn, Value::UNDEFINED, &[])
         .map_err(|exc| VmError::Thrown(vm.format_value(exc)))?;
     vm.sync_state_from_heap();
-    Ok(CliHostHandle::new(
-        root_idx,
-        http_server_root_idx,
-        install_signals,
-    ))
+    Ok(CliHostHandle::new(root_idx, http_server_root_idx,install_signals))
 }
 
 fn inflate_shim_ibc(raw: &[u8]) -> Result<Vec<u8>, VmError> {
@@ -553,18 +700,10 @@ pub fn install_cli_host(
     enable_web_fetch: bool,
     lockdown: bool,
 ) -> Result<CliHostHandle, VmError> {
-    install_cli_host_with_net_profile(
-        vm,
-        argv,
-        enable_web_fetch,
-        cfg!(feature = "crypto"),
-        cfg!(feature = "net") && enable_web_fetch,
-        lockdown,
-    )
+    install_cli_host_with_profile(vm, argv, enable_web_fetch, cfg!(feature = "crypto"), lockdown)
 }
 
-/// Install CLI host matching a specific target stub profile (used by `ibex-build --snapshot` so
-/// captured `IBS0` snapshots only reference dispatchers compiled into the chosen target stub).
+/// Install the compiled-in features of the local runner with optional crypto.
 pub fn install_cli_host_with_profile(
     vm: &mut Vm,
     argv: Vec<String>,
@@ -572,19 +711,43 @@ pub fn install_cli_host_with_profile(
     enable_crypto: bool,
     lockdown: bool,
 ) -> Result<CliHostHandle, VmError> {
-    install_cli_host_inner(
-        vm,
-        argv,
-        enable_web_fetch,
-        enable_crypto,
-        cfg!(feature = "net") && enable_web_fetch,
-        lockdown,
-        InstallMode::Native,
-    )
+    let net = cfg!(feature = "net") && enable_web_fetch;
+    install_cli_host_with_net_profile(vm, argv, enable_web_fetch, enable_crypto, net, lockdown)
 }
 
-/// Like [`install_cli_host_with_profile`], explicitly gating `+net` (`fetch`, `WebSocket`,
-/// `Ibex.serve`) so `--profile cli|crypto` snapshots never leak `+net` globals (`LLP 0019.002` §4.4).
+struct HostFeatures {
+    source: bool,
+    crypto: bool,
+    net: bool,
+    sqlite: bool,
+}
+
+/// @ref LLP 0019.003#3-built-in-identity-and-discovery — snapshot only the target stub's built-ins.
+#[cfg(feature = "builder")]
+pub fn install_snapshot_host(
+    vm: &mut Vm,
+    enable_web_fetch: bool,
+    profile: crate::bundler::StubProfile,
+    lockdown: bool,
+    windows_paths: bool,
+) -> Result<CliHostHandle, VmError> {
+    use crate::bundler::StubProfile;
+    let features = HostFeatures {
+        source: false,
+        crypto: matches!(
+            profile,
+            StubProfile::Crypto | StubProfile::Net | StubProfile::Sqlite
+        ),
+        net: matches!(profile, StubProfile::Net | StubProfile::Sqlite),
+        sqlite: profile == StubProfile::Sqlite,
+    };
+    proc_ops::SNAPSHOT_WINDOWS.set(Some(windows_paths));
+    let result=install_cli_host_inner(vm, Vec::new(), enable_web_fetch, features, lockdown, None);
+    proc_ops::SNAPSHOT_WINDOWS.set(None);
+    result
+}
+
+/// Like [`install_cli_host_with_profile`], explicitly gating networking.
 pub fn install_cli_host_with_net_profile(
     vm: &mut Vm,
     argv: Vec<String>,
@@ -597,10 +760,14 @@ pub fn install_cli_host_with_net_profile(
         vm,
         argv,
         enable_web_fetch,
-        enable_crypto,
-        enable_net,
+        HostFeatures {
+            crypto: enable_crypto,
+            net: enable_net,
+            source: false,
+            sqlite: cfg!(feature = "sqlite"),
+        },
         lockdown,
-        InstallMode::Native,
+        None,
     )
 }
 
@@ -618,10 +785,14 @@ pub fn install_cli_host_embedded(
         vm,
         argv,
         enable_web_fetch,
-        enable_crypto,
-        cfg!(feature = "net") && enable_web_fetch,
+        HostFeatures {
+            crypto: enable_crypto,
+            net: cfg!(feature = "net") && enable_web_fetch,
+            source: false,
+            sqlite: cfg!(feature = "sqlite"),
+        },
         lockdown,
-        InstallMode::Embedded(embedded),
+        Some(embedded),
     )
 }
 
@@ -651,55 +822,50 @@ fn install_tui_global(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     Ok(())
 }
 
-enum InstallMode {
-    Native,
-    Embedded(EmbeddedHostConfig),
-    Snapshot { windows_paths: bool },
-}
-
-/// Bind node:path before snapshot evaluation copies named imports into the heap.
-pub fn install_snapshot_host(
-    vm: &mut Vm,
-    enable_web_fetch: bool,
-    enable_crypto: bool,
-    enable_net: bool,
-    lockdown: bool,
-    windows_paths: bool,
-) -> Result<CliHostHandle, VmError> {
-    install_cli_host_inner(
-        vm,
-        Vec::new(),
-        enable_web_fetch,
-        enable_crypto,
-        enable_net,
-        lockdown,
-        InstallMode::Snapshot { windows_paths },
-    )
+fn bind_cli_global(vm: &mut Vm, name: &str, value: Value) -> Result<(), VmError> {
+    let atom = vm.roots.atoms.intern(name);
+    let global = vm.roots.intrinsics.global_obj;
+    ibex_vm::object::put_own_prop_with_attrs(vm, global, atom, value, ibex_vm::shape::PROP_NON_ENUM)
+        .map_err(|_| VmError::OutOfMemory)
 }
 
 fn install_cli_host_inner(
     vm: &mut Vm,
     argv: Vec<String>,
     enable_web_fetch: bool,
-    enable_crypto: bool,
-    enable_net: bool,
+    features: HostFeatures,
     lockdown: bool,
-    mode: InstallMode,
+    embedded: Option<EmbeddedHostConfig>,
 ) -> Result<CliHostHandle, VmError> {
-    // Snapshot evaluation never pumps the event loop. Restore rebinds the listeners.
-    let capturing = cfg!(windows) && matches!(mode, InstallMode::Snapshot { .. });
-    let (embedded, windows_paths) = match mode {
-        InstallMode::Native => (None, cfg!(windows)),
-        InstallMode::Embedded(config) => (Some(config), cfg!(windows)),
-        InstallMode::Snapshot { windows_paths } => (None, windows_paths),
+    crate::capabilities::start_host()?;
+    let HostFeatures {
+        source,
+        crypto: enable_crypto,
+        net: enable_net,
+        sqlite: enable_sqlite,
+    } = features;
+    #[cfg(not(feature = "sqlite"))]
+    let _ = enable_sqlite;
+    let standalone = embedded.is_none();
+    #[cfg(feature = "workers")]
+    let embedded = if workers::is_worker() {
+        Some(EmbeddedHostConfig::default())
+    } else {
+        embedded
     };
-    let install_signals = !capturing && embedded.as_ref().is_none_or(|c| c.install_signal_bridge);
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
+        && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
+        && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
     let has_invalidate = embedded.as_ref().is_some_and(|c| c.on_invalidate.is_some());
     EMBEDDED_CONFIG.with(|cell| *cell.borrow_mut() = embedded);
 
     ignore_sigpipe_once();
     fs_ops::reset_fd_table();
+    #[cfg(feature = "crypto")]
+    crypto_ops::reset();
+    #[cfg(feature = "zlib")]
+    zlib_ops::reset();
     #[cfg(feature = "sqlite")]
     sqlite_ops::reset_sqlite_conns();
     #[cfg(feature = "net")]
@@ -707,7 +873,19 @@ fn install_cli_host_inner(
     CLI_ARGV.with(|cell| *cell.borrow_mut() = argv);
     START_INSTANT.with(|cell| *cell.borrow_mut() = Some(Instant::now()));
     EXPLICIT_EXIT.with(|cell| *cell.borrow_mut() = None);
-    reset_event_loop(vm, install_signals);
+    let tx = EVENT_LOOP.with(|el| {
+        let mut el = el.borrow_mut();
+        el.reset();
+        el.sender()
+    });
+    let intr = vm.interrupt_handle().cloned().unwrap_or_else(|| {
+        let h = ibex_vm::InterruptHandle::new();
+        vm.set_interrupt_handle(Some(h.clone()));
+        h
+    });
+    if install_signals {
+        attach_signal_bridge(tx, intr);
+    }
     if let Some(sink) = output_sink {
         vm.host_env.console = Some(HostConsole::new(move |level, msg| {
             let is_err = matches!(level, ConsoleLevel::Warn | ConsoleLevel::Error);
@@ -740,26 +918,95 @@ fn install_cli_host_inner(
     #[cfg(not(feature = "crypto"))]
     let _ = enable_crypto;
 
+    let mod_id = register_named_external_native(vm, "ibex-standalone/cli", dispatch_cli_host);
+    // Wrap only the default stdio sink before console is frozen.
+    if vm.host_env.console.is_none() && vm.print_sink.is_none() {
+        proc_ops::install_console(vm, standalone, mod_id)?;
+    }
+    // @ref LLP 0019.003#3-built-in-identity-and-discovery — install the standalone
+    // stack accessors before freezing Error. The embedded host keeps VM diagnostics.
+    if standalone {
+        strings::install(vm, mod_id)?;
+        #[cfg(feature = "intl")]
+        {
+            let collate = alloc_external_native_fn(vm, "collate", mod_id, strings::COLLATE)
+                .map_err(|_| VmError::OutOfMemory)?;
+            let mut scope = vm.root_scope();
+            let collate = scope.root(Value::from_object(collate));
+            let segment = alloc_external_native_fn(scope.vm(), "segment", mod_id, strings::SEGMENT)
+                .map_err(|_| VmError::OutOfMemory)?;
+            let args = [scope.get(collate), Value::from_bool(lockdown), Value::from_object(segment)];
+            run_shim_init(scope.vm(), include_bytes!(concat!(env!("OUT_DIR"), "/cli_intl.ibc")), &args)?;
+        }
+    }
+    #[cfg(feature = "web-fetch")]
+    if standalone && enable_web_fetch {
+        let web = ibex_web_core::stream_access(vm);
+        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_blob_url.ibc")), &[web])?;
+    }
+    let bridge = alloc_object_with_proto(vm, HeapPtr32::NULL, 64).map_err(|_| VmError::OutOfMemory)?;
+    let r_b = vm.push_root(Value::from_object(bridge));
+    if standalone {
+        let args = [Value::from_bool(lockdown), vm.root_at(r_b)];
+        run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_performance.ibc")), &args)
+            .inspect_err(|_| vm.pop_roots(r_b))?;
+    }
+    // @ref LLP 0019.003#32-binary-data — protect pooled ArrayBuffers before lockdown.
+    let limits = [Value::from_bool(standalone), Value::from_f64(vm.heap.max_heap_bytes as f64)];
+    let buffers = run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_buffer.ibc")), &limits)
+        .inspect_err(|_| vm.pop_roots(r_b))?;
+    let r_buffers = vm.push_root(buffers);
+    if standalone {
+        // @ref LLP 0019.003#46-test-runner — install the private clock
+        // selector before lockdown freezes AbortSignal.
+        let mocks = include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_mock.ibc"));
+        let args = [vm.root_at(r_b), ibex_web_core::event_listener_access(vm)];
+        run_shim_init(vm, mocks, &args).inspect_err(|_| vm.pop_roots(r_b))?;
+    }
+    let bindings = if standalone {
+        proc_ops::install_intrinsics(vm, mod_id, source && lockdown).inspect_err(|_| vm.pop_roots(r_b))?
+    } else {
+        Vec::new()
+    };
     if lockdown {
         ibex_web_core::lockdown_web_core(vm);
+        // Publish only after the originals have been hardened.
+        for (name, root) in bindings {
+            let atom = vm.roots.atoms.intern(name);
+            let global = vm.roots.intrinsics.global_obj;
+            let attrs = ibex_vm::shape::PROP_FROZEN_HIDDEN;
+            ibex_vm::object::put_own_prop_with_attrs(vm, global, atom, vm.root_at(root), attrs)
+                .map_err(|_| VmError::OutOfMemory).inspect_err(|_| vm.pop_roots(r_b))?;
+        }
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — adapters
+        // and fake clocks can replace selected standalone bindings. Keep
+        // original objects, prototypes and embedded bindings frozen.
+        if standalone {
+            let adapters = ["Date", "Intl", "queueMicrotask", "performance", "escape", "unescape"];
+            let fetch = ["Request", "Response", "Headers", "FormData", "Blob", "File"];
+            let sockets = ["WebSocket", "CloseEvent", "MessageEvent", "ErrorEvent"];
+            let web = fetch.into_iter().chain(sockets);
+            let enabled = cfg!(feature = "web-fetch") && enable_web_fetch;
+            for name in adapters.into_iter().chain(web.filter(|_| enabled)) {
+                let value = vm.get_global(name);
+                if value.is_object() {
+                    bind_cli_global(vm, name, value).inspect_err(|_| vm.pop_roots(r_b))?;
+                }
+            }
+        }
     }
-
-    let mod_id = register_named_external_native(vm, "ibex-standalone/cli", dispatch_cli_host);
 
     #[cfg(feature = "net")]
     if enable_web_fetch && enable_net {
-        net_ops::install_net_fetch(vm, mod_id)?;
+        net_ops::install_net_fetch(vm, mod_id).inspect_err(|_| vm.pop_roots(r_b))?;
     }
-
-    let bridge =
-        alloc_object_with_proto(vm, HeapPtr32::NULL, 64).map_err(|_| VmError::OutOfMemory)?;
-    let r_b = vm.push_root(Value::from_object(bridge));
 
     #[allow(unused_mut)]
     let mut ops: Vec<(&str, u16)> = vec![
         ("getArgv", proc_ops::OP_GET_ARGV),
         ("getEnvPairs", proc_ops::OP_GET_ENV_PAIRS),
         ("envNamesEqual", proc_ops::OP_ENV_NAMES_EQUAL),
+        ("setTimeZone", proc_ops::OP_TIME_ZONE),
         ("cwd", proc_ops::OP_CWD),
         ("chdir", proc_ops::OP_CHDIR),
         ("exit", proc_ops::OP_EXIT),
@@ -769,7 +1016,18 @@ fn install_cli_host_inner(
         ("ttySize", proc_ops::OP_TTY_SIZE),
         ("readStdinAll", proc_ops::OP_READ_STDIN_ALL),
         ("osInfo", proc_ops::OP_OS_INFO),
+        ("constants", constants::OP_CONSTANTS),
+        ("inspect", proc_ops::OP_INSPECT),
+        ("pathComponents", strings::PATH_COMPONENTS),
+        ("collectionKind", proc_ops::OP_COLLECTION),
+        ("valueKind", proc_ops::OP_VALUE_KIND),
+        ("isExternal", proc_ops::OP_IS_EXTERNAL),
+        ("isNativeError", proc_ops::OP_NATIVE_ERROR),
+        ("isProxy", proc_ops::OP_IS_PROXY),
+        ("callSites", proc_ops::OP_CALL_SITES),
         ("hrTimeNs", proc_ops::OP_HR_TIME_NS),
+        ("idleTimeNs", proc_ops::OP_IDLE_TIME_NS),
+        ("loopStartMs", proc_ops::OP_LOOP_START_MS),
         ("pid", proc_ops::OP_PID),
         ("timerSchedule", proc_ops::OP_TIMER_SCHEDULE),
         ("timerCancel", proc_ops::OP_TIMER_CANCEL),
@@ -778,64 +1036,95 @@ fn install_cli_host_inner(
         ("stdinSetRef", proc_ops::OP_STDIN_SET_REF),
         ("stdinSetRawMode", proc_ops::OP_STDIN_SET_RAW_MODE),
         ("signalWatch", proc_ops::OP_SIGNAL_WATCH),
-        ("spawnSync", proc_ops::OP_SPAWN_SYNC),
-        ("spawnAsync", proc_ops::OP_SPAWN_ASYNC),
-        ("childStdinWrite", proc_ops::OP_CHILD_STDIN_WRITE),
-        ("childStdinEnd", proc_ops::OP_CHILD_STDIN_END),
-        ("childKill", proc_ops::OP_CHILD_KILL),
-        ("fsReadFile", fs_ops::OP_FS_READ_FILE),
-        ("fsReadFileUtf8", fs_ops::OP_FS_READ_FILE_UTF8),
-        ("fsWriteFile", fs_ops::OP_FS_WRITE_FILE),
-        ("fsAppendFile", fs_ops::OP_FS_APPEND_FILE),
-        ("fsExists", fs_ops::OP_FS_EXISTS),
-        ("fsStat", fs_ops::OP_FS_STAT),
-        ("fsReaddir", fs_ops::OP_FS_READDIR),
-        ("fsMkdir", fs_ops::OP_FS_MKDIR),
-        ("fsMkdtemp", fs_ops::OP_FS_MKDTEMP),
-        ("fsRm", fs_ops::OP_FS_RM),
-        ("fsRealpath", fs_ops::OP_FS_REALPATH),
-        ("fsRename", fs_ops::OP_FS_RENAME),
-        ("fsCopyFile", fs_ops::OP_FS_COPY_FILE),
-        ("fsAccess", fs_ops::OP_FS_ACCESS),
-        ("fsChmod", fs_ops::OP_FS_CHMOD),
-        ("fsSymlink", fs_ops::OP_FS_SYMLINK),
-        ("fsReadlink", fs_ops::OP_FS_READLINK),
-        ("fsOpen", fs_ops::OP_FS_OPEN),
-        ("fsReadFd", fs_ops::OP_FS_READ_FD),
-        ("fsWriteFd", fs_ops::OP_FS_WRITE_FD),
-        ("fsCloseFd", fs_ops::OP_FS_CLOSE_FD),
-        ("fsFstat", fs_ops::OP_FS_FSTAT),
+        ("spawnSync", child_ops::SPAWN_SYNC),
+        ("spawnAsync", child_ops::SPAWN),
+        ("childPipeWrite", child_ops::WRITE),
+        ("childControl", child_ops::CONTROL),
+        ("childKill", child_ops::KILL),
+        ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
+    ops.extend_from_slice(bytes::OPS);
+    ops.extend_from_slice(fs_ops::OPS);
+    if standalone {
+        ops.push(("inspectHook", proc_ops::OP_INSPECT_HOOK));
+        #[cfg(unix)]
+        ops.push(("ipc", ipc::IPC));
+        ops.push(("asyncContext", proc_ops::OP_ASYNC_CONTEXT));
+        ops.push(("heapStats", proc_ops::OP_HEAP_STATS));
+        ops.push(("fsWatch", fs_watch::WATCH));
+        ops.push(("rss", proc_ops::OP_RSS));
+        ops.push(("viewNames", proc_ops::OP_VIEW_NAMES));
+        ops.push(("messagePort", ports::OP));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        ops.push(("osQuery", os_ops::QUERY));
+    }
+    #[cfg(unix)]
+    ops.extend_from_slice(&[
+        ("getuid", proc_ops::OP_GETUID),
+        ("geteuid", proc_ops::OP_GETEUID),
+        ("getgid", proc_ops::OP_GETGID),
+        ("getegid", proc_ops::OP_GETEGID),
+        ("getgroups", proc_ops::OP_GETGROUPS),
+    ]);
+    #[cfg(unix)]
+    if EMBEDDED_CONFIG.with(|config| config.borrow().is_none()) {
+        ops.push(("umask", proc_ops::OP_UMASK));
+        ops.push(("processKill", proc_ops::OP_KILL));
+    }
 
     #[cfg(feature = "zlib")]
-    ops.push(("zlibOp", zlib_ops::OP_ZLIB_OP));
+    ops.extend([
+        ("zlibOpen", zlib_ops::OPEN),
+        ("zlibWrite", zlib_ops::WRITE),
+        ("zlibClose", zlib_ops::CLOSE),
+        ("zlibParams", zlib_ops::PARAMS),
+        ("zlibCrc32", zlib_ops::CRC32),
+        ("zlibSync", zlib_ops::SYNC),
+    ]);
 
     #[cfg(feature = "crypto")]
     if enable_crypto {
-        ops.extend_from_slice(&[
-            ("cryptoRandomBytes", crypto_ops::OP_CRYPTO_RANDOM_BYTES),
-            ("cryptoRandomUUID", crypto_ops::OP_CRYPTO_RANDOM_UUID),
-            ("cryptoTimingSafeEqual", crypto_ops::OP_CRYPTO_TIMING_SAFE_EQ),
-            ("cryptoHash", crypto_ops::OP_CRYPTO_HASH),
-            ("cryptoHmac", crypto_ops::OP_CRYPTO_HMAC),
-            ("cryptoPbkdf2", crypto_ops::OP_CRYPTO_PBKDF2),
-            ("cryptoHkdf", crypto_ops::OP_CRYPTO_HKDF),
-        ]);
+        ops.extend_from_slice(crypto_ops::OPS);
     }
 
     #[cfg(feature = "sqlite")]
-    ops.extend_from_slice(&[
-        ("sqliteOpen", sqlite_ops::OP_SQLITE_OPEN),
-        ("sqliteClose", sqlite_ops::OP_SQLITE_CLOSE),
-        ("sqliteExec", sqlite_ops::OP_SQLITE_EXEC),
-        ("sqliteRun", sqlite_ops::OP_SQLITE_RUN),
-        ("sqliteGet", sqlite_ops::OP_SQLITE_GET),
-        ("sqliteAll", sqlite_ops::OP_SQLITE_ALL),
-    ]);
+    if enable_sqlite {
+        ops.extend_from_slice(sqlite_ops::OPS);
+    }
 
     #[cfg(feature = "net")]
     if enable_web_fetch && enable_net {
+        // @ref LLP 0019.003#45-worker-threads — workers inherit the standalone network profile.
+        if standalone {
+            #[cfg(unix)]
+            {
+                dns_ops::install(vm, r_b, &mut ops)?;
+                ops.push(("tcpAdopt", tcp_ops::ADOPT));
+            }
+            ops.push(("dgram", dgram_ops::OP));
+            ops.extend_from_slice(tcp_ops::OPS);
+            ops.extend_from_slice(&[
+                ("httpParseHead", http_client_ops::PARSE_HEAD),
+                ("h2Connect", http2_ops::CONNECT),
+                ("h2Request", http2_ops::REQUEST),
+                ("h2Write", http2_ops::WRITE),
+                ("h2Respond", http2_ops::RESPOND),
+                ("h2Read", http2_ops::READ),
+                ("h2Close", http2_ops::CLOSE),
+                ("h2Ref", http2_ops::SET_REF),
+                ("httpSrvCloseConnection", http_server_ops::OP_HTTP_SRV_CLOSE_CONNECTION),
+                ("httpSrvSocketOptions", http_server_ops::OP_HTTP_SRV_SOCKET_OPTIONS),
+                ("httpSrvBytesRead", http_server_ops::OP_HTTP_SRV_BYTES_READ),
+                ("httpSrvReplay", http_server_ops::OP_HTTP_SRV_REPLAY),
+                ("httpSrvRead", http_server_ops::OP_HTTP_SRV_READ),
+                ("httpSrvConnections", http_server_ops::OP_HTTP_SRV_CONNECTIONS),
+                ("httpSrvUpgrade", http_server_ops::OP_HTTP_SRV_UPGRADE),
+                ("httpsCheck", http_server_ops::OP_HTTPS_CHECK),
+            ]);
+        }
         ops.extend_from_slice(&[
+            ("ipFamily", net_ops::OP_IP_FAMILY),
+            ("fetchUpload", net_ops::OP_FETCH_UPLOAD),
             ("httpSrvListen", http_server_ops::OP_HTTP_SRV_LISTEN),
             ("httpSrvStop", http_server_ops::OP_HTTP_SRV_STOP),
             ("httpSrvSetRef", http_server_ops::OP_HTTP_SRV_SET_REF),
@@ -862,95 +1151,162 @@ fn install_cli_host_inner(
         })?;
     }
 
-    let b_live = vm.root_at(r_b);
-    let handle_val = run_shim_init(vm, CLI_CORE_IBC, &[b_live]).inspect_err(|_| vm.pop_roots(r_b))?;
+    let events = run_shim_init(
+        vm,
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_events.ibc")),
+        &[],
+    )
+    .inspect_err(|_| vm.pop_roots(r_b))?;
+    let r_events = vm.push_root(events);
+    let env_names = run_shim_init(vm, CLI_ENV_IBC, &[]).inspect_err(|_| vm.pop_roots(r_b))?;
+    let r_env_names = vm.push_root(env_names);
+    let args = [
+        vm.root_at(r_b),
+        Value::from_bool(standalone),
+        vm.root_at(r_buffers),
+        vm.root_at(r_events),
+        vm.root_at(r_env_names),
+    ];
+    let handle_val = run_shim_init(vm, CLI_CORE_IBC, &args).inspect_err(|_| vm.pop_roots(r_b))?;
+    vm.pop_roots(r_buffers);
     let r_h = vm.push_root(handle_val);
+    if standalone {
+        let process = vm.get_global("process");
+        let env = vm.roots.atoms.intern("env");
+        let record = get_prop_by_atom(vm, process, env);
+        ibex_vm::proxy::register_clone_record(vm, record).inspect_err(|_| vm.pop_roots(r_b))?;
+    }
 
-    let b1 = vm.root_at(r_b);
-    let h1 = vm.root_at(r_h);
-    run_shim_init(vm, CLI_FS_PATH_IBC, &[b1, h1, Value::from_bool(windows_paths)])
+    // Each installer can move both arguments during GC. Re-read both roots for every call.
+    let install = |vm: &mut Vm, bytes: &[u8]| {
+        let args = [vm.root_at(r_b), vm.root_at(r_h)];
+        run_shim_init(vm, bytes, &args).inspect_err(|_| vm.pop_roots(r_b))
+    };
+    // @ref LLP 0019.003#48-standalone-finalizers — the CLI supplies its own cleanup scheduler.
+    // The VM may already have been locked down before install_cli_host was called.
+    if standalone {
+        let registry = vm.get_global("FinalizationRegistry");
+        if registry.is_object() {
+            bind_cli_global(vm, "FinalizationRegistry", registry).inspect_err(|_| vm.pop_roots(r_b))?;
+        }
+    }
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_language.ibc")))?;
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_timers.ibc")))?;
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_pipe.ibc")))?;
+    if standalone {
+        vm.enable_rejection_events();
+        install(vm, CLI_ASYNC_IBC)?;
+        // @ref LLP 0019.003#46-test-runner — only the standalone host can
+        // register tests. The runner stays dormant until the first request.
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_test_files.ibc")))?;
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_test.ibc")))?;
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_v8.ibc")))?;
+    }
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_diagnostics.ibc")))?;
+    let mut files = install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_path.ibc")))?;
+    for shim in [
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_url.ibc")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_copy.ibc")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_glob.ibc")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/cli_fs_streams.ibc")).as_slice(),
+    ] {
+        let args = [vm.root_at(r_b), vm.root_at(r_h), files];
+        files = run_shim_init(vm, shim, &args).inspect_err(|_| vm.pop_roots(r_b))?;
+    }
+    let args = [vm.root_at(r_b), vm.root_at(r_h), files];
+    run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_child.ibc")), &args)
         .inspect_err(|_| vm.pop_roots(r_b))?;
-
-    let b2 = vm.root_at(r_b);
-    let h2 = vm.root_at(r_h);
-    run_shim_init(vm, CLI_UTILS_IBC, &[b2, h2]).inspect_err(|_| vm.pop_roots(r_b))?;
-
-    #[cfg(any(feature = "zlib", feature = "crypto"))]
-    {
-        let b3 = vm.root_at(r_b);
-        let h3 = vm.root_at(r_h);
-        run_shim_init(vm, CLI_EXTRAS_IBC, &[b3, h3]).inspect_err(|_| vm.pop_roots(r_b))?;
+    #[cfg(unix)]
+    if standalone {
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_ipc.ibc")))?;
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_cluster.ibc")))?;
     }
-
+    #[cfg(feature = "zlib")]
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_zlib.ibc")))?;
+    #[cfg(feature = "crypto")]
+    install(vm, CLI_EXTRAS_IBC)?;
     #[cfg(feature = "sqlite")]
-    {
-        let b4 = vm.root_at(r_b);
-        let h4 = vm.root_at(r_h);
-        run_shim_init(vm, CLI_SQLITE_IBC, &[b4, h4]).inspect_err(|_| vm.pop_roots(r_b))?;
+    if enable_sqlite {
+        install(vm, CLI_SQLITE_IBC)?;
     }
-
-    #[allow(unused_mut)]
-    let mut http_server_val = Value::UNDEFINED;
     #[cfg(feature = "net")]
-    if enable_web_fetch && enable_net {
-        let b5 = vm.root_at(r_b);
-        http_server_val =
-            run_shim_init(vm, CLI_HTTP_SERVER_IBC, &[b5]).inspect_err(|_| vm.pop_roots(r_b))?;
-        let r_srv = vm.push_root(http_server_val);
-        let a_srv = vm.roots.atoms.intern("__ibex_http_server_handle");
-        let g = vm.roots.intrinsics.global_obj;
-        let sv = vm.root_at(r_srv);
-        put_own_prop_unchecked(vm, g, a_srv, sv).map_err(|_| {
+    let http_server_root = if enable_web_fetch && enable_net {
+        for shim in [
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_net.ibc")) as &[u8],
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_address.ibc")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_messages.ibc")),
+        ] {
+            install(vm, shim)?;
+        }
+        let server = install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_server.ibc")))?;
+        let root = vm.push_root(server);
+        if standalone {
+            install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_dgram.ibc")))?;
+            #[cfg(unix)]
+            install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_dns.ibc")))?;
+            install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_http_client.ibc")))?;
+            install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_http2.ibc")))?;
+        }
+        let atom = vm.roots.atoms.intern("__ibex_http_server_handle");
+        let global = vm.roots.intrinsics.global_obj;
+        put_own_prop_unchecked(vm, global, atom, vm.root_at(root)).map_err(|_| {
             vm.pop_roots(r_b);
             VmError::OutOfMemory
         })?;
-        http_server_val = vm.root_at(r_srv);
-    }
-
-    let final_h = vm.root_at(r_h);
-    vm.pop_roots(r_b);
-    let root_idx = vm.push_root(final_h);
-    let http_server_root_idx = if http_server_val.is_object() {
-        Some(vm.push_root(http_server_val))
+        Some(root)
     } else {
         None
     };
+    #[cfg(not(feature = "net"))]
+    let http_server_root: Option<usize> = None;
+    if standalone {
+        #[cfg(feature = "web-fetch")]
+        let streams = ibex_web_core::stream_access(vm);
+        #[cfg(not(feature = "web-fetch"))]
+        let streams = Value::UNDEFINED;
+        let web = vm.push_root(streams);
+        let install_web = |vm: &mut Vm, bytes: &[u8]| {
+            let args = [vm.root_at(r_b), vm.root_at(r_h), vm.root_at(web)];
+            run_shim_init(vm, bytes, &args).inspect_err(|_| vm.pop_roots(r_b))
+        };
+        install_web(vm, CLI_STREAMS_IBC)?;
+        // @ref LLP 0019.003#45-worker-threads — keep the VM clone in embedded hosts.
+        let clone = install_web(vm, CLI_CLONE_IBC)?;
+        vm.pop_roots(web);
+        bind_cli_global(vm, "structuredClone", clone).inspect_err(|_| vm.pop_roots(r_b))?;
+        let access = ibex_web_core::event_listener_access(vm);
+        let args = [vm.root_at(r_b), vm.root_at(r_h), access];
+        let ports = include_bytes!(concat!(env!("OUT_DIR"), "/cli_ports.ibc"));
+        run_shim_init(vm, ports, &args).inspect_err(|_| vm.pop_roots(r_b))?;
+    }
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_readline.ibc")))?;
+    install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_inspect.ibc")))?;
+    let comparisons = install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_assert.ibc")))?;
+    let r_comparisons = vm.push_root(comparisons);
+    // Finalize node:module.builtinModules only after optional modules register.
+    let access = if standalone { ibex_web_core::event_listener_access(vm) } else { Value::UNDEFINED };
+    let args = [vm.root_at(r_b), vm.root_at(r_h), access, vm.root_at(r_comparisons)];
+    run_shim_init(vm, CLI_UTILS_IBC, &args).inspect_err(|_| vm.pop_roots(r_b))?;
+    if standalone {
+        install(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_source_maps.ibc")))?;
+    }
+    let final_h = vm.root_at(r_h);
+    let server = http_server_root.map(|root| vm.root_at(root));
+    vm.pop_roots(r_b);
+    let root_idx = vm.push_root(final_h);
+    let http_server_root_idx = server.map(|value| vm.push_root(value));
     if has_invalidate {
         install_tui_global(vm, mod_id)?;
     }
     vm.sync_state_from_heap();
-    Ok(CliHostHandle::new(
-        root_idx,
-        http_server_root_idx,
-        install_signals,
-    ))
+    Ok(CliHostHandle::new(root_idx, http_server_root_idx,install_signals))
 }
 
-fn dispatch_cli_host(
-    vm: &mut Vm,
-    _this_val: Value,
-    args: &[Value],
-    op: u16,
-) -> Result<Value, Value> {
-    match op {
-        1..=9 | 22..=24 | 29..=39 | 45..=46 | 48..=49 => proc_ops::dispatch_proc(vm, args, op),
-        10..=21 | 25..=28 | 40..=44 | 47 => fs_ops::dispatch_fs(vm, args, op),
-        #[cfg(feature = "zlib")]
-        50..=59 => zlib_ops::dispatch_zlib(vm, args, op),
-        #[cfg(feature = "crypto")]
-        60..=69 => crypto_ops::dispatch_crypto(vm, args, op),
-        #[cfg(feature = "sqlite")]
-        70..=79 => sqlite_ops::dispatch_sqlite(vm, args, op),
-        #[cfg(feature = "net")]
-        80..=89 => net_ops::dispatch_net(vm, args, op),
-        #[cfg(feature = "net")]
-        90..=99 => http_server_ops::dispatch_http_server(vm, args, op),
-        _ => Ok(Value::UNDEFINED),
-    }
-}
+mod permissions;
+mod dispatch;
+use dispatch::dispatch_cli_host;
 
 // --- Shared GC-safe value & faithful Node errno helpers ---
-
 pub(crate) fn throw_io(vm: &mut Vm, msg: &str) -> Value {
     let proto = vm.roots.intrinsics.error_proto;
     make_error_with_proto(vm, proto, "Error", msg)
@@ -964,41 +1320,55 @@ pub(crate) fn throw_errno(
     path: Option<&str>,
 ) -> Value {
     let (code, errno) = match err.kind() {
-        // Win32 ERROR_SHARING_VIOLATION shares its number with POSIX EPIPE.
         #[cfg(windows)]
         _ if err.raw_os_error() == Some(32) => ("EBUSY", -4082),
         #[cfg(windows)]
-        _ if err.raw_os_error() == Some(1314) => ("EPERM", -4048),
+        // libuv also reports a read-only W_OK denial, which has no OS error, as EPERM.
+        _ if err.raw_os_error() == Some(1314)
+            || syscall == "access" && err.kind() == io::ErrorKind::PermissionDenied && err.raw_os_error().is_none() => ("EPERM", -4048),
         io::ErrorKind::NotFound => ("ENOENT", -2),
-        // libuv reports a read-only W_OK denial as EPERM. Preserve the
-        // ordinary mapping for actual OS errors from the metadata lookup.
-        #[cfg(windows)]
-        io::ErrorKind::PermissionDenied if syscall == "access" && err.raw_os_error().is_none() => {
-            ("EPERM", -4048)
-        }
         io::ErrorKind::PermissionDenied => ("EACCES", -13),
         io::ErrorKind::AlreadyExists => ("EEXIST", -17),
         io::ErrorKind::InvalidInput => ("EINVAL", -22),
+        io::ErrorKind::FileTooLarge if err.raw_os_error().is_none() && syscall == "read" => {
+            ("ERR_FS_FILE_TOO_LARGE", -libc::EFBIG)
+        }
+        io::ErrorKind::FileTooLarge => ("EFBIG", -libc::EFBIG),
         io::ErrorKind::BrokenPipe => ("EPIPE", -32),
         io::ErrorKind::IsADirectory => ("EISDIR", -21),
         io::ErrorKind::NotADirectory => ("ENOTDIR", -20),
         io::ErrorKind::DirectoryNotEmpty => ("ENOTEMPTY", -39),
         _ => match err.raw_os_error() {
-            Some(2) => ("ENOENT", -2),
-            Some(13) => ("EACCES", -13),
-            Some(17) => ("EEXIST", -17),
-            Some(20) => ("ENOTDIR", -20),
-            Some(21) => ("EISDIR", -21),
-            Some(22) => ("EINVAL", -22),
-            Some(32) => ("EPIPE", -32),
-            Some(39 | 66) => ("ENOTEMPTY", -39),
+            // @ref LLP 0019.003#41-file-io — use the same platform errno
+            // names as node:os, including clone and path-length failures.
+            #[cfg(unix)]
+            Some(n) => constants::ERRNO
+                .iter()
+                .find(|(_, value)| *value == n)
+                .map_or(("EIO", -n), |(name, _)| (*name, -n)),
+            #[cfg(not(unix))]
             Some(n) => ("EIO", -n),
             None => ("EIO", -5),
         },
     };
+    #[cfg(not(windows))]
+    let errno = err.raw_os_error().map_or(errno, |n| -n);
+    let desc = match code {
+        "ENOENT" => "no such file or directory",
+        "EEXIST" => "file already exists",
+        "EISDIR" => "illegal operation on a directory",
+        "ENOTDIR" => "not a directory",
+        "ENOTEMPTY" => "directory not empty",
+        "EBADF" => "bad file descriptor",
+        "EACCES" => "permission denied",
+        "EINVAL" => "invalid argument",
+        "EPIPE" => "broken pipe",
+        "ESPIPE" => "invalid seek",
+        _ => &err.to_string(),
+    };
     let msg = match path {
-        Some(p) => format!("{code}: {err}, {syscall} '{p}'"),
-        None => format!("{code}: {err}, {syscall}"),
+        Some(p) => format!("{code}: {desc}, {syscall} '{p}'"),
+        None => format!("{code}: {desc}, {syscall}"),
     };
     let proto = vm.roots.intrinsics.error_proto;
     let err_val = make_error_with_proto(vm, proto, "Error", &msg);
@@ -1116,4 +1486,14 @@ pub(crate) fn set_prop(vm: &mut Vm, obj_root: usize, key: &str, val: Value) -> R
     let obj_ptr = vm.root_at(obj_root).as_ptr().unwrap();
     put_own_prop_unchecked(vm, obj_ptr, atom, val)
         .map_err(|_| throw_io(vm, "Out of memory setting property"))
+}
+
+fn has_active_work(_vm: &mut Vm) -> bool {
+    #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
+    if node_api::has_work(_vm) {
+        return true;
+    }
+    #[cfg(feature = "workers")]
+    if workers::active() { return true; }
+    EVENT_LOOP.with(|el| el.borrow().has_active_work())
 }

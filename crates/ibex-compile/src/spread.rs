@@ -18,6 +18,13 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    // @ref LLP 0019.003#35-large-argument-lists — leave the same expression
+    // headroom as inline_call when reserving the contiguous call window.
+    pub(super) fn needs_argument_array(&self, arguments: &[Argument<'a>]) -> bool {
+        self.next_reg as usize + arguments.len() + 24 > 256
+            || arguments.iter().any(|a| a.as_expression().is_none())
+    }
+
     pub(super) fn spread_call(
         &mut self,
         callee: &Expression<'a>,
@@ -41,7 +48,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::PrivateFieldExpression(m) if !construct => {
                 self.expr_into(&m.object, receiver)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(function, receiver, class_id, priv_idx)?;
                 self.emit_outer_ts_wrappers_parens(callee, function)?;
             }
@@ -56,6 +63,11 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::LoadUndef, &[receiver]);
             }
         }
+        let args = self.argument_array(arguments)?;
+        self.call_with_array(dst, function, receiver, args, construct)
+    }
+
+    pub(super) fn argument_array(&mut self, arguments: &[Argument<'a>]) -> Result<u8> {
         let args = self.alloc()?;
         self.emit_u16(Opcode::NewArray, args, 0);
         let mark = self.mark();
@@ -72,16 +84,25 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             self.release(mark);
         }
-        let method = self.alloc()?;
+        Ok(args)
+    }
+
+    /// Lower calls through intrinsics. Neither a callee's own `apply` nor
+    /// the current contents of globalThis.Reflect participate in a JS call.
+    pub(super) fn call_with_array(
+        &mut self,
+        dst: u8,
+        function: u8,
+        receiver: u8,
+        args: u8,
+        construct: bool,
+    ) -> Result<()> {
+        const REFLECT_APPLY: u16 = 254;
+        const REFLECT_CONSTRUCT: u16 = 500;
         if construct {
-            let reflect = self.alloc()?;
-            self.get_global(reflect, "Reflect")?;
-            self.get_id(method, reflect, "construct")?;
-            self.call_registers(dst, method, Some(reflect), &[function, args])?;
+            self.call_builtin(dst, REFLECT_CONSTRUCT, &[function, args])
         } else {
-            self.get_id(method, function, "apply")?;
-            self.call_registers(dst, method, Some(function), &[receiver, args])?;
+            self.call_builtin(dst, REFLECT_APPLY, &[function, receiver, args])
         }
-        Ok(())
     }
 }

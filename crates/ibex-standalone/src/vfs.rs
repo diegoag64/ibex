@@ -208,8 +208,48 @@ impl EmbeddedVfs {
         Ok(())
     }
 
+    // @ref LLP 0019.004#5-where-to-enforce — a missing asset cannot fall
+    // through a virtual directory to a host file having the same name.
+    pub(crate) fn shadows(&self, path: &str) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        self.lookup_path(path).is_some_and(|key| {
+            Path::new(&key).ancestors().filter_map(Path::to_str)
+                .any(|part| self.files.contains_key(part) || self.dirs.contains(part))
+        })
+    }
+
+    #[cfg(unix)]
+    fn add_checked_path(&mut self, policy: &crate::capabilities::Policy, path: &Path, mount: &str) -> Result<usize, String> {
+        use std::io::Read;
+        let norm = Self::normalize_path(mount);
+        let name = path.to_str().ok_or("invalid embed path")?;
+        let mut file = policy.open(name, libc::O_RDONLY, 0).map_err(|e| e.to_string())?;
+        let dir = file.metadata().map_err(|e| e.to_string())?.is_dir();
+        self.check_no_file_dir_conflict(&norm, dir)?;
+        if !dir {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            self.insert_file(&norm, bytes);
+            return Ok(1);
+        }
+        self.insert_dir(&norm);
+        let mut count = 0;
+        for (child, _) in crate::capabilities::directory_entries(file).map_err(|e| e.to_string())? {
+            count += self.add_checked_path(policy, &path.join(&child), &format!("{norm}/{child}"))?;
+        }
+        Ok(count)
+    }
+
     /// Recursively pack a host file or directory into the VFS at `mount_prefix`.
     pub fn add_host_path(&mut self, host_path: &Path, mount_prefix: &str) -> Result<usize, String> {
+        if let Some(policy) = crate::capabilities::current() {
+            #[cfg(unix)]
+            return self.add_checked_path(&policy, host_path, mount_prefix);
+            #[cfg(not(unix))]
+            return Err(policy.deny("fs.read", &host_path.to_string_lossy()).to_string());
+        }
         let meta = fs::metadata(host_path)
             .map_err(|e| format!("--embed cannot stat {}: {e}", host_path.display()))?;
         if meta.is_file() {
@@ -285,10 +325,12 @@ impl EmbeddedVfs {
         if self.is_empty() {
             return false;
         }
-        let Some(norm) = self.lookup_path(path) else {
-            return false;
-        };
-        self.files.contains_key(&norm) || self.dirs.contains(&norm)
+        self.realpath(path).is_some()
+    }
+
+    pub(crate) fn realpath(&self, path: &str) -> Option<String> {
+        self.lookup_path(path)
+            .filter(|key| self.files.contains_key(key) || self.dirs.contains(key))
     }
 
     /// Returns `Some((byte_len, is_dir))` if `path` exists in the VFS.
@@ -529,4 +571,15 @@ impl EmbeddedVfs {
         }
         Ok((ibc_bytes, vfs))
     }
+}
+
+#[test]
+fn windows_realpath_returns_the_matched_mount_key() {
+    let mut vfs = EmbeddedVfs::new().for_snapshot(true);
+    vfs.insert_file("/$ibex/assets/a.txt", vec![]);
+    let key = "/$ibex/assets/a.txt";
+    assert_eq!(vfs.realpath(r"C:\$ibex\assets\a.txt").as_deref(), Some(key));
+    assert_eq!(vfs.realpath(r"\$ibex\assets\a.txt").as_deref(), Some(key));
+    assert_eq!(vfs.realpath(r"C:$ibex\assets\a.txt"), None);
+    assert_eq!(vfs.realpath(r"\\host\share\$ibex\assets\a.txt"), None);
 }

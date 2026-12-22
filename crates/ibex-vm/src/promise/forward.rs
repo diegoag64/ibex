@@ -140,15 +140,20 @@ fn forward_keeps_late_then_lookup_and_fuel() {
     "#;
     let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
     for step in [7, u64::MAX] {
-        let run = |jit| {
+        let run = |batch: bool| {
             let mut vm = Vm::new(VmConfig {
                 fuel_budget: step,
                 ..VmConfig::default()
             })
             .unwrap();
-            if jit {
+            #[cfg(feature = "jit")]
+            if batch {
                 vm.jit_hotness_threshold = 2;
                 vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
+            }
+            #[cfg(not(feature = "jit"))]
+            if !batch {
+                vm.set_interrupt_handle(Some(crate::interrupt::InterruptHandle::new()));
             }
             HITS.set(0);
             REUSED.set(0);
@@ -162,13 +167,15 @@ fn forward_keeps_late_then_lookup_and_fuel() {
             assert_eq!(vm.get_global("answer").as_f64(), Some(104.5));
             assert_eq!(vm.get_global("order").as_f64(), Some(21.0));
             assert_eq!(vm.get_global("received").as_f64(), Some(210.0));
-            let enabled = jit
-                && step == u64::MAX
-                && !vm.heap.gc_stress
+            let enabled = batch && step == u64::MAX && !vm.heap.gc_stress;
+            #[cfg(feature = "jit")]
+            let enabled = enabled
                 && std::env::var_os("IBEX_JIT_NO_STAGED").is_none()
                 && std::env::var_os("IBEX_JIT_NO_JOB_RESOLVE").is_none();
             assert_eq!(HITS.get() > 0, enabled);
-            let reuse = enabled
+            let reuse = enabled;
+            #[cfg(feature = "jit")]
+            let reuse = reuse
                 && std::env::var_os("IBEX_JIT_NO_HANDOFF").is_none()
                 && std::env::var_os("IBEX_JIT_NO_JOB_REUSE").is_none();
             assert_eq!(REUSED.get() > 0, reuse);
@@ -178,6 +185,7 @@ fn forward_keeps_late_then_lookup_and_fuel() {
     }
 }
 
+#[cfg(feature = "jit")]
 #[test]
 fn warming_jobs_preserve_compilation_and_retry_positions() {
     use crate::vm::VmConfig;

@@ -14,7 +14,6 @@ use ibex_standalone::trailer::{
 };
 use ibex_vm::{Vm, VmConfig, VmError};
 use std::env;
-use std::fs;
 use std::process;
 
 struct TtyRestoreGuard;
@@ -36,7 +35,7 @@ fn finish_cli_turn(vm: &mut Vm, handle: &CliHostHandle) -> i32 {
             return code;
         }
         report_error(vm, &e);
-        return 1;
+        return handle.failure_exit_code(vm);
     }
 
     let (unhandled, _) = vm.take_unhandled_rejections();
@@ -51,7 +50,9 @@ fn finish_cli_turn(vm: &mut Vm, handle: &CliHostHandle) -> i32 {
     handle.exit_code(vm)
 }
 
-fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, no_lockdown: bool, web_fetch: bool) -> i32 {
+fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, flags: u32, packaged: bool) -> i32 {
+    let no_lockdown = flags & FLAG_NO_LOCKDOWN != 0;
+    let web_fetch = flags & FLAG_WEB_FETCH != 0;
     let _tty_guard = TtyRestoreGuard;
     let cfg = VmConfig {
         lockdown: false,
@@ -74,12 +75,30 @@ fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, no_lockdown: bool, web_fetch: 
         }
     };
 
-    match vm.run_module(ibc_bytes) {
+    // @ref LLP 0019.003#62-webassembly — a packaged dependency such as
+    // Undici can interpret binary Wasm without a JS loader or compiler.
+    #[cfg(feature = "wasm")]
+    if packaged && let Err(e) = ibex_standalone::cli_host::install_wasm(&mut vm) {
+        report_error(&vm, &e);
+        return 1;
+    }
+    let entry = if packaged {
+        match ibex_standalone::function_text::unpack(ibc_bytes) {
+            Ok((bytes, files)) => vm.run_source_module(bytes, files),
+            Err(e) => {
+                eprintln!("ibex-stub: {e}");
+                return 1;
+            }
+        }
+    } else {
+        vm.run_module(ibc_bytes)
+    };
+    match handle.finish_entry(&mut vm, entry) {
         Ok(v) => {
             if let Some(reason) = vm.promise_rejection(v) {
                 let rep = vm.inspect_thrown(reason);
                 eprintln!("Uncaught (in promise): {}", rep.format_with_stack());
-                return 1;
+                return handle.failure_exit_code(&mut vm);
             }
         }
         Err(e) => {
@@ -87,7 +106,7 @@ fn run_ibc(ibc_bytes: Vec<u8>, argv: Vec<String>, no_lockdown: bool, web_fetch: 
                 return code;
             }
             report_error(&vm, &e);
-            return 1;
+            return handle.failure_exit_code(&mut vm);
         }
     }
 
@@ -116,12 +135,13 @@ fn run_snapshot(snap_bytes: &[u8], argv: Vec<String>) -> i32 {
         }
     };
 
-    match vm.call_global("__ibex_entry", &[]) {
+    let entry = vm.call_global("__ibex_entry", &[]);
+    match handle.finish_entry(&mut vm, entry) {
         Ok(v) => {
             if let Some(reason) = vm.promise_rejection(v) {
                 let rep = vm.inspect_thrown(reason);
                 eprintln!("Uncaught (in promise): {}", rep.format_with_stack());
-                return 1;
+                return handle.failure_exit_code(&mut vm);
             }
         }
         Err(e) => {
@@ -129,7 +149,7 @@ fn run_snapshot(snap_bytes: &[u8], argv: Vec<String>) -> i32 {
                 return code;
             }
             report_error(&vm, &e);
-            return 1;
+            return handle.failure_exit_code(&mut vm);
         }
     }
 
@@ -147,8 +167,10 @@ fn report_error(vm: &Vm, err: &VmError) {
 }
 
 fn main() {
+    // Preserve the build-time compatibility marker even in stripped stubs.
+    std::hint::black_box(ibex_standalone::trailer::RESTRICTED_STUB_MARKER);
     let exe_path = match env::current_exe() {
-        Ok(p) => p,
+        Ok(p) => p.canonicalize().unwrap_or(p),
         Err(e) => {
             eprintln!("ibex-stub: cannot resolve current_exe: {e}");
             process::exit(2);
@@ -159,11 +181,25 @@ fn main() {
 
     match read_embedded_payload(&exe_path) {
         Ok(Some(embedded)) => {
+            if embedded.flags & ibex_standalone::trailer::FLAG_RESTRICTED != 0 {
+                if ibex_standalone::capabilities::install(Default::default()).is_err() {
+                    eprintln!("ibex-stub: unsupported restricted package");
+                    process::exit(2);
+                }
+            } else {
+                ibex_standalone::capabilities::allow_all().expect("fresh stub thread");
+                // SAFETY: the payload reader is closed, and no host resources have been installed.
+                #[cfg(unix)]
+                if let Err(e) = unsafe { ibex_standalone::cli_host::capture_parent_channel(false) }
+                {
+                    eprintln!("ibex-stub: {e}");
+                    process::exit(1);
+                }
+            }
             set_embedded_vfs(embedded.vfs);
             let exe_abs = exe_path.to_string_lossy().into_owned();
-            let exe_argv0 = raw_args.first().cloned().unwrap_or_else(|| exe_abs.clone());
             let mut argv = Vec::with_capacity(raw_args.len() + 1);
-            argv.push(exe_argv0);
+            argv.push(exe_abs.clone());
             argv.push(exe_abs);
             argv.extend(raw_args.into_iter().skip(1));
 
@@ -188,9 +224,7 @@ fn main() {
             if (embedded.flags & FLAG_SNAPSHOT) != 0 {
                 exit_with_restore(run_snapshot(&embedded.ibc_bytes, argv));
             }
-            let no_lockdown = (embedded.flags & FLAG_NO_LOCKDOWN) != 0;
-            let web_fetch = (embedded.flags & FLAG_WEB_FETCH) != 0;
-            exit_with_restore(run_ibc(embedded.ibc_bytes, argv, no_lockdown, web_fetch));
+            exit_with_restore(run_ibc(embedded.ibc_bytes, argv, embedded.flags, true));
         }
         Ok(None) => {}
         Err(e) => {
@@ -203,12 +237,16 @@ fn main() {
     let mut idx = 1;
     while idx < raw_args.len() {
         match raw_args[idx].as_str() {
+            "--allow-all" => {
+                ibex_standalone::capabilities::allow_all().expect("fresh stub thread");
+                idx += 1;
+            }
             "--no-lockdown" => {
                 no_lockdown = true;
                 idx += 1;
             }
             "-h" | "--help" => {
-                eprintln!("Usage: ibex-stub [--no-lockdown] <app.ibc> [app-args...]");
+                eprintln!("Usage: ibex-stub [--allow-all] [--no-lockdown] <app.ibc> [app-args...]");
                 process::exit(0);
             }
             _ => break,
@@ -216,12 +254,12 @@ fn main() {
     }
 
     if idx >= raw_args.len() {
-        eprintln!("Usage: ibex-stub [--no-lockdown] <app.ibc> [app-args...]");
+        eprintln!("Usage: ibex-stub [--allow-all] [--no-lockdown] <app.ibc> [app-args...]");
         process::exit(2);
     }
 
     let ibc_path = &raw_args[idx];
-    let ibc_bytes = match fs::read(ibc_path) {
+    let ibc_bytes = match ibex_standalone::capabilities::read_stub_entry(ibc_path.as_ref()) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("ibex-stub: failed to read {ibc_path}: {e}");
@@ -234,5 +272,6 @@ fn main() {
     argv.push(ibc_path.clone());
     argv.extend(raw_args.into_iter().skip(idx + 1));
 
-    exit_with_restore(run_ibc(ibc_bytes, argv, no_lockdown, true));
+    let flags = FLAG_WEB_FETCH | if no_lockdown { FLAG_NO_LOCKDOWN } else { 0 };
+    exit_with_restore(run_ibc(ibc_bytes, argv, flags, false));
 }

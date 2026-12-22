@@ -141,6 +141,118 @@ return [r1, r2, r3, s1, s2].join(" :: ");
 }
 
 #[test]
+fn spread_reads_indexed_accessors_and_rechecks_length() {
+    let src = r#"
+function read(...args) { return [args.length, args[0], args[1], args[299]].join(':'); }
+const counts = [];
+const values = [1, 2];
+Object.defineProperty(values, 0, {
+  get() {
+    counts.push("first");
+    values.length = 300;
+    values[299] = "tail";
+    return 42;
+  }
+});
+const result = read(...values);
+const failure = {};
+Object.defineProperty(values, 1, { get() { throw failure; } });
+let caught = false;
+try { read(...values); } catch(e) { caught = e === failure; }
+return [result, counts.join(','), caught].join('|');
+"#;
+    for stress in [false, true] {
+        assert_eq!(run_js_str(src, stress), "300:42:2:tail|first,first|true");
+    }
+}
+
+// @ref LLP 0019.003#34-array-sorting — overlapping routes depend on comparison direction.
+#[test]
+fn array_sort_comparator_direction_and_insertion_order() {
+    let src = r#"
+function compareRoute(a,b) {
+  if (!a.pattern) return 1;
+  if (!b.pattern) return -1;
+  if (!a.suffix) return 1;
+  if (!b.suffix) return -1;
+  return 0;
+}
+const routes = [];
+for (const r of [
+  {id:'id',pattern:true}, {id:'size',pattern:true}, {id:'fallback'},
+  {id:'image',pattern:true,suffix:'.jpg'}
+]) {
+  routes.push(r);
+  routes.sort(compareRoute);
+  if (routes.length === 2 && routes[0].id !== 'id') return 'wrong handler';
+}
+const names = routes.map(r => r.id).join(',');
+const log = [];
+const values = [4,2,2,1];
+values.sort((a,b) => {
+  log.push(''+a+b);
+  return { valueOf() { return a-b; } };
+});
+let calls = 0;
+const copy = values.toSorted((a,b) => { calls++; return a-b; });
+const flags = [2,1,3].sort((a,b) => a>b);
+const generic = {0:'a',1:'b',2:'c',length:3};
+Array.prototype.sort.call(generic, () => 1);
+return [names, values.join(''), log.join('.'), copy !== values, calls, flags.join(''),
+        Array.prototype.join.call(generic,'')].join('|');
+"#;
+    for stress in [false, true] {
+        assert_eq!(
+            run_js_str(src, stress),
+            "image,id,size,fallback|1224|24.24.22.12.12|true|3|213|abc"
+        );
+    }
+}
+
+#[test]
+fn array_sort_merges_stably_and_defers_writeback_on_throw() {
+    let src = r#"
+const rows = [], numbers = [];
+for (let i=0; i<141; i++) {
+  rows.push({group:(17*i)%7, id:i});
+  numbers.push((17*i)%7+0.5);
+}
+const same = rows.sort((a,b) => a.group-b.group);
+numbers.sort((a,b) => a-b);
+if (rows !== same) return false;
+for (let i=0; i<rows.length; i++) {
+  const row = rows[i], prev = rows[i-1];
+  if (numbers[i] !== row.group+0.5) return false;
+  if (i && (prev.group > row.group || (prev.group === row.group && prev.id >= row.id))) return false;
+}
+const moving = [3, 1, 4, 2];
+let changed = false;
+moving.sort((a,b) => {
+  if (!changed) {
+    changed = true;
+    moving.length = 0;
+    moving.push('moved');
+  }
+  return a-b;
+});
+if (moving.join(',') !== '1,2,3,4') return false;
+const original = numbers.join(',');
+const failure = {};
+let caught;
+try {
+  numbers.sort((a,b) => {
+    if (a === 3.5) throw failure;
+    return b-a;
+  });
+} catch (e) { caught = e; }
+return caught === failure && numbers.join(',') === original;
+"#;
+    for stress in [false, true] {
+        assert_eq!(run_js_str(src, stress), "true");
+    }
+}
+
+#[test]
 fn pass10_array_sort_comparator_valueof_regexp_and_uncatchable_deadline() {
     // 1. valueOf invoking RegExp.prototype.exec must not overwrite C sort working arrays
     let src_re = r#"

@@ -494,7 +494,7 @@ impl Heap {
                             .ok_or(OutOfMemory)?;
                         cell.ept_handle = self.ept.set_gc_entry(
                             cell.ext_id,
-                            ext.data.as_ept_ptr(),
+                            ext.data.as_ept_ptr().ok_or(OutOfMemory)?,
                             ext.data.byte_len(),
                             EPT_KIND_STRING,
                         );
@@ -509,7 +509,7 @@ impl Heap {
                         let kind = ext.data.buffer_ept_kind();
                         cell.ept_handle = self.ept.set_gc_entry(
                             cell.ext_id,
-                            ext.data.as_ept_ptr(),
+                            ext.data.as_ept_ptr().ok_or(OutOfMemory)?,
                             ext.data.byte_len(),
                             kind,
                         );
@@ -524,7 +524,7 @@ impl Heap {
                             .ok_or(OutOfMemory)?;
                         cell.ept_handle = self.ept.set_gc_entry(
                             ext_id,
-                            ext.data.as_ept_ptr(),
+                            ext.data.as_ept_ptr().ok_or(OutOfMemory)?,
                             ext.data.byte_len(),
                             EPT_KIND_BIGINT,
                         );

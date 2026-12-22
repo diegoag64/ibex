@@ -140,3 +140,24 @@ fn bench_two_byte_well_formed() {
         "bench_two_byte_well_formed (100k isWellFormed + 100k toWellFormed on 3000-unit emoji str): {elapsed:?}"
     );
 }
+
+#[test]
+fn code_point_at_reads_one_or_two_units_after_index_coercion() {
+    let out = eval(
+        r#"
+        let order = '';
+        const receiver = {toString() { order += 's'; return '\ud800'; }};
+        const index = {valueOf() { order += 'i'; 'x'.repeat(20000); return 0; }};
+        const latin = 'é'.repeat(20000);
+        const pair = latin + '🚀';
+        globalThis.__out = JSON.stringify([
+          String.prototype.codePointAt.call(receiver, index), order,
+          latin.codePointAt(19999), pair.codePointAt(20000.5), pair.codePointAt(20001),
+          pair.codePointAt(20002), pair.codePointAt(Infinity), pair.codePointAt(-1),
+          '\ud800a'.codePointAt(), 'A'.codePointAt(NaN), 'A'.codePointAt(-0.5),
+          String.prototype.codePointAt.call(123, 1)
+        ]);
+        "#,
+    );
+    assert_eq!(out, r#"[55296,"si",233,128640,56960,null,null,null,55296,65,65,50]"#);
+}

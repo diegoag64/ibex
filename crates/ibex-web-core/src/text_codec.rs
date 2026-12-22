@@ -34,6 +34,11 @@ const TD_FATAL_KEY: &str = "\0#td_fatal";
 const TD_IGNORE_BOM_KEY: &str = "\0#td_ignore_bom";
 const TD_PENDING_KEY: &str = "\0#td_pending";
 const TD_BOM_SEEN_KEY: &str = "\0#td_bom_seen";
+const TD_ENCODING_KEY: &str = "\0#td_encoding";
+
+#[cfg(feature = "text-encodings")]
+mod encodings;
+
 const TE_BRAND_KEY: &str = "\0#te_brand";
 
 /// Per-VM cached `TextDecoder` internal atom IDs (validated by `AtomTable::len()` and string
@@ -286,12 +291,35 @@ fn decode_utf8_whatwg<'a>(bytes: &'a [u8], fatal: bool, ignore_bom: bool) -> Res
     Ok(Cow::Owned(out))
 }
 
-fn is_supported_utf8_label(label: &str) -> bool {
-    let trimmed = label.trim().to_ascii_lowercase();
-    matches!(
+// @ref LLP 0019.003#32-binary-data — Node distinguishes unknown labels,
+// invalid input types and malformed byte sequences by error code.
+fn codec_error(vm: &mut Vm, message: &str, code: &str) -> Value {
+    let error = if code == "ERR_ENCODING_NOT_SUPPORTED" {
+        vm.make_range_error(message)
+    } else {
+        vm.make_type_error(message)
+    };
+    crate::with_error_code(vm, error, code)
+}
+
+fn malformed(vm: &mut Vm, encoding: &str) -> Value {
+    let message = format!("The encoded data was not valid for encoding {encoding}");
+    codec_error(vm, &message, "ERR_ENCODING_INVALID_ENCODED_DATA")
+}
+
+fn encoding_name(label: &str) -> Option<String> {
+    let trimmed = label.trim_matches([' ', '\t', '\n', '\r', '\x0c']).to_ascii_lowercase();
+    if matches!(
         trimmed.as_str(),
         "utf-8" | "utf8" | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "x-unicode20utf8"
-    )
+    ) {
+        return Some("utf-8".into());
+    }
+    #[cfg(feature = "text-encodings")]
+    return encoding_rs::Encoding::for_label_no_replacement(trimmed.as_bytes())
+        .map(|encoding| encoding.name().to_ascii_lowercase());
+    #[cfg(not(feature = "text-encodings"))]
+    None
 }
 
 fn borrow_buffer_source_bytes(vm: &Vm, val: Value) -> Result<&[u8], &'static str> {
@@ -692,12 +720,11 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 ibex_vm::coerce::to_string_val(vm, vm.root_at(saved))
                     .inspect_err(|_| vm.pop_roots(saved))?
             };
-            if !is_supported_utf8_label(&label) {
+            let Some(encoding) = encoding_name(&label) else {
                 vm.pop_roots(saved);
-                return Err(vm.make_range_error(&format!(
-                    "The encoding label provided ('{label}') is invalid"
-                )));
-            }
+                let msg = format!("The \"{label}\" encoding is not supported");
+                return Err(codec_error(vm, &msg, "ERR_ENCODING_NOT_SUPPORTED"));
+            };
             let opts = vm.root_at(r_opts);
             let (fatal, ignore_bom) = if opts.is_undefined() || opts.is_null() {
                 (false, false)
@@ -744,12 +771,30 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 a_b,
                 Value::from_bool(ignore_bom),
             );
+            if encoding != "utf-8" {
+                let key = vm.roots.atoms.intern_internal(TD_ENCODING_KEY);
+                let name = vm.alloc_ascii(encoding.as_bytes()).map_err(|_| {
+                    vm.pop_roots(saved);
+                    vm.make_range_error("Out of memory")
+                })?;
+                let obj = vm.root_at(r_obj).as_ptr().unwrap();
+                put_own_prop_unchecked(vm, obj, key, Value::from_string(name)).map_err(|_| {
+                    vm.pop_roots(saved);
+                    vm.make_range_error("Out of memory")
+                })?;
+            }
             let out = vm.root_at(r_obj);
             vm.pop_roots(saved);
             Ok(out)
         }
         OP_TEXT_DECODER_ENCODING => {
             let _ = require_text_decoder(vm, this_val)?;
+            if let Some(key) = vm.roots.atoms.lookup_internal(TD_ENCODING_KEY) {
+                let name = get_prop_by_atom(vm, this_val, key);
+                if name.is_string() {
+                    return Ok(name);
+                }
+            }
             let s = vm.alloc_ascii(b"utf-8").map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::from_string(s))
         }
@@ -775,9 +820,11 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
             };
             let input = args.first().copied().unwrap_or(Value::UNDEFINED);
             let opts = args.get(1).copied().unwrap_or(Value::UNDEFINED);
-            // Ultra-fast path for non-streaming ASCII decode with no options and no streaming state:
-            // zero root pushes, zero prop writes, single shape lookup check.
-            if opts.is_undefined() || opts.is_null() {
+            // ASCII bytes can be incomplete UTF-16 units. Keep the no-root
+            // path for plain UTF-8 only.
+            let encoding_key = vm.roots.atoms.lookup_internal(TD_ENCODING_KEY)
+                .filter(|&key| vm.shapes.lookup(td_hdr.extra, key).is_some());
+            if encoding_key.is_none() && (opts.is_undefined() || opts.is_null()) {
                 let has_pend = vm
                     .shapes
                     .lookup(td_hdr.extra, a_pend)
@@ -793,7 +840,7 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 if !has_pend && !has_bom_seen {
                     let raw_in = match borrow_buffer_source_bytes(vm, input) {
                         Ok(s) => s,
-                        Err(msg) => return Err(vm.make_type_error(msg)),
+                        Err(msg) => return Err(codec_error(vm, msg, "ERR_INVALID_ARG_TYPE")),
                     };
                     if raw_in.is_ascii() {
                         let s_ptr = raw_in.as_ptr();
@@ -836,12 +883,19 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
             let mut bom_seen = get_prop_by_atom(vm, td_v, a_bom_seen).as_bool().unwrap_or(false);
             let in_val = vm.root_at(r_in);
 
+            #[cfg(feature = "text-encodings")]
+            if let Some(key) = encoding_key {
+                let name = get_prop_by_atom(vm, td_v, key);
+                let result = encodings::decode(vm, saved, name, in_val, stream);
+                vm.pop_roots(saved);
+                return result;
+            }
             if prev_pend_raw == 0 && !stream {
                 let raw_in = match borrow_buffer_source_bytes(vm, in_val) {
                     Ok(s) => s,
                     Err(msg) => {
                         vm.pop_roots(saved);
-                        return Err(vm.make_type_error(msg));
+                        return Err(codec_error(vm, msg, "ERR_INVALID_ARG_TYPE"));
                     }
                 };
                 if raw_in.is_ascii() {
@@ -873,7 +927,7 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                     Ok(s) => s,
                     Err(msg) => {
                         vm.pop_roots(saved);
-                        return Err(vm.make_type_error(msg));
+                        return Err(codec_error(vm, msg, "ERR_INVALID_ARG_TYPE"));
                     }
                 };
                 let res = if !ignore_bom && !bom_seen {
@@ -946,7 +1000,7 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                     Ok(raw_in) => combined.extend_from_slice(raw_in),
                     Err(msg) => {
                         vm.pop_roots(saved);
-                        return Err(vm.make_type_error(msg));
+                        return Err(codec_error(vm, msg, "ERR_INVALID_ARG_TYPE"));
                     }
                 }
                 let res = if !ignore_bom && !bom_seen {
@@ -972,7 +1026,7 @@ pub fn dispatch(vm: &mut Vm, this_val: Value, args: &[Value], op: u16) -> Result
                 let _ = put_own_prop_unchecked(vm, td_ptr, a_pend, Value::from_f64(0.0));
                 let _ = put_own_prop_unchecked(vm, vm.root_at(saved).as_ptr().unwrap(), a_bom_seen, Value::FALSE);
                 vm.pop_roots(saved);
-                vm.make_type_error("The encoded data was not valid for encoding utf-8")
+                malformed(vm, "utf-8")
             })?;
 
             let td_ptr = vm.root_at(saved).as_ptr().unwrap();

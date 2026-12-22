@@ -21,6 +21,27 @@ fn run_web_js(src: &str) -> Vec<String> {
 }
 
 #[test]
+fn concurrent_installs_create_independent_web_realms() {
+    let workers = (0..4)
+        .map(|i| {
+            std::thread::spawn(move || {
+                let out = run_web_js(&format!(
+                    "console.log(Event.prototype.realm);
+                     Event.prototype.realm = {i};
+                     const controller = new AbortController();
+                     controller.abort(new Event('test'));
+                     console.log(controller.signal.reason.realm);"
+                ));
+                assert_eq!(out, ["undefined".to_owned(), i.to_string()]);
+            })
+        })
+        .collect::<Vec<_>>();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+}
+
+#[test]
 fn dom_exception_properties_codes_and_inheritance() {
     let out = run_web_js(
         r#"
@@ -159,6 +180,35 @@ fn url_and_search_params_exact3_and_live_sync() {
             "k1=v1,k2=v2 a:10,b:20 true false",
         ]
     );
+}
+
+// @ref LLP 0010#layer-2-spec-closed-modular-opt-in-web-core-cratesibex-web-core —
+// nested compositions share the mark-before-dispatch guarantee.
+#[test]
+fn abort_composition_preserves_web_event_descriptors_and_order() {
+    let out = run_web_js(
+        r#"
+        const event = new Event("abort");
+        const own = Object.getOwnPropertyDescriptor(event, "isTrusted");
+        console.log(own.enumerable, own.configurable, event.isTrusted);
+        const controller = new AbortController();
+        const other = new AbortController();
+        const first = AbortSignal.any(new Set([controller.signal]));
+        const nested = AbortSignal.any([first, other.signal, controller.signal]);
+        const last = AbortSignal.any([controller.signal]);
+        const log = [];
+        controller.signal.onabort = () => {
+            log.push(nested.reason);
+            other.abort("late");
+        };
+        first.onabort = () => log.push("first");
+        nested.onabort = e => log.push(e.isTrusted, e.target.reason);
+        last.onabort = () => log.push("last");
+        controller.abort("initial");
+        console.log(log.join("|"));
+        "#,
+    );
+    assert_eq!(out, ["true false false", "initial|first|true|initial|last"]);
 }
 
 #[test]
@@ -641,4 +691,34 @@ fn text_decoder_stream_and_text_encoder_stream_roundtrip_and_multibyte_splits() 
             r#"{"decoded":"Hi 🚀 €","encoding":"utf-8","fatal":false,"ignoreBOM":false,"fatalRejected":true,"tesEncoding":"utf-8","redecoded":"A🚀B","loneIsReplacement":true}"#
         ]
     );
+}
+
+// @ref LLP 0019.003#31-paths — change the query during iteration in a bare Web Core VM.
+#[test]
+fn query_iteration_tracks_edits_by_index() {
+    let out = run_web_js(r#"
+        const url = new URL("https://example.org/?a=1&&b=2&c=3");
+        const params = url.searchParams;
+        const seen = [];
+        params.forEach((value, key, list) => {
+            seen.push(key + "=" + value);
+            if (key === "a") {
+                list.delete(key);
+                list.append("d", "a b");
+            }
+        });
+        console.log(seen.join(","), url.search);
+        const entries = params.values();
+        console.log(entries.next().value);
+        url.href = "https://example.org/??a=2&z=last";
+        console.log(params.get("?a"), entries.next().value, entries.next().done);
+        params.set("tail", "!");
+        console.log(entries.next().value, url.search);
+    "#);
+    assert_eq!(out, [
+        "a=1,c=3,d=a b ?b=2&c=3&d=a+b",
+        "2",
+        "2 last true",
+        "! ?%3Fa=2&z=last&tail=%21",
+    ]);
 }

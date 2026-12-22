@@ -162,12 +162,7 @@ pub(crate) struct Update {
     other_site: Option<Box<Update>>,
 }
 
-pub(super) fn can_write(vm: &Vm, shape: u32) -> bool {
-    vm.shapes.all_own_props_writable(shape)
-        && !vm.shapes.is_immutable_proto(shape)
-        && !vm.shapes.is_frozen(shape)
-        && !vm.shapes.is_proto(shape)
-}
+pub(super) use crate::arch::copy_walk::can_write;
 
 pub(crate) fn select(
     vm: &Vm,

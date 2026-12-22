@@ -6,371 +6,20 @@ use crate::abi::*;
 use crate::arch::x86_64::{OFF_TMP_OUT, R_CAGE, R_FP, R_VM, SCR0, SCR1, SCR2, SCR3, X64Emitter};
 use crate::arch::x86_64_enc::{Cc, Gpr, X64Asm};
 use crate::arch::x86_64_method::{Forward, Method};
-use crate::arch::x86_64_ring::{branch, forward, live};
+use crate::arch::x86_64_ring::{forward, live};
 use crate::arch::{Label, Section};
 use crate::hir::Terminator;
 use crate::hir::{
     CmpOp, HirFunction, HirInst,
     HirOp::*,
-    IntBinOp,
-    IntBinOp::{BitAnd, BitOr},
+    IntBinOp::BitAnd,
     ValId,
 };
 use crate::lir::LirFunction;
 
 mod links;
 
-struct Test {
-    value: ValId,
-    slot: u16,
-    overflow: bool,
-    masked: bool,
-    op: CmpOp,
-}
-
-struct Uses<'a> {
-    internal: &'a [u32],
-    edges: &'a [u32],
-}
-
-struct Global {
-    shape: u32,
-    cap: u16,
-    exact: Option<u32>,
-}
-
-struct Predicate {
-    receiver: ValId,
-    slot: u16,
-    global: Option<Global>,
-    left: Test,
-    right: Test,
-    result: ValId,
-    deopt: u32,
-    op: IntBinOp,
-    walk: Option<Walk>,
-}
-
-impl Uses<'_> {
-    fn private_uses(&self, v: ValId, n: u32) -> bool {
-        self.internal[v.0 as usize] == n && self.edges[v.0 as usize] == 0
-    }
-
-    fn comparison<'a>(
-        &self,
-        it: &mut impl Iterator<Item = &'a HirInst>,
-        x: ValId,
-        base: ValId,
-        exit: u32,
-    ) -> Option<Test> {
-        let y = it.next()?;
-        let LoadObjSlotI32 {
-            obj,
-            slot,
-            overflow,
-            deopt,
-        } = y.op
-        else {
-            return None;
-        };
-        if obj != base || deopt != exit || !self.private_uses(y.val, 1) {
-            return None;
-        }
-        let mut cmp = it.next()?;
-        let (left, right, masked) = if let I32Bin { op: BitAnd, a, b } = cmp.op {
-            let zero = it.next()?;
-            if !matches!(zero.op, ConstI32(0))
-                || a != x
-                || b != y.val
-                || !self.private_uses(cmp.val, 1)
-                || !self.private_uses(zero.val, 1)
-            {
-                return None;
-            }
-            let left = cmp.val;
-            cmp = it.next()?;
-            (left, zero.val, true)
-        } else {
-            (x, y.val, false)
-        };
-        let I32Cmp { op, a, b } = cmp.op else {
-            return None;
-        };
-        if a != left || b != right || !self.private_uses(cmp.val, 1) {
-            return None;
-        }
-        Some(Test {
-            value: cmp.val,
-            slot,
-            overflow,
-            op,
-            masked,
-        })
-    }
-
-    // The pair is pure, its inputs are checked at the same exit and
-    // none of the eliminated values survive outside these two blocks.
-    fn select(&self, h: &HirFunction, bi: usize, lir: &LirFunction) -> Option<Predicate> {
-        let first = &h.blocks[bi];
-        if first.insts.len() < 3 || !first.params.is_empty() {
-            return None;
-        }
-        let mut it = live(h, first).peekable();
-        let x = it.next()?;
-        let LoadObjSlotI32 {
-            obj,
-            slot,
-            overflow: false,
-            deopt,
-        } = x.op
-        else {
-            return None;
-        };
-        let (base, global) = if matches!(it.peek()?.op, LoadGlobal) {
-            let root = it.next()?;
-            let guard = it.next()?;
-            let GuardObjShape {
-                val,
-                shape_id,
-                min_inline_cap,
-                deopt: d,
-            } = guard.op
-            else {
-                return None;
-            };
-            if val != root.val
-                || d != deopt
-                || !self.private_uses(root.val, 1)
-                || !self.private_uses(guard.val, 2)
-            {
-                return None;
-            }
-            (
-                guard.val,
-                Some(Global {
-                    shape: shape_id,
-                    cap: min_inline_cap,
-                    exact: h.overflow_caps.get(&shape_id).copied(),
-                }),
-            )
-        } else {
-            (obj, None)
-        };
-        let left = self.comparison(&mut it, x.val, base, deopt)?;
-        if forward(&mut it, first, &[])? != bi + 1 {
-            return None;
-        }
-        let second = &h.blocks[bi + 1];
-        if second.preds != [first.id] || !second.params.is_empty() {
-            return None;
-        }
-        let mut it = live(h, second);
-        let right = self.comparison(&mut it, x.val, base, deopt)?;
-        let join = it.next()?;
-        let I32Bin {
-            op: op @ (BitOr | BitAnd),
-            a,
-            b,
-        } = join.op
-        else {
-            return None;
-        };
-        if a != left.value
-            || b != right.value
-            || self.internal[join.val.0 as usize] != 0
-            || self.edges[join.val.0 as usize] != 1
-            || forward(&mut it, second, &[join.val])? != bi + 2
-        {
-            return None;
-        }
-        let end = &h.blocks[bi + 2];
-        let &[result] = end.params.as_slice() else {
-            return None;
-        };
-        if !matches!(live(h,end).next()?.op, ChargeCallFuel { deopt: d, .. } if d == deopt)
-            || !self.private_uses(x.val, 2)
-            || std::env::var_os("IBEX_JIT_NO_PACKED_TESTS").is_some()
-        {
-            return None;
-        }
-        for read in [&left, &right] {
-            if read.overflow {
-                global.as_ref()?.exact?;
-            } else if global.as_ref().is_some_and(|g| read.slot >= g.cap) {
-                return None;
-            }
-        }
-        let walk = global.as_ref().and_then(|g| {
-            let (yes, no) = direct_branch(h, bi, result, self)?;
-            let plan = walk(h, bi, yes, no, obj, slot, g.shape)?;
-            // A dead block parameter can share a register with another
-            // live value. Refresh only locations live on entry here.
-            [obj, plan.cursor, plan.owner]
-                .iter()
-                .all(|v| lir.block_live_in[bi].contains(v))
-                .then_some(plan)
-        });
-        Some(Predicate {
-            walk,
-            receiver: obj,
-            slot,
-            global,
-            left,
-            right,
-            result,
-            deopt,
-            op,
-        })
-    }
-}
-
-// @ref LLP 0032.003#2.2 — bypass the merge only when its sole
-// consumer branches immediately. No moves or polls on either edge.
-fn direct_branch(h: &HirFunction, bi: usize, result: ValId, uses: &Uses) -> Option<(usize, usize)> {
-    let end = &h.blocks[bi + 2];
-    let mut it = live(h, end);
-    if !matches!(it.next()?.op, ChargeCallFuel { count: 1, .. }) {
-        return None;
-    }
-    let test = &h.blocks[forward(&mut it, end, &[result])?];
-    let &[cond] = test.params.as_slice() else {
-        return None;
-    };
-    if live(h, test).next().is_some()
-        || ![result, cond]
-            .into_iter()
-            .all(|v| uses.edges[v.0 as usize] == 1 && uses.internal[v.0 as usize] == 0)
-    {
-        return None;
-    }
-    branch(h, test, h.inst(cond))
-}
-
-#[derive(Clone, Copy)]
-struct Walk {
-    epoch: u32,
-    yes: usize,
-    no: usize,
-    cursor: ValId,
-    owner: ValId,
-    source: u16,
-    dest: u16,
-    shape: u32,
-    cap: u16,
-}
-
-// A successful test advances a single stored cursor. The only other
-// header argument is the invariant receiver. No effect or safepoint
-// can change the global object, the receiver layout or the epoch.
-fn walk(
-    h: &HirFunction,
-    bi: usize,
-    yes: usize,
-    no: usize,
-    receiver: ValId,
-    slot: u16,
-    gshape: u32,
-) -> Option<Walk> {
-    if std::env::var_os("IBEX_JIT_NO_PACKED_WALK").is_some() {
-        return None;
-    }
-    let arm = &h.blocks[yes];
-    let mut it = live(h, arm);
-    let next = it.next()?;
-    let LoadObjSlot { obj, slot: source } = next.op else {
-        return None;
-    };
-    let StoreObjSlot {
-        obj: owner,
-        slot: dest,
-        val,
-        ..
-    } = it.next()?.op
-    else {
-        return None;
-    };
-    if obj != receiver || val != next.val {
-        return None;
-    }
-    let header = &h.blocks[forward(&mut it, arm, &[val])?];
-    let &[cursor] = header.params.as_slice() else {
-        return None;
-    };
-    let mut it = live(h, header);
-    let guard = it.next()?;
-    let GuardObjShape {
-        val: base,
-        shape_id: dst,
-        min_inline_cap: limit,
-        ..
-    } = guard.op
-    else {
-        return None;
-    };
-    let test = it.next()?;
-    let Terminator::Branch {
-        cond,
-        else_bb,
-        else_args,
-        else_backedge: true,
-        ..
-    } = &header.term
-    else {
-        return None;
-    };
-    if guard.val != owner
-        || dest >= limit
-        || dst == gshape
-        || !matches!(h.inst(base).op, LoadThis)
-        || it.next().is_some()
-        || !matches!(test.op, TaggedIsNullish(v) if v==cursor)
-        || *cond != test.val
-        || else_args.as_slice() != [base]
-    {
-        return None;
-    }
-    let tail = &h.blocks[else_bb.0 as usize];
-    let mut it = live(h, tail);
-    let GuardProtoEpoch {
-        expected: epoch, ..
-    } = it.next()?.op
-    else {
-        return None;
-    };
-    let node = it.next()?;
-    let GuardObjShape {
-        val: current,
-        shape_id: shape,
-        min_inline_cap: cap,
-        ..
-    } = node.op
-    else {
-        return None;
-    };
-    if forward(&mut it, tail, &[])? != bi
-        || h.blocks[bi].preds != [tail.id]
-        || tail.preds != [header.id]
-        || node.val != receiver
-        || current != cursor
-        || shape == dst
-        || source >= cap
-        || slot >= cap
-        || h.overflow_caps.contains_key(&shape)
-    {
-        return None;
-    }
-    Some(Walk {
-        epoch,
-        yes,
-        no,
-        cursor,
-        owner,
-        source,
-        dest,
-        shape,
-        cap,
-    })
-}
+use crate::arch::predicate::{Predicate, Test, Uses, Walk};
 
 impl X64Emitter<'_> {
     // Only the two globals remain in SCR0 and SCR3. A mask already
@@ -382,22 +31,16 @@ impl X64Emitter<'_> {
         slot: u16,
         again: Label,
         reservation: Option<Resume>,
-        keep_field: bool,
     ) {
         use Gpr::Rdi;
         let slow = self.bb_labels[w.yes];
         let reserved = reservation.is_some();
         let off = |n: u16| OBJ_OFF_SLOTS as i32 + 4 * i32::from(n);
-        // A reserved advance can keep the next packed field in SCR2
-        // through the tag and fuel checks. Load the owner at the store.
-        if !keep_field {
-            self.load_gp(SCR2, w.owner);
-        }
+        // Keep the owner available for the store while checking the next link.
+        self.load_gp(SCR2, w.owner);
         self.load_gp(Rdi, receiver);
         let mut a = X64Asm::new(&mut self.buf);
-        if !keep_field {
-            a.mov32_rr(SCR2, SCR2);
-        }
+        a.mov32_rr(SCR2, SCR2);
         a.mov32_rr(Rdi, Rdi);
         a.mov_rm32_sib(SCR1, R_CAGE, Rdi, 1, off(w.source));
         a.test32_ri(SCR1, SV_TAG_MASK);
@@ -420,12 +63,7 @@ impl X64Emitter<'_> {
             // Validate the next predicate before committing the advance.
             // The owner cannot alias a link. A miss takes the original
             // true arm without charging either the backedge or predicate.
-            if keep_field {
-                a.mov_rm32_sib(SCR2, R_CAGE, SCR1, 1, off(slot));
-                a.mov32_rr(Rdi, SCR2);
-            } else {
-                a.mov_rm32_sib(Rdi, R_CAGE, SCR1, 1, off(slot));
-            }
+            a.mov_rm32_sib(Rdi, R_CAGE, SCR1, 1, off(slot));
             a.and32_ri(Rdi, SV_TAG_MASK);
             a.cmp32_ri(Rdi, SV_TAG_SMI as i32);
             a.jcc(Cc::Ne, slow);
@@ -452,15 +90,7 @@ impl X64Emitter<'_> {
             a.jcc(Cc::Be, slow);
             a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
         }
-        if keep_field {
-            self.load_gp(Rdi, w.owner);
-            let mut a = X64Asm::new(&mut self.buf);
-            a.mov32_rr(Rdi, Rdi);
-            a.mov_mr32_sib(R_CAGE, Rdi, 1, off(w.dest), SCR1);
-        } else {
-            a.mov_mr32_sib(R_CAGE, SCR2, 1, off(w.dest), SCR1);
-        }
-        let mut a = X64Asm::new(&mut self.buf);
+        a.mov_mr32_sib(R_CAGE, SCR2, 1, off(w.dest), SCR1);
         a.mov_ri64(Rdi, VAL_PTAG_OBJECT);
         a.or_rr(Rdi, SCR1);
         // The backedge and the repeated shape checks produce exactly
@@ -468,9 +98,9 @@ impl X64Emitter<'_> {
         self.store_gp(w.cursor, Rdi);
         self.store_gp(receiver, Rdi);
         let mut a = X64Asm::new(&mut self.buf);
-        if !keep_field {
-            a.mov_rm32_sib(SCR2, R_CAGE, SCR1, 1, off(slot));
-        }
+        // The owner has a distinct shape and no safepoint intervened.
+        // The reserved path already validated this word before committing.
+        a.mov_rm32_sib(SCR2, R_CAGE, SCR1, 1, off(slot));
         a.jmp(again);
     }
 
@@ -592,25 +222,16 @@ impl X64Emitter<'_> {
             } else {
                 (yes_lbl, no_lbl)
             };
-            let keep_field =
-                reservation.is_some() && std::env::var_os("IBEX_JIT_NO_WALK_VALUE").is_none();
             let first = left.flags(&mut a, SCR3, and);
             a.jcc(first, take);
-            if keep_field {
-                // The true edge falls through for both conjunction and disjunction.
-                let reject = right.flags(&mut a, SCR0, true);
-                a.jcc(reject, no_lbl);
-            } else {
-                let second = right.flags(&mut a, SCR0, and);
-                a.jcc(second, take);
-                a.jmp(other);
-            }
+            let second = right.flags(&mut a, SCR0, and);
+            a.jcc(second, take);
+            a.jmp(other);
             self.buf.bind(yes_lbl);
-            self.emit_walk(w, receiver, slot, again, reservation, keep_field);
+            self.emit_walk(w, receiver, slot, again, reservation);
             if let Some((d, entry)) = dispatch {
                 self.buf.bind(no_lbl);
-                let value = if keep_field { receiver } else { w.cursor };
-                self.emit_dispatch(d, w, entry.start, value);
+                self.emit_dispatch(d, w, entry.start);
                 if let Some(((resume, normal), saved)) = entry.resume.zip(d.resume) {
                     self.buf.bind(resume);
                     self.resume_walk(
@@ -1426,6 +1047,8 @@ fn forwarded_walk_reloads_global_and_observes_child_mutation() {
         "trip=true;zzGate=6;",
         "head.task.route=function(){zzGate=6;head.next.next.task=new Sink(null);return this.next;};",
         "zzGate=8; head.next.next.x=0.25;",
+        "head.next.x=0;head.next.next.x=1;head.next.next.next.x=0;",
+        "limit=8;head.next.x=-268435456;head.next.next.x=268435455;",
         "Object.defineProperty(head,'key',{get(){++hits;head.x=2.25;return 3;}});",
         "Object.defineProperty(Sink.prototype,'route',{get(){hits++;throw 11;}});",
         "head.next.next.task.route=function(){Sink.prototype.route=function(){hits+=9;return null;};return this.next;};",

@@ -40,13 +40,53 @@ struct Plan<'a> {
     ic: u8,
     src: u8,
     value: u8,
+    receiver: Option<CheckedMove>,
     cells: &'a [DecodedInst],
     allocation: Option<(usize, u16, &'a [DecodedInst])>,
 }
 
+// @ref LLP 0032.003#2.3 — retain the receiver saved before a checked
+// capture. On equality dispatch the original throw, before the index read.
+#[derive(Clone, Copy)]
+struct CheckedMove {
+    dst: u8,
+    src: u8,
+    value: u8,
+    marker: u8,
+    error: usize,
+}
+
+impl CheckedMove {
+    fn select(copy: Op, check: &[DecodedInst]) -> Option<Self> {
+        let Op::Mov { dst, src } = copy else {
+            return None;
+        };
+        let (value, marker) = initialization_guard(check)?;
+        Some(Self { dst, src, value, marker, error: check[1].pc })
+    }
+
+    fn emit(self, a: &mut X64Asm<'_>, done: Label) {
+        let error = resume_at(a, done, self.error);
+        a.mov_rm64(SCR0, REGS, offset(self.src));
+        a.mov_mr64(REGS, offset(self.dst), SCR0);
+        a.mov_rm64(SCR0, REGS, offset(self.value));
+        a.mov_rm64(SCR1, REGS, offset(self.marker));
+        call_vm_stub(a, JitStubId::StrictEq, Gpr::Rdi);
+        a.test32_rr(SCR0, SCR0);
+        a.jcc(Cc::Ne, error);
+    }
+}
+
 fn select<'a>(view: ModuleView<'_>, body: &'a [DecodedInst]) -> Option<Plan<'a>> {
-    let [init, test, leave, method, build @ .., push, dec, back] = body else {
+    let [init, test, leave, entry, rest @ .., push, dec, back] = body else {
         return None;
+    };
+    let (method, build, receiver) = if matches!(entry.op, Op::Mov { .. }) {
+        let (method, check) = rest.split_first()?;
+        let save = CheckedMove::select(entry.op, check)?;
+        (method, &check[2..], Some(save))
+    } else {
+        (entry, rest, None)
     };
     let (i, zero, cmp, target) = match (init.op, test.op) {
         (Op::LoadZero(r), Op::JLeN { a, b, target }) if a == r => (b, r, None, target),
@@ -77,7 +117,7 @@ fn select<'a>(view: ModuleView<'_>, body: &'a [DecodedInst]) -> Option<Plan<'a>>
     else {
         return None;
     };
-    if target != method.pc
+    if target != entry.pc
         || m != callee
         || this_r != recv
         || inc != i
@@ -144,6 +184,16 @@ fn select<'a>(view: ModuleView<'_>, body: &'a [DecodedInst]) -> Option<Plan<'a>>
     if regs.contains(src) {
         return None;
     }
+    // The saved receiver, value and marker are invariant throughout this
+    // dense push loop. No guest call or moving collection can intervene.
+    if let Some(save) = receiver
+        && (save.dst != recv
+            || !cells.is_empty()
+            || allocation.is_none()
+            || [save.src, save.value, save.marker].iter().any(|&r| regs.contains(r)))
+    {
+        return None;
+    }
     for d in cells {
         let Op::LoadCell { dst, .. } = d.op else {
             return None;
@@ -177,6 +227,7 @@ fn select<'a>(view: ModuleView<'_>, body: &'a [DecodedInst]) -> Option<Plan<'a>>
         ic,
         src,
         value,
+        receiver,
         cells,
         allocation,
     })
@@ -195,6 +246,7 @@ fn emit(baseline: &mut Baseline<'_>, id: u32, plan: Plan<'_>) -> Option<()> {
         ic,
         src,
         value,
+        receiver,
         cells,
         allocation,
         ..
@@ -222,9 +274,12 @@ fn emit(baseline: &mut Baseline<'_>, id: u32, plan: Plan<'_>) -> Option<()> {
     a.cmp_rr(SCR0, SCR1);
     a.jcc(Cc::E, finished);
     guard_index(&mut a, start);
-    array(&mut a, recv, start);
+    // Probe the original receiver before committing any temporary. A miss
+    // here can still replay the comparison and any guest method getter.
+    let original = receiver.map_or(recv, |save| save.src);
+    array(&mut a, original, start);
     if cells.is_empty() {
-        a.mov_rm64(Gpr::Rdx, REGS, offset(recv));
+        a.mov_rm64(Gpr::Rdx, REGS, offset(original));
         a.mov_rm64(SCR0, REGS, offset(src));
         a.cmp_rr(SCR0, Gpr::Rdx);
         a.jcc(Cc::E, start);
@@ -233,7 +288,7 @@ fn emit(baseline: &mut Baseline<'_>, id: u32, plan: Plan<'_>) -> Option<()> {
     forward::array_method(
         &mut a,
         (baseline.vm, baseline.module, id),
-        recv,
+        original,
         atom,
         ic,
         BuiltinId::ArrayPush,
@@ -244,6 +299,9 @@ fn emit(baseline: &mut Baseline<'_>, id: u32, plan: Plan<'_>) -> Option<()> {
     if let Some(r) = cmp {
         a.mov_ri64(SCR0, VAL_ETAG_TRUE);
         a.mov_mr64(REGS, offset(r), SCR0);
+    }
+    if let Some(save) = receiver {
+        save.emit(&mut a, baseline.done);
     }
     // The guarded native method neither calls JS nor changes captured cells.
     for d in cells {
@@ -575,6 +633,7 @@ pub(super) struct Case<'a> {
     pub(super) pc: usize,
     test: Option<(u8, u8)>,
     load: Option<Op>,
+    bound_receiver: Option<CheckedMove>,
     bound: Option<DecodedInst>,
     length: DecodedInst,
     plan: Plan<'a>,
@@ -607,6 +666,15 @@ pub(super) fn case<'a>(
         }
         _ => (None, None),
     };
+    let mut bound_receiver = None;
+    if let Op::Mov { .. } = code.get(pos)?.op {
+        let save = CheckedMove::select(code[pos].op, &code[pos + 1..])?;
+        pos += 3;
+        if !matches!(code.get(pos)?.op, Op::GetByVal { obj, .. } if obj == save.dst) {
+            return None;
+        }
+        bound_receiver = Some(save);
+    }
     let mut bound = None;
     if let Op::GetByVal { dst, .. } = code.get(pos)?.op {
         let target = code.get(pos + 3)?.pc;
@@ -649,6 +717,7 @@ pub(super) fn case<'a>(
         pc,
         test,
         load,
+        bound_receiver,
         bound,
         length,
         plan,
@@ -685,6 +754,9 @@ impl Case<'_> {
             }
             Some(_) => return None,
             None => {}
+        }
+        if let Some(save) = self.bound_receiver {
+            save.emit(&mut a, b.done);
         }
         // A computed lower bound may default to zero. A miss at the
         // indexed read precedes any getter or key conversion.

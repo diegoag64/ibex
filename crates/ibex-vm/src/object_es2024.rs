@@ -245,6 +245,11 @@ pub fn has_prop_result(vm: &mut Vm, obj: Value, atom: u32) -> Result<bool, Value
     Ok(false)
 }
 
+pub(crate) fn invalid_instanceof_prototype(vm: &mut Vm, proto: Value) -> Value {
+    let value = vm.format_diagnostic(proto);
+    vm.make_type_error(&format!("Function has non-object prototype '{value}' in instanceof check"))
+}
+
 /// ES2024 §13.10.2 `InstanceofOperator(V, target)` with `Symbol.hasInstance` and Proxy `getPrototypeOf`.
 pub fn es2024_instanceof(vm: &mut Vm, lhs: Value, rhs: Value) -> Result<bool, Value> {
     if !rhs.is_object() {
@@ -287,9 +292,7 @@ pub fn es2024_instanceof(vm: &mut Vm, lhs: Value, rhs: Value) -> Result<bool, Va
     let rv = scope.get(h_rhs);
     let proto_val = get_prop_result(scope.vm(), rv, a_proto, None)?;
     if !proto_val.is_object() {
-        return Err(scope
-            .vm()
-            .make_type_error("Function has non-object prototype in instanceof check"));
+        return Err(invalid_instanceof_prototype(scope.vm(), proto_val));
     }
     let h_target = scope.root(proto_val);
     let mut cur_val = scope.get(h_lhs);
@@ -805,11 +808,36 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
             }
         }
         Some(CellKind::Array) => {
+            // @ref LLP 0007.017#2.1 — an array with no side properties
+            // can install length with its final descriptor. Existing side
+            // objects and prototype arrays retain the full mutation path.
+            let fresh = freeze
+                && !cfg!(feature = "jit")
+                && !scope.vm_ref().heap.gc_stress
+                && scope.vm_ref().state.gc_stress == 0
+                && !hdr.is_frozen_cell()
+                && hdr.meta & ibex_heap::FLAG_CELL_IS_PROTO == 0
+                && aux_props_of(scope.vm_ref(), ptr).is_null();
             let props = ensure_aux_props(scope.vm(), ptr)
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             if freeze {
                 let ap = scope.get_ptr(h_obj);
-                mark_array_length_readonly(scope.vm(), ap)?;
+                if fresh && !props.is_null() {
+                    let len = Value::from_f64(array_len(scope.vm_ref(), ap) as f64);
+                    let key = scope.vm_ref().wk.length;
+                    crate::object::put_own_prop_with_attrs(scope.vm(), props, key, len, 0)
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    let live = scope.get_ptr(h_obj);
+                    unsafe {
+                        let cell = scope.vm_ref().heap.ptr_to_raw(live).cast::<ArrayCell>();
+                        (*cell).header.meta |= ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS;
+                    }
+                    // A warm trap uses direct frame entry and pays a call
+                    // tick there. Keep the cold boundary of dictionary freeze.
+                    scope.vm().clear_proxy_handlers();
+                } else {
+                    mark_array_length_readonly(scope.vm(), ap)?;
+                }
                 let ap = scope.get_ptr(h_obj);
                 freeze_object(scope.vm(), ap);
             } else if !props.is_null() {
@@ -1372,7 +1400,10 @@ pub fn construct_native_builtin(
     if bid == BuiltinId::StringCtor && live_args.first().is_some_and(|v| v.is_symbol()) {
         return Err(vm.make_type_error("Cannot convert a Symbol value to a string"));
     }
-    let res = if bid == BuiltinId::ObjectCtor && live_this.is_object() {
+    let res = if (bid == BuiltinId::ObjectCtor || bid == BuiltinId::IteratorCtor)
+        && live_this.is_object()
+    {
+        // @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — super() in class Sub extends Iterator returns pre-allocated subclass this
         return Ok(live_this);
     } else if bid == BuiltinId::RegExpCtor {
         let p = live_args.first().copied().unwrap_or(Value::UNDEFINED);

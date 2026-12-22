@@ -443,6 +443,31 @@ pub(crate) fn format_number_locale(vm: &mut Vm, num: f64, args: &[Value]) -> Res
     Ok(Value::from_string(p))
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — keep the formatter's
+// named zone independent of later TZ changes. Its cached ICU calendar uses
+// UTC, with the offset for each supplied instant applied just before format.
+#[cfg(feature = "host-time-zone")]
+fn calendar_zone(
+    vm: &Vm,
+    opts: &mut DateTimeFormatOptions,
+) -> Option<std::sync::Arc<dyn crate::host::TimeZone>> {
+    let zone = vm.host_env.time_zone.as_ref()?.current();
+    let selected = match opts.time_zone.as_deref() {
+        None => zone,
+        Some(name) if ibex_intl::resolve_time_zone(Some(name), 0).is_ok() => return None,
+        Some(name) => zone.lookup(name)?,
+    };
+    opts.time_zone = Some("UTC".into());
+    Some(selected)
+}
+
+#[cfg(feature = "host-time-zone")]
+fn formatter_zone(vm: &mut Vm, this: Value) -> Option<String> {
+    let atom = vm.roots.atoms.lookup_internal("\0@intl_dtf_zone")?;
+    let name = get_prop_by_atom(vm, this, atom);
+    name.is_string().then(|| vm.format_value(name))
+}
+
 pub(crate) fn format_date_locale(
     vm: &mut Vm,
     ms: f64,
@@ -451,6 +476,11 @@ pub(crate) fn format_date_locale(
 ) -> Result<Value, Value> {
     let locales = extract_locale_list(vm, args.first().copied())?;
     let mut opts = parse_dtf_options(vm, args.get(1).copied())?;
+    #[cfg(feature = "host-time-zone")]
+    let ms = match calendar_zone(vm, &mut opts) {
+        Some(zone) => ms + f64::from(zone.offset_seconds(ms as i64)) * 1000.0,
+        None => ms,
+    };
     let has_any = opts.date_style.is_some()
         || opts.time_style.is_some()
         || opts.year.is_some()
@@ -678,6 +708,12 @@ pub(crate) fn dispatch_intl(
         BuiltinId::IntlDateTimeFormatCtor => {
             let locales = extract_locale_list(vm, args.first().copied())?;
             let opts = parse_dtf_options(vm, args.get(1).copied())?;
+            #[cfg(feature = "host-time-zone")]
+            let (opts, zone) = {
+                let mut opts = opts;
+                let zone = calendar_zone(vm, &mut opts);
+                (opts, zone)
+            };
             let dtf = DateTimeFormatter::try_new(
                 &locales,
                 &vm.host_env.default_locale,
@@ -698,6 +734,13 @@ pub(crate) fn dispatch_intl(
                 vm.pop_roots(r_proto);
                 return Err(e);
             }
+            #[cfg(feature = "host-time-zone")]
+            if let Some(zone) = zone
+                && let Err(e) = put_str_prop(vm, r_obj, "\0@intl_dtf_zone", zone.name())
+            {
+                vm.pop_roots(r_proto);
+                return Err(e);
+            }
             if let Err(e) =
                 attach_bound_format(vm, r_obj, r_proto, BuiltinId::IntlDateTimeFormatFormat)
             {
@@ -715,10 +758,28 @@ pub(crate) fn dispatch_intl(
                 return Err(vm.make_type_error("this is not an Intl.DateTimeFormat object"));
             }
             let key = vm.format_value(spec_v);
+            #[cfg(feature = "host-time-zone")]
+            let zone_name = formatter_zone(vm, this);
             let ms = match args.first().copied() {
                 None => vm.host_env.clock.now_ms() as f64,
                 Some(v) if v.is_undefined() => vm.host_env.clock.now_ms() as f64,
                 Some(v) => crate::coerce::to_number(vm, v)?,
+            };
+            #[cfg(feature = "host-time-zone")]
+            let ms = if let Some(name) = zone_name {
+                let current = vm.host_env.time_zone.as_ref().map(|z| z.current());
+                let zone = current
+                    .and_then(|z| {
+                        if z.name() == name {
+                            Some(z)
+                        } else {
+                            z.lookup(&name)
+                        }
+                    })
+                    .ok_or_else(|| vm.make_range_error("Unknown time zone"))?;
+                ms + f64::from(zone.offset_seconds(ms as i64)) * 1000.0
+            } else {
+                ms
             };
             let s = match vm.intl_state.get_or_rebuild_dtf(&key) {
                 Ok(f) => f.format(ms),
@@ -737,6 +798,8 @@ pub(crate) fn dispatch_intl(
                 return Err(vm.make_type_error("this is not an Intl.DateTimeFormat object"));
             }
             let key = vm.format_value(spec_v);
+            #[cfg(feature = "host-time-zone")]
+            let zone = formatter_zone(vm, this);
             let res = match vm.intl_state.get_or_rebuild_dtf(&key) {
                 Ok(f) => f.resolved_options().clone(),
                 Err(e) => return Err(intl_err_to_vm(vm, e)),
@@ -747,7 +810,10 @@ pub(crate) fn dispatch_intl(
             let r = vm.push_root(Value::from_object(obj));
             put_str_prop(vm, r, "locale", &res.locale)?;
             put_str_prop(vm, r, "calendar", &res.calendar)?;
-            put_str_prop(vm, r, "timeZone", &res.time_zone)?;
+            let time_zone = &res.time_zone;
+            #[cfg(feature = "host-time-zone")]
+            let time_zone = zone.as_ref().unwrap_or(time_zone);
+            put_str_prop(vm, r, "timeZone", time_zone)?;
             if let Some(ds) = res.date_style {
                 put_str_prop(vm, r, "dateStyle", ds.as_str())?;
             }

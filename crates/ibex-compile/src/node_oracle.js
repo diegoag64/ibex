@@ -12,6 +12,8 @@ function executeIbc(blob, widths) {
     }
   }
   const globals = Object.create(globalThis);
+  globals.globalThis = globals;
+  const lexicals = new Map(), uninitialized = Symbol();
   const numStrings = u32(20);
   const strings = [];
   if (numStrings > 0) {
@@ -213,6 +215,7 @@ function executeIbc(blob, widths) {
               case 98:r[a]=Math.pow(ba[0],ba[1]);break;
               case 170:r[a]=new RegExp(ba[0],ba[1]);break;
               case 180:r[a]=BigInt(ba[0]);break;
+              case 254:r[a]=Reflect.apply(...ba);break;
               case 256:r[a]=Reflect.ownKeys(ba[0]);break;
               case 261:r[a]=Object.setPrototypeOf(ba[0],ba[1]);break;
               case 262:if(ba[1]==='prototype'&&typeof ba[0]==='function'&&ba[2]&&'value'in ba[2]){ba[0].prototype=ba[2].value;r[a]=ba[0];}else{r[a]=Object.defineProperty(ba[0],ba[1],ba[2]);}break;
@@ -221,7 +224,12 @@ function executeIbc(blob, widths) {
               case 401:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function'))throw new TypeError('Cannot initialize private fields on a non-object');if(bm.has(t))throw new TypeError('Cannot initialize private fields twice on the same object');const rec=Object.create(null);bm.set(t,rec);r[a]=rec;break;}
               case 402:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function')||!bm.has(t))throw new TypeError('Cannot read private member from an object whose class did not declare it');r[a]=bm.get(t);break;}
               case 403:{const [bm,t]=ba;if(!t||(typeof t!=='object'&&typeof t!=='function'))throw new TypeError("Right-hand side of 'in' is not an object");r[a]=bm.has(t);break;}
-              case 404:throw new TypeError(String(ba[0]??'TypeError'));
+              case 404:{
+                if(ba.length===1)throw new TypeError(String(ba[0]??'TypeError'));
+                const [obj,key]=ba;
+                if((typeof key==='object'&&key!==null)||typeof key==='function')throw new TypeError('Cannot delete property');
+                throw new TypeError("Cannot delete property '"+String(key)+"' of "+(Array.isArray(obj)?'[object Array]':'#<Object>'));
+              }
               case 406:r[a]=new Uint8Array(Buffer.from(String(ba[0]??''),'hex'));break;
               case 407:{const [s,...ex]=ba,dst={};if(s!=null){const o=Object(s);for(const k of Reflect.ownKeys(o)){if(ex.includes(k))continue;const d=Object.getOwnPropertyDescriptor(o,k);if(d&&d.enumerable)Object.defineProperty(dst,k,{value:o[k],writable:true,enumerable:true,configurable:true});}}r[a]=dst;break;}
               case 408:r[a]=false;break;
@@ -231,7 +239,8 @@ function executeIbc(blob, widths) {
               case 413:r[a]=checkDerived(ba[0],Reflect.apply(ba[0],ba[1],ba[2]));break;
               case 414:r[a]=args.length;break;
               case 415:r[a]=checkDerived(ba[0],Reflect.apply(ba[0],ba[1],args));break;
-              case 502:r[a]=ba[0];break;
+              case 500:r[a]=Reflect.construct(...ba);break;
+              case 502:r[a]=ba[0].slice();break;
               case 503:{const o=ba[0];if(o&&typeof o==='object'&&!(Symbol.iterator in o)){Object.setPrototypeOf(o,Object.getPrototypeOf((function*(){})()));}r[a]=o;break;}
               case 549:r[a]=(ba[0]&&typeof ba[0]==='object')?(typeof ba[0][Symbol.toPrimitive]==='function'?ba[0][Symbol.toPrimitive]('string'):String(ba[0])):ba[0];break;
               case 563:if(typeof ba[0]==='function'){const k=typeof ba[1]==='symbol'?(ba[1].description!==undefined?'['+ba[1].description+']':''):String(ba[1]);const nm=ba[2]?ba[2]+' '+k:k;Object.defineProperty(ba[0],'name',{value:nm,writable:false,enumerable:false,configurable:true});}r[a]=ba[0];break;
@@ -243,6 +252,33 @@ function executeIbc(blob, widths) {
               case 572:if(ba.length===2){const d=Boolean(ba[1]);r[a]=Promise.resolve(ba[0]).then(v=>({value:v,done:d}));}else{Promise.resolve(ba[0]).then(ba[1],ba[2]);r[a]=undefined;}break;
               case 574:{const [dst,s]=ba;if(s!=null){const o=Object(s);for(const k of Reflect.ownKeys(o)){const d=Object.getOwnPropertyDescriptor(o,k);if(d&&d.enumerable)Object.defineProperty(dst,k,{value:o[k],writable:true,enumerable:true,configurable:true});}}r[a]=dst;break;}
               case 575:{const out=[];for(;;){const res=Reflect.apply(ba[1],ba[0],[]);if(!res||(typeof res!=='object'&&typeof res!=='function'))throw new TypeError('Iterator result is not an object');if(res.done)break;out.push(res.value);}r[a]=out;break;}
+              case 586:
+                for(const decl of ba[0].split('\0')){
+                  const name=decl.slice(1), kind=decl[0];
+                  if(kind==='c'||kind==='l')lexicals.set(name,{kind,value:uninitialized});
+                  else if(!Object.hasOwn(globals,name))Object.defineProperty(globals,name,{writable:true,enumerable:true});
+                }
+                r[a]=undefined;break;
+              case 587:case 595:{
+                const name=ba[0], binding=lexicals.get(name);
+                if(binding?.value===uninitialized||(!binding&&bid===587&&!(name in globals)))throw new ReferenceError(name);
+                r[a]=binding?binding.value:globals[name];break;
+              }
+              case 588:case 589:case 596:case 597:{
+                const [name,value]=ba,binding=lexicals.get(name);
+                if(binding){
+                  if(binding.value===uninitialized&&(bid===589||bid===597))throw new ReferenceError(name);
+                  if(binding.kind==='c'&&binding.value!==uninitialized)throw new TypeError(name);
+                  binding.value=value;
+                }else{
+                  if(bid===597&&!(name in globals))throw new ReferenceError(name);
+                  globals[name]=value;
+                }
+                r[a]=undefined;break;
+              }
+              case 590:r[a]=!lexicals.has(ba[0])&&Reflect.deleteProperty(globals,ba[0]);break;
+              case 591:Reflect.set(Object(ba[0]),ba[1],ba[2]);r[a]=undefined;break;
+              case 594:r[a]=lexicals.has(ba[0])||ba[0] in globals;break;
               default:throw Error('unsupported builtin '+bid);
             }
             break;

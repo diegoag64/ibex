@@ -496,8 +496,17 @@ pub fn builtin_typed_array_slice(
                         ta_resolve_bytes_rw(vm_ref, d_cell, 0, nbytes),
                     )
                 {
+                    // The spec copies byte by byte from the front, so a target that overlaps
+                    // ahead of the source re-reads bytes it has just written.
+                    let (s_at, d_at) = (src_b as usize, dst_b as usize);
                     unsafe {
-                        core::ptr::copy(src_b, dst_b, nbytes);
+                        if d_at > s_at && d_at < s_at + nbytes {
+                            for i in 0..nbytes {
+                                *dst_b.add(i) = *src_b.add(i);
+                            }
+                        } else {
+                            core::ptr::copy(src_b, dst_b, nbytes);
+                        }
                     }
                     true
                 } else {

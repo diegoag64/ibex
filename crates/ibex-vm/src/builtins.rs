@@ -70,6 +70,10 @@ fn call_builtin_inner(
 
     match id {
         BuiltinId::Noop => Ok(Value::UNDEFINED),
+        BuiltinId::ScriptDeclare | BuiltinId::ScriptRead | BuiltinId::ScriptReadOptional
+        | BuiltinId::ScriptInit | BuiltinId::ScriptInitStrict | BuiltinId::ScriptSet
+        | BuiltinId::ScriptSetStrict | BuiltinId::ScriptHas | BuiltinId::ScriptDelete
+        | BuiltinId::WithHasBinding | BuiltinId::SloppySet | BuiltinId::LinkModule => crate::classic::dispatch(vm, id, args),
         BuiltinId::Print => crate::console::dispatch_print_or_console(vm, args, bound_cap),
         BuiltinId::NowMs => {
             let ms = match vm.host_env.clock {
@@ -206,6 +210,8 @@ fn call_builtin_inner(
             }
             let mut scope = vm.root_scope();
             let h_raw_obj = scope.root(raw_obj);
+            // Boxing a primitive receiver may move a string key.
+            let h_raw_key = scope.root(raw_key);
             let obj = if id == BuiltinId::ObjectHasOwn {
                 let ro = scope.get(h_raw_obj);
                 crate::es2024_ops::to_object(scope.vm(), ro)?
@@ -213,7 +219,8 @@ fn call_builtin_inner(
                 Value::UNDEFINED
             };
             let h_obj = scope.root(obj);
-            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), raw_key)?;
+            let key = scope.get(h_raw_key);
+            let atom = crate::es2024_wave2::to_property_key_atom(scope.vm(), key)?;
             let ov = if id == BuiltinId::ObjectHasOwn {
                 scope.get(h_obj)
             } else {
@@ -565,7 +572,7 @@ fn call_builtin_inner(
         BuiltinId::ErrorToString => crate::stack_trace::builtin_error_to_string(vm, this_val),
 
         // Function
-        BuiltinId::FunctionCtor => crate::builtins_extra::builtin_function_ctor(vm, args),
+        BuiltinId::FunctionCtor => crate::builtins_extra::builtin_function_ctor(vm, args, bound_cap),
         BuiltinId::FunctionCall => {
             let rest = if args.len() > 1 { &args[1..] } else { &[] };
             vm.call_value(this_val, arg0, rest)
@@ -647,7 +654,8 @@ fn call_builtin_inner(
         | BuiltinId::TypedArrayFindLast
         | BuiltinId::TypedArrayFindLastIndex
         | BuiltinId::TypedArrayReduce
-        | BuiltinId::TypedArrayReduceRight => {
+        | BuiltinId::TypedArrayReduceRight
+        | BuiltinId::Uint8EncodingOp => {
             let Some(h) = vm.subsystems.typed_array else {
                 return Err(vm.make_type_error("TypedArray subsystem not linked"));
             };
@@ -669,7 +677,8 @@ fn call_builtin_inner(
         | BuiltinId::StringMatch
         | BuiltinId::StringMatchAll
         | BuiltinId::StringSearch
-        | BuiltinId::RegExpLitTest => {
+        | BuiltinId::RegExpLitTest
+        | BuiltinId::RegExpEscape => {
             let Some(h) = vm.subsystems.regexp else {
                 return Err(vm.make_type_error("RegExp subsystem not linked"));
             };
@@ -690,6 +699,7 @@ fn call_builtin_inner(
         | BuiltinId::PromiseAllSettled
         | BuiltinId::PromiseAny
         | BuiltinId::PromiseWithResolvers
+        | BuiltinId::PromiseTry
         | BuiltinId::PromiseThen
         | BuiltinId::PromiseCatch
         | BuiltinId::PromiseFinally
@@ -721,6 +731,7 @@ fn call_builtin_inner(
         | BuiltinId::SetForEach
         | BuiltinId::SetValues
         | BuiltinId::SetEntries
+        | BuiltinId::SetEs2025Op
         | BuiltinId::WeakMapCtor
         | BuiltinId::WeakMapGet
         | BuiltinId::WeakMapSet
@@ -788,6 +799,13 @@ fn call_builtin_inner(
         BuiltinId::BooleanToString | BuiltinId::FunctionToString | BuiltinId::GetNewTarget => {
             crate::intrinsics::dispatch_proto_misc(vm, id, this_val)
         }
+        BuiltinId::ErrorIsError => crate::es2025_core::builtin_error_is_error(vm, args),
+        BuiltinId::IteratorCtor | BuiltinId::IteratorHelperOp => {
+            let Some(h) = vm.subsystems.iterator_helpers else {
+                return Err(vm.make_type_error("IteratorHelpers subsystem not linked"));
+            };
+            (h.call_builtin)(vm, id, this_val, args, bound_cap)
+        }
         BuiltinId::ObjectProtoLegacyAccessorOp => {
             crate::object_es2024::builtin_object_legacy_accessor_op(vm, bound_cap, this_val, args)
         }
@@ -801,6 +819,7 @@ fn call_builtin_inner(
         | BuiltinId::BooleanValueOf
         | BuiltinId::StringValueOf
         | BuiltinId::ThrowTypeErrorAccessor
+        | BuiltinId::SloppyArguments
         | BuiltinId::TagArgumentsObj
         | BuiltinId::SetGeneratorProto => {
             crate::es2024_ops::dispatch_es2024(vm, id, this_val, args)

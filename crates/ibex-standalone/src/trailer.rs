@@ -10,7 +10,7 @@
 //!     payload_len:    u64 LE
 //!     flags:          u32 LE  (bit 0 = gzip, bit 1 = no_lockdown, bit 2 = web_fetch)
 //!     reserved:       u32 LE  (0)
-//!     magic:          [u8; 8] = *b"IBEXBIN1"
+//!     magic:          [u8; 8] = *b"IBEXBIN1" (trusted) or *b"IBEXBIN2" (restricted)
 //! ]
 //! ```
 //!
@@ -28,6 +28,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TRAILER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+// @ref LLP 0019.004#packaged-tools — older launchers must never run
+// a restricted payload with their implicit full-trust default.
+pub const RESTRICTED_STUB_MARKER: &[u8] = b"ibex-standalone:restricted-host-v1";
+const RESTRICTED_MAGIC: [u8; 8] = *b"IBEXBIN2";
 pub const TRAILER_MAGIC: [u8; 8] = *b"IBEXBIN1";
 pub const FOOTER_LEN: usize = 32;
 
@@ -38,6 +42,8 @@ pub const FLAG_SNAPSHOT: u32 = 1 << 3;
 pub const FLAG_NET: u32 = 1 << 4;
 pub const FLAG_CRYPTO: u32 = 1 << 5;
 pub const FLAG_HAS_VFS: u32 = 1 << 6;
+/// @ref LLP 0019.004#packaged-tools — the stub reads authority only from its publisher.
+pub const FLAG_RESTRICTED: u32 = 1 << 8;
 pub const FLAG_SQLITE: u32 = 1 << 7;
 
 /// Maximum embedded payload accepted on startup (64 MiB uncompressed).
@@ -99,6 +105,11 @@ pub fn append_payload(
 ) -> Result<PackageStats, String> {
     let stub_bytes = fs::read(stub_path)
         .map_err(|e| format!("failed to read stub {}: {e}", stub_path.display()))?;
+    if extra_flags & FLAG_RESTRICTED != 0
+        && !stub_bytes.windows(RESTRICTED_STUB_MARKER.len()).any(|w| w == RESTRICTED_STUB_MARKER)
+    {
+        return Err("this stub predates restricted packages, rebuild ibex-stub".into());
+    }
     let payload_offset = stub_bytes.len() as u64;
 
     let (stored, flags) = if gzip {
@@ -119,7 +130,11 @@ pub fn append_payload(
     footer[8..16].copy_from_slice(&payload_len.to_le_bytes());
     footer[16..20].copy_from_slice(&flags.to_le_bytes());
     footer[20..24].copy_from_slice(&0u32.to_le_bytes());
-    footer[24..32].copy_from_slice(&TRAILER_MAGIC);
+    footer[24..32].copy_from_slice(if flags & FLAG_RESTRICTED != 0 {
+        &RESTRICTED_MAGIC
+    } else {
+        &TRAILER_MAGIC
+    });
 
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
@@ -195,11 +210,16 @@ pub fn append_payload(
 
 /// Inspect `exe_path` for an appended `IBEXBIN1` payload. Returns `Ok(None)` when no trailer exists.
 pub fn read_embedded_payload(exe_path: &Path) -> Result<Option<EmbeddedPayload>, String> {
-    let mut f =
+    let f =
         File::open(exe_path).map_err(|e| format!("failed to open {}: {e}", exe_path.display()))?;
+    read_payload_file(f)
+}
+
+/// The outer launcher already holds a checked regular file.
+pub fn read_payload_file(mut f: File) -> Result<Option<EmbeddedPayload>, String> {
     let file_len = f
         .metadata()
-        .map_err(|e| format!("failed to stat {}: {e}", exe_path.display()))?
+        .map_err(|e| format!("failed to stat package: {e}"))?
         .len();
     if file_len < FOOTER_LEN as u64 {
         return Ok(None);
@@ -211,7 +231,7 @@ pub fn read_embedded_payload(exe_path: &Path) -> Result<Option<EmbeddedPayload>,
     f.read_exact(&mut footer)
         .map_err(|e| format!("failed to read trailer: {e}"))?;
 
-    if footer[24..32] != TRAILER_MAGIC {
+    if footer[24..32] != TRAILER_MAGIC && footer[24..32] != RESTRICTED_MAGIC {
         return Ok(None);
     }
 
@@ -219,6 +239,9 @@ pub fn read_embedded_payload(exe_path: &Path) -> Result<Option<EmbeddedPayload>,
     let payload_len = u64::from_le_bytes(footer[8..16].try_into().unwrap());
     let flags = u32::from_le_bytes(footer[16..20].try_into().unwrap());
 
+    if (flags & FLAG_RESTRICTED != 0) != (footer[24..32] == RESTRICTED_MAGIC) {
+        return Err("inconsistent package authority marker".into());
+    }
     let expected_end = payload_offset
         .checked_add(payload_len)
         .and_then(|v| v.checked_add(FOOTER_LEN as u64))

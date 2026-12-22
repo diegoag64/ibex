@@ -250,6 +250,10 @@ pub enum BuiltinId {
     ArrayBufferIsView = 331,
     StructuredClone = 332,
     Eval = 333,
+    Float16ArrayCtor = 334,
+    DataViewGetFloat16 = 335,
+    DataViewSetFloat16 = 336,
+    MathF16round = 337,
     // Complete Date.prototype & static Date methods (LLP 0005.005)
     DateUtc = 340,
     DateParse = 341,
@@ -489,6 +493,28 @@ pub enum BuiltinId {
     ObjectProtoLegacyAccessorOp = 576,
     PromiseResolveDirect = 577,
     PromiseRejectDirect = 578,
+    /// @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — ES2025 core built-in IDs
+    SetEs2025Op = 579,
+    PromiseTry = 580,
+    ErrorIsError = 581,
+    RegExpEscape = 582,
+    Uint8EncodingOp = 583,
+    IteratorCtor = 584,
+    IteratorHelperOp = 585,
+    ScriptDeclare = 586,
+    ScriptRead = 587,
+    ScriptInit = 588,
+    ScriptSet = 589,
+    ScriptDelete = 590,
+    SloppySet = 591,
+    SloppyArguments = 592,
+    LinkModule = 593,
+    ScriptHas = 594,
+    ScriptReadOptional = 595,
+    ScriptInitStrict = 596,
+    ScriptSetStrict = 597,
+    WithHasBinding = 598,
+    RegExpUnicodeSetsGetter = 599,
 }
 
 impl BuiltinId {
@@ -723,6 +749,10 @@ impl BuiltinId {
             331 => Self::ArrayBufferIsView,
             332 => Self::StructuredClone,
             333 => Self::Eval,
+            334 => Self::Float16ArrayCtor,
+            335 => Self::DataViewGetFloat16,
+            336 => Self::DataViewSetFloat16,
+            337 => Self::MathF16round,
             340 => Self::DateUtc,
             341 => Self::DateParse,
             342 => Self::DateGetUtcFullYear,
@@ -957,6 +987,27 @@ impl BuiltinId {
             576 => Self::ObjectProtoLegacyAccessorOp,
             577 => Self::PromiseResolveDirect,
             578 => Self::PromiseRejectDirect,
+            579 => Self::SetEs2025Op,
+            580 => Self::PromiseTry,
+            581 => Self::ErrorIsError,
+            582 => Self::RegExpEscape,
+            583 => Self::Uint8EncodingOp,
+            584 => Self::IteratorCtor,
+            585 => Self::IteratorHelperOp,
+            586 => Self::ScriptDeclare,
+            587 => Self::ScriptRead,
+            588 => Self::ScriptInit,
+            589 => Self::ScriptSet,
+            590 => Self::ScriptDelete,
+            591 => Self::SloppySet,
+            592 => Self::SloppyArguments,
+            593 => Self::LinkModule,
+            594 => Self::ScriptHas,
+            595 => Self::ScriptReadOptional,
+            596 => Self::ScriptInitStrict,
+            597 => Self::ScriptSetStrict,
+            598 => Self::WithHasBinding,
+            599 => Self::RegExpUnicodeSetsGetter,
             _ => Self::Noop,
         }
     }
@@ -985,6 +1036,10 @@ impl BuiltinId {
             | Self::ObjectProtoIsPrototypeOf
             | Self::PromiseResolveDirect
             | Self::PromiseRejectDirect
+            | Self::SetEs2025Op
+            | Self::PromiseTry
+            | Self::ErrorIsError
+            | Self::RegExpEscape
             | Self::FunctionCall
             | Self::FunctionBind
             | Self::ArrayCtor
@@ -1067,6 +1122,7 @@ impl BuiltinId {
             | Self::MathAsinh
             | Self::MathAtanh
             | Self::MathCosh
+            | Self::MathF16round
             | Self::MathFround
             | Self::MathSinh
             | Self::MathTanh
@@ -1087,6 +1143,7 @@ impl BuiltinId {
             | Self::DataViewGetUint16
             | Self::DataViewGetInt32
             | Self::DataViewGetUint32
+            | Self::DataViewGetFloat16
             | Self::DataViewGetFloat32
             | Self::DataViewGetFloat64
             | Self::DataViewGetBigInt64
@@ -1214,6 +1271,7 @@ impl BuiltinId {
             | Self::DataViewSetUint16
             | Self::DataViewSetInt32
             | Self::DataViewSetUint32
+            | Self::DataViewSetFloat16
             | Self::DataViewSetFloat32
             | Self::DataViewSetFloat64
             | Self::DataViewSetBigInt64
@@ -1248,6 +1306,7 @@ impl BuiltinId {
             | Self::Int16ArrayCtor
             | Self::Uint16ArrayCtor
             | Self::Uint32ArrayCtor
+            | Self::Float16ArrayCtor
             | Self::Float32ArrayCtor
             | Self::BigInt64ArrayCtor
             | Self::BigUint64ArrayCtor
@@ -1297,6 +1356,7 @@ impl BuiltinId {
             | Self::Int16ArrayCtor
             | Self::Uint16ArrayCtor
             | Self::Uint32ArrayCtor
+            | Self::Float16ArrayCtor
             | Self::Float32ArrayCtor
             | Self::BigInt64ArrayCtor
             | Self::BigUint64ArrayCtor
@@ -1309,14 +1369,23 @@ impl BuiltinId {
             | Self::WeakRefCtor
             | Self::ProxyCtor
             | Self::DateCtor
+            | Self::IteratorCtor
             | Self::BoundCallback
             | Self::InvokeHostCap => true,
             Self::InvokeExternalNative => (bound_cap & 0x8000) == 0,
             #[cfg(feature = "intl")]
             Self::IntlNumberFormatCtor | Self::IntlDateTimeFormatCtor => true,
             #[cfg(feature = "web-apis")]
-            Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40),
+            Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40 | crate::web_apis::finalizers::FIRST),
             _ => false,
+        }
+    }
+
+    pub(crate) fn requires_new_for(self, _bound_cap: u32) -> bool {
+        match self {
+            #[cfg(feature = "web-apis")]
+            Self::WebApi => _bound_cap == crate::web_apis::finalizers::FIRST,
+            _ => self.requires_new(),
         }
     }
 
@@ -1336,6 +1405,7 @@ impl BuiltinId {
                 | Self::Int16ArrayCtor
                 | Self::Uint16ArrayCtor
                 | Self::Uint32ArrayCtor
+                | Self::Float16ArrayCtor
                 | Self::Float32ArrayCtor
                 | Self::BigInt64ArrayCtor
                 | Self::BigUint64ArrayCtor
@@ -1346,6 +1416,7 @@ impl BuiltinId {
                 | Self::WeakRefCtor
                 | Self::ProxyCtor
                 | Self::PromiseCtor
+                | Self::IteratorCtor
         )
     }
 }

@@ -34,6 +34,7 @@ pub type ReentrantMethodCapCallback =
 pub(crate) enum CapHandler {
     Fn(CapCallback),
     Method(MethodCapCallback),
+    Data(Box<dyn std::any::Any>),
     SharedFn(ReentrantCapCallback),
     SharedMethod(ReentrantMethodCapCallback),
 }
@@ -286,6 +287,7 @@ impl CapTable {
             return CapInvoke::Revoked;
         };
         let (handler, restore) = match entry {
+            Some(CapHandler::Data(_)) => return CapInvoke::Revoked,
             Some(CapHandler::SharedFn(f)) => (CapHandler::SharedFn(Rc::clone(f)), false),
             Some(CapHandler::SharedMethod(m)) => (CapHandler::SharedMethod(Rc::clone(m)), false),
             _ => match entry.take() {
@@ -621,6 +623,7 @@ impl Vm {
         let res = match &mut cb {
             CapHandler::Fn(f) => f(self, handle, args),
             CapHandler::Method(m) => m(self, handle, this_val, args),
+            CapHandler::Data(_) => unreachable!("data slots cannot be invoked"),
             CapHandler::SharedFn(f) => f(self, handle, args),
             CapHandler::SharedMethod(m) => m(self, handle, this_val, args),
         };
@@ -628,5 +631,101 @@ impl Vm {
             self.roots.cap_table.restore_callback(handle, cb);
         }
         res
+    }
+}
+
+pub(crate) const HOST_DATA: &str = "HostObjectData";
+
+impl Vm {
+    /// Attach typed Rust data to an ordinary JS wrapper and return its relocated
+    /// value. `traced` is a GC edge from the wrapper (use an array for several
+    /// values). Never store raw GC values in `data`. Rust Drop runs on major
+    /// collection, revocation or realm teardown and must not re-enter the VM.
+    ///
+    /// @ref LLP 0005.001#tier-2--heap-reclaimable-native-callback-captures — share the generational cap lifetime and snapshot exclusion.
+    pub fn attach_host_data<T: 'static>(
+        &mut self,
+        wrapper: Value,
+        data: T,
+        traced: Value,
+    ) -> Result<Value, VmError> {
+        use crate::object::{alloc_array, array_push, put_own_prop_with_attrs};
+        let atom = self.roots.atoms.intern_internal(HOST_DATA);
+        if self.roots.atoms.is_oom() {
+            return Err(VmError::OutOfMemory);
+        }
+        let Some(ptr) = wrapper.as_ptr().filter(|_| wrapper.is_object()) else {
+            return Err(VmError::Internal(
+                "host data requires an ordinary object".into(),
+            ));
+        };
+        let hdr = unsafe { *self.heap.ptr_to_raw(ptr).cast::<CellHeader>() };
+        if hdr.kind() != Some(CellKind::Object) || self.shapes.lookup(hdr.extra, atom).is_some() {
+            return Err(VmError::Internal(
+                "expected an ordinary object without host data".into(),
+            ));
+        }
+        let mut scope = self.root_scope();
+        let obj = scope.root(wrapper);
+        let edge = scope.root(traced);
+        let pair = alloc_array(scope.vm(), 2, ibex_heap::ElementsKind::PackedValues)
+            .map_err(|_| VmError::OutOfMemory)?;
+        let pair = scope.root(Value::from_object(pair));
+        let (cap, slot) = scope
+            .vm()
+            .mint_host_cap_handler("", CapHandler::Data(Box::new(data)))?;
+        let arr = scope.get_ptr(pair);
+        let res = array_push(scope.vm(), arr, cap)
+            .and_then(|_| {
+                let arr = scope.get_ptr(pair);
+                let value = scope.get(edge);
+                array_push(scope.vm(), arr, value)
+            })
+            .and_then(|_| {
+                let ptr = scope.get_ptr(obj);
+                let value = scope.get(pair);
+                put_own_prop_with_attrs(scope.vm(), ptr, atom, value, 0)
+            });
+        if res.is_err() {
+            scope.vm().revoke_cap(slot);
+            return Err(VmError::OutOfMemory);
+        }
+        // The small prototype-shape cache holds strong roots. A wrapper
+        // may already have served as a prototype before being branded.
+        let ptr = scope.get_ptr(obj);
+        scope.vm().roots.proto_root_shapes.retain(|&(p, _)| p != ptr);
+        Ok(scope.get(obj))
+    }
+
+    /// Read an own host payload and the current relocated JS edge. Prototype
+    /// inheritance, type mismatches and revoked bindings all return None.
+    pub fn host_data<T: 'static>(&self, wrapper: Value) -> Option<(&T, Value)> {
+        let ptr = wrapper.as_ptr().filter(|_| wrapper.is_object())?;
+        let hdr = unsafe { *self.heap.ptr_to_raw(ptr).cast::<CellHeader>() };
+        if hdr.kind() != Some(CellKind::Object) {
+            return None;
+        }
+        let atom = self.roots.atoms.lookup_internal(HOST_DATA)?;
+        let desc = self.shapes.lookup(hdr.extra, atom)?;
+        let pair = crate::object::read_own_slot(self, ptr, desc.slot);
+        let arr = pair.as_ptr().filter(|_| pair.is_object())?;
+        let hdr = unsafe { *self.heap.ptr_to_raw(arr).cast::<CellHeader>() };
+        if hdr.kind() != Some(CellKind::Array) {
+            return None;
+        }
+        let cap = crate::array::array_get(self, arr, 0);
+        let ptr = cap.as_ptr().filter(|_| cap.is_object())?;
+        let raw = self.heap.ptr_to_raw(ptr);
+        let hdr = unsafe { *raw.cast::<CellHeader>() };
+        if hdr.kind() != Some(CellKind::NativeFn) || hdr.extra != BuiltinId::InvokeHostCap as u32 {
+            return None;
+        }
+        let slot = unsafe { (*raw.cast::<NativeFnCell>()).bound_cap };
+        let table = self.roots.cap_table.inner();
+        table.core.authorize_invoke(slot, hdr.aux())?;
+        let CapHandler::Data(data) = table.callbacks.get(slot as usize)?.as_ref()? else {
+            return None;
+        };
+        Some((data.downcast_ref()?, crate::array::array_get(self, arr, 1)))
     }
 }

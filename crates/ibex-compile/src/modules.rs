@@ -116,10 +116,17 @@ struct File<'a> {
     has_own_tla: bool,
 }
 
-fn has_top_level_await(semantic: &Semantic<'_>) -> bool {
+// @ref LLP 0019.003#6-source-loader — iteration and disposal can suspend implicitly.
+pub(crate) fn is_await(kind: AstKind<'_>) -> bool {
+    matches!(kind, AstKind::AwaitExpression(_))
+        || matches!(kind, AstKind::ForOfStatement(statement) if statement.r#await)
+        || matches!(kind, AstKind::VariableDeclaration(d) if d.kind.is_await_using())
+}
+
+pub(crate) fn has_top_level_await(semantic: &Semantic<'_>) -> bool {
     let scoping = semantic.scoping();
     semantic.nodes().iter().any(|n| {
-        if !matches!(n.kind(), AstKind::AwaitExpression(_)) {
+        if !is_await(n.kind()) {
             return false;
         }
         !scoping.scope_ancestors(n.scope_id()).any(|s| {
@@ -405,11 +412,13 @@ impl<'a> Graph<'a> {
                 sem,
                 Some(plan),
                 String::new(),
+                false,
             )?);
         }
         let bundle_max_ctor_arity = analyses.iter().map(|a| a.max_ctor_arity).max().unwrap_or(0);
         for analysis in &mut analyses {
             analysis.max_ctor_arity = bundle_max_ctor_arity;
+            analysis.dynamic_import_hook = options.dynamic_import_hook;
         }
 
         // 5. Reserve ALL atoms across ALL modules before arbitrary string literals.
@@ -484,6 +493,10 @@ impl<'a> Graph<'a> {
             helpers,
             false,
             options.return_module_namespace,
+            None,
+            None,
+            None,
+            None,
         )?;
         let boot_id = module.add_function(bootstrap);
         debug_assert_eq!(boot_id, 0);
@@ -492,7 +505,7 @@ impl<'a> Graph<'a> {
         }
 
         // 8. Emit bundle module-loader helpers (run_dep, import_lazy, resolve_ns).
-        let run_dep_fn = build_run_dep_fn(&mut module)?;
+        let run_dep_fn = build_run_dep_fn(&mut module, false)?;
         let run_dep_id = module.add_function(run_dep_fn);
         debug_assert_eq!(run_dep_id, helpers.run_dep);
         if let Some(sf) = entry_file_str {

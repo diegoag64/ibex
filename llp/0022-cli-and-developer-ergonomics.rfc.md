@@ -39,6 +39,7 @@ All five panel seats sat blind (**Neon xhigh**, **Fable xhigh**, **Astra max**, 
   ibex build [flags] <entry> [-o <out>]      # package standalone binary (default `./<stem>`, or `--no-emit`)
   ibex stubs <pull <target|host> | list>     # manage cross-target stubs
   ibex --version                             # version + .ibc format version
+  ibex -v                                    # Node compatibility target from process.version
   ```
   Strict positional boundary: flags before `<file>` belong to `ibex`; all arguments after `<file>` go verbatim to `process.argv` with `process.argv[1]` set to the real source path (never a temp `.ibc`).
 - **`ibex3`** (`crates/ibex-cli`): Zero parser, zero compiler, zero `ibex-standalone`. Gains only:
@@ -56,7 +57,8 @@ All five panel seats sat blind (**Neon xhigh**, **Fable xhigh**, **Astra max**, 
    - On Windows, CLI startup and `node:url` resolve file URLs against the drive or UNC share before encoding. A drive-relative entry uses that drive's current directory when available. Rooted paths without a drive keep the current drive or share, and parent segments stop at that root.
    - `ibex [run]` compiles via `compile_entry` (or loads raw `.ibc` if input starts with `IBX3` magic bytes) and executes directly inside `ibex`'s own `Vm` + `install_cli_host_with_profile` + `run_event_loop` — mounting `--embed` VFS assets when passed and setting `process.argv` to `[exe, <entry>, args...]`.
    - Deletes the temp `/tmp/ibex-run-<pid>.ibc` stub-spawning code path completely. If a local stripped dev build lacks `net` or `sqlite` when a script requires them, fails closed with the exact `cargo build --features net,sqlite` hint (while `scripts/build-standalone-stubs.sh` and `.github/workflows/standalone-stubs.yml` build release `ibex` with full features).
-   - Supports `-e "<code>"`, `-p "<expr>"` (prints formatted expression result), and `-` (reads TypeScript from stdin).
+   - Supports `-e "<code>"`, `-p "<expr>"` (prints the formatted expression result, also spelled `-pe` or `-ep` by Node callers), and `-` (reads TypeScript from stdin). Read piped stdin when the command has no entry. Bare `ibex` on a terminal still shows help.
+   - The [source loader](./0019.003-node-compatibility.rfc.md#6-source-loader) serves computed imports and preloads for command text. Accept `--input-type` with `commonjs`, `module` or their `-typescript` forms for command text only. Reject explicit module input with `--print`. After `-e` or `-p`, keep parsing flags until the first positional argument or `--`. The first guest argument occupies `argv[1]` for these options and for piped input. Explicit `-` occupies that slot itself.
 2. **Fix `locate_stub` for `ibex build`:**
    - Always search `~/.ibex/stubs/<host_target>/` (where `ibex stubs pull host` installs!) even when `--target` is not passed.
    - Windows x64 uses `windows-x64` and the Windows user profile for the home directory. The bytecode archive contains `ibex.exe`, four sibling `ibex-stub-<profile>.exe` files and `SHA256SUMS.txt`. It omits AOT libraries. Build it from Git Bash with LLVM on PATH using `bash -o igncr scripts/build-standalone-stubs.sh`. Standalone release tags publish `ibex-stubs-windows-x64.tar.gz`. Extract it and keep the executables together, or run the isolated CLI with `ibex stubs pull host`. The release workflow checks both installation paths by building and running a two-file TypeScript program on Windows.

@@ -236,7 +236,7 @@ console.log(JSON.stringify({{ gzipOk: true, totalBytes, unconsumedStatus: ures.s
     )
     .unwrap();
 
-    let out = Command::new(ibex_bin())
+    let out = crate::compat::trusted(Command::new(ibex_bin()))
         .args(["run", script.to_str().unwrap()])
         .output()
         .expect("run ibex");
@@ -332,7 +332,7 @@ console.log(JSON.stringify({{ nlTotal, dbSum: row.s, childOut }}));
     // Test both `--aot-leaves-only` (0 JS AOT funcs) and `--aot-select auto --aot-text-budget-kb 128`.
     let bin_leaves = td.path().join("app_leaves");
     let c_leaves = td.path().join("app_leaves.c");
-    let build_leaves = Command::new(ibex_bin())
+    let build_leaves = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "build",
             "--aot",
@@ -366,7 +366,7 @@ console.log(JSON.stringify({{ nlTotal, dbSum: row.s, childOut }}));
     );
 
     let bin_sel = td.path().join("app_sel128");
-    let build_sel = Command::new(ibex_bin())
+    let build_sel = crate::compat::trusted(Command::new(ibex_bin()))
         .args([
             "build",
             "--aot",
@@ -419,3 +419,5 @@ console.log(JSON.stringify({{ nlTotal, dbSum: row.s, childOut }}));
 
     stop.store(true, Ordering::Release);
 }
+
+mod compat;

@@ -29,7 +29,8 @@ const OP_WS_HOST_SEND_TEXT: u16 = 205;
 const OP_WS_HOST_SEND_BINARY: u16 = 206;
 const OP_WS_HOST_CLOSE: u16 = 207;
 
-static WEBSOCKET_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/websocket.ibc"));
+static WEBSOCKET_IBC: crate::EmbeddedModule =
+    crate::EmbeddedModule::new(include_bytes!(concat!(env!("OUT_DIR"), "/websocket.ibc")));
 
 /// Structured capability-denial error returned by [`WsHostActions`] capability hooks.
 ///
@@ -66,6 +67,23 @@ pub trait WsHostActions: Send + 'static {
     fn on_send_text(&mut self, ws_id: u64, text: String);
     fn on_send_binary(&mut self, ws_id: u64, bytes: Vec<u8>);
     fn on_close(&mut self, ws_id: u64, code: u16, reason: String);
+
+    /// @ref LLP 0019.003#52-http-client — only a standalone transport
+    /// that accepts client headers and reports write completion opts in.
+    fn client_options(&self) -> bool {
+        false
+    }
+
+    fn on_open_with_headers(
+        &mut self,
+        cap_id: u64,
+        ws_id: u64,
+        url: String,
+        protocols: Vec<String>,
+        _headers: Vec<(String, String)>,
+    ) -> Result<(), WsCapError> {
+        self.on_open_with_cap(cap_id, ws_id, url, protocols)
+    }
 
     /// Capability-attributed open hook; returning `Err(WsCapError)` rejects the open before any
     /// host transport is started and throws a frozen `CAP_DENIED` `TypeError` in guest JS.
@@ -250,24 +268,41 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
             Ok(Value::UNDEFINED)
         }
         OP_WS_HOST_OPEN => {
+            let mut scope = vm.root_scope();
+            let headers = scope.root(arg(3));
+            let protocols = scope.root(arg(2));
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
-            let url = to_string_val(vm, arg(1))?;
+            let url = to_string_val(scope.vm(), arg(1))?;
             let mut protos = Vec::new();
-            let pv = arg(2);
+            let pv = scope.get(protocols);
             if let Some(pp) = pv.as_ptr().filter(|_| pv.is_object()) {
-                let mut scope = vm.root_scope();
-                let h_p = scope.root(pv);
                 let n = array_len(scope.vm_ref(), pp);
                 for i in 0..n {
-                    let item = array_get(scope.vm_ref(), scope.get_ptr(h_p), i);
+                    let item = array_get(scope.vm_ref(), scope.get_ptr(protocols), i);
                     protos.push(to_string_val(scope.vm(), item)?);
                 }
             }
+            let mut fields = Vec::new();
+            if scope.get(headers).is_object() {
+                let n = array_len(scope.vm_ref(), scope.get_ptr(headers));
+                for i in (1..n).step_by(2) {
+                    let key = array_get(scope.vm_ref(), scope.get_ptr(headers), i - 1);
+                    let key = to_string_val(scope.vm(), key)?;
+                    let value = array_get(scope.vm_ref(), scope.get_ptr(headers), i);
+                    fields.push((key, to_string_val(scope.vm(), value)?));
+                }
+            }
+            let vm = scope.vm();
             if let Some(st) = ws_state(vm) {
                 let denied = {
                     let mut guard = st.lock().unwrap();
                     let cap_id = guard.pending_open_cap.take().unwrap_or(0);
-                    match guard.actions.on_open_with_cap(cap_id, id, url, protos) {
+                    let result = if fields.is_empty() {
+                        guard.actions.on_open_with_cap(cap_id, id, url, protos)
+                    } else {
+                        guard.actions.on_open_with_headers(cap_id, id, url, protos, fields)
+                    };
+                    match result {
                         Ok(()) => {
                             if guard.open_caps.insert(id, cap_id).is_none() {
                                 vm.abort_hooks.inc_live_resources();
@@ -286,6 +321,7 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
         OP_WS_HOST_SEND_TEXT => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
             let text = to_string_val(vm, arg(1))?;
+            let size = text.len();
             if let Some(st) = ws_state(vm) {
                 let denied = {
                     let mut guard = st.lock().unwrap();
@@ -301,11 +337,12 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                     return Err(vm.make_cap_denied_error(err.reason, "exact:ws", &err.message));
                 }
             }
-            Ok(Value::UNDEFINED)
+            Ok(Value::from_f64(size as f64))
         }
         OP_WS_HOST_SEND_BINARY => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
             let bytes = read_bytes(vm, arg(1));
+            let size = bytes.len();
             if let Some(st) = ws_state(vm) {
                 let denied = {
                     let mut guard = st.lock().unwrap();
@@ -321,7 +358,7 @@ pub(crate) fn dispatch(vm: &mut Vm, _this: Value, args: &[Value], op: u16) -> Re
                     return Err(vm.make_cap_denied_error(err.reason, "exact:ws", &err.message));
                 }
             }
-            Ok(Value::UNDEFINED)
+            Ok(Value::from_f64(size as f64))
         }
         OP_WS_HOST_CLOSE => {
             let id = arg(0).as_f64().unwrap_or(0.0) as u64;
@@ -358,12 +395,19 @@ pub fn install_websocket_with_options(
     if vm.web_slot(WEB_SLOT_CORE).is_undefined() {
         crate::install(vm)?;
     }
+    let client = expose_global && actions.as_ref().is_some_and(|a| a.client_options());
     set_websocket_host(vm, actions);
 
     let mod_id = web_ws_mod_id(vm);
     let bridge =
         alloc_object_with_proto(vm, HeapPtr32::NULL, 12).map_err(|_| VmError::OutOfMemory)?;
     let r_b = vm.push_root(Value::from_object(bridge));
+    crate::def_val(
+        vm,
+        vm.root_at(r_b).as_ptr().unwrap(),
+        "clientOptions",
+        Value::from_bool(client),
+    )?;
     crate::def_val(
         vm,
         vm.root_at(r_b).as_ptr().unwrap(),
@@ -382,11 +426,7 @@ pub fn install_websocket_with_options(
     ] {
         def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), name, mod_id, op)?;
     }
-    let ws_bytes = crate::decode_embedded_ibc(WEBSOCKET_IBC)
-        .inspect_err(|_| vm.pop_roots(r_b))?;
-    let ns = vm
-        .run_module(ws_bytes)
-        .inspect_err(|_| vm.pop_roots(r_b))?;
+    let ns = WEBSOCKET_IBC.run(vm).inspect_err(|_| vm.pop_roots(r_b))?;
     let r_ns = vm.push_root(ns);
     let a_init = vm.roots.atoms.intern("init");
     let init_fn = get_prop_by_atom(vm, vm.root_at(r_ns), a_init);
@@ -594,6 +634,20 @@ pub fn ws_deliver_binary(vm: &mut Vm, ws_id: u64, bytes: &[u8]) -> Result<(), Vm
 
 pub fn ws_deliver_error(vm: &mut Vm, ws_id: u64) -> Result<(), VmError> {
     call_ws_deliver(vm, "wsDeliverError", &[Value::from_f64(ws_id as f64)])
+}
+
+/// Notify an asynchronous client that a payload has left the write queue.
+pub fn ws_deliver_written(vm: &mut Vm, ws_id: u64, bytes: usize) -> Result<(), VmError> {
+    call_ws_deliver(
+        vm,
+        "wsDeliverWritten",
+        &[Value::from_f64(ws_id as f64), Value::from_f64(bytes as f64)],
+    )
+}
+
+pub fn ws_deliver_failure(vm: &mut Vm, ws_id: u64, message: &str) -> Result<(), VmError> {
+    let text = vm.alloc_str(message).map_err(|_| VmError::OutOfMemory)?;
+    call_ws_deliver(vm, "wsDeliverError", &[Value::from_f64(ws_id as f64), Value::from_string(text)])
 }
 
 pub fn ws_deliver_close(

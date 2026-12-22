@@ -21,6 +21,11 @@ use ibex_value::{HeapPtr32, Value};
 /// Bounded so diagnostic tracking itself can never pin an unbounded object graph into OOM.
 pub const MAX_TRACKED_UNHANDLED_REJECTIONS: usize = 64;
 
+#[cfg(feature = "host-async-context")]
+mod rejections;
+#[cfg(feature = "host-async-context")]
+pub(crate) use rejections::RejectionEvents;
+
 /// Specific subsystem that triggered an `OutOfMemory` stop.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum OomSource {
@@ -377,14 +382,21 @@ impl Vm {
         self.inspect_thrown(self.roots.pending_exception)
     }
 
-    /// Record a newly rejected `Promise` with zero attached reactions (bounded to prevent OOM).
-    pub(crate) fn record_unhandled_rejection(&mut self, promise: HeapPtr32) {
+    /// Record a newly rejected `Promise` with zero attached reactions.
+    pub(crate) fn record_unhandled_rejection(
+        &mut self,
+        promise: HeapPtr32,
+    ) -> Result<(), ibex_heap::OutOfMemory> {
         if self.heap.is_corrupt() {
-            return;
+            return Ok(());
         }
         unsafe {
             let cell = self.heap.ptr_to_raw(promise) as *mut PromiseCell;
             (*cell).header.meta |= FLAG_PROMISE_UNHANDLED;
+        }
+        #[cfg(feature = "host-async-context")]
+        if self.roots.rejection_events.is_some() {
+            return self.queue_rejection(promise);
         }
         if self.roots.unhandled_rejections.len() < MAX_TRACKED_UNHANDLED_REJECTIONS {
             self.roots.unhandled_rejections.push(promise);
@@ -392,6 +404,7 @@ impl Vm {
             self.unhandled_rejections_overflow =
                 self.unhandled_rejections_overflow.saturating_add(1);
         }
+        Ok(())
     }
 
     /// Clear unhandled-rejection status when a reaction is attached to an already-rejected `Promise`.
@@ -408,6 +421,11 @@ impl Vm {
             flagged
         };
         if was_unhandled {
+            #[cfg(feature = "host-async-context")]
+            if self.roots.rejection_events.is_some() {
+                self.observe_rejection(promise);
+                return;
+            }
             let prev_len = self.roots.unhandled_rejections.len();
             self.roots.unhandled_rejections.retain(|&p| p != promise);
             if self.roots.unhandled_rejections.len() == prev_len {

@@ -127,106 +127,67 @@ pub(super) fn percent_decode_utf16(units: &[u16], preserve_reserved: bool) -> Re
 }
 
 pub(super) fn builtin_eval(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     if vm.locked_down && !vm.allow_eval {
         return Err(vm.make_type_error("eval() is disabled in capability-lockdown mode"));
     }
-    let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !arg.is_string() {
         return Ok(arg);
     }
     let src = vm.format_value(arg);
-    if let Some(mut hook) = vm.eval_compiler.take() {
-        let res = hook(vm, &src);
-        vm.eval_compiler = Some(hook);
-        res
+    if let Some(hook) = vm.eval_compiler {
+        hook(vm, &src)
     } else {
         Err(vm.make_type_error("eval() requires linking the optional 'eval' compiler feature"))
     }
 }
 
-/// Opt-in `Function(...params, body)` / `new Function(...)` gated on `--allow-eval` + `eval` compiler hook.
-pub fn builtin_function_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    if !vm.allow_eval {
+/// @ref LLP 0019.003#6-source-loader — the host supplies a compiler, never a global mailbox.
+pub fn builtin_function_ctor(vm: &mut Vm, args: &[Value], kind: u32) -> Result<Value, Value> {
+    use crate::vm::VmError;
+    let Some(compile) = vm.function_compiler else {
         return Err(vm.make_type_error("Function constructor is disabled in capability-safe mode"));
-    }
-    if vm.eval_compiler.is_none() {
-        return Err(vm.make_type_error(
-            "Function constructor requires linking the optional 'eval' compiler feature",
-        ));
-    }
-    let saved = vm.roots.handles.len();
-    for &a in args {
-        vm.push_root(a);
-    }
-    let tmp_name = "__ibex_fn_ctor__";
-    let src = if args.is_empty() {
-        format!("globalThis.{tmp_name} = (function anonymous(\n) {{\n\n}});")
-    } else {
+    };
+    let (params, body) = {
+        // ToString may re-enter JS and collect every subsequent argument.
+        let mut scope = vm.root_scope();
+        let handles = scope.root_slice(args);
         let mut params = String::new();
-        for i in 0..(args.len() - 1) {
-            if i > 0 {
-                params.push(',');
-            }
-            match crate::coerce::to_string_val(vm, vm.root_at(saved + i)) {
-                Ok(p) => params.push_str(&p),
-                Err(e) => {
-                    vm.pop_roots(saved);
-                    return Err(e);
+        let mut body = String::new();
+        for i in 0..args.len() {
+            let arg = scope.slice_get(handles, i);
+            let s = crate::coerce::to_string_val(scope.vm(), arg)?;
+            if i + 1 == args.len() {
+                body = s;
+            } else {
+                if i > 0 {
+                    params.push(',');
                 }
+                params.push_str(&s);
             }
         }
-        let body = match crate::coerce::to_string_val(vm, vm.root_at(saved + args.len() - 1)) {
-            Ok(b) => b,
-            Err(e) => {
-                vm.pop_roots(saved);
-                return Err(e);
-            }
-        };
-        format!("globalThis.{tmp_name} = (function anonymous({params}\n) {{\n{body}\n}});")
+        (params, body)
     };
-    vm.pop_roots(saved);
-
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let tmp_atom = vm.roots.atoms.intern(tmp_name);
-    let had_prev = crate::object::has_prop_by_atom(vm, g, tmp_atom);
-    let prev_val = if had_prev {
-        crate::object::get_prop_by_atom(vm, g, tmp_atom)
-    } else {
-        Value::UNDEFINED
+    // FunctionCtor's native payload distinguishes the four constructor kinds.
+    let source = crate::vm::FunctionSource {
+        params: &params,
+        body: &body,
+        is_async: kind & 2 != 0,
+        generator: kind & 1 != 0,
     };
-    let r_prev = vm.push_root(prev_val);
-
-    let res = if let Some(mut hook) = vm.eval_compiler.take() {
-        let r = hook(vm, &src);
-        vm.eval_compiler = Some(hook);
-        r
-    } else {
-        vm.pop_roots(r_prev);
-        return Err(vm.make_type_error(
-            "Function constructor requires linking the optional 'eval' compiler feature",
-        ));
-    };
-
-    let g2 = Value::from_object(vm.roots.intrinsics.global_obj);
-    let out = match res {
-        Ok(v) if crate::proxy::is_callable(vm, v) => Ok(v),
-        Ok(_) => Ok(crate::object::get_prop_by_atom(vm, g2, tmp_atom)),
-        Err(e) => Err(e),
-    };
-    let is_ok = out.is_ok();
-    let r_out = vm.push_root(match out {
-        Ok(v) | Err(v) => v,
-    });
-    let g3 = Value::from_object(vm.roots.intrinsics.global_obj);
-    if had_prev {
-        let pv = vm.root_at(r_prev);
-        let _ = crate::object::put_own_prop_unchecked(vm, g3.as_ptr().unwrap(), tmp_atom, pv);
-    } else {
-        crate::object::delete_prop_by_atom(vm, g3, tmp_atom);
-    }
-    let live_out = vm.root_at(r_out);
-    vm.pop_roots(r_prev);
-    if is_ok { Ok(live_out) } else { Err(live_out) }
+    let bytes = compile(vm, source).map_err(|msg| vm.make_syntax_error(&msg))?;
+    vm.run_module(bytes).map_err(|e| match e {
+        VmError::Thrown(_) => vm.roots.pending_exception,
+        VmError::BudgetExceeded => {
+            vm.state.status = crate::abi::DISPATCH_BUDGET;
+            Value::UNDEFINED
+        }
+        VmError::OutOfMemory => {
+            vm.state.status = crate::abi::DISPATCH_OOM;
+            Value::UNDEFINED
+        }
+        other => vm.make_type_error(&other.to_string()),
+    })
 }
 
 /// ECMA-262 `Array.from(items, mapFn?, thisArg?)`: consults `[Symbol.iterator]` first
@@ -391,58 +352,57 @@ pub(super) fn builtin_object_group_by(vm: &mut Vm, args: &[Value]) -> Result<Val
         return Err(vm.make_type_error("Object.groupBy callback is not a function"));
     }
     let saved = vm.push_root(cb);
-    let collected = collect_iterable(vm, items_arg).inspect_err(|_| vm.pop_roots(saved))?;
-    let elem_base = vm.roots.handles.len();
-    for &v in &collected {
-        vm.push_root(v);
-    }
+    let r_items = vm.push_root(items_arg);
     let out_obj = alloc_object_with_proto(vm, HeapPtr32::NULL, 8).map_err(|_| {
         vm.pop_roots(saved);
         vm.make_range_error("Out of memory")
     })?;
     let r_out = vm.push_root(Value::from_object(out_obj));
-    for i in 0..collected.len() {
-        let item = vm.root_at(elem_base + i);
-        let cb_live = vm.root_at(saved);
-        let key_val = vm
-            .call_value(cb_live, Value::UNDEFINED, &[item, Value::from_f64(i as f64)])
-            .inspect_err(|_| vm.pop_roots(saved))?;
-        let atom = if key_val.is_symbol() {
-            prop_key_to_atom(vm, key_val)
-        } else {
-            let ks = crate::coerce::to_string_val(vm, key_val)
-                .inspect_err(|_| vm.pop_roots(saved))?;
-            vm.roots.atoms.intern(&ks)
-        };
-        let out_ptr = vm.root_at(r_out).as_ptr().unwrap();
-        let shape_id = unsafe { (*(vm.heap.ptr_to_raw(out_ptr) as *const ObjectCell)).header.extra };
-        let group_arr = if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
-            crate::object::read_own_slot(vm, out_ptr, desc.slot)
-        } else {
-            let new_arr = alloc_array(vm, 4, ElementsKind::PackedValues).map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("Out of memory")
-            })?;
-            let v_arr = Value::from_object(new_arr);
-            let r_arr = vm.push_root(v_arr);
-            let out_live = vm.root_at(r_out).as_ptr().unwrap();
-            crate::object::put_own_prop_unchecked(vm, out_live, atom, v_arr).map_err(|_| {
-                vm.pop_roots(saved);
-                vm.make_range_error("Out of memory")
-            })?;
-            let res_arr = vm.root_at(r_arr);
-            vm.pop_roots(r_arr);
-            res_arr
-        };
-        let item_live = vm.root_at(elem_base + i);
-        array_push(vm, group_arr.as_ptr().unwrap(), item_live).map_err(|_| {
-            vm.pop_roots(saved);
-            vm.make_range_error("Out of memory")
-        })?;
-    }
-    let res = vm.root_at(r_out);
+    let items = vm.root_at(r_items);
+    let res = crate::collections::collections_builtins::for_each_iterated(vm, items, &mut |vm, item, i| {
+        let r_item = vm.push_root(item);
+        let res = object_group_one(vm, saved, r_out, r_item, i);
+        vm.pop_roots(r_item);
+        res
+    });
+    let out = vm.root_at(r_out);
     vm.pop_roots(saved);
-    Ok(res)
+    res.map(|()| out)
+}
+
+/// One `GroupBy` step: key the rooted item with the callback and append it to its group.
+fn object_group_one(
+    vm: &mut Vm,
+    r_cb: usize,
+    r_out: usize,
+    r_item: usize,
+    i: usize,
+) -> Result<(), Value> {
+    let (cb, item) = (vm.root_at(r_cb), vm.root_at(r_item));
+    let key_val = vm.call_value(cb, Value::UNDEFINED, &[item, Value::from_f64(i as f64)])?;
+    let atom = if key_val.is_symbol() {
+        prop_key_to_atom(vm, key_val)
+    } else {
+        let ks = crate::coerce::to_string_val(vm, key_val)?;
+        vm.roots.atoms.intern(&ks)
+    };
+    let out_ptr = vm.root_at(r_out).as_ptr().unwrap();
+    let shape_id = unsafe { (*(vm.heap.ptr_to_raw(out_ptr) as *const ObjectCell)).header.extra };
+    let group_arr = if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
+        crate::object::read_own_slot(vm, out_ptr, desc.slot)
+    } else {
+        let new_arr = alloc_array(vm, 4, ElementsKind::PackedValues)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        let r_arr = vm.push_root(Value::from_object(new_arr));
+        let out_live = vm.root_at(r_out).as_ptr().unwrap();
+        crate::object::put_own_prop_unchecked(vm, out_live, atom, vm.root_at(r_arr))
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+        vm.root_at(r_arr)
+    };
+    let item_live = vm.root_at(r_item);
+    array_push(vm, group_arr.as_ptr().unwrap(), item_live)
+        .map(|_| ())
+        .map_err(|_| vm.make_range_error("Out of memory"))
 }
 
 /// Clone a `Map` or `Set`. The entries are snapshotted before any of them is cloned, as HTML
@@ -491,12 +451,13 @@ fn structured_clone_collection(
 
 /// Clone an `Error` per HTML StructuredSerializeInternal step 17: `name` is read with `Get`
 /// and narrowed to the standard constructors, and `message` is copied only when it is an own
-/// data property. The clone gets a fresh `stack`; `cause` and other own properties are dropped.
+/// data property. The clone gets a fresh stack and recursively cloned own data cause.
 fn structured_clone_error(
     vm: &mut Vm,
     val: Value,
     ptr: HeapPtr32,
     seen: &mut Vec<(usize, usize)>,
+    depth: usize,
 ) -> Result<Value, Value> {
     let r_src = vm.push_root(val);
     let name_v = crate::object::get_prop_result(vm, val, vm.wk.name, None)?;
@@ -528,7 +489,20 @@ fn structured_clone_error(
     let out = crate::es2024_wave::builtin_error_ctor(vm, ctor, &[message])?;
     let r_dst = vm.push_root(out);
     seen.push((r_src, r_dst));
-    Ok(out)
+    // Register the destination before descending so a cause may refer back to this error.
+    let src = vm.root_at(r_src).as_ptr().unwrap();
+    let shape = unsafe { (*vm.heap.ptr_to_raw(src).cast::<ObjectCell>()).header.extra };
+    let atom = vm.roots.atoms.intern("cause");
+    if let Some(desc) = vm.shapes.lookup(shape, atom)
+        && desc.attrs & crate::shape::PROP_ACCESSOR == 0
+    {
+        let cause = crate::object::read_own_slot(vm, src, desc.slot);
+        let cloned = structured_clone_val(vm, cause, seen, depth + 1)?;
+        let dst = vm.root_at(r_dst).as_ptr().unwrap();
+        crate::intrinsics::def_non_enum_val(vm, dst, "cause", cloned)
+            .map_err(|_| vm.make_range_error("Out of memory"))?;
+    }
+    Ok(vm.root_at(r_dst))
 }
 
 /// Deep structural clone supporting primitives, ArrayBuffer, TypedArrays, DataView, Date, RegExp,
@@ -594,13 +568,16 @@ pub(super) fn structured_clone_val(
             None => Err(vm.make_type_error("TypedArray subsystem not linked")),
         },
         Some(CellKind::RegExp) => {
+            let src = vm.push_root(val);
             let re = unsafe { &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::RegExpCell) };
             let pat = unsafe { heap_string_to_rust(&vm.heap, re.source) };
             let fl = crate::subsystems::flags_to_string(re.flags);
-            match vm.subsystems.regexp {
+            let cloned = match vm.subsystems.regexp {
                 Some(h) => (h.alloc_regexp)(vm, &pat, &fl),
                 None => Err(vm.make_type_error("RegExp subsystem not linked")),
-            }
+            }?;
+            seen.push((src, vm.push_root(cloned)));
+            Ok(cloned)
         }
         Some(kind @ (CellKind::Map | CellKind::Set)) => {
             structured_clone_collection(vm, val, kind, seen, depth)
@@ -641,11 +618,10 @@ pub(super) fn structured_clone_val(
             }
             let a_err = vm.roots.atoms.intern_internal("\0@error");
             if vm.shapes.lookup(hdr.extra, a_err).is_some() {
-                return structured_clone_error(vm, val, ptr, seen);
+                return structured_clone_error(vm, val, ptr, seen, depth);
             }
             let r_src = vm.push_root(val);
-            let op = vm.roots.intrinsics.object_proto;
-            let dst = alloc_object_with_proto(vm, op, 8)
+            let dst = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 8)
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             let r_dst = vm.push_root(Value::from_object(dst));
             seen.push((r_src, r_dst));
@@ -674,6 +650,11 @@ pub(super) fn structured_clone_val(
                 .map_err(|_| vm.make_range_error("Out of memory"))?;
             }
             Ok(vm.root_at(r_dst))
+        }
+        #[cfg(feature = "host-clone-record")]
+        Some(CellKind::Proxy) if crate::proxy::is_clone_record(vm, val) => {
+            let (target, _) = crate::proxy::proxy_parts(vm, ptr)?;
+            structured_clone_val(vm, Value::from_object(target), seen, depth + 1)
         }
         _ => Err(vm.make_type_error("Value cannot be cloned")),
     }

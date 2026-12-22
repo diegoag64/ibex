@@ -1014,6 +1014,24 @@ impl<'a> Oracle<'a> {
                         };
                         Some((dst, res))
                     }
+                    CallBuiltin { dst, bid: 14, base, argc: 1 } => {
+                        // Object.assign(target) without sources returns ToObject(target).
+                        let boxed = match &regs[base as usize] {
+                            Value::Null | Value::Undefined => {
+                                return Err(Value::String("Cannot convert null or undefined".into()));
+                            }
+                            Value::String(s) => {
+                                let object = Value::Object(Rc::default());
+                                for (i, unit) in s.encode_utf16().enumerate() {
+                                    Self::put(&object, &i.to_string(), Value::String(String::from_utf16_lossy(&[unit])));
+                                }
+                                object
+                            }
+                            Value::Number(_) | Value::Bool(_) => Value::Object(Rc::default()),
+                            object => object.clone(),
+                        };
+                        Some((dst, boxed))
+                    }
                     CallBuiltin { dst, bid: 408, .. } => Some((dst, Value::Bool(false))),
                     CallBuiltin {
                         dst,
@@ -1221,6 +1239,30 @@ impl<'a> Oracle<'a> {
                             out.push(Self::get(&res, "value"));
                         }
                         Some((dst, Value::Array(Rc::new(RefCell::new(out)))))
+                    }
+                    CallBuiltin {
+                        dst,
+                        bid: 586,
+                        base,
+                        ..
+                    } => {
+                        // Single-entry script declarations model only own global
+                        // properties. Shared realm lexicals require the VM.
+                        let Value::String(list) = r(base) else {
+                            panic!("expected script declaration list")
+                        };
+                        let Value::Object(globals) = &self.globals else {
+                            unreachable!()
+                        };
+                        for declaration in list.split('\0') {
+                            let (kind, name) = declaration.split_at(1);
+                            assert!(matches!(kind, "v" | "f") && !name.is_empty());
+                            let own = globals.borrow().properties.iter().any(|(k, _)| k == name);
+                            if !own || kind == "f" {
+                                Self::put(&self.globals, name, Value::Undefined);
+                            }
+                        }
+                        Some((dst, Value::Undefined))
                     }
                     CallBuiltin { .. } => panic!("oracle has no implicit runtime builtins"),
                 };

@@ -1,4 +1,4 @@
-//! TDZ-sound compile-time propagation of immutable primitive `const` literals.
+//! Compile-time propagation of primitive literals whose initializers precede every read.
 //!
 //! @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — TDZ-sound primitive const literal propagation
 //!
@@ -11,7 +11,8 @@
 //! Exported module bindings (`export const X = 1`) keep their cell and TDZ check for
 //! `Unit::ModuleExportGetter` so external/circular importers observe exact ES2024 live
 //! binding and TDZ semantics, while TDZ-safe internal reads emit the literal directly
-//! without capturing `X` as an upvalue.
+//! without capturing `X` as an upvalue. A captured function-local `var` with a numeric literal
+//! may use the same path when its only declaration is in a pure function-body prefix and it has no writes.
 
 use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -185,7 +186,11 @@ impl FieldSpanIndex {
     }
 }
 
-fn direct_child_unit(parent_fn: &[Option<u16>], mut cur: u16, ancestor: u16) -> Option<u16> {
+pub(crate) fn direct_child_unit(
+    parent_fn: &[Option<u16>],
+    mut cur: u16,
+    ancestor: u16,
+) -> Option<u16> {
     let mut steps = 0usize;
     while steps < parent_fn.len() {
         let parent = parent_fn[cur as usize]?;
@@ -208,7 +213,10 @@ impl<'a> Analysis<'a> {
     }
 
     // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — share the iterative reachability proof
-    pub(crate) fn analyze_initialization(&mut self, nodes: &AstNodes<'a>) -> Result<()> {
+    pub(crate) fn analyze_initialization(
+        &mut self,
+        nodes: &AstNodes<'a>,
+    ) -> Result<Vec<(SymbolId, SymbolId)>> {
         // Record locally exported symbols once for fast lookup during lowering & spilling.
         for (exp, _) in &self.module_exports {
             if let ModuleExport::Local { symbol, .. } = exp {
@@ -224,8 +232,9 @@ impl<'a> Analysis<'a> {
             match node.kind() {
                 AstKind::WithStatement(_) => {
                     // Dynamic lookup can reach any hoisted declaration immediately.
-                    self.compute_tdz(nodes, &vec![0; self.functions.len()]);
-                    return self.finalize_class_field_captures(nodes);
+                    self.compute_tdz(nodes, &[], &[]);
+                    self.finalize_class_field_captures(nodes)?;
+                    return Ok(Vec::new());
                 }
                 AstKind::IdentifierReference(id) if id.name == "eval" => {
                     let is_direct_call = matches!(
@@ -253,14 +262,17 @@ impl<'a> Analysis<'a> {
         let parent_fn = field_idx.build_parent_map(self);
         let earliest_reach =
             self.compute_hoisted_earliest_reach(nodes, &declarations, &field_idx, &parent_fn);
-        self.compute_tdz(nodes, &earliest_reach);
+        self.compute_tdz(nodes, &earliest_reach, &parent_fn);
         self.finalize_class_field_captures(nodes)?;
 
-        // Collect all eligible `const` candidates in Program, FunctionBody, and BlockStatement.
+        // Collect literal candidates in program, function and block scopes.
+        let mut initialized_aliases = Vec::new();
         let mut candidates = Vec::<ConstCandidate<'a>>::new();
+        let mut initialized_at_entry = Vec::new();
         for node in nodes.iter() {
             let (owner_fn, block_scope, owner_fn_scope, block_span, stmts, is_program, is_fn_body) =
                 match node.kind() {
+                    AstKind::Program(_) if self.realm_bindings && !self.is_module => continue,
                     AstKind::Program(prog) => {
                         let root = self.scoping.root_scope_id();
                         (0, root, root, prog.span, prog.body.as_slice(), true, false)
@@ -307,6 +319,39 @@ impl<'a> Analysis<'a> {
             if tainted_scopes.contains(&block_scope) || tainted_scopes.contains(&owner_fn_scope) {
                 continue;
             }
+            if (is_program || is_fn_body) && !self.is_cjs {
+                for stmt in stmts {
+                    let Statement::VariableDeclaration(v) = stmt else { continue };
+                    for decl in &v.declarations {
+                        let BindingPattern::BindingIdentifier(id) = &decl.id else { continue };
+                        let Some(init @ Expression::Identifier(target)) = &decl.init else { continue };
+                        let (Some(alias), Some(source)) = (id.symbol_id.get(), self.symbol(target)) else {
+                            continue;
+                        };
+                        // Script globals can be replaced through the global object.
+                        // Only lexical bindings with one declaration and no writes qualify.
+                        if !self.scoping.symbol_flags(source).is_function()
+                            || [alias, source].into_iter().any(|sym| {
+                                self.owners.get(&sym) != Some(&owner_fn)
+                                    || declarations.get(&sym) != Some(&1)
+                                    || !self.scoping.symbol_redeclarations(sym).is_empty()
+                                    || !self.writes[&sym].is_empty()
+                                    || tainted_scopes.contains(&self.scoping.symbol_scope_id(sym))
+                            })
+                            || self.resumable.contains_key(&owner_fn)
+                        {
+                            continue;
+                        }
+                        let candidate = ConstCandidate {
+                            symbol: alias, init, decl_end: decl.span.end,
+                            owner_fn, block_span, prefix_pure: false,
+                        };
+                        if self.is_candidate_tdz_safe(&candidate, nodes, &field_idx, &parent_fn, &earliest_reach) {
+                            initialized_aliases.push((alias, source));
+                        }
+                    }
+                }
+            }
             self.collect_block_candidates(
                 owner_fn,
                 block_scope,
@@ -318,7 +363,12 @@ impl<'a> Analysis<'a> {
                 &declarations,
                 &tainted_scopes,
                 &mut candidates,
+                &mut initialized_at_entry,
             );
+        }
+        for sym in initialized_at_entry {
+            self.tdz.remove(&sym);
+            self.tdz_init_done.remove(&sym);
         }
 
         // Defer hoisting of FunctionDeclarations that are direct statements of a non-resumable
@@ -375,7 +425,7 @@ impl<'a> Analysis<'a> {
             })
             .collect();
         self.propagate_const_literals(&tdz_safe_candidates);
-        Ok(())
+        Ok(initialized_aliases)
     }
 
     fn propagate_const_literals(&mut self, tdz_safe_candidates: &[ConstCandidate<'a>]) {
@@ -460,6 +510,7 @@ impl<'a> Analysis<'a> {
         declarations: &FxHashMap<SymbolId, usize>,
         tainted_scopes: &FxHashSet<ScopeId>,
         out: &mut Vec<ConstCandidate<'a>>,
+        initialized_at_entry: &mut Vec<SymbolId>,
     ) {
         let mut prefix_pure = true;
         if is_program {
@@ -488,11 +539,24 @@ impl<'a> Analysis<'a> {
                 if vd.declare {
                     continue;
                 }
+                if !matches!(
+                    vd.kind,
+                    VariableDeclarationKind::Const
+                        | VariableDeclarationKind::Let
+                        | VariableDeclarationKind::Var
+                ) {
+                    prefix_pure = false;
+                }
                 for decl in &vd.declarations {
-                    if vd.kind == VariableDeclarationKind::Const
-                        && let BindingPattern::BindingIdentifier(id) = &decl.id
+                    if let BindingPattern::BindingIdentifier(id) = &decl.id
                         && let Some(sym) = id.symbol_id.get()
                         && let Some(init) = &decl.init
+                        && (vd.kind == VariableDeclarationKind::Const
+                            || (vd.kind == VariableDeclarationKind::Var
+                                && is_fn_body
+                                && prefix_pure
+                                && self.captured.contains(&sym)
+                                && matches!(init, Expression::NumericLiteral(_))))
                     {
                         let sym_scope = self.scoping.symbol_scope_id(sym);
                         let scope_ok = (sym_scope == block_scope || sym_scope == owner_fn_scope)
@@ -523,6 +587,21 @@ impl<'a> Analysis<'a> {
                                 expr_is_tdz_pure(e, self, &prefix_initialized, &prefix_prims)
                             }) {
                             prefix_initialized.insert(sym);
+                            // Until the first possible callback, an externally visible
+                            // function cannot re-enter this script and read the binding.
+                            if is_program
+                                && !self.is_module
+                                && !self.realm_bindings
+                                && !tainted_scopes.contains(&block_scope)
+                                && !self.exported_local_syms.contains(&sym)
+                                && matches!(
+                                    vd.kind,
+                                    VariableDeclarationKind::Const | VariableDeclarationKind::Let
+                                )
+                                && declarations.get(&sym) == Some(&1)
+                            {
+                                initialized_at_entry.push(sym);
+                            }
                             if vd.kind == VariableDeclarationKind::Const
                                 && declarations.get(&sym) == Some(&1)
                                 && self.writes.get(&sym).is_none_or(Vec::is_empty)
@@ -724,7 +803,7 @@ impl<'a> Analysis<'a> {
 
     /// Span of a non-hoisted child unit (`Arrow`, `FunctionExpression`/method/ctor, or class unit).
     /// Returns `None` for hoisted `FunctionDeclaration`s and helper/driver units.
-    fn non_hoisted_unit_span(&self, unit_id: u16) -> Option<Span> {
+    pub(crate) fn non_hoisted_unit_span(&self, unit_id: u16) -> Option<Span> {
         match self.functions[unit_id as usize] {
             Unit::Arrow(f) => Some(f.span),
             Unit::Function(f) if f.r#type != FunctionType::FunctionDeclaration => Some(f.span),

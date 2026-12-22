@@ -1,4 +1,4 @@
-//! Cheney minor scan, including runs of records, dense arrays and integer backing stores.
+//! Cheney minor scan, including runs of records, dense arrays and numeric backing stores.
 
 use super::*;
 
@@ -58,6 +58,13 @@ impl Heap {
         while scan < self.old_ptr {
             let ptr = unsafe { base.add(scan as usize) };
             let header = unsafe { *ptr.cast::<CellHeader>() };
+            // @ref LLP 0028.001#2.2 — no pointers in a double store.
+            // Capacity includes any spare words before the next queued cell.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if header.kind() == Some(CellKind::DoubleArray) {
+                scan += crate::cell::double_array_size(header.extra) as u32;
+                continue;
+            }
             if header.kind() == Some(CellKind::SmallValueArray)
                 && header.flags() & FLAG_WEAK_ENTRIES == 0
             {
@@ -91,11 +98,29 @@ impl Heap {
                 }
                 let src = self.raw_unchecked(array.storage);
                 let storage = unsafe { *src.cast::<CellHeader>() };
-                if storage.kind() != Some(CellKind::SmallValueArray) || storage.is_forwarded() {
-                    break;
-                }
-                // Copy all reserved bytes, including spare slots and weak flags.
-                let bytes = crate::cell::sv_array_size(storage.extra);
+                // Copy the capacity, including spare slots and weak flags.
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let bytes = {
+                    if storage.is_forwarded() {
+                        break;
+                    }
+                    match storage.kind() {
+                        Some(CellKind::SmallValueArray) => {
+                            crate::cell::sv_array_size(storage.extra)
+                        }
+                        Some(CellKind::DoubleArray) => {
+                            crate::cell::double_array_size(storage.extra)
+                        }
+                        _ => break,
+                    }
+                };
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                let bytes = {
+                    if storage.kind() != Some(CellKind::SmallValueArray) || storage.is_forwarded() {
+                        break;
+                    }
+                    crate::cell::sv_array_size(storage.extra)
+                };
                 let Ok(dst) = (unsafe { self.copy_to_old(src, bytes) }) else {
                     break;
                 };
@@ -182,10 +207,13 @@ impl Heap {
     }
 }
 
+// @ref LLP 0028.001#2.2 — macOS ARM64 shares the scan without x86 prefetch.
 pub(super) fn record_scan_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(target_arch = "x86_64")
-        && *ENABLED.get_or_init(|| std::env::var_os("IBEX_GC_NO_RECORD_SCAN").is_none())
+    cfg!(any(
+        target_arch = "x86_64",
+        all(target_os = "macos", target_arch = "aarch64")
+    )) && *ENABLED.get_or_init(|| std::env::var_os("IBEX_GC_NO_RECORD_SCAN").is_none())
 }
 
 impl Heap {
@@ -387,6 +415,211 @@ impl Heap {
             }
             scan += BYTES;
         }
+    }
+}
+
+/// One span covers the initialized references of a queued cell, in the
+/// same order as scan_cell_slots. Raw heap pointers have tag zero, so
+/// they can share a visit loop with compressed values. Never include a
+/// shape ID, spare capacity, weak entries or scalar length in that span.
+/// @ref LLP 0028.001#2.4 — contiguous reference spans in the minor queue
+#[derive(Clone, Copy)]
+struct ReferenceSpan {
+    bytes: u32,
+    offset: usize,
+    count: usize,
+}
+
+impl ReferenceSpan {
+    /// # Safety
+    /// p starts a live queue cell with the supplied unforwarded header.
+    #[inline(always)]
+    unsafe fn read(p: *const u8, header: CellHeader) -> Option<Self> {
+        use crate::cell::{
+            ArrayCell, BoxedDoubleCell, ObjectCell, StringSliceCell, UpvalCell, double_array_size,
+            object_size, sv_array_size,
+        };
+        use core::mem::offset_of;
+        const {
+            assert!(ibex_value::STAG_OBJECT == 0);
+            assert!(size_of::<HeapPtr32>() == size_of::<SmallValue>());
+            assert!(offset_of!(ObjectCell, proto) == offset_of!(ObjectCell, overflow) + 4);
+            assert!(size_of::<ObjectCell>() == offset_of!(ObjectCell, proto) + 4);
+            assert!(offset_of!(ArrayCell, storage) == offset_of!(ArrayCell, proto) + 4);
+            assert!(offset_of!(ArrayCell, props) == offset_of!(ArrayCell, storage) + 4);
+        }
+        let (bytes, offset, count) = match header.kind()? {
+            CellKind::Object => (
+                object_size(header.aux()),
+                offset_of!(ObjectCell, overflow),
+                header.aux() as usize + 2,
+            ),
+            CellKind::SmallValueArray | CellKind::DictStorage => {
+                let count = if header.flags() & FLAG_WEAK_ENTRIES != 0 {
+                    0
+                } else {
+                    // SAFETY: both backings store length at this offset.
+                    unsafe { (*p.cast::<SmallValueArrayCell>()).len as usize }
+                };
+                (
+                    sv_array_size(header.extra),
+                    size_of::<SmallValueArrayCell>(),
+                    count,
+                )
+            }
+            CellKind::Array => (size_of::<ArrayCell>(), offset_of!(ArrayCell, proto), 3),
+            CellKind::StringSlice => (
+                size_of::<StringSliceCell>(),
+                offset_of!(StringSliceCell, parent),
+                1,
+            ),
+            CellKind::UpvalCell => (size_of::<UpvalCell>(), offset_of!(UpvalCell, value), 1),
+            CellKind::StringInline => {
+                // SAFETY: the reserved byte length determines the next cell.
+                let n = unsafe { (*p.cast::<StringInlineCell>()).byte_len as usize };
+                (string_inline_size(n), 0, 0)
+            }
+            CellKind::BoxedDouble => (size_of::<BoxedDoubleCell>(), 0, 0),
+            CellKind::DoubleArray => (double_array_size(header.extra), 0, 0),
+            _ => return None,
+        };
+        Some(Self {
+            bytes: bytes as u32,
+            offset,
+            count,
+        })
+    }
+}
+
+/// # Safety
+/// src starts a complete unforwarded nursery cell with this header.
+/// Exclude cells that need external ownership changes or conversion.
+#[inline(always)]
+unsafe fn small_copy_bytes(src: *const u8, address: HeapPtr32, header: CellHeader) -> usize {
+    use crate::cell::{
+        ArrayCell, BoxedDoubleCell, ObjectCell, StringSliceCell, UpvalCell, double_array_size,
+        object_size, sv_array_size,
+    };
+    match header.kind() {
+        Some(CellKind::Object) => {
+            if header.aux() == 4 {
+                // SAFETY: these four slots are initialized. Preserve the
+                // adjacent-number promotion in evacuate_cell and its order.
+                let first = unsafe { *src.add(size_of::<ObjectCell>()).cast::<SmallValue>() };
+                if first.0.wrapping_sub(address.raw())
+                    == object_size(4) as u32 + ibex_value::STAG_BOXED_DOUBLE
+                {
+                    return 0;
+                }
+            }
+            object_size(header.aux())
+        }
+        Some(CellKind::SmallValueArray | CellKind::DictStorage) => sv_array_size(header.extra),
+        Some(CellKind::Array) => size_of::<ArrayCell>(),
+        Some(CellKind::BoxedDouble) => size_of::<BoxedDoubleCell>(),
+        Some(CellKind::StringSlice) => size_of::<StringSliceCell>(),
+        Some(CellKind::UpvalCell) => size_of::<UpvalCell>(),
+        Some(CellKind::DoubleArray) => double_array_size(header.extra),
+        Some(CellKind::StringInline) => {
+            // SAFETY: this is a complete inline string.
+            string_inline_size(unsafe { (*src.cast::<StringInlineCell>()).byte_len as usize })
+        }
+        _ => 0,
+    }
+}
+
+impl Heap {
+    /// Scan a run of mixed cells. Keep a local queue end only across
+    /// non-failing copies. The ordinary visitor handles chained forwarding,
+    /// external payloads, adjacent boxed numbers and any lack of room.
+    ///
+    /// # Safety
+    /// scan is the first unscanned minor queue cell. The heap is exclusively
+    /// held, status is OK and no fault injection or page crossing hook is active.
+    /// @ref LLP 0028.001#2.4 — preserve alias and failure behavior across spans
+    #[inline(never)]
+    pub(super) unsafe fn scan_spans(&mut self, mut scan: u32, status: &mut u8) -> u32 {
+        let base = self.cage_base();
+        let start = self.nursery_start;
+        let young_bytes = self.nursery_end - start;
+        let (old_base, old_end) = self.active_old_bounds();
+        let mut top = self.old_ptr;
+        while scan < top {
+            // SAFETY: scan advances only by the current cell's reserved size.
+            let p = unsafe { base.add(scan as usize) };
+            let header = unsafe { *p.cast::<CellHeader>() };
+            let Some(span) = (unsafe { ReferenceSpan::read(p, header) }) else {
+                break;
+            };
+            // SAFETY: the span includes only initialized 32-bit reference
+            // fields. The current cell precedes all new copies in the queue.
+            let slots = unsafe { p.add(span.offset).cast::<u32>() };
+            for i in 0..span.count {
+                let slot = unsafe { slots.add(i) };
+                let sv = SmallValue(unsafe { *slot });
+                // Both nursery bounds are aligned. A tag cannot move an
+                // aligned address across either bound.
+                if sv.0.wrapping_sub(start) >= young_bytes {
+                    continue;
+                }
+                let Some(mut address) = sv.as_ptr() else {
+                    continue;
+                };
+                // SAFETY: a live pointer slot identifies a nursery cell.
+                let src = unsafe { base.add(address.raw() as usize) };
+                let h = unsafe { *src.cast::<CellHeader>() };
+                if h.is_forwarded() {
+                    if h.extra >= old_base && h.extra < old_end && h.extra & 7 == 0 {
+                        unsafe { *slot = h.extra | sv.tag() };
+                        continue;
+                    }
+                } else {
+                    let bytes = unsafe { small_copy_bytes(src, address, h) };
+                    if (16..=64).contains(&bytes) && bytes as u32 <= self.old_limit - top {
+                        // SAFETY: the source cell is disjoint from the
+                        // reservation. Both copies stay inside it, including
+                        // any overlap in the middle. Forward before the next
+                        // slot can encounter this source again.
+                        unsafe {
+                            let dst = base.add(top as usize);
+                            if bytes <= 32 {
+                                core::ptr::copy_nonoverlapping(src, dst, 16);
+                                core::ptr::copy_nonoverlapping(
+                                    src.add(bytes - 16),
+                                    dst.add(bytes - 16),
+                                    16,
+                                );
+                            } else {
+                                core::ptr::copy_nonoverlapping(src, dst, 32);
+                                core::ptr::copy_nonoverlapping(
+                                    src.add(bytes - 32),
+                                    dst.add(bytes - 32),
+                                    32,
+                                );
+                            }
+                            *src.cast::<CellHeader>() = CellHeader {
+                                meta: h.meta | FLAG_FORWARDED,
+                                extra: top,
+                            };
+                            *slot = top | sv.tag();
+                        }
+                        top += bytes as u32;
+                        continue;
+                    }
+                }
+                self.old_ptr = top;
+                MinorEvac::new(self, status).visit_ptr(&mut address);
+                if *status != GC_STATUS_OK {
+                    return scan;
+                }
+                // SAFETY: ordinary evacuation only appends to this queue.
+                unsafe { *slot = address.raw() | sv.tag() };
+                top = self.old_ptr;
+            }
+            scan += span.bytes;
+        }
+        self.old_ptr = top;
+        scan
     }
 }
 
@@ -710,8 +943,76 @@ mod tests {
 
     struct Root(HeapPtr32);
     impl RootVisitor for Root {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor) {
             visitor.visit_ptr(&mut self.0);
+        }
+    }
+
+    #[test]
+    fn double_storage_waits_for_full_capacity_and_forwards_once() {
+        use crate::cell::{DoubleArrayCell, ElementsKind, double_array_size};
+        const CAP: u32 = 5;
+        const LEN: u32 = 3;
+        let mut heap = Heap::new(8 << 20).unwrap();
+        heap.gc_stress = false;
+        let bytes = double_array_size(CAP);
+        let storage = heap.try_alloc_nursery(bytes).unwrap();
+        let array = heap.try_alloc_nursery(size_of::<ArrayCell>()).unwrap();
+        // Preserve the sign bit, a NaN payload and both spare words.
+        let data = [(-0.0f64).to_bits(), 0x7ff8_0000_0000_0001, 1, 2, 3];
+        unsafe {
+            let p = heap.ptr_to_raw(storage).cast::<DoubleArrayCell>();
+            *p = DoubleArrayCell {
+                header: CellHeader::new(CellKind::DoubleArray, 0, 0, CAP),
+                len: LEN,
+                pad: 0,
+            };
+            *p.add(1).cast::<[u64; CAP as usize]>() = data;
+            *heap.ptr_to_raw(array).cast::<ArrayCell>() = ArrayCell {
+                header: CellHeader::new(CellKind::Array, 0, ElementsKind::PackedDouble as u16, LEN),
+                storage,
+                proto: HeapPtr32::NULL,
+                props: HeapPtr32::NULL,
+                shape_id: 1,
+            };
+        }
+        let dst = heap.evacuate_cell(array).unwrap();
+        let limit = heap.old_limit;
+        let start = heap.old_ptr;
+        let mut status = GC_STATUS_OK;
+        heap.old_limit = start + double_array_size(LEN) as u32;
+        assert_eq!(
+            unsafe { heap.scan_compact(dst.raw(), &mut status) },
+            dst.raw()
+        );
+        assert_eq!(heap.old_ptr, start);
+        assert_eq!(
+            unsafe { (*heap.ptr_to_raw(dst).cast::<ArrayCell>()).storage },
+            storage
+        );
+        heap.old_limit = limit;
+        let end = start + bytes as u32;
+        let next = unsafe { heap.scan_compact(dst.raw(), &mut status) };
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert_eq!(next, dst.raw());
+            assert_eq!(heap.old_ptr, start);
+            assert_eq!(heap.evacuate_cell(storage).unwrap().raw(), start);
+            assert_eq!(heap.old_ptr, end);
+            return;
+        }
+        assert_eq!(next, end);
+        assert_eq!(status, GC_STATUS_OK);
+        let moved = unsafe { (*heap.ptr_to_raw(dst).cast::<ArrayCell>()).storage };
+        assert_eq!(moved.raw(), start);
+        assert_eq!(heap.evacuate_cell(storage).unwrap(), moved);
+        assert_eq!(heap.old_ptr, end);
+        unsafe {
+            let p = heap.ptr_to_raw(moved).cast::<DoubleArrayCell>();
+            assert_eq!((*p).header.extra, CAP);
+            assert_eq!((*p).len, LEN);
+            assert_eq!(*p.add(1).cast::<[u64; CAP as usize]>(), data);
         }
     }
 
@@ -776,5 +1077,188 @@ mod tests {
                 assert_eq!(a, b);
             }
         }
+    }
+
+    /// Compare the exact queue contents and order, including tagged aliases,
+    /// overlapping copies, empty slots, a weak table and unused storage.
+    fn span_queue(use_spans: bool) -> Vec<u8> {
+        use crate::cell::{
+            BoxedDoubleCell, DoubleArrayCell, StringSliceCell, UpvalCell, double_array_size,
+        };
+        let mut heap = Heap::new(8 << 20).unwrap();
+        heap.gc_stress = false;
+        let empty = SmallValue::EMPTY;
+        let child = record(&mut heap, [empty; 2], 12);
+        let ignored = record(&mut heap, [empty; 2], 13);
+        let alias = SmallValue::from_object(child);
+        let untraced = SmallValue::from_object(ignored);
+        let text = heap.try_alloc_nursery(string_inline_size(16)).unwrap();
+        let slice = heap
+            .try_alloc_nursery(size_of::<StringSliceCell>())
+            .unwrap();
+        let capture = heap.try_alloc_nursery(size_of::<UpvalCell>()).unwrap();
+        let data = heap.try_alloc_nursery(sv_array_size(6)).unwrap();
+        let weak = heap.try_alloc_nursery(sv_array_size(2)).unwrap();
+        let array = heap.try_alloc_nursery(size_of::<ArrayCell>()).unwrap();
+        let large = heap.try_alloc_nursery(double_array_size(7)).unwrap();
+        let adjacent = record(&mut heap, [empty; 4], 14);
+        let number = heap
+            .try_alloc_nursery(size_of::<BoxedDoubleCell>())
+            .unwrap();
+        // SAFETY: each allocation has exactly its initialized size. Initialize
+        // all bytes, including the unused storage, before comparing the copies.
+        unsafe {
+            let s = heap.raw_unchecked(text).cast::<StringInlineCell>();
+            *s = StringInlineCell {
+                header: CellHeader::new(CellKind::StringInline, 0, 0, 16),
+                hash: 0,
+                byte_len: 16,
+            };
+            *s.add(1).cast::<[u8; 16]>() = *b"ordinary strings";
+            *heap.raw_unchecked(slice).cast::<StringSliceCell>() = StringSliceCell {
+                header: CellHeader::new(CellKind::StringSlice, 0, 0, 3),
+                hash: 0,
+                byte_offset: 2,
+                byte_len: 3,
+                parent: text,
+            };
+            *heap.raw_unchecked(capture).cast::<UpvalCell>() = UpvalCell {
+                header: CellHeader::new(CellKind::UpvalCell, 0, 0, 0),
+                value: alias,
+                pad: 0,
+            };
+            let values = heap.raw_unchecked(data).cast::<SmallValueArrayCell>();
+            *values = SmallValueArrayCell {
+                header: CellHeader::new(CellKind::SmallValueArray, 0, 0, 6),
+                len: 5,
+                pad: u32::MAX,
+            };
+            *values.add(1).cast::<[SmallValue; 6]>() = [
+                alias,
+                SmallValue::from_cell(capture),
+                SmallValue::from_string(slice),
+                empty,
+                SmallValue::from_smi((ignored.raw() >> 3) as i32).unwrap(),
+                untraced,
+            ];
+            let weak_slots = heap.raw_unchecked(weak).cast::<SmallValueArrayCell>();
+            *weak_slots = SmallValueArrayCell {
+                header: CellHeader::new(CellKind::SmallValueArray, FLAG_WEAK_ENTRIES, 0, 2),
+                len: 2,
+                pad: 0,
+            };
+            *weak_slots.add(1).cast::<[SmallValue; 2]>() = [untraced, alias];
+            *heap.raw_unchecked(array).cast::<ArrayCell>() = ArrayCell {
+                header: CellHeader::new(CellKind::Array, 0, 2, 5),
+                proto: child,
+                storage: data,
+                props: child,
+                shape_id: ignored.raw(),
+            };
+            let doubles = heap.raw_unchecked(large).cast::<DoubleArrayCell>();
+            *doubles = DoubleArrayCell {
+                header: CellHeader::new(CellKind::DoubleArray, 0, 0, 7),
+                len: 2,
+                pad: 0,
+            };
+            *doubles.add(1).cast::<[u64; 7]>() =
+                [(-0.0f64).to_bits(), 0x7ff8_0000_0000_0001, 0, 1, 2, 3, 4];
+            *heap.raw_unchecked(number).cast::<BoxedDoubleCell>() = BoxedDoubleCell {
+                header: CellHeader::new(CellKind::BoxedDouble, 0, 0, 0),
+                value: -0.0,
+            };
+            *heap
+                .raw_unchecked(adjacent)
+                .cast::<ObjectCell>()
+                .add(1)
+                .cast::<SmallValue>() = SmallValue::from_boxed_double(number);
+        }
+        let parent = record(
+            &mut heap,
+            [
+                SmallValue::from_object(array),
+                SmallValue::from_object(adjacent),
+                SmallValue::from_cell(large),
+                SmallValue::from_cell(weak),
+                SmallValue::from_boxed_double(number),
+                SmallValue::from_cell(data),
+            ],
+            15,
+        );
+        let mut scan = heap.evacuate_cell(parent).unwrap().raw();
+        let mut status = GC_STATUS_OK;
+        if use_spans {
+            scan = unsafe { heap.scan_spans(scan, &mut status) };
+        } else {
+            while scan < heap.old_ptr {
+                let p = unsafe { heap.cage_base().add(scan as usize) };
+                let header = unsafe { *p.cast::<CellHeader>() };
+                let bytes = unsafe { cell_byte_size(p) };
+                heap.scan_minor_cell(scan, header, &mut Vec::new(), &mut status, None);
+                scan += bytes as u32;
+            }
+        }
+        assert_eq!(scan, heap.old_ptr);
+        assert_eq!(status, GC_STATUS_OK);
+        for src in [
+            child, capture, slice, text, data, weak, array, large, adjacent, number,
+        ] {
+            assert!(unsafe { (*heap.raw_unchecked(src).cast::<CellHeader>()).is_forwarded() });
+        }
+        assert!(!unsafe { (*heap.raw_unchecked(ignored).cast::<CellHeader>()).is_forwarded() });
+        heap.old_space_snapshot().2.to_vec()
+    }
+
+    #[test]
+    fn spans_preserve_queue_order_and_skip_untraced_slots() {
+        assert_eq!(span_queue(true), span_queue(false));
+    }
+
+    #[test]
+    fn span_failure_publishes_previous_copies_and_preserves_remaining_slots() {
+        let mut heap = Heap::new(8 << 20).unwrap();
+        heap.gc_stress = false;
+        let first = record(&mut heap, [SmallValue::EMPTY; 2], 4);
+        let second = record(&mut heap, [SmallValue::EMPTY; 2], 5);
+        let src = record(&mut heap, [first, second].map(SmallValue::from_object), 6);
+        let dst = heap.evacuate_cell(src).unwrap();
+        let start = heap.old_ptr;
+        let limit = heap.old_limit;
+        heap.old_limit = start + object_size(2) as u32;
+        let mut status = GC_STATUS_OK;
+        assert_eq!(
+            unsafe { heap.scan_spans(dst.raw(), &mut status) },
+            dst.raw()
+        );
+        assert_eq!(status, GC_STATUS_OOM);
+        assert_eq!(heap.old_ptr, heap.old_limit);
+        assert_eq!(slots(&heap, dst).map(|v| v.0), [start, second.raw()]);
+        assert!(!unsafe { (*heap.raw_unchecked(second).cast::<CellHeader>()).is_forwarded() });
+        heap.old_limit = limit;
+        assert_eq!(heap.evacuate_cell(first).unwrap().raw(), start);
+    }
+
+    #[test]
+    fn spans_stop_before_a_callback_owner() {
+        let mut heap = Heap::new(8 << 20).unwrap();
+        heap.gc_stress = false;
+        let src = heap.try_alloc_nursery(size_of::<NativeFnCell>()).unwrap();
+        unsafe {
+            *heap.raw_unchecked(src).cast::<NativeFnCell>() = NativeFnCell {
+                header: CellHeader::new(CellKind::NativeFn, 0, 0, 1),
+                proto: HeapPtr32::NULL,
+                bound_cap: 0,
+                props: HeapPtr32::NULL,
+                name_str: HeapPtr32::NULL,
+            };
+        }
+        let dst = heap.evacuate_cell(src).unwrap();
+        let old = heap.old_ptr;
+        let mut status = GC_STATUS_OK;
+        assert_eq!(
+            unsafe { heap.scan_spans(dst.raw(), &mut status) },
+            dst.raw()
+        );
+        assert_eq!((status, heap.old_ptr), (GC_STATUS_OK, old));
     }
 }

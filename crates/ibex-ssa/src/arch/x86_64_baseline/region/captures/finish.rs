@@ -108,6 +108,7 @@ pub(super) fn emit(
         a.mov32_rr(SCR0, SCR0);
         search.emit(a, a0, miss, miss);
         charge_backedge(a, miss);
+        ascii::no_match::charge_miss(a, a0);
         a.mov_rm64(SCR0, REGS, offset(a0));
         a.mov_mr64(REGS, offset(dst), SCR0);
         let miss = resume_at(a, done, push.pc);
@@ -497,6 +498,19 @@ mod tests {
                 assert!(super::TEXT_EXIT.get());
             }
         }
+    }
+
+    #[test]
+    fn boxing_a_primitive_resumes_after_the_initial_append() {
+        check(
+            r#"
+            g.walk(out,"az","x",o);
+            g.walk(out,17,"x",o);
+            g.walk(out,null,"x",o);
+            g.walk(out,{a:8},"x",o);
+            print(out.join("|"));
+        "#,
+        );
     }
 
     #[test]

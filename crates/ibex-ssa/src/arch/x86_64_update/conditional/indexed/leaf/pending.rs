@@ -79,43 +79,8 @@ impl Save {
         regs: u16,
         staged: Staged,
     ) -> Option<Self> {
-        let [write, read, invoke, ret, ..] = path else {
-            return None;
-        };
-        let Op::PutById {
-            obj, val: 0, ic, ..
-        } = write.op
-        else {
-            return None;
-        };
-        let Op::GetById {
-            obj: from,
-            dst,
-            ic: load,
-            ..
-        } = read.op
-        else {
-            return None;
-        };
-        let Op::CallProp0 {
-            obj: base,
-            dst: out,
-            ic: call,
-            ..
-        } = invoke.op
-        else {
-            return None;
-        };
-        if obj != this
-            || from != this
-            || base != dst
-            || ret.op != Op::Ret(out)
-            || std::env::var_os("IBEX_JIT_NO_PENDING_LEAVES").is_some()
-        {
-            return None;
-        }
-        let store = inline(feedback, shape, ic)?;
-        let base = inline(feedback, shape, load)?;
+        let (store, base, call) =
+            crate::arch::forward::counted::save_fields(path, feedback, this, shape)?;
         let epoch = vm.shapes.proto_mutation_epoch;
         let (owner, outer) = method(feedback, module, epoch, call)?;
         // Neither the saved object nor the counter may affect another

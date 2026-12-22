@@ -30,8 +30,9 @@ const HOST_EXT_SLOT_COMPRESSION: usize = 2;
 const MAX_OPEN_CODECS: usize = 64;
 const CODEC_AUX_BYTES: usize = 64 * 1024;
 
-static WEB_COMPRESSION_IBC: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/web_compression.ibc"));
+static WEB_COMPRESSION_IBC: crate::EmbeddedModule = crate::EmbeddedModule::new(include_bytes!(
+    concat!(env!("OUT_DIR"), "/web_compression.ibc")
+));
 
 struct CodecTableState {
     next_id: u64,
@@ -422,7 +423,7 @@ pub fn install_compression(vm: &mut Vm) -> Result<(), VmError> {
     let b_live = vm.root_at(r_b);
     vm.pop_roots(r_b);
 
-    let _ = run_aot_init(vm, WEB_COMPRESSION_IBC, b_live)?;
+    let _ = run_aot_init(vm, &WEB_COMPRESSION_IBC, b_live)?;
     vm.sync_state_from_heap();
     Ok(())
 }

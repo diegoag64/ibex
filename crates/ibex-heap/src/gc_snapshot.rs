@@ -6,9 +6,127 @@ pub(super) struct MajorScanCtx<'a> {
     pub(super) seen_shapes: &'a mut [u64; 16],
     pub(super) roots: &'a mut dyn RootVisitor,
     pub(super) weak_refs: Option<&'a mut Vec<u32>>,
+    pub(super) iters: &'a mut IterTrack,
+}
+
+/// What one major collection learns about `Map`/`Set` iterators: which collections a surviving
+/// iterator still targets, and which surviving collections carry `FLAG_COLL_HAS_ITER`.
+///
+/// @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — same-cycle chain collapse and flag clearing
+pub(super) struct IterTrack {
+    pub(super) targets: Vec<u32>,
+    pub(super) flagged: Vec<u32>,
+    /// False once either list could not grow. The flags are then left alone.
+    pub(super) complete: bool,
+}
+
+impl IterTrack {
+    pub(super) fn new() -> Self {
+        Self { targets: Vec::new(), flagged: Vec::new(), complete: true }
+    }
+
+    /// Record the (already forwarded) target in `slots[0]` of the scanned iterator at `p`.
+    ///
+    /// # Safety
+    /// `p` must be an `ObjectCell` with at least one inline slot.
+    #[inline]
+    pub(super) unsafe fn push_target(&mut self, p: *const u8) {
+        let s0 = unsafe { *(p.add(core::mem::size_of::<crate::cell::ObjectCell>()) as *const SmallValue) };
+        if let Some(cp) = s0.as_ptr()
+            && !cp.is_null()
+        {
+            Self::push(&mut self.targets, &mut self.complete, cp.raw());
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_flagged(&mut self, off: u32) {
+        Self::push(&mut self.flagged, &mut self.complete, off);
+    }
+
+    fn push(list: &mut Vec<u32>, complete: &mut bool, off: u32) {
+        if list.try_reserve(1).is_ok() {
+            list.push(off);
+        } else {
+            *complete = false;
+        }
+    }
+
+    /// Clear `FLAG_COLL_HAS_ITER` on every surviving collection that no surviving iterator and
+    /// no active native cursor targets, so it may compact in place again.
+    ///
+    /// # Safety
+    /// The collection is finished: every recorded offset is a live cell under `base`.
+    pub(super) unsafe fn clear_untargeted_flags(&mut self, base: *mut u8, roots: &dyn RootVisitor) {
+        if !self.complete || self.flagged.is_empty() {
+            return;
+        }
+        let Self { targets, flagged, complete, .. } = self;
+        roots.for_each_active_cursor_col(&mut |cp| {
+            if !cp.is_null() {
+                Self::push(targets, complete, cp.raw());
+            }
+        });
+        if !*complete {
+            return;
+        }
+        targets.sort_unstable();
+        for &col_off in flagged.iter() {
+            if targets.binary_search(&col_off).is_err() {
+                unsafe {
+                    let ch = base.add(col_off as usize) as *mut CellHeader;
+                    (*ch).meta &= !crate::cell::FLAG_COLL_HAS_ITER;
+                }
+            }
+        }
+    }
 }
 
 impl Heap {
+    pub(super) fn scan_minor_cell(
+        &mut self,
+        off: u32,
+        hdr: CellHeader,
+        weak_cells: &mut Vec<u32>,
+        status: &mut u8,
+        promoted: Option<&mut PromotedCallbacks<'_>>,
+    ) -> bool {
+        let base = self.cage.base_ptr();
+        if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
+            if weak_cells.try_reserve(1).is_err() {
+                *status = GC_STATUS_OOM;
+                return false;
+            }
+            weak_cells.push(off);
+            let p = unsafe { base.add(off as usize) };
+            let mut evac = MinorEvac::new(self, status);
+            unsafe {
+                let c = &mut *(p as *mut CollectionCell);
+                evac.visit_ptr(&mut c.proto); evac.visit_ptr(&mut c.props); evac.visit_ptr(&mut c.hash_table);
+                if !c.entries.is_null() {
+                    let ep = base.add(c.entries.raw() as usize) as *mut CellHeader;
+                    (*ep).meta |= FLAG_WEAK_ENTRIES;
+                    evac.visit_ptr(&mut c.entries);
+                }
+            }
+            true
+        } else {
+            let mut evac = MinorEvac::new(self, status);
+            unsafe { scan_cell_pointers_with(base, HeapPtr32::new(off), &mut evac) };
+            if hdr.kind() == Some(CellKind::NativeFn) && let Some(promoted) = promoted {
+                let cap = unsafe { (*base.add(off as usize).cast::<NativeFnCell>()).bound_cap };
+                if promoted.roots.on_promoted_native_fn(hdr.extra, cap, &mut evac) {
+                    if promoted.owners.try_reserve(1).is_err() {
+                        if *status == GC_STATUS_OK { *status = GC_STATUS_OOM; }
+                        return false;
+                    }
+                    promoted.owners.push(off);
+                }
+            }
+            false
+        }
+    }
+
     /// Clear and compact dead weak collection entries after minor/major ephemeron fixpoints.
     ///
     /// @ref LLP 0010#layer-0-vm--compiler-prerequisites-ibex-heap-ibex-bc-ibex-vm-ibex-compile-ibex-aot — post-fixpoint WeakMap/WeakSet in-place compaction
@@ -41,7 +159,13 @@ impl Heap {
             slots[write..elen].fill(SmallValue::EMPTY);
             unsafe {
                 (*(ep as *mut SmallValueArrayCell)).len = write as u32;
-                (*(wp as *mut CollectionCell)).header.extra = (write / step) as u32;
+                let collection = &mut *(wp as *mut CollectionCell);
+                collection.header.extra = (write / step) as u32;
+                // @ref LLP 0007.016#22-epoch-stamped-object-key-hashing-for-mapsetweakmap-collection_hashrs-collectionsrs-dispatch_fast_extrac-jsonrs — even when keys stay put, compaction can change bucket offsets.
+                if write != elen {
+                    collection.hash_table = HeapPtr32::NULL;
+                    collection.pad = 0;
+                }
             }
         }
     }
@@ -57,6 +181,7 @@ impl Heap {
         scan: &mut u32,
         weak_cells: &mut Vec<u32>,
         mut major: Option<MajorScanCtx<'_>>,
+        mut promoted: Option<&mut PromotedCallbacks<'_>>,
         status: &mut u8,
     ) -> bool {
         use crate::cell::{
@@ -64,6 +189,15 @@ impl Heap {
         };
         let compact = !IS_MAJOR && self.compact_scan_enabled();
         let records = compact && gc_compact::record_scan_enabled();
+        // @ref LLP 0028.001#2.4 — no old-space pre-fault hooks on these targets.
+        let spans = compact
+            && !self.gc_stress
+            && cfg!(all(
+                not(debug_assertions),
+                not(feature = "jit"),
+                target_arch = "aarch64",
+                any(target_os = "android", target_os = "ios", target_os = "macos")
+            ));
         let mut evac = Evac::<IS_MAJOR>::new(self, status);
         let base = evac.base;
         let mut added_weak = false;
@@ -74,7 +208,11 @@ impl Heap {
             if compact {
                 // @ref LLP 0028.001#2.2 — no weak cells in a compact run.
                 // SAFETY: off is the next initialized cell in the minor queue.
-                let next = unsafe { evac.heap.scan_run(off, hdr, records, evac.status) };
+                let next = if spans {
+                    unsafe { evac.heap.scan_spans(off, evac.status) }
+                } else {
+                    unsafe { evac.heap.scan_run(off, hdr, records, evac.status) }
+                };
                 if next != off || *evac.status != GC_STATUS_OK {
                     *scan = next;
                     continue;
@@ -90,11 +228,20 @@ impl Heap {
                 CellKind::Object => {
                     let cap = hdr.aux();
                     let sz = object_size(cap) as u32;
+                    let mut is_iter = false;
                     if IS_MAJOR {
                         let ctx = major.as_mut().expect("major GC ctx");
                         record_live_shape(ctx.seen_shapes, hdr.extra, ctx.roots);
+                        // Retarget a Map/Set iterator past retired entries before they are copied.
+                        is_iter = cap >= 4
+                            && unsafe {
+                                crate::gc_tombstone::collapse_iter_obj_before_scan(base, HeapPtr32::new(off))
+                            };
                     }
                     unsafe { crate::gc_telemetry::scan_object_slots(p, cap, &mut evac) };
+                    if is_iter {
+                        unsafe { major.as_mut().expect("major GC ctx").iters.push_target(p) };
+                    }
                     *scan = off + sz;
                 }
                 CellKind::Array => {
@@ -143,6 +290,11 @@ impl Heap {
                     let sz = unsafe { cell_byte_size(p) };
                     let weak = if IS_MAJOR {
                         let ctx = major.as_mut().expect("major GC ctx");
+                        if matches!(hdr.kind(), Some(CellKind::Map | CellKind::Set))
+                            && (hdr.flags() & crate::cell::FLAG_COLL_HAS_ITER) != 0
+                        {
+                            ctx.iters.push_flagged(off);
+                        }
                         evac.heap.scan_major_cell(
                             off,
                             hdr,
@@ -152,7 +304,7 @@ impl Heap {
                             evac.status,
                         )
                     } else {
-                        evac.heap.scan_minor_cell(off, hdr, weak_cells, evac.status)
+                        evac.heap.scan_minor_cell(off, hdr, weak_cells, evac.status, promoted.as_deref_mut())
                     };
                     if weak {
                         added_weak = true;
@@ -614,7 +766,6 @@ impl Heap {
         self.old_in_b = old_in_b;
         self.old_ptr = old_start + old_bytes.len() as u32;
         self.old_limit = old_start + self.old_space_size;
-        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         self.reset_growth_after_compaction();
         self.nursery_ptr = self.nursery_start;
         self.nursery_hwm = self.nursery_start;
@@ -696,7 +847,7 @@ impl Heap {
                     base,
                     HeapPtr32::new(off),
                     self.nursery_start,
-                    self.nursery_end,
+                    self.old_a_start,
                 );
             }
             let sz = unsafe { cell_byte_size(p) };

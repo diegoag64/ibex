@@ -10,6 +10,7 @@ pub mod ept_core;
 pub mod external;
 pub mod gc;
 pub mod gc_telemetry;
+mod gc_tombstone;
 pub(crate) mod live_cell_index;
 #[cfg(feature = "shared-memory")]
 pub mod shared_mem;
@@ -27,13 +28,14 @@ pub use shared_mem::{AtomicRmwOp, SharedBacking};
 pub use cell::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
     CollectionCell, DoubleArrayCell, ElementsKind, FLAG_AB_RESIZABLE, FLAG_AB_SHARED,
-    FLAG_ARRAY_HAS_INDEX_PROPS, FLAG_CAP_DENIED, FLAG_CELL_IS_PROTO, FLAG_COW, FLAG_DATAVIEW,
-    FLAG_EXTERNAL,
+    FLAG_ARRAY_HAS_INDEX_PROPS, FLAG_CAP_DENIED, FLAG_CELL_IS_PROTO, FLAG_COLL_HAS_ITER, FLAG_COW, FLAG_DATAVIEW,
+    FLAG_ENTRIES_TOMBSTONE, FLAG_EXTERNAL,
     FLAG_FN_LENGTH_DELETED, FLAG_FN_NAME_DELETED, FLAG_FORWARDED, FLAG_FROZEN, FLAG_HOST_ARENA,
     FLAG_IMMUTABLE_PROTO, FLAG_MARKED, FLAG_NF_BOUND_PTR, FLAG_NON_EXTENSIBLE, FLAG_OBJ_NON_CONFIG,
     FLAG_PROMISE_UNHANDLED, FLAG_REMEMBERED, FLAG_TA_AUTO_LEN, FLAG_TA_CUSTOM_PROTO,
     FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES, NativeFnCell, ObjectCell, PromiseCell, ProxyCell, RegExpCell,
-    SmallValueArrayCell, StringExternalCell, StringInlineCell, StringSliceCell, TypedArrayCell,
+    SmallValueArrayCell, StringExternalCell, StringInlineCell, StringSliceCell, TOMBSTONE_KIND_CLEAR,
+    TOMBSTONE_KIND_COMPACT, TOMBSTONE_KIND_GROW, TypedArrayCell,
     TypedArrayKind, UpvalCell, WeakRefCell, align8, cell_byte_size, checked_cell_byte_size,
     closure_size, double_array_size, object_size, string_inline_size, sv_array_size,
 };
@@ -42,6 +44,7 @@ pub use gc::{
     LARGE_PAYLOAD_THRESHOLD, OutOfMemory, RootVisitor, SlotVisitor, TEMPLATE_END,
 };
 pub use gc_telemetry::{GC_HIST_BUCKETS, HeapStats, pause_bucket_index, scan_cell_pointers};
+pub use gc_tombstone::{resolve_tombstone_chain, resolve_tombstone_chain_compressing};
 
 #[cfg(test)]
 mod tests {
@@ -52,6 +55,8 @@ mod tests {
 
     pub(super) struct VecRoots(pub(super) Vec<Value>);
     impl RootVisitor for VecRoots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, visitor: &mut dyn SlotVisitor) {
             for v in &mut self.0 {
                 visitor.visit_value(v);
@@ -95,6 +100,40 @@ mod tests {
                 roots.0.clear();
             }
         }
+    }
+
+    #[cfg(feature = "native-buffers")]
+    #[test]
+    fn native_buffer_expires_without_taking_ownership_of_the_bytes() {
+        let mut heap = Heap::new(8 * 1024 * 1024).unwrap();
+        let mut roots = VecRoots(Vec::new());
+        let mut bytes = [7u8; 64];
+        let len = bytes.len();
+        let ptr = bytes.as_mut_ptr();
+        for young in [true, false] {
+            // SAFETY: the stack storage outlives each registration and is
+            // accessed exclusively via the registered pointer until swept.
+            let (id, handle, token) =
+                unsafe { heap.alloc_native_external_gc(ptr, len, EPT_KIND_BUFFER, &mut roots) }
+                    .unwrap();
+            assert_eq!(heap.external_bytes, len);
+            assert!(heap.take_external(id).is_none());
+            let data = &mut heap.externals[id as usize].data;
+            assert!(data.as_slice().is_none());
+            assert!(data.as_ept_ptr().is_none());
+            assert_eq!(heap.ept.resolve_buffer_rw(handle), Some((ptr, len)));
+            assert_eq!(token.strong_count(), 1);
+            if young {
+                heap.register_young_external(id);
+                heap.collect_minor(&mut roots).unwrap();
+            } else {
+                heap.collect_major(&mut roots).unwrap();
+            }
+            assert!(heap.ept.resolve_buffer_rw(handle).is_none());
+            assert_eq!(token.strong_count(), 0);
+            assert_eq!(heap.external_bytes, 0);
+        }
+        assert_eq!(bytes, [7u8; 64]);
     }
 
     #[test]
@@ -527,7 +566,7 @@ mod tests {
             (*wc).proto = HeapPtr32::NULL;
             (*wc).entries = entries;
             (*wc).props = HeapPtr32::NULL;
-            (*wc).clear_epoch = 0;
+            (*wc).reserved = 0;
             (*wc).hash_table = HeapPtr32::NULL;
             (*wc).pad = 0;
         }
@@ -647,6 +686,8 @@ mod tests {
             assert_eq!(slice, &[20u8, 30u8]);
         }
     }
+
+    mod callbacks;
 
     #[test]
     fn minor_gc_oom_during_remembered_set_recovers_via_major_gc() {

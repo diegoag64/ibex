@@ -263,6 +263,21 @@ globalThis.benchMain = () => globalThis.__res;
 }
 
 #[test]
+fn for_await_alone_makes_an_imported_module_async() {
+    let dir = TempDir::new("for-await");
+    dir.write(
+        "dep.mjs",
+        "export let sum = 0; for await (const n of [Promise.resolve(20), 22]) sum += n;",
+    );
+    let main = dir.write(
+        "main.mjs",
+        "import {sum} from './dep.mjs'; const seen = sum; globalThis.benchMain = () => seen;",
+    );
+    let bytes = compile_file(&main, &CompileOptions::default()).unwrap();
+    assert_eq!(run_ibc_in_oracle(&bytes), "42");
+}
+
+#[test]
 fn cyclic_tla_rejected_at_compile_time() {
     let dir = TempDir::new("tla-cycle");
     dir.write(
@@ -750,11 +765,7 @@ fn classic_script_returns_trailing_expression_completion_value() {
         String::from_utf8(out.stdout).unwrap()
     };
 
-    let script_opts = CompileOptions {
-        is_script: true,
-        is_typescript: false,
-        ..CompileOptions::default()
-    };
+    let script_opts = CompileOptions::classic_script();
     let script_bytes = compile_source("const x = 19; const y = 23; x + y;", &script_opts).unwrap();
     assert_eq!(run_entry(&script_bytes), "42");
 

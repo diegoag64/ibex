@@ -32,6 +32,24 @@ pub fn is_proxy(vm: &Vm, val: Value) -> bool {
     false
 }
 
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — a trusted host may
+// use one proxy to implement a plain record. Match by identity, never by
+// checking user-controlled properties or unwrapping arbitrary proxies.
+#[cfg(feature = "host-clone-record")]
+pub fn register_clone_record(vm: &mut Vm, record: Value) -> Result<(), crate::VmError> {
+    let key = vm.roots.atoms.intern_internal("\0@cloneRecord");
+    let global = vm.roots.intrinsics.global_obj;
+    crate::object::put_own_prop_with_attrs(vm, global, key, record, 0)
+        .map_err(|_| crate::VmError::OutOfMemory)
+}
+
+#[cfg(feature = "host-clone-record")]
+pub(super) fn is_clone_record(vm: &mut Vm, val: Value) -> bool {
+    let key = vm.roots.atoms.intern_internal("\0@cloneRecord");
+    let global = Value::from_object(vm.roots.intrinsics.global_obj);
+    get_prop_by_atom(vm, global, key).as_ptr() == val.as_ptr()
+}
+
 /// Unified ECMAScript `IsCallable` check: true for `Closure`, `NativeFn`, and callable `Proxy`
 /// (including revoked proxies whose original target was callable; safely handles nested proxies).
 #[inline]

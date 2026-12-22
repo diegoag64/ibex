@@ -4,6 +4,7 @@
  */
 
 #include "dispatch_abi.h"
+#include "dispatch_decimal.h"
 #include "dispatch_fast_inline.h"
 
 extern int ibex_try_call_coll_obj_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
@@ -324,16 +325,14 @@ int ibex_try_call_coll_fast(
                         uint32_t cmeta; memcpy(&cmeta, col, 4);
                         uint32_t exp_kind = (kind_raw == 7) ? CELL_SET : CELL_MAP;
                         if ((cmeta & 0xffu) != exp_kind) return 0;
-                        uint32_t ent_off, cur_ep;
+                        uint32_t ent_off;
                         memcpy(&ent_off, col + 12, 4);
-                        memcpy(&cur_ep, col + 20, 4);
-                        cur_ep &= 0x0fffffffu;
+                        /* Bail to Rust tombstone resolver whenever col.entries was replaced or cleared. */
+                        if (ent_off == 0u || isl[3] != (ent_off | STAG_CELL)) return 0;
                         uint32_t idx = ((isl[1] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[1] >> 3) : 0u;
-                        uint32_t it_ep = ((isl[3] & 7u) == STAG_SMI) ? (uint32_t)((int32_t)isl[3] >> 3) : 0u;
-                        if (cur_ep != it_ep) { idx = 0u; it_ep = cur_ep; }
                         uint32_t stride = (kind_raw == 7) ? 1u : 2u;
                         uint32_t found = 0u;
-                        if (ent_off != 0u) {
+                        {
                             const uint8_t *ent = cage + ent_off;
                             uint32_t ecap, elen; memcpy(&ecap, ent + 4, 4); memcpy(&elen, ent + 8, 4);
                             if (elen > ecap) return 0;
@@ -360,7 +359,6 @@ int ibex_try_call_coll_fast(
                                         res_done_sv = SV_FALSE;
                                         uint32_t ni = i / stride + 1u;
                                         isl[1] = (ni << 3) | STAG_SMI;
-                                        isl[3] = (it_ep << 3) | STAG_SMI;
                                         found = 1u;
                                         break;
                                     }
@@ -369,7 +367,11 @@ int ibex_try_call_coll_fast(
                                 }
                             }
                         }
-                        if (!found) isl[2] = ((uint32_t)(kind_raw | 256) << 3) | STAG_SMI;
+                        if (!found) {
+                            isl[0] = SV_UNDEFINED;
+                            isl[2] = ((uint32_t)(kind_raw | 256) << 3) | STAG_SMI;
+                            isl[3] = SV_UNDEFINED;
+                        }
                         handled = 1;
                     }
                 }
@@ -389,31 +391,72 @@ int ibex_try_call_coll_fast(
     return 0;
 }
 
-/* @ref LLP 0024.002#2.1 — the operands are nonempty and their sum is at most 64.
- * Choose a constant width w with w <= n <= 2w. The head and tail may write
- * the same bytes twice in the fresh result, but never touch source padding. */
-IBEX_ALWAYS_INLINE void copy_short_le64(uint8_t *d, const uint8_t *s, uint32_t n) {
-    if (n >= 8u) {
-        if (n < 16u) {
-            memcpy(d, s, 8);
-            memcpy(d + n - 8u, s + n - 8u, 8);
-        } else if (n < 32u) {
-            memcpy(d, s, 16);
-            memcpy(d + n - 16u, s + n - 16u, 16);
-        } else {
-            memcpy(d, s, 32);
-            memcpy(d + n - 32u, s + n - 32u, 32);
-        }
-    } else if (n >= 4u) {
-        memcpy(d, s, 4);
-        memcpy(d + n - 4u, s + n - 4u, 4);
-    } else if (n >= 2u) {
-        memcpy(d, s, 2);
-        memcpy(d + n - 2u, s + n - 2u, 2);
-    } else {
-        d[0] = s[0];
+#include "dispatch_string_copy.h"
+
+#ifdef IBEX_DIRECT_METHOD_CALLS
+/* @ref LLP 0024.002#2.1 — the immediately following addition
+ * overwrites the intermediate. Prove space for both results before
+ * reusing an immutable result or filling one unpublished cell. */
+int ibex_add_literal_tail(
+    VmState *vm, uint8_t *cage, uint64_t left, uint64_t right, uint32_t literal, uint64_t *out
+) {
+    if (vm->gc_stress || (left & PTAG_MASK) != PTAG_STRING || (right & PTAG_MASK) != PTAG_STRING)
+        return 0;
+    uint32_t off[3] = {(uint32_t)left, (uint32_t)right, literal}, len[3];
+    if (!literal || vm->cage_size < 16u) return 0;
+    uint32_t limit = vm->cage_size - 16u;
+    if (off[0] > limit || off[1] > limit || off[2] > limit) return 0;
+    uint64_t sum = 0;
+    unsigned invalid = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint8_t *s = cage + off[i];
+        uint64_t h;
+        memcpy(&h, s, 8);
+        uint32_t n = (uint32_t)(h >> 32);
+        invalid |= (h & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE;
+        invalid |= (n == 0) | (n != rd_u32(s + OFF_STR_INLINE_BYTE_LEN)) | (n > limit - off[i]);
+        sum += n;
+        len[i] = n;
     }
+    if (invalid || sum > 64u) return 0;
+    uint32_t total = (uint32_t)sum;
+    uint32_t result = vm->nursery_ptr;
+    uint32_t size = (total + 23u) & ~7u;
+    uint32_t temp = (len[0] + len[1] + 23u) & ~7u;
+    if ((uint64_t)result + size + temp > vm->nursery_end) return 0;
+#ifndef IBEX_JIT
+    /* @ref LLP 0024.002#2.1 — store the literal in an impossible pair key.
+     * No valid header can start at UINT32_MAX. The second entry
+     * stores both operand offsets and an impossible pair result. */
+    uint64_t tag = ((uint64_t)literal << 32) | UINT32_MAX;
+    uint64_t pair = ((uint64_t)off[0] << 32) | off[1];
+    if (vm->concat_keys[0] == tag && vm->concat_keys[1] == pair) {
+        uint32_t hit = vm->concat_results[0];
+        if (hit >= vm->nursery_start && (uint64_t)hit + size <= result) {
+            *out = PTAG_STRING | hit;
+            return 1;
+        }
+    }
+#endif
+    uint64_t h[2] = {CELL_STRING_INLINE | ((uint64_t)total << 32), (uint64_t)total << 32};
+    uint8_t *dst = cage + result;
+    memcpy(dst, h, 16);
+    dst += 16;
+    for (unsigned i = 0; i < 3; ++i) {
+        copy_short_le64(dst, cage + off[i] + 16, len[i]);
+        dst += len[i];
+    }
+    vm->nursery_ptr = result + size;
+#ifndef IBEX_JIT
+    vm->concat_keys[0] = tag;
+    vm->concat_keys[1] = pair;
+    vm->concat_results[0] = result;
+    vm->concat_results[1] = UINT32_MAX;
+#endif
+    *out = PTAG_STRING | result;
+    return 1;
 }
+#endif
 
 /* In-cage-safe short Latin-1 `CELL_STRING_INLINE + CELL_STRING_INLINE` fast path (`<= 64` bytes).
  * Enforces `LLP 0015` `ua <= 64 && ub <= 64 && ua <= ba && ub <= bb` and `cage_size` clamps.
@@ -481,14 +524,6 @@ IBEX_ALWAYS_INLINE int inline_latin1_concat_le64(
     *out_val = PTAG_STRING | (uint64_t)off;
     return 1;
 }
-
-/* @ref LLP 0024.002#2.1 — write two decimal places at a time, including
- * the leading zero of every non-leading pair. */
-static const char decimal_pairs[] =
-    "00010203040506070809101112131415161718192021222324"
-    "25262728293031323334353637383940414243444546474849"
-    "50515253545556575859606162636465666768697071727374"
-    "75767778798081828384858687888990919293949596979899";
 
 /* Shared out-of-line C fast path for OP_ADD string concatenation (1B/2B str+str and str+i32/i32+str). */
 int ibex_try_add_str_fast(
@@ -839,14 +874,13 @@ int ibex_try_new_rest_array_fast(
 }
 
 /* Shared out-of-line C fast path for secondary OP_CALL_BUILTIN IDs (568/502/410/170/571). */
-int ibex_try_call_builtin_extra(
-    VmState *vm,
-    uint8_t *cage,
-    uint32_t bid,
-    const uint64_t *args,
-    uint32_t argc,
-    uint64_t *out_val
-) {
+#define IBEX_NATIVE_NAME ibex_try_call_builtin_extra
+#define IBEX_NATIVE_PARAMETERS (VmState *vm, uint8_t *cage, uint32_t bid, const uint64_t *args, \
+                                uint32_t argc, uint64_t *out_val)
+#define IBEX_NATIVE_ARGUMENTS(id_) (vm, cage, (id_), args, argc, out_val)
+#include "dispatch_native_table.h"
+
+IBEX_NATIVE_ROUTER {
     if ((bid == BID_FOR_IN_KEYS || bid == BID_OBJECT_KEYS) && argc >= 1u) {
         if (__builtin_expect(vm->gc_stress != 0u, 0)) return 0;
         uint64_t a0 = args[0];

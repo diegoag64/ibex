@@ -5,6 +5,8 @@
 //! ordinary Array, and array-like sources in `TypedArray.prototype.set` including overlapping
 //! same-buffer copies.
 
+pub(crate) mod half;
+
 use crate::object::{array_get, array_len, get_prop_result, to_int32, value_to_number};
 use crate::string::heap_string_to_rust;
 use crate::vm::Vm;
@@ -18,7 +20,7 @@ use ibex_value::{HeapPtr32, Value};
 pub const fn typed_array_elem_size(kind: TypedArrayKind) -> usize {
     match kind {
         TypedArrayKind::Uint8 | TypedArrayKind::Int8 | TypedArrayKind::Uint8Clamped => 1,
-        TypedArrayKind::Int16 | TypedArrayKind::Uint16 => 2,
+        TypedArrayKind::Int16 | TypedArrayKind::Uint16 | TypedArrayKind::Float16 => 2,
         TypedArrayKind::Int32 | TypedArrayKind::Uint32 | TypedArrayKind::Float32 => 4,
         TypedArrayKind::Float64 | TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => 8,
     }
@@ -43,6 +45,7 @@ pub const fn typed_array_kind_from_u16(aux: u16) -> Option<TypedArrayKind> {
         8 => Some(TypedArrayKind::Float64),
         9 => Some(TypedArrayKind::BigInt64),
         10 => Some(TypedArrayKind::BigUint64),
+        11 => Some(TypedArrayKind::Float16),
         _ => None,
     }
 }
@@ -58,6 +61,7 @@ pub(crate) fn proto_for_kind(vm: &Vm, kind: TypedArrayKind) -> HeapPtr32 {
         TypedArrayKind::Uint16 => intr.extra_ta_protos[3],
         TypedArrayKind::Int32 => intr.int32_array_proto,
         TypedArrayKind::Uint32 => intr.extra_ta_protos[4],
+        TypedArrayKind::Float16 => intr.extra_ta_protos[8],
         TypedArrayKind::Float32 => intr.extra_ta_protos[5],
         TypedArrayKind::Float64 => intr.float64_array_proto,
         TypedArrayKind::BigInt64 => intr.extra_ta_protos[6],
@@ -107,16 +111,54 @@ pub fn alloc_array_buffer_from_box(vm: &mut Vm, data: Box<[u8]>) -> Result<HeapP
     let h_ab = scope.root(Value::from_object(ptr));
     let (ext_id, ept_handle) = scope.vm().alloc_external_gc(data, EPT_KIND_BUFFER)?;
     let live_ptr = scope.get_ptr(h_ab);
+    attach_array_buffer(scope.vm(), live_ptr, ext_id, ept_handle, byte_len);
+    Ok(live_ptr)
+}
+
+/// Expose an addon's storage without ever adopting it as a Rust allocation.
+///
+/// # Safety
+/// On success the caller must keep the initialized range valid and writable
+/// for exclusive VM use until the returned weak token expires or VM shutdown.
+///
+/// @ref LLP 0019.003#61-native-addons — native buffer ownership
+#[cfg(feature = "native-buffers")]
+pub unsafe fn alloc_native_array_buffer(
+    vm: &mut Vm,
+    ptr: *mut u8,
+    len: usize,
+) -> Result<(HeapPtr32, std::sync::Weak<usize>), OutOfMemory> {
+    let ab = alloc_empty_ab_cell(vm)?;
+    let mut scope = vm.root_scope();
+    let root = scope.root(Value::from_object(ab));
+    let v = scope.vm();
+    v.sync_heap_from_state();
+    let (minor, major) = (v.heap.minor_gcs, v.heap.major_gcs);
+    let res = unsafe { v.heap.alloc_native_external_gc(ptr, len, EPT_KIND_BUFFER, &mut v.roots) };
+    v.after_gc_caches(minor, major);
+    v.sync_state_from_heap();
+    let (id, handle, token) = res?;
+    let live = scope.get_ptr(root);
+    attach_array_buffer(scope.vm(), live, id, handle, len);
+    Ok((live, token))
+}
+
+fn attach_array_buffer(
+    vm: &mut Vm,
+    live_ptr: HeapPtr32,
+    ext_id: u32,
+    ept_handle: u32,
+    byte_len: usize,
+) {
     unsafe {
-        let ab = scope.vm_ref().heap.ptr_to_raw(live_ptr) as *mut ArrayBufferCell;
+        let ab = vm.heap.ptr_to_raw(live_ptr) as *mut ArrayBufferCell;
         (*ab).header = CellHeader::new(CellKind::ArrayBuffer, FLAG_EXTERNAL, 0, byte_len as u32);
         (*ab).ext_id = ext_id;
         (*ab).ept_handle = ept_handle;
     }
-    if scope.vm_ref().heap.is_nursery(live_ptr) {
-        scope.vm().heap.register_young_external(ext_id);
+    if vm.heap.is_nursery(live_ptr) {
+        vm.heap.register_young_external(ext_id);
     }
-    Ok(live_ptr)
 }
 
 /// Allocate a read-only `ArrayBufferCell` backed by a host-shared `Arc<[u8]>` in O(1) zero-copy.
@@ -394,6 +436,7 @@ pub fn typed_array_get_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize) -> f64 {
             6 => core::ptr::read_unaligned(p as *const u32) as f64,
             7 => core::ptr::read_unaligned(p as *const f32) as f64,
             8 => core::ptr::read_unaligned(p as *const f64),
+            11 => half::unpack(core::ptr::read_unaligned(p as *const u16)),
             _ => f64::NAN,
         }
     }
@@ -547,6 +590,7 @@ pub fn typed_array_set_f64(vm: &Vm, ta_ptr: HeapPtr32, idx: usize, n: f64) {
             6 => core::ptr::write_unaligned(p as *mut u32, to_int32(n) as u32),
             7 => core::ptr::write_unaligned(p as *mut f32, n as f32),
             8 => core::ptr::write_unaligned(p as *mut f64, n),
+            11 => core::ptr::write_unaligned(p as *mut u16, half::pack(n)),
             _ => {}
         }
     }
@@ -784,7 +828,18 @@ pub fn alloc_ta_from_arg(
             }
         }
     }
+    // @ref LLP 0019.003#32-binary-data — an impossible typed array length
+    // is a range error. Don't enter the allocator and latch an OOM.
+    let max_len = vm.heap.max_heap_bytes / typed_array_elem_size(kind);
+    if let Some(n) = first.as_f64()
+        && n.trunc() > max_len as f64
+    {
+        return Err(vm.make_range_error(&format!("Invalid typed array length: {n}")));
+    }
     let len = parse_ta_index(vm, first, "Invalid typed array length")?;
+    if len > max_len {
+        return Err(vm.make_range_error(&format!("Invalid typed array length: {len}")));
+    }
     let ta = alloc_typed_array(vm, kind, len).map_err(|_| vm.make_range_error("Out of memory"))?;
     Ok(Value::from_object(ta))
 }

@@ -19,37 +19,32 @@ export function init(bridge, coreInternal) {
   const arrayFrom = Array.from;
   const DOMExceptionCtor = globalThis.DOMException;
   const TypeErrorCtor = globalThis.TypeError;
+  const client = bridge.clientOptions;
+  const HeadersCtor = client && globalThis.Headers;
+  const encoder = client ? new TextEncoder() : null;
+  const blobBytes = client && BlobCtor?.prototype.bytes;
+  const blobSize = client && BlobCtor && Object.getOwnPropertyDescriptor(BlobCtor.prototype,"size").get;
   let nextWsId = 1;
   const openSockets = new Map();
 
-  class MessageEvent extends Event {
-    #data;
-    #origin;
-    #lastEventId;
-    #source;
-    #ports;
+  const MessageEvent = coreInternal.listenerAccess.messageEventClass();
 
-    constructor(type, eventInitDict = undefined) {
-      if (__ibex_argc() < 1) {
-        throw new TypeError("Failed to construct 'MessageEvent': 1 argument required.");
-      }
-      if (eventInitDict !== undefined && eventInitDict !== null && typeof eventInitDict !== "object") {
-        throw new TypeError("Failed to construct 'MessageEvent': parameter 2 is not of type 'MessageEventInit'.");
-      }
-      super(type, eventInitDict);
-      this.#data = (eventInitDict && "data" in eventInitDict) ? eventInitDict.data : null;
-      this.#origin = (eventInitDict && eventInitDict.origin !== undefined) ? String(eventInitDict.origin) : "";
-      this.#lastEventId = (eventInitDict && eventInitDict.lastEventId !== undefined) ? String(eventInitDict.lastEventId) : "";
-      this.#source = (eventInitDict && "source" in eventInitDict) ? eventInitDict.source : null;
-      this.#ports = (eventInitDict && eventInitDict.ports !== undefined) ? arrayFrom(eventInitDict.ports) : [];
+  class ErrorEvent extends Event {
+    #details;
+    constructor(type, init) {
+      if (__ibex_argc() < 1) throw new TypeErrorCtor("ErrorEvent requires a type");
+      super(type,init);
+      this.#details = {
+        message:String(init?.message ?? ""), filename:String(init?.filename ?? ""),
+        lineno:init?.lineno >>> 0, colno:init?.colno >>> 0, error:init?.error ?? null
+      };
     }
-
-    get data() { return this.#data; }
-    get origin() { return this.#origin; }
-    get lastEventId() { return this.#lastEventId; }
-    get source() { return this.#source; }
-    get ports() { return this.#ports; }
-    get [Symbol.toStringTag]() { return "MessageEvent"; }
+    get message() { return this.#details.message; }
+    get filename() { return this.#details.filename; }
+    get lineno() { return this.#details.lineno; }
+    get colno() { return this.#details.colno; }
+    get error() { return this.#details.error; }
+    get [Symbol.toStringTag]() { return "ErrorEvent"; }
   }
 
   class CloseEvent extends Event {
@@ -81,6 +76,7 @@ export function init(bridge, coreInternal) {
   let wsDeliverBinary;
   let wsDeliverError;
   let wsDeliverClose;
+  let wsDeliverWritten;
 
   class WebSocket extends EventTarget {
     static CONNECTING = 0;
@@ -92,6 +88,7 @@ export function init(bridge, coreInternal) {
     #url;
     #readyState = 0;
     #bufferedAmount = 0;
+    #pending;
     #extensions = "";
     #protocol = "";
     #binaryType = "blob";
@@ -125,15 +122,21 @@ export function init(bridge, coreInternal) {
         const ev = new MessageEvent("message", { data: payload, origin });
         coreInternal.targetDispatchTrusted(ws, ev);
       };
-      wsDeliverError = (id) => {
+      wsDeliverWritten = (id, bytes) => {
+        const ws = openSockets.get(id);
+        if (ws) ws.#bufferedAmount -= bytes;
+      };
+      wsDeliverError = (id, message) => {
         const ws = openSockets.get(id);
         if (ws === undefined || ws.#readyState === 3) return;
-        const ev = coreInternal.eventMakeTrusted("error");
+        if (client) ws.#readyState = 3;
+        const ev = client ? new ErrorEvent("error",{error:new TypeErrorCtor(message)}) :
+          coreInternal.eventMakeTrusted("error");
         coreInternal.targetDispatchTrusted(ws, ev);
       };
       wsDeliverClose = (id, code, reason, wasClean) => {
         const ws = openSockets.get(id);
-        if (ws === undefined || ws.#readyState === 3) return;
+        if (ws === undefined) return;
         ws.#readyState = 3;
         openSockets.delete(id);
         const ev = new CloseEvent("close", {
@@ -153,6 +156,19 @@ export function init(bridge, coreInternal) {
         throw new TypeErrorCtor("Failed to construct 'WebSocket': 1 argument required.");
       }
       const normalizedUrl = bridge.parseWsUrl(String(url));
+      // @ref LLP 0019.003#52-http-client — options belong to the
+      // standalone client. Other hosts take only the protocol sequence.
+      let fields;
+      if (client && protocols != null && typeof protocols === "object" &&
+          protocols[Symbol.iterator] === undefined) {
+        const options = protocols;
+        protocols = options.protocols;
+        const headers = options.headers;
+        if (headers !== undefined) {
+          fields = [];
+          new HeadersCtor(headers).forEach((v,k) => fields.push(k,v));
+        }
+      }
       let protoList;
       if (typeof protocols === "string") {
         protoList = [protocols];
@@ -168,7 +184,7 @@ export function init(bridge, coreInternal) {
       // Default to "blob" per WHATWG WebSockets §9.3.1 when Blob is installed, else "arraybuffer".
       this.#binaryType = BlobCtor !== null ? "blob" : "arraybuffer";
       // Authorize/open at the host boundary BEFORE registering in openSockets so denied opens leak nothing.
-      bridge.hostOpen(this.#id, normalizedUrl, protoList);
+      bridge.hostOpen(this.#id, normalizedUrl, protoList, fields);
       openSockets.set(this.#id, this);
     }
 
@@ -218,19 +234,52 @@ export function init(bridge, coreInternal) {
         throw new DOMExceptionCtor("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", "InvalidStateError");
       }
       if (this.#readyState !== 1) return;
-      if (typeof data === "string") {
-        bridge.hostSendText(this.#id, data);
-      } else if (data instanceof ArrayBufferCtor) {
-        bridge.hostSendBinary(this.#id, new Uint8ArrayCtor(data));
-      } else if (arrayBufferIsView(data)) {
-        bridge.hostSendBinary(this.#id, new Uint8ArrayCtor(data.buffer, data.byteOffset, data.byteLength));
-      } else if (BlobCtor !== null && data instanceof BlobCtor) {
-        data.bytes().then((u8) => {
-          if (this.#readyState === 1) bridge.hostSendBinary(this.#id, u8);
-        });
-      } else {
-        bridge.hostSendText(this.#id, String(data));
+      if (BlobCtor !== null && data instanceof BlobCtor) {
+        if (client) {
+          this.#bufferedAmount += blobSize.call(data);
+          this.#enqueue(async () => {
+            const bytes = await blobBytes.call(data);
+            if (this.#readyState !== 3) bridge.hostSendBinary(this.#id, bytes);
+          });
+        } else {
+          data.bytes().then((u8) => {
+            if (this.#readyState === 1) bridge.hostSendBinary(this.#id, u8);
+          });
+        }
+        return;
       }
+      if (data instanceof ArrayBufferCtor) data = new Uint8ArrayCtor(data);
+      else if (arrayBufferIsView(data)) data = new Uint8ArrayCtor(data.buffer, data.byteOffset, data.byteLength);
+      else data = String(data);
+      const text = typeof data === "string";
+      const write = text ? bridge.hostSendText : bridge.hostSendBinary;
+      if (!this.#pending) {
+        const n = write(this.#id,data);
+        if (client) this.#bufferedAmount += n;
+        return;
+      }
+      // A Blob read may span multiple turns. Snapshot later views before
+      // returning to the caller and serialize the close frame last.
+      const copy = text ? data : data.slice();
+      this.#bufferedAmount += text ? encoder.encode(copy).length : copy.byteLength;
+      this.#enqueue(() => write(this.#id,copy));
+    }
+
+    #enqueue(fn) {
+      const work = (this.#pending || Promise.resolve()).then(() => {
+        if (this.#readyState !== 3) return fn();
+      });
+      this.#pending = work;
+      work.then(() => {
+        if (this.#pending === work) this.#pending = undefined;
+      }, () => {
+        if (this.#pending !== work) return;
+        this.#pending = undefined;
+        if (this.#readyState !== 3) {
+          this.#readyState = 2;
+          bridge.hostClose(this.#id,1005,"");
+        }
+      });
     }
 
     close(code = undefined, reason = undefined) {
@@ -248,7 +297,9 @@ export function init(bridge, coreInternal) {
       }
       if (this.#readyState === 2 || this.#readyState === 3) return;
       this.#readyState = 2;
-      bridge.hostClose(this.#id, hasCode ? c : 1005, r);
+      const finish = () => bridge.hostClose(this.#id, hasCode ? c : 1005, r);
+      if (this.#pending) this.#enqueue(finish);
+      else finish();
     }
 
     get [Symbol.toStringTag]() { return "WebSocket"; }
@@ -260,6 +311,12 @@ export function init(bridge, coreInternal) {
 
   globalThis.MessageEvent = MessageEvent;
   globalThis.CloseEvent = CloseEvent;
+  if (client) {
+    Object.defineProperty(globalThis,"ErrorEvent",{value:ErrorEvent,writable:true,configurable:true});
+    for (const prototype of [WebSocket.prototype, CloseEvent.prototype, ErrorEvent.prototype])
+      for (const key of Object.getOwnPropertyNames(prototype))
+        if (key !== "constructor") Object.defineProperty(prototype,key,{enumerable:true});
+  }
   if (bridge.exposeGlobal !== false) {
     globalThis.WebSocket = WebSocket;
   }
@@ -273,11 +330,13 @@ export function init(bridge, coreInternal) {
     WebSocketProto: WebSocket.prototype,
     MessageEvent,
     CloseEvent,
+    ErrorEvent:client ? ErrorEvent : undefined,
     wsCreate,
     wsDeliverOpen,
     wsDeliverText,
     wsDeliverBinary,
     wsDeliverError,
+    wsDeliverWritten,
     wsDeliverClose,
   };
 }

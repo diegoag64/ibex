@@ -231,9 +231,10 @@ impl Vm {
         }
     }
 
-    /// Capture the active JS call stack (outermost -> innermost) into `out` without allocating strings.
-    pub fn capture_raw_stack(&self, out: &mut Vec<RawFrame>) {
-        out.clear();
+    /// @ref LLP 0019.003#63-script-contexts — index captured frames by
+    /// the live frame pointer. The last GC root count can lag a native
+    /// call. Reading the depth must not synchronize the nursery cursor.
+    pub fn live_stack_depth(&self) -> usize {
         if self.roots.active_frames == 0
             || self.state.fp.is_null()
             || self.state.frames_base.is_null()
@@ -241,9 +242,18 @@ impl Vm {
             || self.state.fp >= self.state.frames_end
             || self.modules.is_empty()
         {
+            return 0;
+        }
+        let bytes = self.state.fp as usize - self.state.frames_base as usize;
+        1 + bytes / std::mem::size_of::<crate::abi::CallFrame>()
+    }
+
+    /// Capture the active JS call stack (outermost -> innermost) into `out` without allocating strings.
+    pub fn capture_raw_stack(&self, out: &mut Vec<RawFrame>) {
+        out.clear();
+        if self.live_stack_depth() == 0 {
             return;
         }
-
         let mut cur_fp = self.state.fp;
         let mut frame_ip = self.state.cur_ip;
         let mut is_innermost = true;
@@ -358,6 +368,17 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    /// @ref LLP 0019.003#33-assertions — borrow the original input, if
+    /// retained by the file host. Debug filenames alone are insufficient.
+    #[cfg(feature = "host-source-text")]
+    pub fn frame_source(&self, raw: RawFrame) -> Option<&str> {
+        let files = &self.modules.get(raw.mod_id as usize)?.source_files;
+        let end = files.partition_point(|f| u32::from(f.base) <= raw.fn_id);
+        let file = files.get(end.checked_sub(1)?)?;
+        file.ranges.get((raw.fn_id - u32::from(file.base)) as usize)?;
+        Some(&file.text)
     }
 
     /// Resolve a [`RawFrame`] into its human-readable function name and `file:line:col` location.
@@ -864,6 +885,7 @@ impl Vm {
                     x if x == TypedArrayKind::Uint16 as u16 => "Uint16Array",
                     x if x == TypedArrayKind::Int32 as u16 => "Int32Array",
                     x if x == TypedArrayKind::Uint32 as u16 => "Uint32Array",
+                    x if x == TypedArrayKind::Float16 as u16 => "Float16Array",
                     x if x == TypedArrayKind::Float32 as u16 => "Float32Array",
                     x if x == TypedArrayKind::Float64 as u16 => "Float64Array",
                     x if x == TypedArrayKind::BigInt64 as u16 => "BigInt64Array",

@@ -69,6 +69,13 @@ fn sab_brand_separation_and_es2024_surface() {
         try { Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get.call(ab); }
         catch (e) { sabByteLenThrew = e instanceof TypeError; }
 
+        for (const name of ["growable", "maxByteLength"]) {
+            const desc = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, name);
+            if (desc.enumerable || !desc.configurable || desc.set !== undefined) throw Error(name);
+            let rejected = false;
+            try { desc.get.call(ab); } catch (e) { rejected = e instanceof TypeError; }
+            if (!rejected) throw Error(name);
+        }
         let sabSliceThrew = false;
         try { SharedArrayBuffer.prototype.slice.call(ab, 0, 4); }
         catch (e) { sabSliceThrew = e instanceof TypeError; }
@@ -91,6 +98,7 @@ fn sab_brand_separation_and_es2024_surface() {
 
         const checks = {
             bl: sab.byteLength === 16,
+            fixed: sab.growable === false && sab.maxByteLength === 16 && sliced.maxByteLength === 4,
             tagSab: Object.prototype.toString.call(sab) === "[object SharedArrayBuffer]",
             tagAtomics: Object.prototype.toString.call(Atomics) === "[object Atomics]",
             isViewU8: ArrayBuffer.isView(u8) === true,

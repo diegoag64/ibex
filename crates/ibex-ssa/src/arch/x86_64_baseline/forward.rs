@@ -381,7 +381,7 @@ pub(super) fn load_upvals(
 
 // All callers load SCR0 with a zero-extending 32-bit read. On a tag
 // mismatch the shared stub still sees the complete original SmallValue.
-fn unpack(a: &mut X64Asm<'_>, hint: u32) {
+pub(super) fn unpack(a: &mut X64Asm<'_>, hint: u32) {
     let full = match hint {
         SV_TAG_CELL => VAL_PTAG_CELL,
         SV_TAG_OBJECT => VAL_PTAG_OBJECT,
@@ -489,16 +489,7 @@ struct Nested {
 // SAFETY: the compile hook runs synchronously on the mutator. Only examine
 // live closure objects reached from the pending call. Neither decoding nor
 // code emission can collect. No heap offset is retained in published code.
-pub(super) fn closure(vm: &Vm, module: u32, v: Value) -> Option<&ClosureCell> {
-    let ptr = v.as_ptr().filter(|_| v.is_object())?;
-    let raw = vm.heap.ptr_to_raw(ptr);
-    let header = unsafe { &*raw.cast::<ibex_heap::CellHeader>() };
-    if header.kind() != Some(CellKind::Closure) {
-        return None;
-    }
-    let cl = unsafe { &*raw.cast::<ClosureCell>() };
-    (cl.module_id == module).then_some(cl)
-}
+pub(super) use crate::arch::leaf::closure;
 
 pub(super) fn sample_upval(vm: &Vm, module: u32, sampled: Value, index: u8) -> Option<SmallValue> {
     let cl = closure(vm, module, sampled)?;

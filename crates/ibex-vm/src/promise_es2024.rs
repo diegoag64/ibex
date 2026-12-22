@@ -156,6 +156,51 @@ pub fn new_promise_capability(vm: &mut Vm, ctor: Value) -> Result<PromiseCap, Va
     })
 }
 
+/// `Promise.try(callback, ...args)`: call first, then `PromiseResolve` or reject a new capability.
+///
+/// @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — Promise.try
+pub fn builtin_promise_try(vm: &mut Vm, this_val: Value, args: &[Value]) -> Result<Value, Value> {
+    if !this_val.is_object() {
+        return Err(vm.make_type_error("Promise.try called on non-object"));
+    }
+    let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let mut scope = vm.root_scope();
+    let h_this = scope.root(this_val);
+    let h_cb = scope.root(cb);
+    let h_rest = scope.root_slice(rest);
+    // The callback runs before any capability exists: a normal result goes through
+    // PromiseResolve (so a promise of this constructor is returned unwrapped), and
+    // only an abrupt one allocates a capability to reject.
+    let cb_live = scope.get(h_cb);
+    let live_rest = scope
+        .try_slice_to_scratch(h_rest)
+        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+    let call_res = scope.vm().call_value(cb_live, Value::UNDEFINED, live_rest.as_slice());
+    live_rest.release(&mut scope.vm().heap);
+    match call_res {
+        Ok(val) => {
+            let c = scope.get(h_this);
+            builtin_promise_resolve_es2024(scope.vm(), c, &[val])
+        }
+        Err(err) => {
+            if scope.vm_ref().state.status != crate::abi::DISPATCH_THROW
+                && scope.vm_ref().state.status != crate::abi::DISPATCH_OK
+            {
+                return Err(err);
+            }
+            clear_vm_throw(scope.vm());
+            let h_err = scope.root(err);
+            let c = scope.get(h_this);
+            let cap = new_promise_capability(scope.vm(), c)?;
+            let h_p = scope.root(cap.promise);
+            let err_live = scope.get(h_err);
+            scope.vm().call_value(cap.reject, Value::UNDEFINED, &[err_live])?;
+            Ok(scope.get(h_p))
+        }
+    }
+}
+
 /// Fast check: `val` is a plain `PromiseCell` with unmodified prototype and no own properties.
 #[inline(always)]
 fn is_plain_promise_cell(vm: &Vm, val: Value) -> bool {
@@ -456,6 +501,24 @@ pub fn builtin_promise_catch_es2024(
     scope.vm().call_value(then_fn, t, &[Value::UNDEFINED, r])
 }
 
+// @ref LLP 0007.010#3 — exact default constructor and species with the
+// ordinary then method. Recheck after each guest call.
+fn direct_chain(vm: &mut Vm, this: Value) -> bool {
+    #[cfg(feature = "host-async-context")]
+    if vm.state.async_context_atom != 0 {
+        return false;
+    }
+    !cfg!(feature = "jit")
+        && !vm.heap.gc_stress
+        && vm.state.gc_stress == 0
+        && vm.profiler.is_none()
+        && vm.deadline.is_none()
+        && vm.interrupt_handle().is_none()
+        && vm.state.fuel_remaining_u64 == u64::MAX
+        && is_plain_promise_cell(vm, this)
+        && crate::object_fast::is_promise_combinator_clean(vm)
+}
+
 /// ES2024 §27.2.5.3 `Promise.prototype.finally(onFinally)` (generic + `SpeciesConstructor`).
 pub fn builtin_promise_finally_es2024(
     vm: &mut Vm,
@@ -464,6 +527,9 @@ pub fn builtin_promise_finally_es2024(
 ) -> Result<Value, Value> {
     if !this.is_object() {
         return Err(vm.make_type_error("Promise.prototype.finally called on non-object"));
+    }
+    if direct_chain(vm, this) {
+        return crate::promise::builtin_promise_finally(vm, this, args, 0);
     }
     let on_fin = args.first().copied().unwrap_or(Value::UNDEFINED);
     let mut scope = vm.root_scope();
@@ -536,6 +602,11 @@ pub fn builtin_promise_finally_handler(vm: &mut Vm, args: &[Value]) -> Result<Va
     );
     let h_cont = scope.root(Value::from_object(cont));
     let pv = scope.get(h_p);
+    // The cleanup ran user code. Its result may have its own then method.
+    if direct_chain(scope.vm(), pv) {
+        let f = scope.get(h_cont);
+        return crate::promise::builtin_promise_then(scope.vm(), pv, &[f]);
+    }
     let a_then = scope.vm().roots.atoms.intern("then");
     let then_fn = get_prop_result(scope.vm(), pv, a_then, None)?;
     let pv = scope.get(h_p);
@@ -1164,7 +1235,7 @@ pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, 
         } else {
             Value::UNDEFINED
         };
-        vm.enqueue_microtask(crate::vm::MicrotaskJob {
+        crate::promise::enqueue_callback(vm, crate::vm::MicrotaskJob {
             callback: cb,
             arg: val,
             child: HeapPtr32::NULL,
@@ -1191,7 +1262,7 @@ pub fn builtin_await_promise_then(vm: &mut Vm, args: &[Value]) -> Result<Value, 
             } else {
                 Value::UNDEFINED
             };
-            vm.enqueue_microtask(crate::vm::MicrotaskJob {
+            crate::promise::enqueue_callback(vm, crate::vm::MicrotaskJob {
                 callback: cb,
                 arg: res_val,
                 child: HeapPtr32::NULL,

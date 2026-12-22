@@ -7,12 +7,12 @@
 
 use ibex_vm::abi::IbexAotFn;
 use ibex_vm::subsystems::{
-    CollectionsHooks, DateHooks, JsonHooks, PromiseHooks, RegExpHooks, SubsystemHooks,
-    TypedArrayHooks, UriCloneHooks,
+    CollectionsHooks, DateHooks, IteratorHelpersHooks, JsonHooks, PromiseHooks, RegExpHooks,
+    SubsystemHooks, TypedArrayHooks, UriCloneHooks,
 };
 use ibex_vm::subsystems_init::{
-    COLLECTIONS_HOOKS, DATE_HOOKS, JSON_HOOKS, PROMISE_HOOKS, REGEXP_HOOKS, TYPED_ARRAY_HOOKS,
-    URI_CLONE_HOOKS,
+    COLLECTIONS_HOOKS, DATE_HOOKS, ITERATOR_HELPERS_HOOKS, JSON_HOOKS, PROMISE_HOOKS, REGEXP_HOOKS,
+    TYPED_ARRAY_HOOKS, URI_CLONE_HOOKS,
 };
 use ibex_vm::{aot_rt, compact_slow, slow};
 
@@ -118,6 +118,11 @@ pub extern "C" fn ibex_subsys_uri_clone() -> *const UriCloneHooks {
     &URI_CLONE_HOOKS
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_subsys_iterator_helpers() -> *const IteratorHelpersHooks {
+    &ITERATOR_HELPERS_HOOKS
+}
+
 unsafe extern "C" {
     fn ibex_rt_instanceof_fast();
 }
@@ -180,6 +185,14 @@ static AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_find_handler_in_frame as *const ()),
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_allowed as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_refill_fuel as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_own_slot as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_layout as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_atoms as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_child as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_addable as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_fix_varargs as *const ()),
     Anchor(ibex_vm::jit_rt::ibex_jit_deopt_to_interp as *const ()),
     Anchor(ibex_rt_instanceof_fast as *const ()),
 ];

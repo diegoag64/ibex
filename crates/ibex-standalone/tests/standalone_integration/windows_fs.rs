@@ -81,7 +81,7 @@ fs.promises.symlink(target, link, "junction").then(() => {{
     assert_eq!(
         out,
         format!(
-            "{}|true|true|keep|EEXIST|ERR_FS_INVALID_SYMLINK_TYPE",
+            "{}|true|true|keep|EEXIST|ERR_INVALID_ARG_VALUE",
             target.display()
         )
     );

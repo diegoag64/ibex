@@ -90,7 +90,7 @@ function buildGoApp(appId, workDir) {
 function buildPureTsApp(appId, workDir) {
   const srcFile = join(T2, appId, 'pure-ts/app.ts');
   const bin = join(workDir, `${appId}-pure-ts-aot`);
-  const aot = timed(IBEX, ['build', '--aot', '--aot-rt', AOT_RT, srcFile, '-o', bin]);
+  const aot = timed(IBEX, ['build', '--allow-all', '--aot', '--aot-rt', AOT_RT, srcFile, '-o', bin]);
   return {
     srcFile,
     aotBin: bin,
@@ -181,7 +181,7 @@ function benchA1(work) {
 
   const arms = [
     { name: 'go', cmd: goB.bin, args: [], build: goB },
-    { name: 'pure-ts-interp', cmd: IBEX, args: ['run', tsB.srcFile], build: { src_bytes: tsB.src_bytes, ibex_runtime_bytes: tsB.ibex_runtime_bytes, compile_ms: 0 } },
+    { name: 'pure-ts-interp', cmd: IBEX, args: ['run', '--allow-all', tsB.srcFile], build: { src_bytes: tsB.src_bytes, ibex_runtime_bytes: tsB.ibex_runtime_bytes, compile_ms: 0 } },
     { name: 'pure-ts-aot', cmd: tsB.aotBin, args: [], build: { binary_bytes: tsB.aot_binary_bytes, compile_clean_ms: tsB.aot_compile_ms } },
     { name: 'hybrid-interp', cmd: hyB.bin, args: ['--mode', 'interp'], build: hyB },
     { name: 'hybrid-aot', cmd: hyB.bin, args: ['--mode', 'aot'], build: hyB },
@@ -485,7 +485,7 @@ function benchA3(work) {
 
   const arms = [
     { name: 'go', cmd: goB.bin, args: [], build: goB },
-    { name: 'pure-ts-interp', cmd: IBEX, args: ['run', tsB.srcFile], build: { src_bytes: tsB.src_bytes, ibex_runtime_bytes: tsB.ibex_runtime_bytes, compile_ms: 0 } },
+    { name: 'pure-ts-interp', cmd: IBEX, args: ['run', '--allow-all', tsB.srcFile], build: { src_bytes: tsB.src_bytes, ibex_runtime_bytes: tsB.ibex_runtime_bytes, compile_ms: 0 } },
     { name: 'pure-ts-aot', cmd: tsB.aotBin, args: [], build: { binary_bytes: tsB.aot_binary_bytes, compile_clean_ms: tsB.aot_compile_ms } },
     { name: 'hybrid-interp', cmd: hyB.bin, args: ['--mode', 'interp'], build: hyB },
     { name: 'hybrid-aot', cmd: hyB.bin, args: ['--mode', 'aot'], build: hyB },
@@ -580,7 +580,7 @@ function benchA4(work) {
 
   const arms = [
     { name: 'go', cmd: goB.bin, args: [], build: goB },
-    { name: 'pure-ts-interp', cmd: IBEX, args: ['run', tsB.srcFile], build: { src_bytes: tsB.src_bytes, ibex_runtime_bytes: tsB.ibex_runtime_bytes, compile_ms: 0 } },
+    { name: 'pure-ts-interp', cmd: IBEX, args: ['run', '--allow-all', tsB.srcFile], build: { src_bytes: tsB.src_bytes, ibex_runtime_bytes: tsB.ibex_runtime_bytes, compile_ms: 0 } },
     { name: 'pure-ts-aot', cmd: tsB.aotBin, args: [], build: { binary_bytes: tsB.aot_binary_bytes, compile_clean_ms: tsB.aot_compile_ms } },
     { name: 'hybrid-interp', cmd: hyB.bin, args: ['--mode', 'interp'], build: hyB },
     { name: 'hybrid-aot', cmd: hyB.bin, args: ['--mode', 'aot'], build: hyB },

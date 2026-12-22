@@ -2,6 +2,9 @@
 
 mod switch;
 
+mod disposal;
+
+use disposal::Finalizer;
 use ibex_bc::Opcode;
 use oxc_ast::ast::*;
 use oxc_span::GetSpan;
@@ -12,39 +15,34 @@ use crate::{
     scope::{ModuleExport, SynthId},
 };
 
-impl<'a> Lower<'_, '_, 'a> {
-    /// Returns `true` if the current compilation unit executes in strict mode.
-    pub(crate) fn is_strict_mode(&self) -> bool {
-        if self.analysis.is_module {
+impl crate::scope::Analysis<'_> {
+    pub(crate) fn strict_function(&self, id: u16) -> bool {
+        use crate::scope::Unit::*;
+        // @ref LLP 0019.003#6-source-loader — the source CommonJS wrapper
+        // inherits strictness from the file, not the enclosing graph.
+        if self.is_module && !(self.is_cjs && self.source_loader.is_some()) {
             return true;
         }
-        let mut cur = Some(self.id);
+        let strict_scope = |s| self.scoping.scope_flags(s).is_strict_mode();
+        let mut cur = Some(id);
         while let Some(fid) = cur {
-            if self.analysis.ctor_class.contains_key(&fid)
-                || self.analysis.fn_class_ctx.contains_key(&fid)
-            {
+            if self.ctor_class.contains_key(&fid) || self.fn_class_ctx.contains_key(&fid) {
                 return true;
             }
-            let strict = match self.analysis.functions.get(fid as usize) {
-                Some(crate::scope::Unit::ResumableDriver(outer_id)) => {
+            let strict = match self.functions.get(fid as usize) {
+                Some(ResumableDriver(outer_id)) => {
                     cur = Some(*outer_id);
                     continue;
                 }
-                Some(crate::scope::Unit::Script(p)) => {
-                    p.directives.iter().any(|d| d.directive == "use strict")
-                }
-                Some(crate::scope::Unit::Function(f)) => {
-                    f.scope_id
-                        .get()
-                        .is_some_and(|s| self.analysis.scoping.scope_flags(s).is_strict_mode())
+                Some(Script(p)) => p.directives.iter().any(|d| d.directive == "use strict"),
+                Some(Function(f)) => {
+                    f.scope_id.get().is_some_and(strict_scope)
                         || f.body
                             .as_ref()
                             .is_some_and(|b| b.directives.iter().any(|d| d.directive == "use strict"))
                 }
-                Some(crate::scope::Unit::Arrow(f)) => {
-                    f.scope_id
-                        .get()
-                        .is_some_and(|s| self.analysis.scoping.scope_flags(s).is_strict_mode())
+                Some(Arrow(f)) => {
+                    f.scope_id.get().is_some_and(strict_scope)
                         || matches!(
                             &f.body,
                             ArrowFunctionBody::FunctionBody(b)
@@ -52,101 +50,27 @@ impl<'a> Lower<'_, '_, 'a> {
                         )
                 }
                 Some(
-                    crate::scope::Unit::EmptyConstructor(_)
-                    | crate::scope::Unit::DerivedEmptyConstructor(_)
-                    | crate::scope::Unit::ClassFieldInit(_)
-                    | crate::scope::Unit::ClassStaticField(_, _)
-                    | crate::scope::Unit::ClassStaticBlock(_, _),
+                    EmptyConstructor(_)
+                    | DerivedEmptyConstructor(_)
+                    | ClassFieldInit(_)
+                    | ClassStaticField(_, _)
+                    | ClassStaticBlock(_, _),
                 ) => true,
                 _ => false,
             };
             if strict {
                 return true;
             }
-            cur = self.analysis.parent_function(fid);
+            cur = self.parent_function(fid);
         }
         false
     }
+}
 
-    pub fn emit_script_var_hoists(&mut self) -> Result<()> {
-        let root_scope = self.analysis.scoping.root_scope_id();
-        // ES2024 GlobalDeclarationInstantiation step 5: reject root lexical declarations colliding
-        // with restricted (non-configurable) global properties (`undefined`, `NaN`, `Infinity`).
-        for (name, &sym) in self.analysis.scoping.get_bindings(root_scope) {
-            let flags = self.analysis.scoping.symbol_flags(sym);
-            let is_lex = !flags.is_function_scoped_declaration() && !flags.is_function();
-            if is_lex && matches!(name.as_str(), "undefined" | "NaN" | "Infinity") {
-                self.throw_error(
-                    "SyntaxError",
-                    &format!("Identifier '{name}' has already been declared"),
-                )?;
-                return Ok(());
-            }
-        }
-        let mut names: Vec<String> = self
-            .analysis
-            .scoping
-            .get_bindings(root_scope)
-            .iter()
-            .filter_map(|(name, &sym)| {
-                let flags = self.analysis.scoping.symbol_flags(sym);
-                if !self.analysis.owners.contains_key(&sym)
-                    && flags.is_function_scoped_declaration()
-                    && !flags.is_function()
-                {
-                    Some(name.to_string())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        names.sort();
-        if names.is_empty() {
-            return Ok(());
-        }
-        let mark = self.mark();
-        let g = self.alloc()?;
-        let k = self.alloc()?;
-        let has = self.alloc()?;
-        let undef = self.alloc()?;
-        self.emit(Opcode::LoadGlobal, &[g]);
-        self.emit(Opcode::LoadUndef, &[undef]);
-        let needs_non_cfg_global = names.iter().any(|n| n == "__proto__")
-            || self.analysis.has_delete
-            || self.analysis.atoms.iter().any(|s| {
-                matches!(
-                    s.as_str(),
-                    "getOwnPropertyDescriptor"
-                        | "getOwnPropertyDescriptors"
-                        | "defineProperty"
-                        | "defineProperties"
-                )
-            });
-        if needs_non_cfg_global {
-            let obj_c = self.alloc()?;
-            let has_own = self.alloc()?;
-            self.get_global(obj_c, "Object")?;
-            self.get_id(has_own, obj_c, "hasOwn")?;
-            for name in names {
-                let skip = self.ir.label();
-                self.string(k, &name);
-                self.call_registers(has, has_own, Some(obj_c), &[g, k])?;
-                self.ir.branch(Opcode::JTrue, &[has], skip);
-                self.define_class_prop_cfg(g, k, "value", undef, true, false, Some(true))?;
-                self.ir.bind(skip);
-            }
-        } else {
-            for name in names {
-                let skip = self.ir.label();
-                self.string(k, &name);
-                self.emit(Opcode::In, &[has, k, g]);
-                self.ir.branch(Opcode::JTrue, &[has], skip);
-                self.put_global(undef, &name)?;
-                self.ir.bind(skip);
-            }
-        }
-        self.release(mark);
-        Ok(())
+impl<'a> Lower<'_, '_, 'a> {
+    /// Returns `true` if the current compilation unit executes in strict mode.
+    pub(crate) fn is_strict_mode(&self) -> bool {
+        self.analysis.strict_function(self.id)
     }
 
     pub fn hoist_statements(&mut self, statements: &[Statement<'a>]) -> Result<()> {
@@ -212,9 +136,9 @@ impl<'a> Lower<'_, '_, 'a> {
             return false;
         }
         let refs = &self.analysis.private_refs;
-        let (class, index) = refs[&target.span.start];
+        let (class, index) = refs[&target.span];
         let field = &self.analysis.classes[class as usize].privates[index as usize];
-        refs[&read.span.start] == (class, index)
+        refs[&read.span] == (class, index)
             && !field.is_static
             && field.kind == crate::scope::PrivateKind::Field
     }
@@ -223,6 +147,12 @@ impl<'a> Lower<'_, '_, 'a> {
         let mark = self.mark();
         let mut rest = statements.iter();
         while let Some(statement) = rest.next() {
+            if let Statement::VariableDeclaration(d) = statement
+                && d.kind.is_using()
+            {
+                return self.resource_statements(&statements[statements.len() - rest.len() - 1..]);
+            }
+
             let is_deferred_fn = matches!(statement, Statement::FunctionDeclaration(f) if f.body.is_some()
                 && f.scope_id
                     .get()
@@ -259,45 +189,7 @@ impl<'a> Lower<'_, '_, 'a> {
             self.analysis.function_ids[&function.scope_id.get().unwrap()],
         )?;
         if let Some(binding) = &function.id {
-            let sym = binding.symbol_id.get();
-            let is_global_func = !self.analysis.is_module
-                && self.id == 0
-                && (binding.name.as_str() == "__proto__"
-                    || self.analysis.has_delete
-                    || self.analysis.atoms.iter().any(|s| {
-                        matches!(
-                            s.as_str(),
-                            "getOwnPropertyDescriptor"
-                                | "getOwnPropertyDescriptors"
-                                | "defineProperty"
-                                | "defineProperties"
-                        )
-                    }))
-                && sym.is_none_or(|s| !self.analysis.owners.contains_key(&s));
-            if is_global_func {
-                let mark = self.mark();
-                let g = self.alloc()?;
-                let k = self.alloc()?;
-                let obj_c = self.alloc()?;
-                let has_own = self.alloc()?;
-                let has = self.alloc()?;
-                let exists = self.ir.label();
-                let done = self.ir.label();
-                self.emit(Opcode::LoadGlobal, &[g]);
-                self.string(k, binding.name.as_str());
-                self.get_global(obj_c, "Object")?;
-                self.get_id(has_own, obj_c, "hasOwn")?;
-                self.call_registers(has, has_own, Some(obj_c), &[g, k])?;
-                self.ir.branch(Opcode::JTrue, &[has], exists);
-                self.define_class_prop_cfg(g, k, "value", value, true, false, Some(true))?;
-                self.ir.jump(done);
-                self.ir.bind(exists);
-                self.put_global(value, binding.name.as_str())?;
-                self.ir.bind(done);
-                self.release(mark);
-            } else {
-                self.init_binding(sym, binding.name.as_str(), value)?;
-            }
+            self.init_binding(binding.symbol_id.get(), binding.name.as_str(), value)?;
         }
         Ok(())
     }
@@ -325,6 +217,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.function_declaration(f)?
             }
             Statement::FunctionDeclaration(_) => {}
+            Statement::WithStatement(w) if self.sloppy_script() => self.with_statement(w)?,
             Statement::BlockStatement(block) => self.block(block)?,
             Statement::ReturnStatement(r) => {
                 if let Some(e) = &r.argument {
@@ -490,8 +383,7 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let mark = self.mark();
         for variable in &declaration.declarations {
-            if declaration.kind == VariableDeclarationKind::Const
-                && let BindingPattern::BindingIdentifier(id) = &variable.id
+            if let BindingPattern::BindingIdentifier(id) = &variable.id
                 && let Some(symbol) = id.symbol_id.get()
                 && self.analysis.is_elided_const(symbol)
             {
@@ -663,6 +555,19 @@ impl<'a> Lower<'_, '_, 'a> {
     }
 
     fn try_statement(&mut self, statement: &TryStatement<'a>) -> Result<()> {
+        self.protected_block(
+            |lower| lower.block(&statement.block),
+            statement.handler.as_deref(),
+            statement.finalizer.as_deref().map(Finalizer::Block),
+        )
+    }
+
+    fn protected_block(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<()>,
+        handler: Option<&CatchClause<'a>>,
+        finalizer: Option<Finalizer<'_, 'a>>,
+    ) -> Result<()> {
         let spill_mark = self.spill_mark();
         let mark = self.mark();
         let start = self.ir.label();
@@ -672,7 +577,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let end = self.ir.label();
         let exception = self.alloc()?;
         let final_entry = self.ir.label();
-        if statement.finalizer.is_some() {
+        if finalizer.is_some() {
             let kind = self.alloc()?;
             let value = self.alloc()?;
             let (kind_slot, value_slot) = if self.is_resumable() {
@@ -691,10 +596,10 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         self.ir.bind(start);
         self.reset_completion();
-        self.block(&statement.block)?;
+        body(self)?;
         self.ir.jump(normal);
         self.ir.bind(try_end);
-        if let Some(handler) = &statement.handler {
+        if let Some(handler) = handler {
             self.ir.bind(caught);
             self.ir.handler(start, try_end, caught, exception);
             self.reset_completion();
@@ -712,12 +617,12 @@ impl<'a> Lower<'_, '_, 'a> {
             self.statements_with_type_shadows(&handler.body.body)?;
             self.ir.jump(normal);
         }
-        if let Some(finalizer) = &statement.finalizer {
+        if let Some(finalizer) = finalizer {
             let catch_end = self.ir.label();
             self.ir.bind(catch_end);
             let exceptional = self.ir.label();
             self.ir.bind(exceptional);
-            if statement.handler.is_some() {
+            if handler.is_some() {
                 self.ir.handler(caught, catch_end, exceptional, exception);
             } else {
                 self.ir.handler(start, try_end, exceptional, exception);
@@ -757,7 +662,10 @@ impl<'a> Lower<'_, '_, 'a> {
             } else {
                 None
             };
-            self.block(finalizer)?;
+            match finalizer {
+                Finalizer::Block(block) => self.block(block)?,
+                Finalizer::Resources(scope) => self.dispose_resources(scope, &context)?,
+            }
             if let Some((comp, s)) = saved_comp {
                 self.mov(comp, s);
             }
@@ -826,7 +734,12 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         let iterable = self.expr(&statement.right)?;
         self.reset_completion();
-        let (fast_arr, iterator, next, done) = if !self.is_resumable() {
+        // These zero-argument methods usually return iterators. An override still
+        // goes through the ordinary iterator protocol, including for array results.
+        let iterator_method = matches!(&statement.right, Expression::CallExpression(call)
+            if call.arguments.is_empty() && matches!(&call.callee, Expression::StaticMemberExpression(member)
+                if matches!(member.property.name.as_str(), "values" | "entries")));
+        let (fast_arr, iterator, next, done) = if !self.is_resumable() && !iterator_method {
             let is_fast = self.alloc()?;
             self.call_builtin(is_fast, crate::class::BUILTIN_IS_FAST_ARRAY, &[iterable])?;
             let idx = self.alloc()?;
@@ -901,9 +814,24 @@ impl<'a> Lower<'_, '_, 'a> {
             unlabeled_break: true,
         });
 
-        self.ir.bind(try_start);
+        if fast_arr.is_some() || spilled_iter.is_some() {
+            self.ir.bind(try_start);
+        }
         let step_mark = self.mark();
-        let value = self.alloc()?;
+        // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — publish a yielded value in the unboxed binding.
+        let value = if fast_arr.is_none()
+            && spilled_iter.is_none()
+            && let ForStatementLeft::VariableDeclaration(declaration) = &statement.left
+            && matches!(declaration.kind, VariableDeclarationKind::Let | VariableDeclarationKind::Const)
+            && let BindingPattern::BindingIdentifier(id) = &declaration.declarations[0].id
+            && let Some(symbol) = id.symbol_id.get()
+            && let Some(&local) = self.locals.get(&symbol)
+            && !self.analysis.is_cell(symbol)
+        {
+            local
+        } else {
+            self.alloc()?
+        };
         if let Some((_, idx, fast_step, slow_step)) = fast_arr {
             let bind_body = self.ir.label();
             self.ir.bind(slow_step);
@@ -926,8 +854,6 @@ impl<'a> Lower<'_, '_, 'a> {
                 let t_flag = self.alloc()?;
                 self.emit(Opcode::LoadTrue, &[t_flag]);
                 self.store_spill(done_s, t_flag)?;
-            } else {
-                self.emit(Opcode::LoadTrue, &[done]);
             }
             let (cur_iter, cur_next) = if let Some((iter_s, next_s, _)) = spilled_iter {
                 let i = self.alloc()?;
@@ -946,20 +872,11 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.emit(Opcode::LoadFalse, &[f_flag]);
                 self.store_spill(done_s, f_flag)?;
             } else {
-                self.emit(Opcode::LoadFalse, &[done]);
+                // An unspilled protocol loop only protects binding and the body.
+                self.ir.bind(try_start);
             }
         }
-        match &statement.left {
-            ForStatementLeft::VariableDeclaration(d) => {
-                if let Some(scope) = statement.scope_id.get() {
-                    self.enter_scope(scope)?;
-                }
-                self.bind_pattern(&d.declarations[0].id, value)?;
-            }
-            target => self.assign_pattern(target.to_assignment_target(), value)?,
-        }
-        self.release(step_mark);
-        self.stmt(&statement.body)?;
+        self.for_of_body(statement, value, step_mark)?;
         if let Some((is_fast, _, fast_step, slow_step)) = fast_arr {
             self.ir.bind(top);
             self.ir.branch(Opcode::JTrue, &[is_fast], fast_step);
@@ -1037,10 +954,14 @@ impl<'a> Lower<'_, '_, 'a> {
             self.enter_scope(scope)?;
         }
         let spill_mark = self.spill_mark();
-        let object = self.expr(&statement.right)?;
+        let value = self.expr(&statement.right)?;
         self.reset_completion();
         let end = self.ir.label();
-        self.branch_nullish(object, end)?;
+        self.branch_nullish(value, end)?;
+        // ForIn/OfHeadEvaluation boxes once. Both enumeration and the later
+        // deletion check need the same object, including for a string RHS.
+        let object = self.alloc()?;
+        self.emit_to_object(object, value)?;
         let keys = self.enumerable_keys(object)?;
         let length = self.alloc()?;
         self.emit(Opcode::GetLength, &[length, keys]);
@@ -1125,6 +1046,11 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    pub(crate) fn emit_to_object(&mut self, dst: u8, value: u8) -> Result<()> {
+        // The Object.assign intrinsic with no sources performs only ToObject.
+        self.call_builtin(dst, 14, &[value])
+    }
+
     fn enumerable_keys(&mut self, object: u8) -> Result<u8> {
         let keys = self.alloc()?;
         self.call_builtin(keys, 568, &[object])?;
@@ -1141,12 +1067,28 @@ impl<'a> Lower<'_, '_, 'a> {
             self.emit(Opcode::GetByVal, &[loader, mods, fn_idx]);
             let id_reg = self.alloc()?;
             self.number(id_reg, target_mod_id as f64)?;
-            self.emit(Opcode::Call1, &[dst, loader, id_reg]);
+            if let Some(hook) = self.analysis.source_loader {
+                let defer = self.alloc()?;
+                self.get_global(defer, hook)?;
+                self.get_id(defer, defer, "deferImport")?;
+                // @ref LLP 0019.003#6-source-loader — a loader registered after
+                // compilation can still redirect a literal dynamic import.
+                let importer = self.alloc()?;
+                self.string(importer, &self.analysis.module_url);
+                let spec = self.expr(&ie.source)?;
+                let mut args = vec![loader, id_reg, importer, spec];
+                if let Some(options) = &ie.options {
+                    args.push(self.expr(options)?);
+                }
+                self.call_registers(dst, defer, None, &args)?;
+            } else {
+                self.emit(Opcode::Call1, &[dst, loader, id_reg]);
+            }
             self.release(mark);
             return Ok(());
         }
-        // Non-literal or unbundled dynamic import(expr): evaluate specifier inside try/catch,
-        // then reject with TypeError per capability-safe mode.
+        // @ref LLP 0019.003#6-source-loader — only a source host can discover
+        // a new file here. Specifier evaluation errors reject in either mode.
         let mark = self.mark();
         let try_start = self.ir.label();
         let try_end = self.ir.label();
@@ -1156,10 +1098,28 @@ impl<'a> Lower<'_, '_, 'a> {
         self.ir.bind(try_start);
         let spec_reg = self.alloc()?;
         self.expr_into(&ie.source, spec_reg)?;
-        self.throw_error(
-            "TypeError",
-            "dynamic runtime module loading is disabled in capability-safe mode",
-        )?;
+        let done = self.ir.label();
+        if let Some(hook) = self.analysis.source_loader.or(self.analysis.dynamic_import_hook) {
+            let importer = self.alloc()?;
+            self.string(importer, &self.analysis.module_url);
+            let loader = self.alloc()?;
+            self.get_global(loader, hook)?;
+            if self.analysis.source_loader.is_some() {
+                self.get_id(loader, loader, "importFile")?;
+            }
+            if let Some(opts) = &ie.options {
+                let options = self.expr(opts)?;
+                self.emit(Opcode::Call3, &[dst, loader, importer, spec_reg, options]);
+            } else {
+                self.emit(Opcode::Call2, &[dst, loader, importer, spec_reg]);
+            }
+            self.ir.jump(done);
+        } else if self.analysis.has_import_parameter() {
+            self.call_script_import(dst, spec_reg, ie.options.as_ref())?;
+            self.ir.jump(done);
+        } else {
+            self.throw_error("TypeError", "dynamic runtime module loading is disabled in capability-safe mode")?;
+        }
         self.ir.bind(try_end);
 
         self.ir.bind(catch_lbl);
@@ -1168,6 +1128,7 @@ impl<'a> Lower<'_, '_, 'a> {
         let rej_fn = self.alloc()?;
         self.get_id(rej_fn, p_ctor, "reject")?;
         self.call_registers(dst, rej_fn, Some(p_ctor), &[err_reg])?;
+        self.ir.bind(done);
         self.ir.handler(try_start, try_end, catch_lbl, err_reg);
         self.release(mark);
         Ok(())

@@ -603,9 +603,7 @@ fn emit_vectorizable_typed_chunk_loop(
             continue;
         }
         let _ = writeln!(out, "                            case {kind_id}u: {{");
-        let _ = writeln!(out, "#if defined(__clang__)");
-        let _ = writeln!(out, "#pragma clang loop vectorize(enable) interleave(enable)");
-        let _ = writeln!(out, "#endif");
+        emit_chunk_hint(out, &carried);
         let _ = writeln!(out, "                                for (uint32_t _k = _vi; _k < _vend; _k++) {{");
         let _ = writeln!(out, "                                    int32_t _ic = (int32_t)_k; const double _d{ra} = (double)_ic; (void)_ic; (void)_d{ra};");
         for inst in body {
@@ -703,6 +701,18 @@ fn emit_vectorizable_typed_chunk_loop(
     }
     let _ = writeln!(out, "                }}");
     let _ = writeln!(out, "            }}");
+}
+
+// @ref LLP 0004#ordered-typed-reductions — either hint can reassociate a floating-point sum.
+fn emit_chunk_hint(out: &mut String, carried: &[u8]) {
+    if carried.is_empty() {
+        let _ = writeln!(out, "#if defined(__clang__)");
+        let _ = writeln!(
+            out,
+            "#pragma clang loop vectorize(enable) interleave(enable)"
+        );
+        let _ = writeln!(out, "#endif");
+    }
 }
 
 fn emit_chunk_head(out: &mut String) {
@@ -808,9 +818,7 @@ fn emit_mixed_pair_typed_chunk_loop(
     for &(k0, k1) in pairs {
         let code = ((k0 as u32) << 4) | (k1 as u32);
         let _ = writeln!(out, "                                case 0x{code:02x}u: {{");
-        let _ = writeln!(out, "#if defined(__clang__)");
-        let _ = writeln!(out, "#pragma clang loop vectorize(enable) interleave(enable)");
-        let _ = writeln!(out, "#endif");
+        emit_chunk_hint(out, carried);
         let _ = writeln!(out, "                                    for (uint32_t _k = _vi; _k < _vend; _k++) {{");
         let _ = writeln!(out, "                                        int32_t _ic = (int32_t)_k; const double _d{ra} = (double)_ic; (void)_ic; (void)_d{ra};");
         for inst in body {

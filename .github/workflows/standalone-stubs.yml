@@ -66,10 +66,10 @@ jobs:
 
       - name: End-to-end zero-bun standalone & --aot smoke test
         run: |
-          ./target/release/ibex scripts/caps.mjs
-          ./target/release/ibex build scripts/caps.mjs --bundler native -o /tmp/ibex-caps-smoke
+          ./target/release/ibex --allow-all scripts/caps.mjs
+          ./target/release/ibex build --allow-all scripts/caps.mjs --bundler native -o /tmp/ibex-caps-smoke
           /tmp/ibex-caps-smoke
-          ./target/release/ibex build scripts/caps.mjs --bundler native --aot -o /tmp/ibex-caps-aot-smoke
+          ./target/release/ibex build --allow-all scripts/caps.mjs --bundler native --aot -o /tmp/ibex-caps-aot-smoke
           /tmp/ibex-caps-aot-smoke
           cat <<'EOF' > /tmp/ibex-sqlite-smoke.ts
           import { DatabaseSync } from "node:sqlite";
@@ -80,9 +80,9 @@ jobs:
           if (row.k !== "a" || row.n !== 42) throw new Error("sqlite smoke mismatch: " + JSON.stringify(row));
           console.log("sqlite-smoke-ok", row.k, row.n);
           EOF
-          ./target/release/ibex build /tmp/ibex-sqlite-smoke.ts --bundler native -o /tmp/ibex-sqlite-smoke
+          ./target/release/ibex build --allow-all /tmp/ibex-sqlite-smoke.ts --bundler native -o /tmp/ibex-sqlite-smoke
           /tmp/ibex-sqlite-smoke
-          ./target/release/ibex build /tmp/ibex-sqlite-smoke.ts --bundler native --aot -o /tmp/ibex-sqlite-aot-smoke
+          ./target/release/ibex build --allow-all /tmp/ibex-sqlite-smoke.ts --bundler native --aot -o /tmp/ibex-sqlite-aot-smoke
           /tmp/ibex-sqlite-aot-smoke
           rm -f /tmp/ibex-caps-smoke /tmp/ibex-caps-aot-smoke /tmp/ibex-sqlite-smoke.ts /tmp/ibex-sqlite-smoke /tmp/ibex-sqlite-aot-smoke
 

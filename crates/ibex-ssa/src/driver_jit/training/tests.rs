@@ -141,6 +141,77 @@ fn training_republication_preserves_flags_and_both_code_budget_outcomes() {
     }
 }
 
+// @ref LLP 0029#3.3 — the fifth call reserves the new slab even if the child is still cold.
+#[test]
+fn promotion_charges_the_heap_while_a_child_entry_is_still_absent() {
+    let mut vm = fixture();
+    let child = 2; // The generated load below uses slot 2.
+    vm.modules[0].jit_fns[child] = None;
+    vm.modules[0].jit_hotness[child] = 32;
+
+    // Return 1 when the child has native code and 0 on either miss. Preserve R14
+    // and the caller's result pointer while checking the live entry table.
+    let mut bytes = vec![
+        0x41, 0x56, 0x49, 0x89, 0xfe, 0x49, 0x89, 0xd0, 0x49, 0x8b, 0x96,
+    ];
+    bytes.extend_from_slice(&(core::mem::offset_of!(VmState, jit_fns) as i32).to_le_bytes());
+    bytes.extend_from_slice(&[
+        0x48, 0x85, 0xd2, 0x74, 14, // test rdx, rdx; je miss
+        0x48, 0x83, 0x7a, 16, 0, 0x74, 7, // cmp [rdx + 2 * 8], 0; je miss
+        0xb8, 1, 0, 0, 0, 0xeb, 2, // mov eax, 1; jmp done
+        0x31, 0xc0, // miss: xor eax, eax
+        0x49, 0x89, 0x00, 0x31, 0xc0, 0x41, 0x5e, 0xc3, // done: store, return status 0
+    ]);
+    let edges = [
+        (18, 20, Some(4), 34),
+        (25, 27, Some(4), 34),
+        (32, 34, None, 36),
+    ];
+    let relocations = edges.map(|(start, end, condition, target)| Relocation::Branch {
+        start,
+        end,
+        condition,
+        target,
+    });
+    let hot_len = bytes.len();
+    let layout = Plan::from_code(&bytes, hot_len, &relocations, &[hot_len]).unwrap();
+    let code = CompiledCode {
+        bytes,
+        hot_len,
+        fn_id: 1,
+        arch: TargetArch::X86_64,
+        num_root_slots: 0,
+        deopt_stubs: 0,
+    };
+    let e = vm
+        .jit_engine_state
+        .as_deref_mut()
+        .unwrap()
+        .downcast_mut()
+        .unwrap();
+    let first = publish(e, &mut vm.heap, 0, code, layout, false).unwrap();
+    vm.modules[0].jit_fns[1] = Some(first);
+    // Fill the current mapping without letting the test allocate a second one.
+    while e.publish_code(&[0xc3]).is_some() {}
+    let live = e.live_bytes;
+    let charged = vm.heap.charged_bytes();
+    for _ in 0..4 {
+        assert_eq!(native(&mut vm, first, 9), 0);
+        assert_eq!(vm.modules[0].jit_fns[1].unwrap() as usize, first as usize);
+        assert_eq!(vm.heap.charged_bytes(), charged);
+    }
+    assert_eq!(native(&mut vm, first, 9), 0);
+    let promoted = vm.modules[0].jit_fns[1].unwrap();
+    assert_ne!(promoted as usize, first as usize);
+    let added = engine(&mut vm).live_bytes - live;
+    assert!(added > 0);
+    assert_eq!(vm.heap.charged_bytes(), charged + added);
+    // The promoted body reads the live slot, even after its layout is fixed.
+    vm.modules[0].jit_fns[child] = Some(promoted);
+    assert_eq!(native(&mut vm, promoted, 9), 1);
+    assert_eq!(vm.heap.charged_bytes(), charged + added);
+}
+
 thread_local! {
     static SAVED: Cell<Option<IbexAotFn>> = const { Cell::new(None) };
     static FORWARDS: Cell<u32> = const { Cell::new(0) };

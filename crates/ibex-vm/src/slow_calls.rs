@@ -179,7 +179,6 @@ pub unsafe extern "C" fn ibex_slow_call_native(
 }
 
 // PREP_SLOW publishes the exact bytecode call site on interpreter entry.
-#[cfg(feature = "jit")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ibex_slow_call_native_dispatch(
     state: *mut VmState,
@@ -192,27 +191,30 @@ unsafe extern "C" fn ibex_slow_call_native_dispatch(
 }
 
 #[inline]
-unsafe fn unused_result(_vm: &mut Vm, _dispatch: bool, _builtin: BuiltinId) -> bool {
-    #[cfg(feature = "jit")]
-    {
-        use std::sync::OnceLock;
-        static EXEC: OnceLock<bool> = OnceLock::new();
-        static REPLACE: OnceLock<bool> = OnceLock::new();
-        let enabled = || match _builtin {
-            BuiltinId::RegExpExec => *EXEC.get_or_init(|| std::env::var_os("IBEX_JIT_NO_UNREAD_EXEC").is_none()),
-            BuiltinId::StringReplace => *REPLACE.get_or_init(|| std::env::var_os("IBEX_JIT_NO_UNREAD_REPLACE").is_none()),
-            BuiltinId::StringSplit => true, // discard_split checks its own switch
-            _ => false,
-        };
-        if _dispatch && _vm.jit_compile_hook.is_some() && enabled()
-            && let Some(fp) = unsafe { _vm.state.fp.as_ref() }
-            && let Some(m) = _vm.modules.get_mut(fp.module_id() as usize)
-        {
-            let argc = if _builtin == BuiltinId::StringReplace { 2 } else { 1 };
-            return m.unread_native_call(fp.fn_id, _vm.state.cur_ip, argc);
-        }
+unsafe fn unused_result(vm: &mut Vm, dispatch: bool, builtin: BuiltinId) -> bool {
+    use std::sync::OnceLock;
+    if !dispatch || vm.available_fuel() != u64::MAX {
+        return false;
     }
-    false
+    static EXEC: OnceLock<bool> = OnceLock::new();
+    static REPLACE: OnceLock<bool> = OnceLock::new();
+    let argc = match builtin {
+        BuiltinId::RegExpExec
+            if *EXEC.get_or_init(|| std::env::var_os("IBEX_JIT_NO_UNREAD_EXEC").is_none()) => 1,
+        BuiltinId::StringReplace
+            if *REPLACE.get_or_init(|| std::env::var_os("IBEX_JIT_NO_UNREAD_REPLACE").is_none()) => 2,
+        BuiltinId::StringSplit => 1,
+        _ => return false,
+    };
+    // SAFETY: interpreter dispatch publishes the active frame and its
+    // verified call site together. Helpers never enter this path.
+    let Some(fp) = (unsafe { vm.state.fp.as_ref() }) else {
+        return false;
+    };
+    let Some(module) = vm.modules.get_mut(fp.module_id() as usize) else {
+        return false;
+    };
+    module.unread_native_call(fp.fn_id, vm.state.cur_ip, argc)
 }
 
 // @ref LLP 0003#2 — only the interpreter can supply the actual bytecode destination.
@@ -227,33 +229,74 @@ unsafe fn call_native(
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     vm.slow_call_cnt += 1;
-    // @ref LLP 0003#2 — primitive input and an ordinary lastIndex can run
-    // without user code or a collection. The hook must decline before commit.
+    // @ref LLP 0003#2 — these one-argument trials permit neither guest
+    // callbacks nor collection. A miss must leave the rooted call intact.
     if argc == 1
         && !args_ptr.is_null()
         && Value(callee_raw).is_object()
-        && Value(this_raw).is_object()
-        && let Some((hooks, trial)) = vm.regexp_trial
-        && vm.subsystems.regexp.is_some_and(|active| core::ptr::eq(active, hooks))
         && let Some(ptr) = Value(callee_raw).as_ptr()
         && let Some(header) = unsafe { (vm.heap.ptr_to_raw(ptr) as *const CellHeader).as_ref() }.copied()
         && header.kind() == Some(CellKind::NativeFn)
-        && header.extra == BuiltinId::RegExpExec as u32
         && vm.profiler.is_none()
-        && let Some(v) = {
-            let discard = unsafe { unused_result(vm, dispatch, BuiltinId::RegExpExec) };
-            trial(vm, Value(this_raw), Value(unsafe { *args_ptr }), discard)
-        }
     {
-        vm.slow_stats.record_native_call(header.extra);
-        if vm.sync_atom_aux_bytes().is_err() {
-            return Value::UNDEFINED.raw();
+        let input = Value(unsafe { *args_ptr });
+        let result = if header.extra == BuiltinId::RegExpExec as u32
+            && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).bound_cap } == 0
+            && Value(this_raw).is_object()
+            && let Some(trial) = vm.regexp_trial
+            && vm.subsystems.regexp.is_some_and(|active| core::ptr::eq(active, trial.hooks))
+        {
+            let discard = input.is_string()
+                && unsafe { unused_result(vm, dispatch, BuiltinId::RegExpExec) };
+            (trial.exec)(vm, Value(this_raw), input, discard)
+        } else if (header.extra == BuiltinId::RegExpTest as u32
+            || header.extra == BuiltinId::StringMatch as u32)
+            && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).bound_cap } == 0
+            && let Some(trial) = vm.regexp_trial
+        {
+            if header.extra == BuiltinId::RegExpTest as u32 {
+                (trial.read)(vm, Value(this_raw), input, true)
+            } else {
+                (trial.read)(vm, input, Value(this_raw), false)
+            }
+        } else if header.extra == BuiltinId::JsonParse as u32
+            && unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).bound_cap } == 0
+            && let Some((hooks, trial)) = vm.json_trial
+            && vm.subsystems.json.is_some_and(|active| core::ptr::eq(active, hooks))
+        {
+            trial(vm, input)
+        } else {
+            None
+        };
+        if let Some(value) = result {
+            vm.slow_stats.record_native_call(header.extra);
+            if vm.sync_atom_aux_bytes().is_err() {
+                return Value::UNDEFINED.raw();
+            }
+            return value.raw();
         }
-        return v.raw();
+    }
+    // @ref LLP 0003#7 — project only an unbound intrinsic with a primitive
+    // subject. On any miss keep the original call, arguments and cursor.
+    #[cfg(not(feature = "jit"))]
+    if argc == 2
+        && !args_ptr.is_null()
+        && Value(this_raw).is_string()
+        && Value(unsafe { *args_ptr.add(1) }).is_object()
+        && crate::collections::collections_builtins::is_intrinsic_native(
+            vm, Value(callee_raw), BuiltinId::StringReplace,
+        )
+        && let Some(trial) = vm.regexp_trial
+        && let Some(out) = (trial.project)(
+            vm, Value(this_raw), Value(unsafe { *args_ptr }), Value(unsafe { *args_ptr.add(1) }),
+        )
+    {
+        vm.slow_stats.record_native_call(BuiltinId::StringReplace as u32);
+        if vm.sync_atom_aux_bytes().is_err() { return Value::UNDEFINED.raw(); }
+        return out.raw();
     }
     // @ref LLP 0003#2 — only the interpreter publishes a proven-unused
     // destination. A declined trial must run the complete rooted call.
-    #[cfg(feature = "jit")]
     if argc == 2
         && !args_ptr.is_null()
         && Value(this_raw).is_string()
@@ -261,7 +304,8 @@ unsafe fn call_native(
             vm, Value(callee_raw), BuiltinId::StringReplace,
         )
         && unsafe { unused_result(vm, dispatch, BuiltinId::StringReplace) }
-        && crate::jit_rt::regexp_scan::discard_replace(
+        && let Some(trial) = vm.regexp_trial
+        && (trial.replace)(
             vm, Value(this_raw), Value(unsafe { *args_ptr }), Value(unsafe { *args_ptr.add(1) }),
         ).is_some()
     {
@@ -271,7 +315,6 @@ unsafe fn call_native(
         return Value::UNDEFINED.raw();
     }
     // @ref LLP 0003#2 — only the single-argument intrinsic may skip its output.
-    #[cfg(feature = "jit")]
     if argc == 1
         && !args_ptr.is_null()
         && Value(this_raw).is_string()
@@ -280,7 +323,8 @@ unsafe fn call_native(
         )
         && Value(unsafe { *args_ptr }).is_object()
         && unsafe { unused_result(vm, dispatch, BuiltinId::StringSplit) }
-        && crate::jit_rt::regexp_scan::discard_split(
+        && let Some(trial) = vm.regexp_trial
+        && (trial.split)(
             vm, Value(this_raw), Value(unsafe { *args_ptr }),
         ).is_some()
     {
@@ -348,7 +392,7 @@ unsafe fn rooted_native(
                     && crate::fast_paths::defer_array_fill(scope.vm(), live_callee, live_this, live_args)
                 {
                     Err(Value::UNDEFINED)
-                } else if bid.requires_new() {
+                } else if bid.requires_new_for(bound_cap) {
                     Err(scope
                         .vm()
                         .make_type_error("Class constructor cannot be invoked without 'new'"))
@@ -861,13 +905,43 @@ pub unsafe extern "C" fn ibex_slow_call_builtin(
         set_throw(scope.vm(), err);
         return Value::UNDEFINED.raw();
     }
-    let res = scope
-        .vm()
-        .dispatch_native(bid, 0, HeapPtr32::NULL, Value::UNDEFINED, live_args, 0);
+    let res = if matches!(bid, BuiltinId::ReflectApply | BuiltinId::ReflectConstruct)
+        && spread_stack_exhausted(scope.vm_ref())
+    {
+        Err(scope.vm().make_range_error("Maximum call stack size exceeded"))
+    } else {
+        scope
+            .vm()
+            .dispatch_native(bid, 0, HeapPtr32::NULL, Value::UNDEFINED, live_args, 0)
+    };
     if let Some(s) = heap_args {
         s.release(&mut scope.vm().heap);
     }
     settle_slow_call(scope.vm(), res)
+}
+
+impl Vm {
+    // @ref LLP 0032.003#2.3 — return to the builtin before it must
+    // consult the host for remaining native stack space.
+    #[doc(hidden)]
+    pub const SPREAD_STACK_GUARD: (usize, u32) = (
+        core::mem::offset_of!(Vm, nested_rust_depth),
+        if cfg!(debug_assertions) { 32 } else { 64 },
+    );
+}
+
+// @ref LLP 0019.003#35-large-argument-lists — generated hooks cross module
+// boundaries. The depth includes unrelated Rust callbacks too. Only hosts
+// that can verify native headroom may go beyond the conservative fallback.
+fn spread_stack_exhausted(vm: &Vm) -> bool {
+    if vm.nested_rust_depth < Vm::SPREAD_STACK_GUARD.1 {
+        return false;
+    }
+    #[cfg(feature = "host-source-text")]
+    if let Some(available) = vm.spread_stack_available {
+        return !available();
+    }
+    true
 }
 
 /// Unwind call frames looking for a matching `ExceptionHandler` in `[entry_fp ..= fp]`.

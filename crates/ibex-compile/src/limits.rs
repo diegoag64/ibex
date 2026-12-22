@@ -60,6 +60,60 @@ pub(crate) fn extract_source_line(source: &str, line_1based: u32) -> Option<Stri
     }
 }
 
+pub(crate) const CALL_SOURCE_BYTES: usize = 256 * 1024;
+
+/// @ref LLP 0019.003#33-assertions — use the loader's exact call position
+/// to recover a failed expression. Never guess at delimiters in JS text.
+pub fn call_expression_at<'a>(
+    source: &'a str,
+    filename: &str,
+    line: u32,
+    column: u32,
+) -> Option<&'a str> {
+    use oxc_ast::AstKind;
+    use oxc_parser::{ParseOptions, Parser};
+    use oxc_span::SourceType;
+
+    // Diagnostics are optional. Avoid reparsing large dependency bundles.
+    if line == 0 || column == 0 || source.len() > CALL_SOURCE_BYTES {
+        return None;
+    }
+    let limits = CompileLimits::default();
+    check_source_limits(source, filename, &limits).ok()?;
+    let arena = oxc_allocator::Allocator::default();
+    let ty = SourceType::from_path(filename).unwrap_or_default();
+    let parsed = Parser::new(&arena, source, ty.with_unambiguous(true))
+        .with_options(ParseOptions {
+            allow_return_outside_function: true,
+            ..ParseOptions::default()
+        })
+        .parse();
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let built = oxc_semantic::SemanticBuilder::new()
+        .with_build_nodes(true)
+        .build(&parsed.program);
+    check_semantic_ast_depth(source, filename, &built.semantic, &limits).ok()?;
+    let index = LineIndex::new(source);
+    for node in built.semantic.nodes().iter() {
+        let AstKind::CallExpression(call) = node.kind() else { continue };
+        let offset = crate::debug_info::source_call_position(source, call);
+        if index.raw_line_col(offset) == (line, column) {
+            // When the property starts on another line, report the line of
+            // the actual call, starting at the method name.
+            let start = if index.raw_line_col(call.span.start).0 == line {
+                call.span.start
+            } else {
+                offset
+            };
+            let text = source.get(start as usize..call.span.end as usize)?;
+            return text.lines().next();
+        }
+    }
+    None
+}
+
 /// Pre-parse source length and O(n) delimiter-depth check so adversarial nesting never
 /// reaches Oxc's recursive descent parser.
 pub fn check_source_limits(source: &str, filename: &str, limits: &CompileLimits) -> Result<()> {
@@ -124,6 +178,79 @@ pub(crate) fn check_source_limits_with_offset(
         ));
     }
     Ok(())
+}
+
+// @ref LLP 0019.003#6-source-loader — generated language tables use hundreds of
+// string additions. Collapse only literal runs, preserving the source and spans
+// for diagnostics and function text. Never relax the actual traversal limit.
+pub(crate) fn fold_string_chains<'a>(
+    arena: &'a oxc_allocator::Allocator,
+    source: &str,
+    program: &mut oxc_ast::ast::Program<'a>,
+) {
+    use oxc_allocator::CloneIn;
+    use oxc_ast::ast::{BinaryOperator, Expression};
+    use oxc_ast_visit::{VisitMut, walk_mut};
+    use oxc_span::GetSpan;
+
+    const MIN_PARTS: usize = 128;
+    if source.len() < MIN_PARTS * 3 || source.match_indices('+').nth(MIN_PARTS - 2).is_none() {
+        return;
+    }
+    struct Fold<'a> {
+        arena: &'a oxc_allocator::Allocator,
+        depth: usize,
+    }
+    impl<'a> VisitMut<'a> for Fold<'a> {
+        fn visit_statement(&mut self, stmt: &mut oxc_ast::ast::Statement<'a>) {
+            if self.depth >= 32 {
+                return;
+            }
+            self.depth += 1;
+            walk_mut::walk_statement(self, stmt);
+            self.depth -= 1;
+        }
+
+        fn visit_expression(&mut self, expr: &mut Expression<'a>) {
+            if self.depth >= 32 {
+                return;
+            }
+            if let Expression::BinaryExpression(binary) = expr
+                && binary.operator == BinaryOperator::Addition
+            {
+                let mut parts = Vec::new();
+                let mut left = &*expr;
+                while let Expression::BinaryExpression(add) = left
+                    && add.operator == BinaryOperator::Addition
+                    && let Expression::StringLiteral(right) = &add.right
+                    && let Some(part) = right.value.as_str()
+                {
+                    parts.push(part);
+                    left = &add.left;
+                }
+                if parts.len() + 1 >= MIN_PARTS
+                    && let Expression::StringLiteral(first) = left
+                    && let Some(start) = first.value.as_str()
+                {
+                    let mut text = String::from(start);
+                    for part in parts.into_iter().rev() {
+                        text.push_str(part);
+                    }
+                    let value: &'a str = self.arena.alloc_str(&text);
+                    let mut literal = first.clone_in(self.arena);
+                    literal.span = expr.span();
+                    literal.value = value.into();
+                    literal.raw = None;
+                    *expr = Expression::StringLiteral(literal);
+                    return;
+                }
+            }
+            self.depth += 1;
+            walk_mut::walk_expression(self, expr);
+            self.depth -= 1;
+        }
+    }
+    Fold { arena, depth: 0 }.visit_program(program);
 }
 
 /// Iterative O(N) depth check over Oxc's flat `AstNodes` arena catching non-bracket nesting
@@ -315,7 +442,9 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
     let mut prev_allows_regex = true;
     // Track non-bracket recursive-descent nesting chains inside a statement.
     let mut unary_run = 0usize;
-    let mut ternary_chain = 0usize;
+    // (delimiter depth, in alternate). A colon finishes any nested
+    // alternates before starting the alternate of its own conditional.
+    let mut ternary_chain: Vec<(usize, bool)> = Vec::new();
     let mut right_assoc_chain = 0usize;
     let mut control_chain = 0usize;
     let mut after_control_header = false;
@@ -334,7 +463,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
             in_regex_class = false;
             if !prev_allows_regex {
                 right_assoc_chain = 0;
-                ternary_chain = 0;
+                ternary_chain.clear();
             }
             i += 1;
             continue;
@@ -558,7 +687,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                     prev_allows_regex = false;
                     unary_run = 0;
                     right_assoc_chain = 0;
-                    ternary_chain = 0;
+                    ternary_chain.clear();
                     after_control_header = false;
                     control_chain = 0;
                 }
@@ -606,7 +735,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                     return Some((line, col, depth));
                 }
                 if b == b'{' {
-                    ternary_chain = 0;
+                    ternary_chain.clear();
                     right_assoc_chain = 0;
                     control_chain = 0;
                     after_control_header = false;
@@ -632,7 +761,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                     in_template = true;
                 }
                 depth = depth.saturating_sub(1);
-                ternary_chain = 0;
+                ternary_chain.clear();
                 right_assoc_chain = 0;
                 control_chain = 0;
                 after_control_header = false;
@@ -640,7 +769,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                 unary_run = 0;
             }
             b';' => {
-                ternary_chain = 0;
+                ternary_chain.clear();
                 right_assoc_chain = 0;
                 if control_paren_target.is_none() {
                     control_chain = 0;
@@ -651,7 +780,7 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
             }
             b',' => {
                 right_assoc_chain = 0;
-                ternary_chain = 0;
+                ternary_chain.clear();
                 prev_allows_regex = true;
                 unary_run = 0;
             }
@@ -686,9 +815,9 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                     col += 2;
                     continue;
                 }
-                ternary_chain += 1;
-                if depth + ternary_chain > max_depth {
-                    return Some((line, col, depth + ternary_chain));
+                ternary_chain.push((depth, false));
+                if depth + ternary_chain.len() > max_depth {
+                    return Some((line, col, depth + ternary_chain.len()));
                 }
                 prev_allows_regex = true;
                 unary_run = 0;
@@ -733,7 +862,21 @@ fn find_excessive_delimiter_depth(source: &str, max_depth: usize) -> Option<(u32
                     continue;
                 }
             }
-            b':' | b'&' | b'|' | b'^' | b'%' => {
+            b':' => {
+                while let Some(&mut (level, ref mut alternate)) = ternary_chain.last_mut() {
+                    if level < depth {
+                        break;
+                    }
+                    if level == depth && !*alternate {
+                        *alternate = true;
+                        break;
+                    }
+                    ternary_chain.pop();
+                }
+                prev_allows_regex = true;
+                unary_run = 0;
+            }
+            b'&' | b'|' | b'^' | b'%' => {
                 prev_allows_regex = true;
                 unary_run = 0;
             }
@@ -829,6 +972,13 @@ mod tests {
         };
         let err = compile_source(&chain, &opts_depth).unwrap_err();
         assert_eq!(err.diagnostics[0].code, "E_AST_DEPTH_EXCEEDED");
+
+        // Balanced minified decision trees have many more '?'s than levels.
+        let tree = (0..6).fold("1".to_string(), |s, _| format!("x?{s}:{s}"));
+        compile_source(&tree, &opts_depth).unwrap();
+        for tower in ["x?".repeat(14) + "1" + &":1".repeat(14), "x?1:".repeat(14) + "1"] {
+            assert!(super::find_excessive_delimiter_depth(&tower, 12).is_some());
+        }
 
         // 4. AdmitPolicy preserves structured diagnostics too
         let opts_admit = CompileOptions {

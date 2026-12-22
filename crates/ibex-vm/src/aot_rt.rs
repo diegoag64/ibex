@@ -145,9 +145,12 @@ impl Vm {
                 self.state.pad0 = crate::fuel::TURN_PAUSED_MODULE;
                 Ok(RunOutcome::OutOfFuel)
             }
-            // @ref LLP 0031.007#charge — yield for actual debt from a synchronous
-            // call even when the module returns before the next dispatch refill.
-            RunOutcome::Completed(res) if self.pause_pending && self.nested_overdraw_used > 0 => {
+            // @ref LLP 0031.007#charge — queued jobs and outstanding debt use the
+            // same resumable checkpoint as bytecode entered through run_module_stepped.
+            RunOutcome::Completed(res)
+                if self.has_pending_microtasks()
+                    || (self.pause_pending && self.nested_overdraw_used > 0) =>
+            {
                 self.begin_drain_phase(res)
             }
             RunOutcome::Completed(res) => {
@@ -169,6 +172,33 @@ impl Vm {
         fns: &[Option<IbexAotFn>],
     ) -> Result<Value, VmError> {
         self.load_module(ibc_bytes)?;
+        self.run_loaded_aot(expected_hash, abi_version, fns)
+    }
+
+    /// @ref LLP 0019.003#6-source-loader — make packaged function text available
+    /// before the first call without installing the live module loader.
+    #[cfg(feature = "host-source-text")]
+    pub fn run_aot_source_module(
+        &mut self,
+        ibc_bytes: Vec<u8>,
+        files: Vec<crate::modules_rt::FunctionSourceFile>,
+        expected_hash: u64,
+        abi_version: u32,
+        fns: &[Option<IbexAotFn>],
+    ) -> Result<Value, VmError> {
+        self.load_module(ibc_bytes)?;
+        self.current_module_mut()
+            .ok_or_else(|| VmError::Internal("no loaded AOT module".into()))?
+            .source_files = files;
+        self.run_loaded_aot(expected_hash, abi_version, fns)
+    }
+
+    fn run_loaded_aot(
+        &mut self,
+        expected_hash: u64,
+        abi_version: u32,
+        fns: &[Option<IbexAotFn>],
+    ) -> Result<Value, VmError> {
         self.register_aot_functions(expected_hash, abi_version, fns)
             .map_err(VmError::Verify)?;
         self.run_module_once(Self::run_loaded_module_stepped)
@@ -181,6 +211,43 @@ struct AotCliArgs {
     print_stats: bool,
     step_fuel: Option<u64>,
     cfg: VmConfig,
+}
+
+/// @ref LLP 0004#android-standalone-arguments — Android native packages start in C.
+#[cfg(target_os = "android")]
+fn android_cli_args() -> std::io::Result<Vec<String>> {
+    // Rust hosts initialize std's argv. Generated C and SSA entry points can
+    // reach the static runtime without that startup hook.
+    let mut args = std::env::args_os();
+    if args.next().is_some() {
+        return args
+            .map(|arg| {
+                arg.into_string().map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 argument")
+                })
+            })
+            .collect();
+    }
+    decode_android_cmdline(&std::fs::read("/proc/self/cmdline")?)
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn decode_android_cmdline(bytes: &[u8]) -> std::io::Result<Vec<String>> {
+    let bytes = bytes.strip_suffix(&[0]).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unterminated process arguments",
+        )
+    })?;
+    bytes
+        .split(|&b| b == 0)
+        .skip(1)
+        .map(|arg| {
+            std::str::from_utf8(arg)
+                .map(str::to_owned)
+                .map_err(std::io::Error::other)
+        })
+        .collect()
 }
 
 fn parse_aot_cli_args(args: &[String]) -> Result<AotCliArgs, String> {
@@ -364,8 +431,17 @@ unsafe fn aot_main_impl(
         unsafe { core::slice::from_raw_parts(fns_ptr, num_fns) }
     };
 
+    #[cfg(target_os = "android")]
+    let raw_args = match android_cli_args() {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("ibex3-aot: cannot read process arguments: {error}");
+            return 2;
+        }
+    };
+    #[cfg(not(target_os = "android"))]
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let cli = match parse_aot_cli_args(&raw_args) {
+    let mut cli = match parse_aot_cli_args(&raw_args) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ibex3-aot: {e}");
@@ -373,6 +449,8 @@ unsafe fn aot_main_impl(
         }
     };
 
+    // @ref LLP 0004#adaptive-nursery — the size runtime keeps the fixed nursery
+    cli.cfg.adaptive_nursery = include_stats;
     let mut vm = match Vm::new_with_subsystems(cli.cfg, subsystems) {
         Ok(v) => v,
         Err(e) => {
@@ -534,6 +612,17 @@ pub unsafe extern "C" fn ibex_aot_dispatch_interpreted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_c_main_arguments_preserve_boundaries_and_ignore_argv_zero() {
+        let args = decode_android_cmdline(b"my app\0--fuel\x001\0\0a b\0").unwrap();
+        assert_eq!(args, ["--fuel", "1", "", "a b"]);
+        assert!(decode_android_cmdline(b"app\0").unwrap().is_empty());
+        assert!(decode_android_cmdline(b"\xff\0--print-fuel\0").is_ok());
+        assert!(decode_android_cmdline(b"app\0\xff\0").is_err());
+        assert!(decode_android_cmdline(b"app\0--fuel").is_err());
+        assert!(decode_android_cmdline(b"").is_err());
+    }
 
     #[test]
     fn parse_aot_cli_rejects_zero_step_fuel_and_accepts_positive() {

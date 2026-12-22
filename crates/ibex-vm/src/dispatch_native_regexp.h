@@ -25,6 +25,11 @@ static inline __attribute__((always_inline)) int native_regexp(
             && (rflags & (1u | 32u)) == 0u
             && cid < vm->num_regexp_fast, 1)) {
             const RegExpFastEntry *fe = &vm->regexp_fast[cid];
+            /* @ref LLP 0007.018#2.4 — only a complete flat class or first-byte
+             * scan has the known exec miss charge below. Other prefilters can
+             * reject inputs whose matchers would consume different step counts. */
+            if (bid == BID_REGEXP_EXEC &&
+                (!fe->flat_replace || (fe->kind != 1u && fe->kind != 6u && fe->kind != 7u))) return 0;
             if (fe->kind != 0u) {
                 const uint8_t *sc = cage + (uint32_t)str_v;
                 uint32_t smeta; memcpy(&smeta, sc, 4);
@@ -49,6 +54,11 @@ static inline __attribute__((always_inline)) int native_regexp(
                             }
                         }
                         if (!hit && !bailed) {
+                            if (bid == BID_REGEXP_EXEC) {
+                                uint64_t cost = slen < 32u ? 1u : slen / 32u;
+                                vm->fuel_spent = vm->fuel_spent > UINT64_MAX - cost
+                                    ? UINT64_MAX : vm->fuel_spent + cost;
+                            }
                             *out_res = (bid == BID_REGEXP_TEST) ? ETAG_FALSE : ETAG_NULL;
                             return 1;
                         }
@@ -188,7 +198,10 @@ static inline __attribute__((always_inline)) int native_regexp(
         int rep_safe = (bid == BID_STRING_MATCH);
         if (!rep_safe) {
             uint64_t rep_v = slow_args[1];
-            rep_safe = ((rep_v & PTAG_MASK) == PTAG_STRING);
+            /* @ref LLP 0007.020#2.6 — even a miss with two-byte replacement
+             * text uses the generic matcher and its own charge in Rust. */
+            rep_safe = (rep_v & PTAG_MASK) == PTAG_STRING &&
+                       !(rd_u32(cage + (uint32_t)rep_v) & FLAG_TWO_BYTE);
             if (!rep_safe && (rep_v & PTAG_MASK) == PTAG_OBJECT) {
                 uint8_t rk = cage[(uint32_t)rep_v];
                 rep_safe = (rk == CELL_CLOSURE || rk == CELL_NATIVE_FN);
@@ -205,6 +218,8 @@ static inline __attribute__((always_inline)) int native_regexp(
             if (((uint32_t)rhdr & (0xffu | FLAG_FROZEN)) == CELL_REGEXP
                 && rproto == vm->regexp_proto && rprops == 0u
                 && (rflags & 32u) == 0u
+                /* @ref LLP 0003#2 — preserve lastIndex conversion on non-global misses. */
+                && ((rflags & 1u) || (rd_u32(re + 20) & 7u) == STAG_SMI)
                 && cid < vm->num_regexp_fast) {
                 const RegExpFastEntry *fe = &vm->regexp_fast[cid];
                 if (fe->kind != 0u && (bid == BID_STRING_MATCH || fe->flat_replace)) {
@@ -301,7 +316,7 @@ static inline __attribute__((always_inline)) int native_regexp(
     return 0;
 }
 
-#ifdef IBEX_JIT
+#if defined(IBEX_JIT) || defined(IBEX_ARM64_INTERP_FAST_PATHS)
 int ibex_direct_exec(VmState *vm, uint8_t *cage, uint64_t receiver, const uint64_t *args, uint64_t *out) {
     check_native_args(vm, cage, out);
     return native_regexp(vm, cage, BID_REGEXP_EXEC, receiver, args, 1, out);

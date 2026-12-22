@@ -87,17 +87,14 @@ pub fn read_data_prop_inert(vm: &Vm, mut cur: Value, atom: u32) -> Option<Value>
         let ptr = cur.as_ptr()?;
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         let obj_ptr = match hdr.kind() {
-            Some(CellKind::Object) => Some(ptr),
-            Some(CellKind::Array) => {
-                let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ArrayCell)).props };
-                (!p.is_null()).then_some(p)
-            }
-            Some(CellKind::Closure) => {
-                let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const ClosureCell)).props };
-                (!p.is_null()).then_some(p)
-            }
-            Some(CellKind::NativeFn) => {
-                let p = unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const NativeFnCell)).props };
+            Some(
+                CellKind::Object
+                | CellKind::Array
+                | CellKind::TypedArray
+                | CellKind::Closure
+                | CellKind::NativeFn,
+            ) => {
+                let p = crate::object_es2024::aux_props_of(vm, ptr);
                 (!p.is_null()).then_some(p)
             }
             _ => None,
@@ -122,6 +119,28 @@ pub fn read_data_prop_inert(vm: &Vm, mut cur: Value, atom: u32) -> Option<Value>
 
 /// Format a single JS value with bounded depth, cycle detection, and hard output byte/node caps.
 pub fn format_inspect(vm: &Vm, val: Value, opts: &InspectFormatOptions) -> String {
+    format_inspect_with_layout(vm, val, opts, InspectLayout::default())
+}
+
+/// Presentation choices independent of the caller's inspection budgets.
+#[derive(Clone, Copy)]
+pub struct InspectLayout {
+    pub break_length: usize,
+    pub numeric_separator: bool,
+    pub show_collapsed_array_length: bool,
+}
+
+impl Default for InspectLayout {
+    fn default() -> Self {
+        Self { break_length: 80, numeric_separator: false, show_collapsed_array_length: true }
+    }
+}
+
+/// Apply layout to individual values before quoting and joining them. This
+/// keeps user strings that look like numbers or summary labels intact.
+pub fn format_inspect_with_layout(
+    vm: &Vm, val: Value, opts: &InspectFormatOptions, layout: InspectLayout,
+) -> String {
     if vm.heap.is_corrupt() {
         return "[unavailable: corrupt heap]".to_owned();
     }
@@ -133,6 +152,7 @@ pub fn format_inspect(vm: &Vm, val: Value, opts: &InspectFormatOptions) -> Strin
     let mut f = Inspector {
         vm,
         opts,
+        layout,
         seen: HashSet::new(),
         remaining_nodes: 2_048,
         remaining_bytes: byte_budget,
@@ -305,6 +325,7 @@ fn typed_array_kind_name(kind_raw: u16) -> &'static str {
         8 => "Float64Array",
         9 => "BigInt64Array",
         10 => "BigUint64Array",
+        11 => "Float16Array",
         _ => "TypedArray",
     }
 }
@@ -330,6 +351,7 @@ fn truncate_utf8_with_marker(s: String, max_bytes: usize) -> String {
 struct Inspector<'a> {
     vm: &'a Vm,
     opts: &'a InspectFormatOptions,
+    layout: InspectLayout,
     seen: HashSet<u32>,
     remaining_nodes: usize,
     remaining_bytes: usize,
@@ -358,6 +380,38 @@ impl Inspector<'_> {
         }
     }
 
+    fn numeric(&self, text: &str) -> String {
+        let digits = text.trim_start_matches('-').trim_end_matches('n');
+        if !self.layout.numeric_separator || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return self.paint(YELLOW, text);
+        }
+        let decimal = digits.find('.').unwrap_or(digits.len());
+        let mut grouped = String::with_capacity(text.len() + digits.len() / 3);
+        if text.starts_with('-') {
+            grouped.push('-');
+        }
+        for (i, ch) in digits.char_indices() {
+            if i > 0 && i < decimal && (decimal - i).is_multiple_of(3)
+                || i > decimal + 1 && (i - decimal - 1).is_multiple_of(3)
+            {
+                grouped.push('_');
+            }
+            grouped.push(ch);
+        }
+        if text.ends_with('n') {
+            grouped.push('n');
+        }
+        self.paint(YELLOW, &grouped)
+    }
+
+    fn format_number(&self, n: f64) -> String {
+        if n == 0.0 && n.is_sign_negative() {
+            self.paint(YELLOW, "-0")
+        } else {
+            self.numeric(&crate::string::js_f64_to_string(n))
+        }
+    }
+
     fn format_val(&mut self, v: Value, depth: usize, in_container: bool) -> String {
         if !self.charge_node() {
             return self.paint(DIM, "...");
@@ -372,12 +426,7 @@ impl Inspector<'_> {
             return self.paint(YELLOW, if b { "true" } else { "false" });
         }
         if let Some(n) = v.as_f64() {
-            let s = if n == 0.0 && n.is_sign_negative() {
-                "-0".to_owned()
-            } else {
-                crate::string::js_f64_to_string(n)
-            };
-            return self.paint(YELLOW, &s);
+            return self.format_number(n);
         }
         if v.is_string() {
             let raw = unsafe { heap_string_to_rust(&self.vm.heap, v.as_ptr().unwrap()) };
@@ -398,7 +447,7 @@ impl Inspector<'_> {
         }
         if v.is_bigint() {
             let s = format!("{}n", crate::bigint::bigint_to_string(self.vm, v.as_ptr().unwrap(), 10));
-            return self.paint(YELLOW, &s);
+            return self.numeric(&s);
         }
         if let Some(sym) = v.as_symbol() {
             let s = self.vm.symbols.format_symbol(sym);
@@ -539,6 +588,9 @@ impl Inspector<'_> {
             return "[]".to_owned();
         }
         if depth >= self.opts.max_depth {
+            if !self.layout.show_collapsed_array_length {
+                return self.paint(CYAN, "[Array]");
+            }
             return self.paint(CYAN, &format!("[Array({len})]"));
         }
         if !self.seen.insert(ptr.raw()) {
@@ -558,12 +610,15 @@ impl Inspector<'_> {
             items.push(s);
         }
         if len > show && self.remaining_nodes > 0 && self.remaining_bytes > 0 {
-            items.push(self.paint(DIM, &format!("... {} more items", len - show)));
+            let more = len - show;
+            let noun = if more == 1 { "item" } else { "items" };
+            items.push(self.paint(DIM, &format!("... {more} more {noun}")));
         }
 
         self.seen.remove(&ptr.raw());
         let joined = items.join(", ");
-        if joined.len() <= 80 && !joined.contains('\n') {
+        // Include indentation and the enclosing "[ " and " ]" in the line budget.
+        if depth * 2 + 4 + joined.len() <= self.layout.break_length && !joined.contains('\n') {
             format!("[ {joined} ]")
         } else {
             let indent = "  ".repeat(depth + 1);
@@ -683,17 +738,17 @@ impl Inspector<'_> {
                     let v = (ta_hooks.resolve_bytes_ro)(self.vm, ta, i * 8, 8)
                         .map(|p| unsafe { core::ptr::read_unaligned(p as *const i64) })
                         .unwrap_or(0);
-                    items.push(self.paint(YELLOW, &format!("{v}n")));
+                    items.push(self.numeric(&format!("{v}n")));
                 }
                 10 => {
                     let v = (ta_hooks.resolve_bytes_ro)(self.vm, ta, i * 8, 8)
                         .map(|p| unsafe { core::ptr::read_unaligned(p as *const u64) })
                         .unwrap_or(0);
-                    items.push(self.paint(YELLOW, &format!("{v}n")));
+                    items.push(self.numeric(&format!("{v}n")));
                 }
                 _ => {
                     let n = (ta_hooks.get_f64)(self.vm, ptr, i);
-                    items.push(self.paint(YELLOW, &crate::string::js_f64_to_string(n)));
+                    items.push(self.format_number(n));
                 }
             }
         }
@@ -721,20 +776,22 @@ impl Inspector<'_> {
             (obj.header.extra, obj.proto)
         };
 
-        // Date objects (inertly read internal timestamp slot `\0@date_ms`).
-        if !proto.is_null()
-            && proto == self.vm.roots.intrinsics.date_proto
-            && let Some(ms_atom) = self.vm.roots.atoms.lookup_internal("\0@date_ms")
-            && let Some(ms_val) = read_data_prop_inert(self.vm, v, ms_atom)
-            && let Some(ms) = ms_val.as_f64()
-        {
+        // @ref LLP 0019.003#3-built-in-identity-and-discovery — dates from
+        // a source realm or subclass need not use the intrinsic prototype.
+        if let Some(ms) = crate::date::read_own_date_ms(self.vm, v) {
             let text = self
                 .vm
                 .subsystems
                 .date
                 .and_then(|h| (h.format_iso)(ms))
                 .unwrap_or_else(|| "Invalid Date".into());
-            return self.paint(MAGENTA, &text);
+            let name = self.object_tag_prefix(proto);
+            let stamp = self.paint(MAGENTA, &text);
+            return if name.is_empty() || name == "Date" {
+                stamp
+            } else {
+                format!("{name} {stamp}")
+            };
         }
 
         // Error objects: prefer inert `.stack` when present.
@@ -813,7 +870,8 @@ impl Inspector<'_> {
             }
         } else {
             let joined = props.join(", ");
-            if joined.len() <= 80 && !joined.contains('\n') {
+            let prefix = if tag.is_empty() { 0 } else { tag.len() + 1 };
+            if depth * 2 + prefix + 4 + joined.len() <= self.layout.break_length && !joined.contains('\n') {
                 if tag.is_empty() {
                     format!("{{ {joined} }}")
                 } else {
@@ -863,7 +921,20 @@ impl Inspector<'_> {
             let cptr = ctor.as_ptr().unwrap();
             let chdr = unsafe { *(self.vm.heap.ptr_to_raw(cptr) as *const CellHeader) };
             let name = match chdr.kind() {
-                Some(CellKind::Closure) => self.closure_name(cptr),
+                Some(CellKind::Closure) => {
+                    // Clock wrappers can copy Date's name onto a function
+                    // with a different source name. Never invoke a getter.
+                    let props = crate::object_es2024::aux_props_of(self.vm, cptr);
+                    if !props.is_null()
+                        && let Some(atom) = self.vm.roots.atoms.lookup("name")
+                        && let Some(v) = read_data_prop_inert(self.vm, Value::from_object(props), atom)
+                        && v.is_string()
+                    {
+                        unsafe { heap_string_to_rust(&self.vm.heap, v.as_ptr().unwrap()) }
+                    } else {
+                        self.closure_name(cptr)
+                    }
+                }
                 Some(CellKind::NativeFn) => {
                     let np = unsafe {
                         (*(self.vm.heap.ptr_to_raw(cptr) as *const NativeFnCell)).name_str

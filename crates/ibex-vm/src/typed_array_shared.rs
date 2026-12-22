@@ -184,6 +184,7 @@ pub(crate) fn ta_shared_get_f64(vm: &Vm, ta: &TypedArrayCell, idx: usize) -> f64
             6 => raw_load_relaxed_u32(p) as f64,
             7 => f32::from_bits(raw_load_relaxed_u32(p)) as f64,
             8 => f64::from_bits(raw_load_relaxed_u64(p)),
+            11 => crate::typed_array::half::unpack(raw_load_relaxed_u16(p)),
             _ => f64::NAN,
         }
     }
@@ -226,6 +227,7 @@ pub(crate) fn ta_shared_set_f64(vm: &Vm, ta: &TypedArrayCell, idx: usize, n: f64
             6 => raw_store_relaxed_u32(p, to_int32(n) as u32),
             7 => raw_store_relaxed_u32(p, (n as f32).to_bits()),
             8 => raw_store_relaxed_u64(p, n.to_bits()),
+            11 => raw_store_relaxed_u16(p, crate::typed_array::half::pack(n)),
             _ => {}
         }
     }

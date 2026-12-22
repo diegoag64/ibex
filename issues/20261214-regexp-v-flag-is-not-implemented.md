@@ -1,4 +1,4 @@
-# RegExp v flag is not implemented
+# RegExp v flag lacks string alternatives and properties of strings
 
 **Status:** Open
 **Systems:** ibex-compile, ibex-vm
@@ -6,15 +6,13 @@
 **Date:** 2026-12-14
 **Related:** https://github.com/expo/ibex/issues/32
 
-The ES2024 `v` (`unicodeSets`) flag is rejected:
+The compiler and VM now accept the ES2024 `v` flag, expose the `unicodeSets` getter, and support nested code-point sets, difference and intersection. See the `unicode_set_flags_and_code_point_operations` regression test.
 
-```js
-new RegExp("a", "v");            // SyntaxError: Invalid RegExp flag 'v'
-/a/v.flags;                      // compiles, then the same SyntaxError at runtime
-/[\p{L}--[a-z]]/v.test("A");     // compile error: Invalid character class range in Unicode RegExp
-"unicodeSets" in RegExp.prototype; // false
-```
+Quoted string alternatives now work in all builds. The optional `intl`
+feature supplies Unicode 17 emoji sequence data. With `intl` enabled,
+Pi 0.84.2 passes both `--version` and `--help`, including the anchored
+`/^\p{RGI_Emoji}$/v` check in `@earendil-works/pi-tui`. The pinned Node
+26.7.0 comparison covers 3,953 RGI emoji and their component properties.
 
-Expected no errors, `true` from the set-difference test, and a `unicodeSets` getter.
-
-`scripts/test262.mjs` skips the `regexp-v-flag` feature as "not yet implemented". The compile-time validator in `crates/ibex-compile/src/regexp_validate.rs` accepts the flag letter but parses the pattern with `u` rules, and the runtime parser rejects the flag outright. The work is the flag itself, the `unicodeSets` getter, and class set syntax in both parsers and the matcher: difference (`--`), intersection (`&&`), nested classes, and `\q{...}` string alternatives.
+Keep the `regexp-v-flag` exclusion until the default test configuration
+also has string properties and passes the relevant Test262 cases.

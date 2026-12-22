@@ -28,14 +28,16 @@ pub mod url_parser;
 #[cfg(feature = "websocket")]
 pub mod ws_bridge;
 
-pub use abort::{AbortHookId, is_signal_aborted, register_abort_hook, unregister_abort_hook};
+pub use abort::{
+    AbortHookId, aborted_signal_reason, is_signal_aborted, register_abort_hook, unregister_abort_hook,
+};
 #[cfg(feature = "compression")]
 pub use compression::install_compression;
 pub use dom_exception::make_dom_exception;
 pub use url_api::{is_public_unicast_ip, validate_ssrf_safe_url};
 #[cfg(feature = "web-fetch")]
 pub use fetch_bridge::{
-    HttpStreamHostActions, extract_fetch_request, http_stream_deliver_chunk,
+    HttpStreamHostActions, extract_fetch_request, extract_streaming_fetch_request, http_stream_deliver_chunk,
     http_stream_deliver_chunk_owned,
     http_stream_deliver_close, http_stream_deliver_error, install_web_fetch, make_fetch_response,
     make_immutable_headers, make_server_request, make_streaming_fetch_response, set_http_stream_host,
@@ -51,7 +53,8 @@ pub use ws_bridge::{
     WsCapError, WsHostActions, install_websocket, install_websocket_with_options,
     set_websocket_host, unregister_websocket_host, ws_create_instance, ws_create_instance_with_cap,
     ws_deliver_binary, ws_deliver_binary_checked, ws_deliver_close, ws_deliver_error,
-    ws_deliver_open, ws_deliver_text, ws_deliver_text_checked, ws_ids_for_cap, ws_prototype,
+    ws_deliver_failure, ws_deliver_open, ws_deliver_text, ws_deliver_text_checked, ws_deliver_written,
+    ws_ids_for_cap, ws_prototype,
 };
 
 use ibex_value::{HeapPtr32, Value};
@@ -68,8 +71,53 @@ pub(crate) const WEB_SLOT_FETCH: usize = 1;
 #[cfg(feature = "websocket")]
 pub(crate) const WEB_SLOT_WS: usize = 2;
 
-static WEB_CORE_CLASSES_IBC: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/web_core_classes.ibc"));
+static WEB_CORE_CLASSES_IBC: EmbeddedModule = EmbeddedModule::new(include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/web_core_classes.ibc"
+)));
+
+/// @ref LLP 0019.003#47-node-and-web-streams — let a standalone installer
+/// observe completion without acquiring either Web stream lock.
+#[cfg(feature = "web-fetch")]
+pub fn stream_access(vm: &mut Vm) -> Value {
+    let fetch = vm.web_slot(WEB_SLOT_FETCH);
+    if fetch.is_undefined() {
+        return Value::UNDEFINED;
+    }
+    let key = vm.roots.atoms.intern("streamAccess");
+    get_prop_by_atom(vm, fetch, key)
+}
+
+// @ref LLP 0019.003#63-script-contexts — retain Web Core's own prototypes
+// in its private, traced slot even when a file host installs a window.
+fn core_prototype(vm: &mut Vm, name: &str, fallback: HeapPtr32) -> HeapPtr32 {
+    let core = vm.web_slot(WEB_SLOT_CORE);
+    let key = vm.roots.atoms.intern(name);
+    if core.is_object() {
+        let proto = get_prop_by_atom(vm, core, key);
+        if proto.is_object() {
+            return proto.as_ptr().unwrap();
+        }
+    }
+    // Before installation or when restoring a snapshot with older shims.
+    let global = Value::from_object(vm.roots.intrinsics.global_obj);
+    let ctor = get_prop_by_atom(vm, global, key);
+    if ctor.is_object() {
+        let proto = get_prop_by_atom(vm, ctor, vm.wk.prototype);
+        if proto.is_object() {
+            return proto.as_ptr().unwrap();
+        }
+    }
+    fallback
+}
+
+/// Read the per-VM EventTarget listener helpers without exposing the other
+/// private Web host operations to an installer. Root before any allocation.
+pub fn event_listener_access(vm: &mut Vm) -> Value {
+    let core = vm.web_slot(WEB_SLOT_CORE);
+    let key = vm.roots.atoms.intern("listenerAccess");
+    get_prop_by_atom(vm, core, key)
+}
 
 /// Named external native dispatchers for restoring an `IBS0` snapshot with `ibex-web-core`.
 #[allow(unused_mut)]
@@ -114,6 +162,18 @@ fn dispatch_web_core(
         80..=99 => abort::dispatch(vm, this_val, args, op),
         _ => Ok(Value::UNDEFINED),
     }
+}
+
+fn with_error_code(vm: &mut Vm, error: Value, code: &str) -> Value {
+    let mut scope = vm.root_scope();
+    let root = scope.root(error);
+    if let Ok(value) = scope.vm().alloc_ascii(code.as_bytes()) {
+        let key = scope.vm().roots.atoms.intern("code");
+        if let Some(ptr) = scope.get(root).as_ptr() {
+            let _ = put_own_prop_unchecked(scope.vm(), ptr, key, Value::from_string(value));
+        }
+    }
+    scope.get(root)
 }
 
 pub(crate) fn def_val(
@@ -230,33 +290,48 @@ pub(crate) fn def_accessor(
     Ok(())
 }
 
-/// Materialize an embedded build-time `.ibc` shim (inflating raw DEFLATE when
-/// `compressed-shims` is active).
-pub(crate) fn decode_embedded_ibc(raw: &[u8]) -> Result<Vec<u8>, VmError> {
-    #[cfg(feature = "compressed-shims")]
-    {
-        use flate2::read::DeflateDecoder;
-        use std::io::Read as _;
-        let mut out = Vec::with_capacity(raw.len().saturating_mul(2));
-        DeflateDecoder::new(raw)
-            .read_to_end(&mut out)
-            .map_err(|e| VmError::Thrown(format!("failed to inflate embedded web shim: {e}")))?;
-        Ok(out)
+/// @ref LLP 0009#1-build-time-aot-ibc-compilation-in-cratesibex-web-core-buildrs —
+/// share only immutable code. Each VM admits the module and runs its own factory.
+struct EmbeddedModule {
+    raw: &'static [u8],
+    verified: std::sync::OnceLock<Result<ibex_vm::VerifiedModule, VmError>>,
+}
+
+impl EmbeddedModule {
+    const fn new(raw: &'static [u8]) -> Self {
+        Self {
+            raw,
+            verified: std::sync::OnceLock::new(),
+        }
     }
-    #[cfg(not(feature = "compressed-shims"))]
-    {
-        Ok(raw.to_vec())
+
+    fn verify(&self) -> Result<ibex_vm::VerifiedModule, VmError> {
+        #[cfg(feature = "compressed-shims")]
+        {
+            use flate2::read::DeflateDecoder;
+            use std::io::Read as _;
+            let mut out = Vec::with_capacity(self.raw.len().saturating_mul(2));
+            DeflateDecoder::new(self.raw)
+                .read_to_end(&mut out)
+                .map_err(|e| {
+                    VmError::Thrown(format!("failed to inflate embedded web shim: {e}"))
+                })?;
+            ibex_vm::VerifiedModule::from_bytes(out)
+        }
+        #[cfg(not(feature = "compressed-shims"))]
+        ibex_vm::VerifiedModule::from_bytes(self.raw)
+    }
+
+    fn run(&self, vm: &mut Vm) -> Result<Value, VmError> {
+        let checked = self.verified.get_or_init(|| self.verify());
+        vm.run_verified_module(checked.as_ref().map_err(Clone::clone)?)
     }
 }
 
-/// Decode and run an AOT-compiled `.ibc` factory module (`export function init(bridge)`), passing
-/// `bridge_obj` privately and returning its internal bridge object.
-pub(crate) fn run_aot_init(vm: &mut Vm, ibc: &[u8], bridge: Value) -> Result<Value, VmError> {
+/// Run the factory with the private bridge rooted across module initialization.
+fn run_aot_init(vm: &mut Vm, module: &EmbeddedModule, bridge: Value) -> Result<Value, VmError> {
     let saved = vm.push_root(bridge);
-    let bytes = decode_embedded_ibc(ibc).inspect_err(|_| vm.pop_roots(saved))?;
-    let ns = vm
-        .run_module(bytes)
-        .inspect_err(|_| vm.pop_roots(saved))?;
+    let ns = module.run(vm).inspect_err(|_| vm.pop_roots(saved))?;
     let r_ns = vm.push_root(ns);
     let a_init = vm.roots.atoms.intern("init");
     let ns_live = vm.root_at(r_ns);
@@ -320,7 +395,7 @@ pub fn install(vm: &mut Vm) -> Result<(), VmError> {
     let b_live = vm.root_at(r_b);
     vm.pop_roots(r_b);
 
-    let core_internal = run_aot_init(vm, WEB_CORE_CLASSES_IBC, b_live)?;
+    let core_internal = run_aot_init(vm, &WEB_CORE_CLASSES_IBC, b_live)?;
     vm.set_web_slot(WEB_SLOT_CORE, core_internal);
     vm.sync_state_from_heap();
     Ok(())
@@ -343,7 +418,7 @@ pub fn lockdown_web_core_with_options(vm: &mut Vm, freeze_global_this: bool) {
     {
         let ws_slot = vm.web_slot(WEB_SLOT_WS);
         if ws_slot.is_object() {
-            for key in ["WebSocket", "WebSocketProto", "MessageEvent", "CloseEvent"] {
+            for key in ["WebSocket", "WebSocketProto", "MessageEvent", "CloseEvent", "ErrorEvent"] {
                 let a = vm.roots.atoms.intern(key);
                 let v = get_prop_by_atom(vm, ws_slot, a);
                 if v.is_object()

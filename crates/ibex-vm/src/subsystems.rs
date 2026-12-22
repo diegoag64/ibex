@@ -11,18 +11,18 @@ use crate::builtins::BuiltinId;
 use crate::object::{alloc_native_fn, get_prop_result};
 use crate::promise::DrainStepOutcome;
 use crate::subsystems_init::{
-    COLLECTIONS_HOOKS, DATE_HOOKS, JSON_HOOKS, PROMISE_HOOKS, REGEXP_HOOKS, TYPED_ARRAY_HOOKS,
-    URI_CLONE_HOOKS,
+    COLLECTIONS_HOOKS, DATE_HOOKS, ITERATOR_HELPERS_HOOKS, JSON_HOOKS, PROMISE_HOOKS, REGEXP_HOOKS,
+    TYPED_ARRAY_HOOKS, URI_CLONE_HOOKS,
 };
 use crate::vm::{Vm, VmConfig, VmError};
-use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayCell, TypedArrayKind};
+use ibex_heap::{CellHeader, CellKind, OutOfMemory, TypedArrayCell};
 use ibex_value::{HeapPtr32, Value};
 
 // ---------------------------------------------------------------------------
 // Small shared helpers kept in core so optional subsystems stay leaf modules
 // ---------------------------------------------------------------------------
 
-/// Canonical alphabetically sorted JS RegExp flag string (`dgimsuy`).
+/// Canonical alphabetically sorted JS RegExp flag string (`dgimsuvy`).
 pub fn flags_to_string(flags: u32) -> String {
     let mut out = String::with_capacity(7);
     if (flags & crate::regexp::FLAG_D) != 0 {
@@ -40,7 +40,9 @@ pub fn flags_to_string(flags: u32) -> String {
     if (flags & crate::regexp::FLAG_S) != 0 {
         out.push('s');
     }
-    if (flags & crate::regexp::FLAG_U) != 0 {
+    if (flags & crate::regexp::FLAG_V) != 0 {
+        out.push('v');
+    } else if (flags & crate::regexp::FLAG_U) != 0 {
         out.push('u');
     }
     if (flags & crate::regexp::FLAG_Y) != 0 {
@@ -221,38 +223,9 @@ pub fn try_record_dataview_byte_len_pic(
     }
 }
 
-#[inline]
-pub fn typed_array_kind_from_u16(aux: u16) -> Option<TypedArrayKind> {
-    match aux {
-        0 => Some(TypedArrayKind::Uint8),
-        1 => Some(TypedArrayKind::Int8),
-        2 => Some(TypedArrayKind::Uint8Clamped),
-        3 => Some(TypedArrayKind::Int16),
-        4 => Some(TypedArrayKind::Uint16),
-        5 => Some(TypedArrayKind::Int32),
-        6 => Some(TypedArrayKind::Uint32),
-        7 => Some(TypedArrayKind::Float32),
-        8 => Some(TypedArrayKind::Float64),
-        9 => Some(TypedArrayKind::BigInt64),
-        10 => Some(TypedArrayKind::BigUint64),
-        _ => None,
-    }
-}
-
-#[inline]
-pub const fn typed_array_elem_size(kind: TypedArrayKind) -> usize {
-    match kind {
-        TypedArrayKind::Uint8 | TypedArrayKind::Int8 | TypedArrayKind::Uint8Clamped => 1,
-        TypedArrayKind::Int16 | TypedArrayKind::Uint16 => 2,
-        TypedArrayKind::Int32 | TypedArrayKind::Uint32 | TypedArrayKind::Float32 => 4,
-        TypedArrayKind::Float64 | TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => 8,
-    }
-}
-
-#[inline]
-pub const fn is_bigint_ta_kind(kind: TypedArrayKind) -> bool {
-    matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64)
-}
+pub use crate::typed_array::{
+    is_bigint_typed_array as is_bigint_ta_kind, typed_array_elem_size, typed_array_kind_from_u16,
+};
 
 pub fn canonical_numeric_index_string(s: &str) -> Option<f64> {
     if s == "-0" {
@@ -279,7 +252,53 @@ pub fn canonical_numeric_index_string(s: &str) -> Option<f64> {
 // ---------------------------------------------------------------------------
 
 /// Private companion to the stock hooks. Keep the public C vtable unchanged.
-pub(crate) type RegExpTrial = (&'static RegExpHooks, fn(&mut Vm, Value, Value, bool) -> Option<Value>);
+pub(crate) type JsonTrial = (&'static JsonHooks, fn(&mut Vm, Value) -> Option<Value>);
+pub(crate) type SplitOffsets = [core::mem::MaybeUninit<u32>; 64];
+
+#[derive(Clone, Copy)]
+pub(crate) struct RegExpTrial {
+    pub(crate) hooks: &'static RegExpHooks,
+    pub(crate) exec: fn(&mut Vm, Value, Value, bool) -> Option<Value>,
+    pub(crate) read: fn(&mut Vm, Value, Value, bool) -> Option<Value>,
+    #[cfg(not(feature = "jit"))]
+    pub(crate) project: fn(&mut Vm, Value, Value, Value) -> Option<Value>,
+    pub(crate) replace: fn(&mut Vm, Value, Value, Value) -> Option<()>,
+    pub(crate) split: fn(&mut Vm, Value, Value) -> Option<()>,
+    pub(crate) scan: fn(&crate::regexp::CompiledRegExp, &[u8], &mut SplitOffsets, &mut SplitOffsets) -> u32,
+}
+
+/// @ref LLP 0007.020#2.6 — use the optional matcher before the nursery allocation.
+/// # Safety
+/// C owns the active state and supplies a readable Latin-1 subject and two
+/// disjoint, aligned arrays of 64 writable offsets. No call or GC can
+/// intervene while the host matcher borrows the bytes.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ibex_regexp_split_spans(
+    state: *const crate::abi::VmState,
+    id: u32,
+    data: *const u8,
+    len: u32,
+    starts: *mut u32,
+    lengths: *mut u32,
+) -> u32 {
+    // @ref LLP 0015#4.2 — borrow only the immutable compiled program.
+    let vm = unsafe { (*state).vm_ptr.cast::<Vm>() };
+    if vm.is_null() || !(1..=1024).contains(&len) {
+        return 0;
+    }
+    let Some(trial) = (unsafe { (*vm).regexp_trial }) else { return 0 };
+    let active = unsafe { (*vm).subsystems.regexp };
+    if !active.is_some_and(|hooks| core::ptr::eq(hooks, trial.hooks)) {
+        return 0;
+    }
+    let cache = unsafe { &(*vm).regexps };
+    let Some(program) = cache.get(id) else { return 0 };
+    let input = unsafe { core::slice::from_raw_parts(data, len as usize) };
+    let starts = unsafe { &mut *starts.cast::<SplitOffsets>() };
+    let lengths = unsafe { &mut *lengths.cast::<SplitOffsets>() };
+    (trial.scan)(program, input, starts, lengths)
+}
+
 pub type BuiltinDispatchFn = fn(&mut Vm, BuiltinId, Value, &[Value], u32) -> Result<Value, Value>;
 pub type PropGetFn = fn(&mut Vm, Value, HeapPtr32, u32, Option<&mut Pic4>) -> Result<Value, Value>;
 pub type BoundCallbackHookFn = fn(&mut Vm, u32, &[Value]) -> Option<Result<Value, Value>>;
@@ -373,7 +392,16 @@ pub struct UriCloneHooks {
     pub call_builtin: fn(&mut Vm, BuiltinId, &[Value]) -> Result<Value, Value>,
 }
 
-/// Optional ES2024 subsystem hook table passed to [`Vm::new_with_subsystems`].
+/// Optional ES2025 `Iterator` & `%IteratorPrototype%` helpers hook table (`LLP 0034` §2.1).
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct IteratorHelpersHooks {
+    pub init: fn(&mut Vm) -> Result<(), OutOfMemory>,
+    pub call_builtin: BuiltinDispatchFn,
+}
+
+/// Optional ES2024/ES2025 subsystem hook table passed to [`Vm::new_with_subsystems`].
+/// Must stay in exact field lockstep with `IbexSubsystemHooks` in `crates/ibex-aot/src/lib.rs`.
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct SubsystemHooks {
@@ -384,10 +412,11 @@ pub struct SubsystemHooks {
     pub collections: Option<&'static CollectionsHooks>,
     pub promise: Option<&'static PromiseHooks>,
     pub uri_clone: Option<&'static UriCloneHooks>,
+    pub iterator_helpers: Option<&'static IteratorHelpersHooks>,
 }
 
 impl SubsystemHooks {
-    /// Full ES2024 runtime (default for `Vm::new`, `ibex3`, `ibex`, `ibex-seam`).
+    /// Full ES2024/ES2025 runtime (default for `Vm::new`, `ibex3`, `ibex`, `ibex-seam`).
     pub const fn all() -> Self {
         Self {
             json: Some(&JSON_HOOKS),
@@ -397,6 +426,7 @@ impl SubsystemHooks {
             collections: Some(&COLLECTIONS_HOOKS),
             promise: Some(&PROMISE_HOOKS),
             uri_clone: Some(&URI_CLONE_HOOKS),
+            iterator_helpers: Some(&ITERATOR_HELPERS_HOOKS),
         }
     }
 
@@ -410,6 +440,7 @@ impl SubsystemHooks {
             collections: None,
             promise: None,
             uri_clone: None,
+            iterator_helpers: None,
         }
     }
 }

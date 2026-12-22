@@ -1,6 +1,7 @@
 //! ES2024 `Map`, `Set`, `WeakMap`, `WeakSet` constructors, methods, and iterable collection helpers.
 
 use super::*;
+use crate::vm::IterKind;
 
 #[inline]
 pub(crate) fn is_intrinsic_native(vm: &Vm, val: Value, expected: BuiltinId) -> bool {
@@ -104,8 +105,11 @@ pub fn collect_iterable_with_method(
         let ptr = live.as_ptr().unwrap();
         let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
         match hdr.kind() {
+            // @ref LLP 0019.003#35-large-argument-lists — reading an indexed
+            // accessor can throw or change the length before the next step.
             Some(CellKind::Array)
-                if is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues)
+                if hdr.meta & ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS == 0
+                    && is_intrinsic_native(vm, iter_fn, BuiltinId::ArrayValues)
                     && crate::iter_ops::array_iter_next_is_default(vm) =>
             {
                 let len = array_len(vm, ptr);
@@ -339,6 +343,114 @@ pub fn collect_iterable_with_method(
     Ok(res)
 }
 
+/// `IteratorClose(iter, throw err)`: call `return` if there is one, ignore how it ends, keep `err`.
+pub(crate) fn iter_close_abrupt(vm: &mut Vm, iter: Value, err: Value) -> Value {
+    if vm.state.status != crate::abi::DISPATCH_THROW && vm.state.status != crate::abi::DISPATCH_OK {
+        return err;
+    }
+    vm.state.status = crate::abi::DISPATCH_OK;
+    vm.state.exception = Value::UNDEFINED;
+    vm.roots.pending_exception = Value::UNDEFINED;
+    let r_err = vm.push_root(err);
+    let r_it = vm.push_root(iter);
+    if let Ok(ret_fn) = get_prop_result(vm, vm.root_at(r_it), vm.wk.return_, None)
+        && !ret_fn.is_undefined()
+        && !ret_fn.is_null()
+        && crate::proxy::is_callable(vm, ret_fn)
+    {
+        let _ = vm.call_value(ret_fn, vm.root_at(r_it), &[]);
+    }
+    let orig = vm.root_at(r_err);
+    vm.pop_roots(r_err);
+    orig
+}
+
+/// Hand each value of `iterable` to `f` with its index, closing the iterator when `f` fails
+/// (`IfAbruptCloseIterator`). Built-in strings, arrays, typed arrays, Maps and Sets are
+/// snapshotted by [`collect_iterable`]; any other iterable is stepped lazily, so `f` runs
+/// between `next()` calls and an unbounded iterator can be stopped by `f`.
+pub(crate) fn for_each_iterated(
+    vm: &mut Vm,
+    iterable: Value,
+    f: &mut dyn FnMut(&mut Vm, Value, usize) -> Result<(), Value>,
+) -> Result<(), Value> {
+    let builtin = iterable.is_string()
+        || iterable.as_ptr().filter(|_| iterable.is_object()).is_some_and(|p| {
+            let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
+            matches!(
+                hdr.kind(),
+                Some(CellKind::Array | CellKind::TypedArray | CellKind::Set | CellKind::Map)
+            )
+        });
+    if builtin {
+        let items = collect_iterable(vm, iterable)?;
+        let base = vm.roots.handles.len();
+        for &v in &items {
+            vm.push_root(v);
+        }
+        let mut res = Ok(());
+        for i in 0..items.len() {
+            let item = vm.root_at(base + i);
+            res = f(vm, item, i);
+            if res.is_err() {
+                break;
+            }
+        }
+        vm.pop_roots(base);
+        return res;
+    }
+    if iterable.is_null() || iterable.is_undefined() {
+        return Err(vm.make_type_error("Value is not iterable"));
+    }
+    let saved = vm.push_root(iterable);
+    let a_iter = vm.roots.atoms.intern_symbol(SYM_ITERATOR);
+    let iter_fn = get_prop_result(vm, vm.root_at(saved), a_iter, None)
+        .inspect_err(|_| vm.pop_roots(saved))?;
+    if !crate::proxy::is_callable(vm, iter_fn) {
+        vm.pop_roots(saved);
+        return Err(vm.make_type_error("Value is not iterable"));
+    }
+    let iter = vm
+        .call_value(iter_fn, vm.root_at(saved), &[])
+        .inspect_err(|_| vm.pop_roots(saved))?;
+    if !iter.is_object() {
+        vm.pop_roots(saved);
+        return Err(vm.make_type_error("Iterator result is not an object"));
+    }
+    let r_it = vm.push_root(iter);
+    let next_fn = get_prop_result(vm, vm.root_at(r_it), vm.wk.next, None)
+        .inspect_err(|_| vm.pop_roots(saved))?;
+    let r_next = vm.push_root(next_fn);
+    let mut i = 0usize;
+    let res = loop {
+        let step = match vm.call_value(vm.root_at(r_next), vm.root_at(r_it), &[]) {
+            Ok(s) if s.is_object() => s,
+            Ok(_) => break Err(vm.make_type_error("Iterator result is not an object")),
+            Err(e) => break Err(e),
+        };
+        let r_step = vm.push_root(step);
+        let done = match get_prop_result(vm, vm.root_at(r_step), vm.wk.done, None) {
+            Ok(d) => unsafe { value_to_bool(vm.heap.cage_base(), d) },
+            Err(e) => break Err(e),
+        };
+        if done {
+            break Ok(());
+        }
+        let val = match get_prop_result(vm, vm.root_at(r_step), vm.wk.value, None) {
+            Ok(v) => v,
+            Err(e) => break Err(e),
+        };
+        vm.pop_roots(r_step);
+        if let Err(e) = f(vm, val, i) {
+            let it = vm.root_at(r_it);
+            break Err(iter_close_abrupt(vm, it, e));
+        }
+        i += 1;
+    };
+    vm.pop_roots(saved);
+    res
+}
+
 // =============================================================================
 // Map / Set / WeakMap / WeakSet / Symbol Builtins
 // =============================================================================
@@ -568,11 +680,13 @@ pub fn builtin_map_method(
         2 => Ok(Value::from_bool(crate::collection_hash::map_get_refresh(vm, ptr, k).is_some())),
         3 => Ok(Value::from_bool(map_delete(vm, ptr, k))),
         4 => {
-            collection_clear(vm, ptr);
+            collection_clear(vm, ptr).map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::UNDEFINED)
         }
         5 => {
-            // forEach(cb, thisArg)
+            // forEach(cb, thisArg) — GC-visible native cursor with tombstone-chain resolution
+            // @ref LLP 0036#22-native-cursors — Map.prototype.forEach cursor
+            crate::iter_ops::ensure_iter_obj_shape(vm);
             let cb = k;
             if !crate::proxy::is_callable(vm, cb) {
                 return Err(vm.make_type_error("Map.prototype.forEach callback is not a function"));
@@ -581,45 +695,39 @@ pub fn builtin_map_method(
             let saved = vm.push_root(this);
             vm.push_root(cb);
             vm.push_root(this_arg);
-            let mut idx = 0usize;
-            let mut last_epoch =
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).clear_epoch };
-            loop {
-                let col = vm.root_at(saved).as_ptr().unwrap();
-                let (entries, cur_epoch) = unsafe {
-                    let c = &*(vm.heap.ptr_to_raw(col) as *const CollectionCell);
-                    (c.entries, c.clear_epoch)
-                };
-                if cur_epoch != last_epoch {
-                    idx = 0;
-                    last_epoch = cur_epoch;
-                }
+            let cursor = super::ActiveCollCursor::push(vm, ptr);
+            let res: Result<Value, Value> = loop {
+                let (entries, entry_idx) = cursor.resolve(vm);
                 if entries.is_null() {
-                    break;
+                    break Ok(Value::UNDEFINED);
                 }
                 let raw = vm.heap.ptr_to_raw(entries);
                 let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
-                if idx + 2 > len {
-                    break;
+                let slot_i = (entry_idx as usize).saturating_mul(2);
+                if slot_i + 2 > len {
+                    break Ok(Value::UNDEFINED);
                 }
                 let (sk, sv) = unsafe {
                     let s =
                         raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue;
-                    (*s.add(idx), *s.add(idx + 1))
+                    (*s.add(slot_i), *s.add(slot_i + 1))
                 };
-                idx += 2;
+                cursor.set_idx(vm, entry_idx + 1);
                 if sk != SmallValue::EMPTY {
                     let kv = vm.unpack_small_value(sk);
                     let vv = vm.unpack_small_value(sv);
-                    vm.call_value(
+                    if let Err(e) = vm.call_value(
                         vm.root_at(saved + 1),
                         vm.root_at(saved + 2),
                         &[vv, kv, vm.root_at(saved)],
-                    )?;
+                    ) {
+                        break Err(e);
+                    }
                 }
-            }
+            };
+            cursor.pop(vm);
             vm.pop_roots(saved);
-            Ok(Value::UNDEFINED)
+            res
         }
         6 => make_iterator_obj(vm, IterKind::MapKeys, this)
             .map_err(|_| vm.make_range_error("Out of memory")),
@@ -653,51 +761,50 @@ pub fn builtin_set_method(
         1 => Ok(Value::from_bool(crate::collection_hash::set_has_refresh(vm, ptr, k))),
         2 => Ok(Value::from_bool(set_delete(vm, ptr, k))),
         3 => {
-            collection_clear(vm, ptr);
+            collection_clear(vm, ptr).map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::UNDEFINED)
         }
         4 => {
-            // forEach(cb, thisArg)
+            // forEach(cb, thisArg) — GC-visible native cursor with tombstone-chain resolution
+            // @ref LLP 0036#22-native-cursors — Set.prototype.forEach cursor
+            crate::iter_ops::ensure_iter_obj_shape(vm);
+            if !crate::proxy::is_callable(vm, k) {
+                return Err(vm.make_type_error("Set.prototype.forEach callback is not a function"));
+            }
             let saved = vm.push_root(this);
             vm.push_root(k);
             vm.push_root(this_arg);
-            let mut idx = 0usize;
-            let mut last_epoch =
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).clear_epoch };
-            loop {
-                let col = vm.root_at(saved).as_ptr().unwrap();
-                let (entries, cur_epoch) = unsafe {
-                    let c = &*(vm.heap.ptr_to_raw(col) as *const CollectionCell);
-                    (c.entries, c.clear_epoch)
-                };
-                if cur_epoch != last_epoch {
-                    idx = 0;
-                    last_epoch = cur_epoch;
-                }
+            let cursor = super::ActiveCollCursor::push(vm, ptr);
+            let res: Result<Value, Value> = loop {
+                let (entries, entry_idx) = cursor.resolve(vm);
                 if entries.is_null() {
-                    break;
+                    break Ok(Value::UNDEFINED);
                 }
                 let raw = vm.heap.ptr_to_raw(entries);
                 let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
-                if idx >= len {
-                    break;
+                let slot_i = entry_idx as usize;
+                if slot_i >= len {
+                    break Ok(Value::UNDEFINED);
                 }
                 let sv = unsafe {
                     *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
-                        .add(idx)
+                        .add(slot_i)
                 };
-                idx += 1;
+                cursor.set_idx(vm, entry_idx + 1);
                 if sv != SmallValue::EMPTY {
                     let vv = vm.unpack_small_value(sv);
-                    vm.call_value(
+                    if let Err(e) = vm.call_value(
                         vm.root_at(saved + 1),
                         vm.root_at(saved + 2),
                         &[vv, vv, vm.root_at(saved)],
-                    )?;
+                    ) {
+                        break Err(e);
+                    }
                 }
-            }
+            };
+            cursor.pop(vm);
             vm.pop_roots(saved);
-            Ok(Value::UNDEFINED)
+            res
         }
         5 => make_iterator_obj(vm, IterKind::SetValues, this)
             .map_err(|_| vm.make_range_error("Out of memory")),

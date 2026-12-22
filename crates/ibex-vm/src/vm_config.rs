@@ -1,5 +1,23 @@
 // VM error, configuration, and callback type definitions (included from `vm.rs`).
 
+pub const MAX_SUPPORTED_FRAMES: usize = 65_536;
+pub(crate) const MAX_NATIVE_REENTRIES: u32 = 2_047;
+
+impl VmConfig {
+    // @ref LLP 0005.001#settled-design-post-panel — scale VM storage independently of native depth.
+    fn stack_capacity(&self) -> Result<(usize, usize), VmError> {
+        if self.max_frames > MAX_SUPPORTED_FRAMES {
+            return Err(VmError::Internal(format!(
+                "VmConfig::max_frames {} exceeds the supported maximum {MAX_SUPPORTED_FRAMES}",
+                self.max_frames
+            )));
+        }
+        let frames = self.max_frames.max(8);
+        let registers = frames.max(DEFAULT_MAX_FRAMES) * (DEFAULT_REG_STACK_LEN / DEFAULT_MAX_FRAMES);
+        Ok((frames, registers))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum VmError {
     Verify(String),
@@ -25,7 +43,18 @@ impl std::error::Error for VmError {}
 
 pub type HostCapFn = Box<dyn FnMut(&mut Vm, HostCap, &[Value]) -> Result<Value, Value>>;
 pub type PrintSinkFn = Box<dyn FnMut(&str)>;
-pub type EvalCompilerFn = Box<dyn FnMut(&mut Vm, &str) -> Result<Value, Value>>;
+/// Inputs to CreateDynamicFunction, coerced in argument order by the VM.
+pub struct FunctionSource<'a> {
+    pub params: &'a str,
+    pub body: &'a str,
+    pub is_async: bool,
+    pub generator: bool,
+}
+
+pub type FunctionCompilerFn = fn(&Vm, FunctionSource<'_>) -> Result<Vec<u8>, String>;
+/// @ref LLP 0019.003#6-source-loader — a script can evaluate another script.
+/// Copy the hook before calling it so nested evaluation retains the compiler.
+pub type EvalCompilerFn = fn(&mut Vm, &str) -> Result<Value, Value>;
 
 /// Outcome of a stepped/resumable execution (`run_module_stepped` / `resume_with_fuel`).
 #[derive(Copy, Clone, Debug)]
@@ -45,10 +74,12 @@ pub struct VmConfig {
     /// Save and restore snapshots with the same setting and heap budget.
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     pub grow_nursery: bool,
-    /// Call-frame depth before `RangeError: Maximum call stack size exceeded`. Values above
-    /// [`crate::vm::DEFAULT_MAX_FRAMES`] are rejected by `Vm::new`; values below 8 are raised
-    /// to 8. A builtin that calls back into JS (`forEach`, `sort`, a host capability) spends
-    /// more than one frame per level, so those recursions reach the limit sooner.
+    /// Let the nursery grow to one eighth of the heap cap (at most 32 MiB) while little survives.
+    /// Save and restore snapshots with the same setting and heap budget. Ignored in a hardened cage.
+    pub adaptive_nursery: bool,
+    /// JS frame budget, rounded up to at least 8. Values above 65,536 are
+    /// rejected. Wide frames can exhaust registers first. Native calls
+    /// have an independent limit even when the JS stack is enlarged.
     pub max_frames: usize,
     pub fuel_budget: u64,
     pub nested_overdraw_cap: u64,
@@ -75,6 +106,7 @@ impl Default for VmConfig {
             prefer_huge_pages: false,
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             grow_nursery: false,
+            adaptive_nursery: false,
             max_frames: DEFAULT_MAX_FRAMES,
             fuel_budget: u64::MAX,
             nested_overdraw_cap: DEFAULT_NESTED_OVERDRAW_CAP,
@@ -91,6 +123,9 @@ impl Default for VmConfig {
 impl VmConfig {
     // @ref LLP 0028.003#2.1 — check the same old-space offsets before allocating the VM.
     pub(crate) fn heap_layout(&self) -> Result<ibex_heap::HeapLayout, &'static str> {
+        if self.adaptive_nursery && !self.hardened_va_cage {
+            return Heap::adaptive_layout(self.max_heap_bytes);
+        }
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         if self.grow_nursery && !self.hardened_va_cage {
             return Heap::growable_layout(self.max_heap_bytes);
@@ -99,6 +134,9 @@ impl VmConfig {
     }
 
     fn new_heap(&self) -> Result<Heap, &'static str> {
+        if self.adaptive_nursery && !self.hardened_va_cage {
+            return Heap::new_with_adaptive_nursery(self.max_heap_bytes);
+        }
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         if self.grow_nursery && !self.hardened_va_cage {
             return Heap::new_with_nursery_growth(self.max_heap_bytes);
@@ -172,13 +210,20 @@ pub struct Intrinsics {
     pub map_iter_proto: HeapPtr32,
     pub set_iter_proto: HeapPtr32,
     pub regexp_str_iter_proto: HeapPtr32,
-    pub extra_ta_protos: [HeapPtr32; 8],
-    pub extra_ta_ctors: [HeapPtr32; 8],
+    pub extra_ta_protos: [HeapPtr32; EXTRA_TA_COUNT],
+    pub extra_ta_ctors: [HeapPtr32; EXTRA_TA_COUNT],
     pub typeof_strs: [HeapPtr32; 8],
 }
 
+const CORE_INTRINSICS: usize = 62;
+const EXTRA_TA_COUNT: usize = 9;
+
 impl Intrinsics {
-    pub(crate) fn all_ptrs(&self) -> [HeapPtr32; 62] {
+    pub(crate) const EXTRA_CTORS_START: usize = CORE_INTRINSICS + EXTRA_TA_COUNT;
+    pub(crate) const TYPEOF_START: usize = Self::EXTRA_CTORS_START + EXTRA_TA_COUNT;
+    pub(crate) const SNAPSHOT_LEN: usize = Self::TYPEOF_START + 8;
+
+    pub(crate) fn all_ptrs(&self) -> [HeapPtr32; CORE_INTRINSICS] {
         [
             self.global_obj,
             self.object_proto,
@@ -245,7 +290,7 @@ impl Intrinsics {
         ]
     }
 
-    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; 62] {
+    fn all_ptrs_mut(&mut self) -> [&mut HeapPtr32; CORE_INTRINSICS] {
         [
             &mut self.global_obj,
             &mut self.object_proto,
@@ -313,7 +358,7 @@ impl Intrinsics {
     }
 
     pub fn to_u32_vec(&self) -> Vec<u32> {
-        let mut out = Vec::with_capacity(86);
+        let mut out = Vec::with_capacity(Self::SNAPSHOT_LEN);
         for p in self.all_ptrs() {
             out.push(p.offset());
         }
@@ -330,20 +375,20 @@ impl Intrinsics {
     }
 
     pub fn from_u32_slice(slice: &[u32]) -> Option<Self> {
-        if slice.len() != 86 {
+        if slice.len() != Self::SNAPSHOT_LEN {
             return None;
         }
         let mut intr = Self::default();
         for (dst, &v) in intr.all_ptrs_mut().into_iter().zip(slice.iter()) {
             *dst = HeapPtr32::try_new(v)?;
         }
-        for (i, &v) in slice[62..70].iter().enumerate() {
+        for (i, &v) in slice[CORE_INTRINSICS..Self::EXTRA_CTORS_START].iter().enumerate() {
             intr.extra_ta_protos[i] = HeapPtr32::try_new(v)?;
         }
-        for (i, &v) in slice[70..78].iter().enumerate() {
+        for (i, &v) in slice[Self::EXTRA_CTORS_START..Self::TYPEOF_START].iter().enumerate() {
             intr.extra_ta_ctors[i] = HeapPtr32::try_new(v)?;
         }
-        for (i, &v) in slice[78..86].iter().enumerate() {
+        for (i, &v) in slice[Self::TYPEOF_START..].iter().enumerate() {
             intr.typeof_strs[i] = HeapPtr32::try_new(v)?;
         }
         Some(intr)
@@ -389,23 +434,23 @@ impl RootVisitor for VmRoots {
         for h in &mut self.handles {
             v.visit_value(h);
         }
+        #[cfg(feature = "host-source-text")]
+        if let Some(gc) = &mut self.explicit_gc {
+            for target in &mut gc.kept {
+                v.visit_value(target);
+            }
+        }
         // 3. Realm intrinsics.
         self.intrinsics.visit(v);
         // 4. Cached atom string cells and single-char ASCII string singletons.
-        for c in &mut self.atoms.cells {
-            v.visit_ptr(c);
-        }
+        v.visit_ptr_slice(&mut self.atoms.cells);
         v.visit_ptr(&mut self.empty_str);
         v.visit_ptr(&mut self.iter_proto);
         v.visit_ptr(&mut self.host_slots);
-        for c in self.ascii_chars.iter_mut() {
-            v.visit_ptr(c);
-        }
+        v.visit_ptr_slice(&mut self.ascii_chars[..]);
         // 5. Lazily materialized module string cells across all loaded modules.
         for ms in &mut self.mod_strings {
-            for s in ms {
-                v.visit_ptr(s);
-            }
+            v.visit_ptr_slice(ms);
         }
         // 6. Pre-materialized object template slots across all loaded modules.
         for mod_tmpls in &mut self.obj_tmpl_slots {
@@ -429,10 +474,11 @@ impl RootVisitor for VmRoots {
             v.visit_value(&mut job.arg);
             v.visit_ptr(&mut job.child);
         }
-        // 9. Bound native callbacks: visited on minor GC to evacuate nursery captures;
-        //    during major GC, tracing and retention are driven strictly by live NativeFnCells!
+        // 9. The minor collector visits new captures when their owners
+        // are promoted. Major collection traces every capture that way.
         if !self.callback_gc.active {
-            for cb in &mut self.bound_callbacks {
+            let prefix = self.bound_callbacks.len() - self.callback_gc.young_count();
+            for cb in &mut self.bound_callbacks[..prefix] {
                 cb.visit_slots(v);
             }
         }
@@ -453,6 +499,16 @@ impl RootVisitor for VmRoots {
         for p in &mut self.unhandled_rejections {
             v.visit_ptr(p);
         }
+        #[cfg(feature = "host-async-context")]
+        if let Some(events) = &mut self.rejection_events {
+            for (promise, context) in &mut events.pending {
+                v.visit_ptr(promise);
+                v.visit_value(context);
+            }
+            for promise in &mut events.handled {
+                v.visit_ptr(promise);
+            }
+        }
         // 13. Realm-side ES2024 tagged-template object cache.
         for val in self.template_cache.values_mut() {
             v.visit_value(val);
@@ -464,6 +520,56 @@ impl RootVisitor for VmRoots {
         }
         for p in &mut self.jit_handles {
             v.visit_ptr(p);
+        }
+        for (col, entries, _) in &mut self.active_coll_cursors {
+            v.visit_ptr(col);
+            v.visit_ptr(entries);
+        }
+    }
+
+    fn begin_minor_gc(&mut self) {
+        self.callback_gc.begin_minor(self.bound_callbacks.len());
+    }
+
+    fn on_promoted_native_fn(
+        &mut self, builtin_id: u32, bound_cap: u32, visitor: &mut dyn SlotVisitor,
+    ) -> bool {
+        self.callback_gc.trace_promoted(&mut self.bound_callbacks, builtin_id, bound_cap, visitor)
+    }
+
+    fn finish_minor_gc(&mut self) -> (usize, Vec<u32>) {
+        let gc = &mut self.callback_gc;
+        if gc.young_count() == 0 {
+            return (0, Vec::new());
+        }
+        let old_len = self.bound_callbacks.len();
+        let result = gc.compact_young(&mut self.bound_callbacks);
+        if old_len != self.bound_callbacks.len() {
+            gc.begin_shared(
+                &mut self.promise_settled,
+                &mut self.combinator_remaining,
+                &mut self.settled_pins,
+                &mut self.counter_pins,
+            );
+            for cb in &mut self.bound_callbacks {
+                gc.remap_shared(cb);
+            }
+            gc.finish_shared(true, &mut self.promise_settled, &mut self.combinator_remaining);
+            self.bound_preset_bytes =
+                crate::aux_budget::bound_callbacks_preset_bytes(&self.bound_callbacks);
+        }
+        result
+    }
+
+    fn visit_native_cursors(&mut self, f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {
+        for (_, entries, idx) in &mut self.active_coll_cursors {
+            f(entries, idx);
+        }
+    }
+
+    fn for_each_active_cursor_col(&self, f: &mut dyn FnMut(HeapPtr32)) {
+        for &(col, _, _) in &self.active_coll_cursors {
+            f(col);
         }
     }
 

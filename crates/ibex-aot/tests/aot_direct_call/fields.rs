@@ -99,3 +99,77 @@ fn property_loops_resume_after_writes() {
     );
     check_chunks(&ibc, "property_loop", 4, false);
 }
+
+#[test]
+fn ordered_copies_observe_aliases_and_stop_before_a_miss() {
+    let src = r#"
+        var Mode = {forward:1};
+        function Link(a,b) { this.a=a; this.b=b; this.dir=1; }
+        Link.prototype.source = function() { return this.dir == Mode.forward ? this.a : this.b; };
+        Link.prototype.target = function() { return this.dir == Mode.forward ? this.b : this.a; };
+        Link.prototype.move = function() { this.target().n = this.source().n; };
+        function List() { this.rows=new Array(); }
+        List.prototype.size = function() { return this.rows.length; };
+        List.prototype.at = function(i) { return this.rows[i]; };
+        List.prototype.run = function() {
+            for (var i=0; i<this.size(); i++) {
+                var row=this.at(i);
+                row.move();
+            }
+        };
+        function Cell(n) { this.n=n; }
+        var a=new Cell(0), b=new Cell(1), c=new Cell(2), d=new Cell(3);
+        var list=new List();
+        list.rows.push(new Link(a,b),new Link(b,c),new Link(c,d));
+        for (var k=0;k<12;k++) {
+            a.n=k;
+            list.run();
+            print(b.n,c.n,d.n);
+        }
+        list.rows[1].a=new Cell(-11);
+        list.run();
+        print(b.n,c.n,d.n);
+        list.rows[1].dir=0;
+        c.n=42;
+        list.run();
+        print(list.rows[1].a.n,d.n);
+        Mode.forward=0;
+        list.run();
+        print(a.n,b.n,c.n,d.n);
+        Mode.forward=1;
+        list.rows[1].dir=1;
+        list.rows[1].a=new Cell(1.5);
+        list.run();
+        print(d.n);
+        list.rows[1].a={get n(){ print("read",b.n); return 81; }};
+        a.n=77;
+        list.run();
+        print(d.n);
+        function replace(proto) { proto.source=function(){return new Cell(100);}; }
+        replace(Link.prototype);
+        list.run();
+        print(d.n);
+        "#;
+    let compile = |source: &str| {
+        ibex_compile::compile_source(
+            source,
+            &ibex_compile::CompileOptions {
+                is_script: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let ibc = compile(src);
+    let code = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(code.contains("ordered SMI copies"));
+    check_chunks(&ibc, "collection_methods", 1, false);
+    for changed in [
+        src.replace("this.target().n", "this.target().other"),
+        src.replace("this.dir ==", "this.n =="),
+        src.replace("return this.dir", "print(1); return this.dir"),
+    ] {
+        let code = ibex_aot::emit_c_module(&compile(&changed)).unwrap();
+        assert!(!code.contains("ordered SMI copies"));
+    }
+}

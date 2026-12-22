@@ -25,6 +25,10 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub enum ExternalBacking {
     Owned(Box<[u8]>),
+    /// The addon's allocation is registered only in the EPT. The payload holds
+    /// the length and keeps the finalizer from running until GC or detach.
+    #[cfg(feature = "native-buffers")]
+    Native(Arc<usize>),
     Shared(Arc<[u8]>),
     #[cfg(feature = "shared-memory")]
     SharedAtomic(Arc<SharedBacking>),
@@ -55,6 +59,8 @@ impl ExternalBacking {
     pub fn byte_len(&self) -> usize {
         match self {
             Self::Owned(b) => b.len(),
+            #[cfg(feature = "native-buffers")]
+            Self::Native(len) => **len,
             Self::Shared(a) => a.len(),
             #[cfg(feature = "shared-memory")]
             Self::SharedAtomic(s) => s.byte_len(),
@@ -70,6 +76,8 @@ impl ExternalBacking {
             Self::Shared(a) => Some(a),
             #[cfg(feature = "shared-memory")]
             Self::SharedAtomic(_) => None,
+            #[cfg(feature = "native-buffers")]
+            Self::Native(_) => None,
         }
     }
 
@@ -95,6 +103,8 @@ impl ExternalBacking {
     pub fn buffer_ept_kind(&self) -> u32 {
         match self {
             Self::Owned(_) => EPT_KIND_BUFFER,
+            #[cfg(feature = "native-buffers")]
+            Self::Native(_) => EPT_KIND_BUFFER,
             Self::Shared(_) => EPT_KIND_BUFFER_RO,
             #[cfg(feature = "shared-memory")]
             Self::SharedAtomic(_) => EPT_KIND_BUFFER_SHARED,
@@ -108,6 +118,8 @@ impl ExternalBacking {
             Self::Owned(_) => None,
             #[cfg(feature = "shared-memory")]
             Self::SharedAtomic(_) => None,
+            #[cfg(feature = "native-buffers")]
+            Self::Native(_) => None,
         }
     }
 
@@ -116,19 +128,24 @@ impl ExternalBacking {
     pub fn as_shared_atomic(&self) -> Option<&Arc<SharedBacking>> {
         match self {
             Self::SharedAtomic(s) => Some(s),
+            #[cfg(feature = "native-buffers")]
+            Self::Native(_) => None,
             Self::Owned(_) | Self::Shared(_) => None,
         }
     }
 
     /// Raw pointer for `EptEntry.ptr`. Callers MUST pair with `self.buffer_ept_kind()`.
     #[inline(always)]
-    pub(crate) fn as_ept_ptr(&mut self) -> *mut u8 {
-        match self {
+    pub(crate) fn as_ept_ptr(&mut self) -> Option<*mut u8> {
+        Some(match self {
+            // Foreign pointers cannot be reconstituted from a snapshot.
+            #[cfg(feature = "native-buffers")]
+            Self::Native(_) => return None,
             Self::Owned(b) => b.as_mut_ptr(),
             Self::Shared(a) => a.as_ptr() as *mut u8,
             #[cfg(feature = "shared-memory")]
             Self::SharedAtomic(s) => s.as_raw_ptr(),
-        }
+        })
     }
 
     #[inline(always)]
@@ -138,6 +155,8 @@ impl ExternalBacking {
             Self::Shared(_) => None,
             #[cfg(feature = "shared-memory")]
             Self::SharedAtomic(_) => None,
+            #[cfg(feature = "native-buffers")]
+            Self::Native(_) => None,
         }
     }
 
@@ -148,6 +167,8 @@ impl ExternalBacking {
             Self::Shared(_) => None,
             #[cfg(feature = "shared-memory")]
             Self::SharedAtomic(_) => None,
+            #[cfg(feature = "native-buffers")]
+            Self::Native(_) => None,
         }
     }
 }
@@ -222,13 +243,28 @@ impl Heap {
         kind: u32,
         roots: &mut dyn RootVisitor,
     ) -> Result<(u32, u32), OutOfMemory> {
+        self.prepare_external(data.len(), roots)?;
+        match self.alloc_external(data, kind) {
+            Ok(v) => Ok(v),
+            Err(OutOfMemory) => {
+                self.latch_oom();
+                Err(OutOfMemory)
+            }
+        }
+    }
+
+    fn prepare_external(
+        &mut self,
+        len: usize,
+        roots: &mut dyn RootVisitor,
+    ) -> Result<(), OutOfMemory> {
         if self.is_poisoned() {
             return Err(OutOfMemory);
         }
         let high_water = self.external_gc_bytes.min(self.max_heap_bytes / 2);
-        let over_cap = self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes;
+        let over_cap = self.charged_bytes().saturating_add(len) > self.max_heap_bytes;
         let over_hw = self.external_bytes > 0
-            && self.external_bytes.saturating_add(data.len()) > high_water;
+            && self.external_bytes.saturating_add(len) > high_water;
         let over_slots =
             self.external_free.is_empty() && self.externals.len() >= self.external_gc_threshold;
         if over_cap || over_hw || over_slots {
@@ -238,10 +274,10 @@ impl Heap {
             // only if the threshold or cap is still exceeded after minor reclamation.
             if !self.young_externals.is_empty() && !self.remembered_overflow {
                 self.collect_minor(roots)?;
-                let still_over = self.charged_bytes().saturating_add(data.len())
+                let still_over = self.charged_bytes().saturating_add(len)
                     > self.max_heap_bytes
                     || (self.external_bytes > 0
-                        && self.external_bytes.saturating_add(data.len()) > high_water)
+                        && self.external_bytes.saturating_add(len) > high_water)
                     || (self.external_free.is_empty()
                         && self.externals.len() >= self.external_gc_threshold);
                 if still_over {
@@ -251,13 +287,38 @@ impl Heap {
                 self.collect_major(roots)?;
             }
         }
-        match self.alloc_external(data, kind) {
-            Ok(v) => Ok(v),
-            Err(OutOfMemory) => {
-                self.latch_oom();
-                Err(OutOfMemory)
-            }
+        Ok(())
+    }
+
+    /// Register storage owned by a trusted native addon. GC only drops the
+    /// length token. The caller runs any finalizer outside the collector.
+    ///
+    /// # Safety
+    /// The caller must keep the initialized range valid until the token
+    /// expires or the VM shuts down. Buffers require exclusive write access
+    /// for the VM. String storage must remain immutable.
+    ///
+    /// @ref LLP 0019.003#61-native-addons — native byte ownership
+    #[cfg(feature = "native-buffers")]
+    pub unsafe fn alloc_native_external_gc(
+        &mut self,
+        ptr: *mut u8,
+        len: usize,
+        kind: u32,
+        roots: &mut dyn RootVisitor,
+    ) -> Result<(u32, u32, std::sync::Weak<usize>), OutOfMemory> {
+        if !matches!(kind, EPT_KIND_BUFFER | crate::EPT_KIND_STRING)
+            || ptr.is_null() || len > u32::MAX as usize || len > self.max_heap_bytes
+        {
+            return Err(OutOfMemory);
         }
+        self.prepare_external(len, roots)?;
+        let bytes = Arc::new(len);
+        let token = Arc::downgrade(&bytes);
+        let (id, handle) = self.install_external(
+            ExternalBacking::Native(bytes), ptr, kind,
+        )?;
+        Ok((id, handle, token))
     }
 
     /// Mark an already-allocated external slot as owned by a nursery cell so minor GC can
@@ -281,16 +342,30 @@ impl Heap {
         mut data: Box<[u8]>,
         kind: u32,
     ) -> Result<(u32, u32), OutOfMemory> {
-        if self.is_poisoned() || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes
-        {
+        let ptr = data.as_mut_ptr();
+        self.install_external(ExternalBacking::Owned(data), ptr, kind)
+    }
+
+    fn install_external(
+        &mut self,
+        data: ExternalBacking,
+        ptr: *mut u8,
+        kind: u32,
+    ) -> Result<(u32, u32), OutOfMemory> {
+        let len = data.byte_len();
+        if self.is_poisoned() || self.charged_bytes().saturating_add(len) > self.max_heap_bytes {
             return Err(OutOfMemory);
         }
-        let len = data.len();
-        let ptr = data.as_mut_ptr();
         self.external_bytes += len;
         self.cumulative_external_alloc_bytes =
             self.cumulative_external_alloc_bytes.saturating_add(len as u64);
-        let payload = ExternalPayload::owned(data);
+        let payload = ExternalPayload {
+            data,
+            used_len: len,
+            marked: false,
+            live: true,
+            young: false,
+        };
         let id = if let Some(id) = self.external_free.pop() {
             self.externals[id as usize] = payload;
             id
@@ -538,10 +613,10 @@ impl Heap {
     /// Deterministically take ownership of an `Owned` external payload without copying
     /// (e.g. `FrameBuffer::publish`, `SharedBytes::take_from_js_bytes`).
     ///
-    /// Returns `None` without releasing if slot `id` is not live or is `Shared` / `SharedAtomic`.
+    /// Returns `None` without releasing if slot `id` is dead or the heap does not own the bytes.
     pub fn take_external(&mut self, id: u32) -> Option<Box<[u8]>> {
         let ext = self.externals.get_mut(id as usize).filter(|e| e.live)?;
-        if ext.data.is_shared() || ext.data.is_shared_atomic() {
+        if !matches!(ext.data, ExternalBacking::Owned(_)) {
             return None;
         }
         self.external_bytes = self.external_bytes.saturating_sub(ext.data.byte_len());

@@ -55,8 +55,11 @@ impl X64Emitter<'_> {
     // of an inherited property is a weak offset, valid only in its epoch.
     pub(in crate::arch) fn cached_data_slot(&mut self, obj: ValId, ic: u8, entries: usize, miss: Label) {
         self.load_gp(SCR0, obj);
-        let mut a = X64Asm::new(&mut self.buf);
-        crate::arch::x86_64_call::check_tag(&mut a, VAL_PTAG_OBJECT);
+        Self::read_cached_data_slot(&mut X64Asm::new(&mut self.buf), ic, entries, miss);
+    }
+
+    pub(in crate::arch) fn read_cached_data_slot(a: &mut X64Asm<'_>, ic: u8, entries: usize, miss: Label) {
+        crate::arch::x86_64_call::check_tag(a, VAL_PTAG_OBJECT);
         a.jcc(Cc::Ne, miss);
         a.mov32_rr(SCR2, SCR0);
         a.cmp8_mi_sib(R_CAGE, SCR2, 0, CELL_OBJECT);

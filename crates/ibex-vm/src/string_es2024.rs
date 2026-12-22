@@ -24,6 +24,20 @@ pub(crate) fn split_latin1_byte(vm: &mut Vm, subject: Value, separator: Value) -
     if wide {
         return None;
     }
+    #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    if (1024..=512 * 1024).contains(&raw.len()) && vm.can_nursery_bump()
+        && let Some(ends) = split_positions(raw, delimiter)
+        && let Some(result) = crate::regexp_es2024::arrays::materialize(
+            vm,
+            subject.as_ptr()?,
+            crate::regexp_es2024::arrays::Fields::Delimited(&ends),
+        )
+    {
+        return Some(Ok(result));
+    }
+    #[cfg(all(not(feature = "jit"), target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+    // SAFETY: a declined reservation neither moved the subject nor ran guest code.
+    let (raw, _, _, _) = unsafe { crate::string::string_parts(&vm.heap, subject.as_ptr()?) };
     // Allocating the result and its substrings may move either input.
     let bytes = raw.to_owned();
     Some((|| {
@@ -46,6 +60,30 @@ pub(crate) fn split_latin1_byte(vm: &mut Vm, subject: Value, separator: Value) -
         }
         Ok(scope.get(result))
     })())
+}
+
+/// @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — a one-field split
+/// only needs the prefix. Both inputs are primitive strings. Return None for the
+/// separate empty-separator algorithm (including "" split into zero fields).
+pub(crate) fn first_split_field(vm: &Vm, subject: Value, separator: Value) -> Option<Vec<u16>> {
+    if !subject.is_string() || !separator.is_string() {
+        return None;
+    }
+    let s = subject.as_ptr()?;
+    let sep = separator.as_ptr()?;
+    // SAFETY: both strings are live. No VM allocation or guest call occurs
+    // before the prefix has been copied into owned storage.
+    let (_, _, sep_len, _) = unsafe { crate::string::string_parts(&vm.heap, sep) };
+    if sep_len == 0 {
+        return None;
+    }
+    let (raw, wide, len, _) = unsafe { crate::string::string_parts(&vm.heap, s) };
+    let end =
+        unsafe { crate::string::heap_string_index_of(&vm.heap, s, sep, 0) }.unwrap_or(len as usize);
+    let mut units = Vec::with_capacity(end);
+    let bytes = if wide { 2 * end } else { end };
+    append_raw_units(&mut units, &raw[..bytes], wide);
+    Some(units)
 }
 
 /// Exact ES2024 `WhiteSpace | LineTerminator` predicate (differs from Rust `char::is_whitespace`,
@@ -159,12 +197,51 @@ pub fn builtin_string_from_char_code(vm: &mut Vm, args: &[Value]) -> Result<Valu
     Ok(Value::from_string(sp))
 }
 
+/// Register a Latin-1 or little-endian UTF-16 string supplied by a native addon.
+///
+/// # Safety
+/// The caller must keep the entire initialized range alive and immutable
+/// until the returned weak token expires or the VM shuts down.
+///
+/// @ref LLP 0019.003#61-native-addons — retain native strings across slices and GC
+#[cfg(feature = "native-buffers")]
+pub unsafe fn alloc_native_string(
+    vm: &mut Vm,
+    ptr: *mut u8,
+    units: usize,
+    two_byte: bool,
+) -> Result<(ibex_value::HeapPtr32, std::sync::Weak<usize>), ibex_heap::OutOfMemory> {
+    let (flags, width) = if two_byte { (ibex_heap::FLAG_TWO_BYTE, 2) } else { (0, 1) };
+    let bytes = units.checked_mul(width).ok_or(ibex_heap::OutOfMemory)?;
+    vm.sync_heap_from_state();
+    let (minor, major) = (vm.heap.minor_gcs, vm.heap.major_gcs);
+    let result = crate::string::with_string_storage(
+        &mut vm.heap, flags, units, bytes, 0, &mut vm.roots,
+        |heap, roots| unsafe {
+            heap.alloc_native_external_gc(ptr, bytes, ibex_heap::EPT_KIND_STRING, roots)
+        },
+    );
+    vm.after_gc_caches(minor, major);
+    vm.sync_state_from_heap();
+    result
+}
+
 /// Allocate a JS string from arbitrary UTF-16 code units (preserving lone surrogates!).
 pub fn alloc_utf16_units(vm: &mut Vm, units: &[u16]) -> Result<ibex_value::HeapPtr32, Value> {
     if units.is_empty() {
         return vm.get_empty_str().map_err(|_| vm.make_range_error("oom"));
     }
     if units.iter().all(|&u| u <= 0xFF) {
+        // @ref LLP 0007.020#2.6 — narrow short results directly into the nursery.
+        if units.len() <= 128 {
+            let mut bytes = [0u8; 128];
+            for (byte, &unit) in bytes.iter_mut().zip(units) {
+                *byte = unit as u8;
+            }
+            return vm
+                .alloc_ascii_fast(&bytes[..units.len()])
+                .map_err(|_| vm.make_range_error("oom"));
+        }
         let bytes: Vec<u8> = units.iter().map(|&u| u as u8).collect();
         return vm
             .alloc_ascii_owned(bytes)
@@ -194,31 +271,85 @@ pub fn alloc_utf16_units(vm: &mut Vm, units: &[u16]) -> Result<ibex_value::HeapP
 
 /// Extract UTF-16 code units from a JS string value (preserving lone surrogates!).
 pub fn value_to_utf16_units(vm: &mut Vm, v: Value) -> Result<Vec<u16>, Value> {
-    if v.is_string() {
-        let ptr = v.as_ptr().unwrap();
-        let (raw, is_two_byte, utf16_len, _) =
-            unsafe { crate::string::string_parts(&vm.heap, ptr) };
-        let len = utf16_len as usize;
-        let mut out = Vec::with_capacity(len);
-        if is_two_byte {
-            #[cfg(target_endian = "little")]
-            unsafe {
-                core::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr() as *mut u8, len * 2);
-                out.set_len(len);
-            }
-            #[cfg(not(target_endian = "little"))]
-            for i in 0..len {
-                out.push(u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]));
-            }
-        } else {
-            for &b in raw {
-                out.push(b as u16);
-            }
-        }
-        return Ok(out);
+    let mut units = Vec::new();
+    append_utf16_units(vm, v, &mut units)?;
+    Ok(units)
+}
+
+pub(crate) fn append_utf16_units(vm: &mut Vm, v: Value, out: &mut Vec<u16>) -> Result<(), Value> {
+    let prim = crate::coerce::to_primitive(vm, v, crate::coerce::PrimHint::String)?;
+    if prim.is_string() {
+        let ptr = prim.as_ptr().unwrap();
+        let (raw, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
+        append_raw_units(out, raw, wide);
+    } else {
+        out.extend(to_string_val(vm, prim)?.encode_utf16());
     }
-    let s = to_string_val(vm, v)?;
-    Ok(s.encode_utf16().collect())
+    Ok(())
+}
+
+/// @ref LLP 0003#7 — preserve all UTF-16 units, including unpaired surrogates.
+pub(crate) fn append_raw_units(out: &mut Vec<u16>, raw: &[u8], wide: bool) {
+    if !wide {
+        out.extend(raw.iter().map(|&byte| u16::from(byte)));
+    } else if cfg!(target_endian = "little")
+        // SAFETY: all bit patterns are valid u16s. Only use a whole, aligned view.
+        && let ([], units, []) = unsafe { raw.align_to::<u16>() }
+    {
+        out.extend_from_slice(units);
+    } else {
+        out.extend(
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes),
+        );
+    }
+}
+
+/// @ref LLP 0003#7 — preserve isolated surrogates between runs of Unicode case mapping.
+pub(crate) fn map_string_case(
+    vm: &mut Vm,
+    receiver: Value,
+    map: fn(&str) -> String,
+) -> Result<Value, Value> {
+    let prim = crate::coerce::to_primitive(vm, receiver, crate::coerce::PrimHint::String)?;
+    if prim.is_string() {
+        // Only Rust-owned buffers are mutated while the heap payload is borrowed.
+        let (raw, wide, _, _) =
+            unsafe { crate::string::string_parts(&vm.heap, prim.as_ptr().unwrap()) };
+        if wide {
+            let units = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes);
+            let mut run = String::new();
+            let mut output = Vec::new();
+            for decoded in char::decode_utf16(units) {
+                match decoded {
+                    Ok(ch) => run.push(ch),
+                    Err(surrogate) => {
+                        output.extend(map(&run).encode_utf16());
+                        output.push(surrogate.unpaired_surrogate());
+                        run.clear();
+                    }
+                }
+            }
+            let tail = map(&run);
+            if output.is_empty() {
+                let ptr = vm.alloc_str(&tail).map_err(|_| vm.make_range_error("oom"))?;
+                return Ok(Value::from_string(ptr));
+            }
+            output.extend(tail.encode_utf16());
+            return alloc_utf16_units(vm, &output).map(Value::from_string);
+        }
+    }
+    let text = map(&to_string_val(vm, prim)?);
+    let ptr = vm.alloc_str(&text).map_err(|_| vm.make_range_error("oom"))?;
+    Ok(Value::from_string(ptr))
 }
 
 /// ES2024 §22.1.2.2 `String.fromCodePoint(...codePoints)` with fallible `ToNumber`.
@@ -614,22 +745,33 @@ pub fn builtin_string_code_point_at(
 ) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "codePointAt")?;
     let mut scope = vm.root_scope();
-    let h_this = scope.root(this_val);
     let h_a0 = scope.root(args.first().copied().unwrap_or(Value::UNDEFINED));
-    let tv = scope.get(h_this);
-    let su = value_to_utf16_units(scope.vm(), tv)?;
+    let text = if this_val.is_string() {
+        this_val
+    } else {
+        let prim = crate::coerce::to_primitive(scope.vm(), this_val, crate::coerce::PrimHint::String)?;
+        if prim.is_string() {
+            prim
+        } else {
+            let text = to_string_val(scope.vm(), prim)?;
+            Value::from_string(scope.vm().alloc_str(&text).map_err(|_| scope.vm().make_range_error("oom"))?)
+        }
+    };
+    let h_text = scope.root(text);
     let a0 = scope.get(h_a0);
-    let pos_f = to_integer_or_inf(scope.vm(), a0)?;
-    if pos_f < 0.0 || pos_f >= su.len() as f64 {
+    let pos = to_integer_or_inf(scope.vm(), a0)?;
+    if !pos.is_finite() || pos < 0.0 {
         return Ok(Value::UNDEFINED);
     }
-    let idx = pos_f as usize;
-    let first = su[idx];
+    // @ref LLP 0001#33-object-model-hidden-classes-and-inline-caches — read at
+    // most two units from the live string. Index coercion above may move it.
+    let ptr = scope.get_ptr(h_text);
+    let unit = |idx| unsafe { crate::string_ops::heap_string_unit_at(&scope.vm_ref().heap, ptr, idx) };
+    let idx = pos as usize;
+    let Some(first) = unit(idx) else { return Ok(Value::UNDEFINED) };
     if (0xD800..=0xDBFF).contains(&first)
-        && idx + 1 < su.len()
-        && (0xDC00..=0xDFFF).contains(&su[idx + 1])
+        && let Some(second @ 0xDC00..=0xDFFF) = unit(idx + 1)
     {
-        let second = su[idx + 1];
         let cp = ((first as u32 - 0xD800) << 10) + (second as u32 - 0xDC00) + 0x10000;
         return Ok(Value::from_f64(cp as f64));
     }
@@ -1069,4 +1211,79 @@ fn number_to_string_bumps_the_nursery_once_or_declines() {
         assert!(attempt(&mut vm, bid, this, args).is_some());
         vm.state.nursery_end = end;
     }
+}
+
+// @ref LLP 0007.020#26-latin-1-string-splitting-and-replacement — store only
+// field ends, including a final empty field after a trailing separator.
+#[cfg(all(
+    not(feature = "jit"),
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+fn split_positions(raw: &[u8], separator: u8) -> Option<Vec<u32>> {
+    use core::arch::aarch64::*;
+    const LIMIT: usize = ibex_heap::LARGE_PAYLOAD_THRESHOLD / size_of::<u32>() - 8;
+    let len = u32::try_from(raw.len()).ok()?;
+    let mut ends = Vec::new();
+    ends.try_reserve_exact((raw.len() + 1).min(LIMIT)).ok()?;
+    let (blocks, tail) = raw.as_chunks::<16>();
+    for (i, block) in blocks.iter().enumerate() {
+        // SAFETY: a complete block holds 16 bytes and NEON is enabled.
+        // In each little-endian pair, shifting right by four and narrowing
+        // yields one nibble per comparison. Keep one bit per matching byte.
+        let mut hits = unsafe {
+            let mask = vceqq_u8(vld1q_u8(block.as_ptr()), vdupq_n_u8(separator));
+            let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(mask));
+            vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles))
+        } & 0x1111_1111_1111_1111;
+        while hits != 0 {
+            if ends.len() >= LIMIT - 1 {
+                return None;
+            }
+            ends.push((i * 16) as u32 + (hits.trailing_zeros() >> 2));
+            hits &= hits - 1;
+        }
+    }
+    for (i, &b) in tail.iter().enumerate() {
+        if b == separator {
+            if ends.len() >= LIMIT - 1 {
+                return None;
+            }
+            ends.push((blocks.len() * 16 + i) as u32);
+        }
+    }
+    ends.push(len);
+    Some(ends)
+}
+
+#[cfg(all(
+    not(feature = "jit"),
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[test]
+fn delimiter_positions_cover_empty_fields_lanes_and_tails() {
+    for n in 0..=80 {
+        for delimiter in [0, 7, 127, 128, 255] {
+            let line = (0..n)
+                .map(|i| {
+                    if i % 7 < 2 || i == n - 1 {
+                        delimiter
+                    } else {
+                        42
+                    }
+                })
+                .collect::<Vec<u8>>();
+            let mut reference = line
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &b)| (b == delimiter).then_some(i as u32))
+                .collect::<Vec<_>>();
+            reference.push(n as u32);
+            assert_eq!(split_positions(&line, delimiter).unwrap(), reference);
+        }
+    }
+    assert!(split_positions(&[0; 4096], 0).is_none());
 }

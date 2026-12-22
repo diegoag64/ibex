@@ -39,7 +39,7 @@ pub fn restore_snapshot_with_caps(
 
     // 1. Intrinsics
     let intr_len = r.u32()? as usize;
-    if intr_len != 86 {
+    if intr_len != Intrinsics::SNAPSHOT_LEN {
         return Err(VmError::Verify("invalid IBS0 intrinsics table".into()));
     }
     let mut intr_vec = Vec::with_capacity(intr_len);
@@ -308,13 +308,6 @@ pub fn restore_snapshot_with_caps(
                 }
             }
             5 => BoundCallback::ProxyRevoke { proxy: r.ptr()? },
-            6 => BoundCallback::IteratorNext {
-                kind: iter_kind_from_u8(r.u8()?)?,
-                target: Value(r.u64()?),
-                index: r.u32()?,
-                clear_epoch: r.u32()?,
-                exhausted: r.bool_u8()?,
-            },
             _ => {
                 return Err(VmError::Verify(format!(
                     "invalid IBS0 BoundCallback tag {tag}"
@@ -501,6 +494,7 @@ pub fn restore_snapshot_with_caps(
         if hdr.kind() == Some(CellKind::Promise) && (hdr.meta & FLAG_PROMISE_UNHANDLED) != 0 {
             unsafe {
                 (*(p as *mut PromiseCell)).header.meta &= !FLAG_PROMISE_UNHANDLED;
+                (*(p as *mut PromiseCell)).header.extra = 0;
             }
         }
     });
@@ -959,7 +953,7 @@ fn validate_snapshot_roots(
         "intrinsics.global_obj",
     )?;
     let intr_all = intrinsics.to_u32_vec();
-    for (i, &p) in intr_all[..78].iter().enumerate() {
+    for (i, &p) in intr_all[..Intrinsics::TYPEOF_START].iter().enumerate() {
         let ptr = HeapPtr32::new(p);
         if !host_slots.is_null() && ptr == host_slots {
             return Err(verr("IBS0 intrinsics aliases private host_slots WeakMap"));
@@ -974,7 +968,7 @@ fn validate_snapshot_roots(
             )?;
         } else if i < 56 {
             validate_ptr_kind(cells, ptr, false, is_object_family, "intrinsics.core")?;
-        } else if i < 70 {
+        } else if i < Intrinsics::EXTRA_CTORS_START {
             validate_ptr_kind(
                 cells,
                 ptr,
@@ -986,7 +980,7 @@ fn validate_snapshot_roots(
             validate_ptr_kind(cells, ptr, true, is_object_family, "intrinsics.extra")?;
         }
     }
-    for &p in &intr_all[78..86] {
+    for &p in &intr_all[Intrinsics::TYPEOF_START..] {
         validate_ptr_kind(
             cells,
             HeapPtr32::new(p),
@@ -1092,56 +1086,6 @@ fn validate_snapshot_roots(
                     |k| k == CellKind::Proxy,
                     "BoundCallback.proxy",
                 )?;
-            }
-            BoundCallback::IteratorNext {
-                kind,
-                target,
-                exhausted,
-                ..
-            } => {
-                validate_value(cells, symbols, host_slots, *target)?;
-                if !exhausted {
-                    match kind {
-                        IterKind::StringChars => {
-                            if !target.is_string() {
-                                return Err(verr(
-                                    "IBS0 IteratorNext(StringChars) target is not a String",
-                                ));
-                            }
-                        }
-                        IterKind::MapEntries | IterKind::MapKeys | IterKind::MapValues => {
-                            let Some(p) = target.as_ptr().filter(|_| target.is_object()) else {
-                                return Err(verr("IBS0 IteratorNext(Map) target is not an Object"));
-                            };
-                            validate_ptr_kind(
-                                cells,
-                                p,
-                                false,
-                                |k| k == CellKind::Map,
-                                "IteratorNext.Map",
-                            )?;
-                        }
-                        IterKind::SetEntries | IterKind::SetValues => {
-                            let Some(p) = target.as_ptr().filter(|_| target.is_object()) else {
-                                return Err(verr("IBS0 IteratorNext(Set) target is not an Object"));
-                            };
-                            validate_ptr_kind(
-                                cells,
-                                p,
-                                false,
-                                |k| k == CellKind::Set,
-                                "IteratorNext.Set",
-                            )?;
-                        }
-                        IterKind::ArrayEntries | IterKind::ArrayKeys | IterKind::ArrayValues => {
-                            if !target.is_object() {
-                                return Err(verr(
-                                    "IBS0 IteratorNext(Array) target is not an Object",
-                                ));
-                            }
-                        }
-                    }
-                }
             }
         }
     }

@@ -10,6 +10,8 @@
 #include <string.h>
 #if defined(IBEX_JIT) && defined(__SSE2__)
 #include <emmintrin.h>
+#elif defined(IBEX_ARM64_INTERP_FAST_PATHS)
+#include <arm_neon.h>
 #endif
 
 extern int32_t ibex_dispatch_enter(
@@ -96,13 +98,15 @@ int ibex_try_construct_promise_fast(
         p_v = PTAG_OBJECT | (uint64_t)p_off;
         r1_v = PTAG_OBJECT | (uint64_t)r1_off;
         r2_v = PTAG_OBJECT | (uint64_t)r2_off;
-#ifdef IBEX_JIT
         /* @ref LLP 0032.002#2.4 — no guest entry or collection until the
          * verified executor finishes or we return to ordinary dispatch. */
         enum { AWAIT_EXECUTOR = 16 }; /* modules_rt/await_executor.rs */
         if (efm->init_kind == AWAIT_EXECUTOR && !efm->aot_fn &&
+#ifdef IBEX_JIT
             vm->jit_fns && !vm->jit_fns[efid] && vm->jit_hotness &&
-            vm->jit_hotness[efid] == UINT16_MAX && (uint16_t)(cw0 >> 16) == 1u &&
+            vm->jit_hotness[efid] == UINT16_MAX &&
+#endif
+            (uint16_t)(cw0 >> 16) == 1u &&
             vm->nursery_end - vm->nursery_ptr >= 32u) {
             uint32_t input;
             memcpy(&input, cl + 24, 4);
@@ -125,7 +129,6 @@ int ibex_try_construct_promise_fast(
             /* A miss neither allocates nor publishes the callback. */
             vm->nursery_ptr = off;
         }
-#endif
     }
 
     /* Root executor on a synthetic holder frame across allocation & executor call. */
@@ -550,6 +553,27 @@ int ibex_try_regexp_w22_fast(
                     mask &= mask - 1;
                 }
             }
+#elif defined(IBEX_ARM64_INTERP_FAST_PATHS)
+            /* @ref LLP 0003#2 — kind 14 has at least two literal bytes.
+             * Folding bit 5 can alias punctuation, so check the full prefix
+             * at each candidate. Both loads end within the subject. */
+            const uint8x16_t bit = vdupq_n_u8(0x20);
+            const uint8x16_t first = vdupq_n_u8(c0 | 0x20);
+            const uint8x16_t second = vdupq_n_u8(lp[1] | 0x20);
+            for (; limit - i >= 16u; i += 16) {
+                uint8x16_t a = vorrq_u8(vld1q_u8(sdata + i), bit);
+                uint8x16_t b = vorrq_u8(vld1q_u8(sdata + i + 1u), bit);
+                uint8x16_t hits = vandq_u8(vceqq_u8(a, first), vceqq_u8(b, second));
+                /* On little-endian ARM each candidate occupies four bits,
+                 * starting with the low nibble for the first byte. */
+                uint8x8_t packed = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
+                uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(packed), 0);
+                while (mask) {
+                    unsigned shift = (unsigned)__builtin_ctzll(mask);
+                    if (w22_ascii_eq(sdata + i + shift / 4u, lp, llen, 1u)) return 0;
+                    mask &= ~(15ull << shift);
+                }
+            }
 #endif
             for (; i < limit; i++) {
                 uint8_t ch = sdata[i];
@@ -834,10 +858,10 @@ int ibex_try_coll_clear_fast(
     uint8_t *col = cage + (uint32_t)slow_this;
     uint32_t cmeta; memcpy(&cmeta, col, 4);
     uint32_t exp_kind = (bid == BID_MAP_CLEAR) ? CELL_MAP : CELL_SET;
-    if (__builtin_expect((cmeta & 0xffu) != exp_kind, 0)) return 0;
-    uint32_t ent_off, ce;
+    /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — clearing an iterated collection retires its entries in Rust */
+    if (__builtin_expect((cmeta & (0xffu | FLAG_COLL_HAS_ITER)) != exp_kind, 0)) return 0;
+    uint32_t ent_off;
     memcpy(&ent_off, col + OFF_COLL_ENTRIES, 4);
-    memcpy(&ce, col + OFF_COLL_CLEAR_EPOCH, 4);
     if (ent_off != 0u) {
         uint8_t *ent = cage + ent_off;
         uint32_t elen; memcpy(&elen, ent + OFF_SVA_LEN, 4);
@@ -851,10 +875,8 @@ int ibex_try_coll_clear_fast(
     }
     uint32_t new_meta = cmeta & 0x0000ffffu;
     uint32_t zero = 0u;
-    uint32_t new_ce = ce + 1u;
     memcpy(col, &new_meta, 4);
     memcpy(col + OFF_HDR_EXTRA, &zero, 4);
-    memcpy(col + OFF_COLL_CLEAR_EPOCH, &new_ce, 4);
     memcpy(col + OFF_COLL_HT, &zero, 4);
     memcpy(col + OFF_COLL_PAD, &zero, 4);
     *out_res = ETAG_UNDEFINED;

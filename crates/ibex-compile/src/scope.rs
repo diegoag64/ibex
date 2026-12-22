@@ -149,12 +149,16 @@ pub(crate) struct ModulePlan {
     pub dynamic_imports: HashMap<u32, usize>,
     /// True if this module has top-level `await` or transitively imports an async module.
     pub is_async: bool,
-    /// True if this module is lowered as strict CommonJS (`ModuleFormat::Cjs`).
     pub is_cjs: bool,
+    /// @ref LLP 0019.003#6-source-loader — source files have a CommonJS argument list.
+    pub cjs_wrapper: bool,
+    pub retain_text: bool,
+    pub source_loader: Option<&'static str>,
+    pub packaged_location: Option<(&'static str, String)>,
     /// When true, freeze CJS `module.exports` and `module` on export bridge completion.
     pub freeze_cjs_exports: bool,
-    /// Statically resolved CJS `require("spec")` call sites (`CallExpression` span.start -> `(dep_mod, kind)`).
-    pub cjs_requires: HashMap<u32, (usize, CjsDepKind)>,
+    /// Statically resolved CJS `require("spec")` call sites (`CallExpression` span -> `(dep_mod, kind)`).
+    pub cjs_requires: HashMap<Span, (usize, CjsDepKind)>,
     /// Optional `<import_source>/jsx-runtime` dependency module ID for automatic JSX (`LLP 0006.003`).
     pub jsx_runtime_mod: Option<usize>,
     /// Per-package lexical global injections (`ident_name -> (cap_mod_id, prop_name)`) (`LLP 0006.005`).
@@ -194,6 +198,7 @@ pub(crate) enum Unit<'a> {
 pub(crate) enum SynthId {
     /// Implicit `arguments` binding owned by non-arrow function `u16`.
     FnArguments(u16),
+    WithObject(ScopeId),
     /// State-machine state cell for resumable function `u16` (`-2` = running, `-1` = done, `0` = initial, `1..` = resume point).
     ResumableState(u16),
     /// Persistent expression/finally spill array for resumable function `u16`.
@@ -223,6 +228,8 @@ pub(crate) enum SynthId {
     HomeObject(u32),
     /// Multi-file module namespace array `[ns_0, ..., ns_{M-1}, run_dep, import_lazy]` passed to `mod_init_m`.
     ModulesArray,
+    /// Private callback supplied to an unwrapped script entry.
+    ScriptImport,
     /// Cell holding anonymous `export default <expr>` value in a multi-file module.
     ModuleDefault,
     /// TDZ initialized-flag cell for `ModuleDefault` (false until `export default` evaluates).
@@ -306,6 +313,7 @@ pub(crate) struct Analysis<'a> {
     pub class_ids: FxHashMap<u32, u16>,
     pub ctor_class: FxHashMap<u16, u16>,
     pub non_constructors: FxHashSet<u16>,
+    pub method_spans: FxHashMap<u16, (oxc_span::Span, bool)>,
     pub fn_class_ctx: FxHashMap<u16, MethodClassCtx>,
     pub obj_home_spans: FxHashSet<u32>,
     pub fn_home_obj: FxHashMap<u16, u32>,
@@ -313,8 +321,11 @@ pub(crate) struct Analysis<'a> {
     pub class_inner_refs: FxHashMap<u32, u16>,
     pub fn_new_target: FxHashMap<u16, u16>,
     pub has_delete: bool,
+    pub realm_bindings: bool,
+    pub with_refs: FxHashMap<u32, Vec<SynthId>>,
+    pub dynamic_import_hook: Option<&'static str>,
     pub derived_this_target: FxHashMap<u16, u16>,
-    pub private_refs: FxHashMap<u32, (u16, u16)>,
+    pub private_refs: FxHashMap<Span, (u16, u16)>,
     pub jsx_react_symbols: FxHashMap<u32, SymbolId>,
     pub max_ctor_arity: usize,
     pub is_module: bool,
@@ -329,8 +340,12 @@ pub(crate) struct Analysis<'a> {
     pub uses_import_meta: bool,
     pub has_module_default_synth: bool,
     pub is_cjs: bool,
+    pub cjs_main: Option<usize>,
+    pub source_loader: Option<&'static str>,
+    pub script_offsets: Option<crate::debug_info::ScriptOffsets>,
+    pub packaged_location: Option<(&'static str, String)>,
     pub freeze_cjs_exports: bool,
-    pub cjs_requires: HashMap<u32, (usize, CjsDepKind)>,
+    pub cjs_requires: HashMap<Span, (usize, CjsDepKind)>,
     pub jsx_runtime_mod: Option<usize>,
     pub injected_globals: HashMap<String, (usize, String)>,
     pub owners: FxHashMap<SymbolId, u16>,
@@ -338,6 +353,7 @@ pub(crate) struct Analysis<'a> {
     pub owned_synths_by_fn: Vec<Vec<SynthId>>,
     pub root_const_globals: Vec<(SymbolId, String)>,
     pub captured: FxHashSet<SymbolId>,
+    pub self_bindings: FxHashSet<SymbolId>,
     pub upvalues: Vec<Vec<SymbolId>>,
     pub synth_owners: FxHashMap<SynthId, u16>,
     pub synth_cells: FxHashSet<SynthId>,
@@ -368,72 +384,66 @@ pub(crate) struct Analysis<'a> {
     pub(crate) deferred_fn_decls: FxHashSet<u16>,
     pub facts: Facts<'a>,
     pub inline_leaves: FxHashMap<SymbolId, crate::inline::InlineLeaf<'a>>,
-    pub immutable_upvalues: FxHashSet<(u16, SymbolId)>,
+    pub immutable_upvalues: crate::inline::ImmutableUpvalues,
     pub(crate) atoms: Vec<String>,
 }
 
 impl<'a> Analysis<'a> {
-    pub fn new_single(
-        program: &'a Program<'a>,
-        semantic: Semantic<'a>,
-        module_url: String,
-    ) -> Result<Self> {
-        Self::new_with_module(program, semantic, None, module_url)
+    pub(crate) fn cjs_binding(&self, name: &str) -> Option<SynthId> {
+        if !self.is_cjs {
+            return None;
+        }
+        match name {
+            "require" if self.source_loader.is_none() => Some(SynthId::ModulesArray),
+            "exports" => Some(SynthId::CjsExports),
+            "module" | "require" => Some(SynthId::CjsModule),
+            "__filename" | "__dirname"
+                if self.source_loader.is_some() || self.packaged_location.is_some() =>
+            {
+                Some(SynthId::CjsModule)
+            }
+            _ => None,
+        }
     }
 
     pub fn new_with_module(
+        program: &'a Program<'a>, semantic: Semantic<'a>, module_plan: Option<ModulePlan>,
+        fallback_url: String, dynamic_function: bool,
+    ) -> Result<Self> {
+        Self::new_with_imports(false, program, semantic, module_plan, fallback_url, dynamic_function)
+    }
+
+    pub fn new_with_imports(
+        import_parameter: bool,
         program: &'a Program<'a>,
         semantic: Semantic<'a>,
         module_plan: Option<ModulePlan>,
         fallback_url: String,
+        realm_bindings: bool,
     ) -> Result<Self> {
         let is_module = module_plan.is_some();
-        let (
-            module_id,
+        let ModulePlan {
+            mod_id: module_id,
             num_modules,
             module_url,
-            module_imports,
-            raw_exports,
-            module_static_deps,
-            module_dynamic_imports,
-            plan_is_async,
+            imports: module_imports,
+            exports: raw_exports,
+            static_deps: module_static_deps,
+            dynamic_imports: module_dynamic_imports,
+            is_async: plan_is_async,
             is_cjs,
+            cjs_wrapper,
+            retain_text,
+            source_loader,
+            packaged_location,
             freeze_cjs_exports,
             cjs_requires,
             jsx_runtime_mod,
             injected_globals,
-        ) = match module_plan {
-            Some(p) => (
-                p.mod_id,
-                p.num_modules,
-                p.module_url,
-                p.imports,
-                p.exports,
-                p.static_deps,
-                p.dynamic_imports,
-                p.is_async,
-                p.is_cjs,
-                p.freeze_cjs_exports,
-                p.cjs_requires,
-                p.jsx_runtime_mod,
-                p.injected_globals,
-            ),
-            None => (
-                0,
-                0,
-                fallback_url,
-                HashMap::new(),
-                Vec::new(),
-                Vec::new(),
-                HashMap::new(),
-                false,
-                false,
-                false,
-                HashMap::new(),
-                None,
-                HashMap::new(),
-            ),
-        };
+        } = module_plan.unwrap_or_else(|| ModulePlan {
+            module_url: fallback_url,
+            ..ModulePlan::default()
+        });
         let (scoping, nodes) = semantic.into_scoping_and_nodes();
         let root = scoping.root_scope_id();
         let mut functions = vec![Unit::Script(program)];
@@ -441,6 +451,7 @@ impl<'a> Analysis<'a> {
         function_ids.insert(root, 0);
         let mut fn_names = FxHashMap::default();
         let mut non_constructors: FxHashSet<u16> = FxHashSet::default();
+        let mut method_spans = FxHashMap::default();
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::Function(f) if f.body.is_some() => {
@@ -453,6 +464,9 @@ impl<'a> Analysis<'a> {
                         functions.push(Unit::Function(f));
                         match nodes.parent_kind(node.id()) {
                             AstKind::MethodDefinition(m) => {
+                                if retain_text {
+                                    method_spans.insert(id, (m.span, m.r#static));
+                                }
                                 if m.kind == MethodDefinitionKind::Constructor {
                                     // Will be named after class in analyze_classes if available.
                                     fn_names.insert(id, "<ctor>".to_string());
@@ -473,6 +487,9 @@ impl<'a> Analysis<'a> {
                             AstKind::ObjectProperty(m) => {
                                 if m.method || m.kind != PropertyKind::Init {
                                     non_constructors.insert(id);
+                                    if retain_text {
+                                        method_spans.insert(id, (m.span, false));
+                                    }
                                 }
                                 if f.id.is_none()
                                     && let Some(k) = crate::aggregate::static_key(&m.key)
@@ -546,12 +563,16 @@ impl<'a> Analysis<'a> {
             class_ids: FxHashMap::default(),
             ctor_class: FxHashMap::default(),
             non_constructors,
+            method_spans,
             fn_class_ctx: FxHashMap::default(),
             obj_home_spans: FxHashSet::default(),
             fn_home_obj: FxHashMap::default(),
             immutable_fn_names: FxHashSet::default(),
             class_inner_refs: FxHashMap::default(),
             fn_new_target: FxHashMap::default(),
+            realm_bindings,
+            with_refs: FxHashMap::default(),
+            dynamic_import_hook: None,
             has_delete: nodes.iter().any(|n| {
                 matches!(
                     n.kind(),
@@ -582,7 +603,11 @@ impl<'a> Analysis<'a> {
             is_async_module: plan_is_async,
             uses_import_meta: false,
             has_module_default_synth: false,
+            cjs_main: None,
             is_cjs,
+            source_loader,
+            script_offsets: None,
+            packaged_location,
             freeze_cjs_exports,
             cjs_requires,
             jsx_runtime_mod,
@@ -592,6 +617,7 @@ impl<'a> Analysis<'a> {
             owned_synths_by_fn: Vec::new(),
             root_const_globals: Vec::new(),
             captured: FxHashSet::default(),
+            self_bindings: FxHashSet::default(),
             numeric: FxHashSet::default(),
             writes: FxHashMap::default(),
             all_refs: FxHashMap::default(),
@@ -602,13 +628,13 @@ impl<'a> Analysis<'a> {
             deferred_fn_decls: FxHashSet::default(),
             facts: Facts::default(),
             inline_leaves: FxHashMap::default(),
-            immutable_upvalues: FxHashSet::default(),
+            immutable_upvalues: crate::inline::ImmutableUpvalues::default(),
             atoms: Vec::new(),
         };
         result.register_static_blocks(&nodes)?;
         if !result.is_async_module
             && nodes.iter().any(|n| {
-                matches!(n.kind(), AstKind::AwaitExpression(_)) && result.owner(n.scope_id()) == 0
+                crate::modules::is_await(n.kind()) && result.owner(n.scope_id()) == 0
             })
         {
             result.is_async_module = true;
@@ -619,22 +645,20 @@ impl<'a> Analysis<'a> {
             }
             let scope = result.scoping.symbol_scope_id(symbol);
             let flags = result.scoping.symbol_flags(symbol);
-            let is_root_lexical =
-                scope == root && !flags.is_function_scoped_declaration() && !flags.is_function();
-            if is_module || result.is_async_module || scope != root || is_root_lexical {
+            let is_root_lexical = !flags.is_function_scoped_declaration() && !flags.is_function();
+            if is_module || result.is_async_module || scope != root || (is_root_lexical && !realm_bindings) {
                 result.owners.insert(symbol, result.owner(scope));
             }
         }
-        // A named expression needs its own cell, filled after NewClosure. That cell is
-        // created in the enclosing frame because the ISA has no LoadCurrentClosure.
+        // Named expressions fill their own cell after NewClosure. There is no LoadCurrentClosure.
         for node in nodes.iter() {
             if let AstKind::Function(f) = node.kind()
                 && f.r#type == FunctionType::FunctionExpression
                 && f.body.is_some()
                 && let Some(symbol) = f.id.as_ref().and_then(|id| id.symbol_id.get())
             {
-                let parent = result.owner(node.scope_id());
-                result.owners.insert(symbol, parent);
+                result.self_bindings.insert(symbol);
+                result.owners.insert(symbol, result.owner(node.scope_id()));
                 result.captured.insert(symbol);
                 result.capture(result.function_ids[&f.scope_id.get().unwrap()], symbol);
             }
@@ -657,6 +681,7 @@ impl<'a> Analysis<'a> {
             }
         }
         result.register_resumables(&nodes)?;
+        result.register_with_scopes(&nodes);
         for node in nodes.iter() {
             match node.kind() {
                 AstKind::Class(_) => {}
@@ -831,6 +856,10 @@ impl<'a> Analysis<'a> {
                     }
                 }
                 AstKind::ImportExpression(_) => {
+                    if import_parameter {
+                        result.add_synth(SynthId::ScriptImport, 0, false);
+                        result.capture_synth(result.owner(node.scope_id()), SynthId::ScriptImport);
+                    }
                     result
                         .atoms
                         .extend(["Promise", "reject", "TypeError"].map(str::to_string));
@@ -840,7 +869,7 @@ impl<'a> Analysis<'a> {
         }
         result.analyze_module_bindings(&nodes, raw_exports);
         result.analyze_classes(&nodes)?;
-        result.analyze_arguments(&nodes)?;
+        result.analyze_arguments(&nodes, cjs_wrapper)?;
         if result.functions.len() > u16::MAX as usize + 1 {
             return Err(CompileError::new("more than 65536 functions"));
         }
@@ -866,7 +895,7 @@ impl<'a> Analysis<'a> {
                 result.all_refs.entry(sym).or_default().push(Span::new(pos, pos + 1));
             }
         }
-        result.analyze_initialization(&nodes)?;
+        let initialized_aliases = result.analyze_initialization(&nodes)?;
         if !result.tdz.is_empty() || result.has_module_default_synth {
             result.atoms.push("ReferenceError".into());
         }
@@ -875,7 +904,7 @@ impl<'a> Analysis<'a> {
         // Seed index types before proving array accesses, then propagate the richer
         // call-result and length facts through accumulators.
         result.numeric = opt::number_locals(&result, &nodes);
-        result.facts = Facts::new(&result, &nodes);
+        result.facts = Facts::new(&result, &nodes, &initialized_aliases);
         if !result.facts.captured_numbers.is_empty() {
             result.captured.retain(|s| !result.facts.captured_numbers.contains_key(s));
             for captures in &mut result.upvalues {
@@ -1012,6 +1041,20 @@ impl<'a> Analysis<'a> {
             "default",
             "exports",
         ]);
+        if let Some(hook) = self.source_loader {
+            self.add_atoms([
+                hook,
+                "require",
+                "path",
+                "filename",
+                "deferImport",
+                "importFile",
+                "importMeta",
+            ]);
+        }
+        if let Some((hook, _)) = &self.packaged_location {
+            self.add_atoms([*hook, "filename", "path", "loaded"]);
+        }
         if self.is_cjs {
             self.add_synth(SynthId::CjsModule, 0, true);
             self.add_synth(SynthId::CjsExports, 0, true);
@@ -1061,17 +1104,24 @@ impl<'a> Analysis<'a> {
                         if f != 0 && self.injected_globals.contains_key(name) {
                             import_users.insert(f);
                         }
-                        if self.is_cjs && f != 0 {
-                            if name == "module" {
-                                cjs_mod_users.insert(f);
-                            } else if name == "exports" {
-                                cjs_exp_users.insert(f);
+                        if f != 0 {
+                            match self.cjs_binding(name) {
+                                Some(SynthId::ModulesArray) => {
+                                    import_users.insert(f);
+                                }
+                                Some(SynthId::CjsModule) => {
+                                    cjs_mod_users.insert(f);
+                                }
+                                Some(SynthId::CjsExports) => {
+                                    cjs_exp_users.insert(f);
+                                }
+                                _ => {}
                             }
                         }
                     }
                 }
                 AstKind::CallExpression(call)
-                    if self.cjs_requires.contains_key(&call.span.start) =>
+                    if self.cjs_requires.contains_key(&call.span) =>
                 {
                     let f = self.owner(node.scope_id());
                     if f != 0 {
@@ -1187,6 +1237,14 @@ impl<'a> Analysis<'a> {
             .and_then(|r| self.scoping.get_reference(r).symbol_id())
     }
 
+    // @ref LLP 0007.014#2.4 — each handler invocation owns its catch binding.
+    // Oxc also sets FunctionScopedVariable on simple catch parameters to permit
+    // a same-name var declaration. That bit does not extend their lifetime.
+    pub fn fresh_on_scope_entry(&self, symbol: SymbolId) -> bool {
+        let flags = self.scoping.symbol_flags(symbol);
+        flags.is_catch_variable() || !flags.is_function_scoped_declaration()
+    }
+
     pub fn is_cell(&self, symbol: SymbolId) -> bool {
         if self.is_elided_const(symbol) {
             return false;
@@ -1248,11 +1306,34 @@ impl<'a> Analysis<'a> {
             .is_some_and(|&cid| self.classes[cid as usize].has_heritage)
     }
 
+    // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — a script-private
+    // captured constant starts with an inaccessible marker. The initializing store
+    // replaces it. Forward the same marker through every direct capture. Array-backed
+    // spill slots, resumables and module exports keep their independent flag.
+    pub(crate) fn uses_initialization_marker(&self, symbol: SymbolId) -> bool {
+        self.needs_tdz(symbol)
+            && !self.is_module
+            && !self.is_cjs
+            && !self.realm_bindings
+            && self.scoping.symbol_scope_id(symbol) == self.scoping.root_scope_id()
+            && self.scoping.symbol_flags(symbol).is_const_variable()
+            && self.owners.get(&symbol) == Some(&0)
+            && self.is_cell(symbol)
+            && !self.array_boxed_cells.contains(&symbol)
+            && !self.resumable.contains_key(&0)
+            && !self.exported_local_syms.contains(&symbol)
+    }
+
     pub fn needs_tdz(&self, symbol: SymbolId) -> bool {
         self.tdz.contains(&symbol)
     }
 
-    pub(crate) fn compute_tdz(&mut self, nodes: &oxc_semantic::AstNodes<'a>, earliest: &[u32]) {
+    pub(crate) fn compute_tdz(
+        &mut self,
+        nodes: &oxc_semantic::AstNodes<'a>,
+        earliest: &[u32],
+        parents: &[Option<u16>],
+    ) {
         let root = self.scoping.root_scope_id();
         fn collect_pat_syms(pat: &BindingPattern<'_>, out: &mut Vec<SymbolId>) {
             match pat {
@@ -1324,117 +1405,51 @@ impl<'a> Analysis<'a> {
                 _ => {}
             }
         }
-        let mut root_promotions = Vec::new();
         for (symbol, (init_done_pos, in_switch, in_fn_body)) in decl_info {
-            let scope = self.scoping.symbol_scope_id(symbol);
-            if scope == root {
-                let mut needs = self.module_exports.iter().any(|(e, _)| {
-                    matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol)
-                });
-                if !needs {
-                    for r in self.scoping.get_resolved_references(symbol) {
-                        let r_span = nodes.kind(r.node_id()).span();
-                        let r_fn = self.owner(r.scope_id());
-                        if r_fn == 0 {
-                            if r_span.start < init_done_pos {
-                                needs = true;
-                                break;
-                            }
-                        } else if let Unit::Function(f) = self.functions[r_fn as usize]
-                            && let Some(fn_sym) = f.id.as_ref().and_then(|id| id.symbol_id.get())
-                            && self
-                                .all_refs
-                                .get(&fn_sym)
-                                .is_some_and(|refs| refs.iter().any(|s| s.start < init_done_pos))
-                        {
-                            needs = true;
-                            break;
-                        } else if match self.functions[r_fn as usize] {
-                            Unit::Arrow(f) => f.span.start < init_done_pos,
-                            Unit::Function(f) => f.span.start < init_done_pos,
-                            _ => false,
-                        } {
-                            needs = true;
-                            break;
-                        }
-                    }
-                }
-                if needs {
-                    if !self.owners.contains_key(&symbol) {
-                        root_promotions.push(symbol);
-                    }
-                    self.tdz.insert(symbol);
-                    if !in_switch {
-                        self.tdz_init_done.insert(symbol, init_done_pos);
-                    }
-                }
-                continue;
-            }
+            // Classic global bindings maintain their TDZ across separate script entries.
             let Some(&owner) = self.owners.get(&symbol) else {
                 continue;
             };
-            let mut needs = self.module_exports.iter().any(|(e, _)| {
-                matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol)
-            });
-            for r in self.scoping.get_resolved_references(symbol) {
-                if in_switch {
-                    needs = true;
-                    break;
-                }
-                let r_span = nodes.kind(r.node_id()).span();
-                let r_fn = self.owner(r.scope_id());
-                if r_fn == owner {
-                    if r_span.start < init_done_pos {
-                        needs = true;
-                        break;
+            let in_root = self.scoping.symbol_scope_id(symbol) == root;
+            let exported = self
+                .module_exports
+                .iter()
+                .any(|(e, _)| matches!(e, ModuleExport::Local { symbol: s, .. } if *s == symbol));
+            let needs = exported
+                || self.scoping.get_resolved_references(symbol).any(|r| {
+                    if in_switch {
+                        return true;
                     }
-                } else {
-                    let mut cur = r_fn;
-                    while cur != owner {
-                        let before_or_hoisted = match self.functions[cur as usize] {
-                            Unit::Function(f) => {
-                                f.span.start < init_done_pos
-                                    || (f.r#type == FunctionType::FunctionDeclaration
-                                        && (!in_fn_body || earliest[cur as usize] < init_done_pos))
-                            }
-                            Unit::Arrow(f) => f.span.start < init_done_pos,
-                            _ => true,
-                        };
-                        if before_or_hoisted {
-                            needs = true;
-                            break;
-                        }
-                        let fn_scope = match self.functions[cur as usize] {
-                            Unit::Function(f) => f.scope_id.get().unwrap(),
-                            Unit::Arrow(f) => f.scope_id.get().unwrap(),
-                            _ => break,
-                        };
-                        cur = self.owner(self.scoping.scope_parent_id(fn_scope).unwrap());
+                    let pos = nodes.kind(r.node_id()).span().start;
+                    let reader = self.owner(r.scope_id());
+                    if reader == owner {
+                        return pos < init_done_pos;
                     }
-                    if needs {
-                        break;
+                    if self.class_inner_refs.contains_key(&pos) {
+                        return false;
                     }
-                }
-            }
+                    // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — a
+                    // transitive caller can reach the reader before its declaration. Zero
+                    // includes both an externally callable declaration and a use at byte 0.
+                    let Some(child) = crate::const_prop::direct_child_unit(parents, reader, owner)
+                    else {
+                        return true;
+                    };
+                    if let Unit::Function(f) = self.functions[child as usize]
+                        && f.r#type == FunctionType::FunctionDeclaration
+                    {
+                        // Nested declarations can close over a later local class or
+                        // block binding. Keep its guard even if the first named use is later.
+                        return (!in_root && (!in_fn_body || f.span.start < init_done_pos))
+                            || earliest[child as usize] < init_done_pos;
+                    }
+                    self.non_hoisted_unit_span(child)
+                        .is_none_or(|span| span.start < init_done_pos)
+                });
             if needs {
                 self.tdz.insert(symbol);
                 if !in_switch {
                     self.tdz_init_done.insert(symbol, init_done_pos);
-                }
-            }
-        }
-        for symbol in root_promotions {
-            self.owners.insert(symbol, 0);
-            let ref_scopes = self
-                .scoping
-                .get_resolved_references(symbol)
-                .map(|r| r.scope_id())
-                .collect::<Vec<_>>();
-            for s in ref_scopes {
-                let func = self.owner(s);
-                if func != 0 {
-                    self.captured.insert(symbol);
-                    self.capture(func, symbol);
                 }
             }
         }

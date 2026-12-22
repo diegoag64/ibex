@@ -44,6 +44,10 @@ fn failed_test(code: &[DecodedInst], start: usize, reg: u8) -> Option<(u16, usiz
             return None;
         }
         at = code.iter().position(|x| x.pc == target)?;
+        // Jump threading can bypass the redundant test of the same false result.
+        if !matches!(code[at].op, Op::JFalse { .. }) {
+            break;
+        }
     }
     Some((atom, at))
 }
@@ -148,10 +152,14 @@ pub(super) fn select(
         return None;
     }
     let (a, next) = failed_test(&ops, 2, reg)?;
-    if !matches!(ops[next].op,Op::JTrue{cond,..} if cond==reg) {
-        return None;
-    }
-    let (b, end) = failed_test(&ops, next + 1, reg)?;
+    // @ref LLP 0032.002#2.4 — a threaded false path can also skip the
+    // disjunction's untaken true branch, landing directly at the next test.
+    let next = match ops[next].op {
+        Op::JTrue { cond, .. } if cond == reg => next + 1,
+        Op::GetGlobalById { .. } => next,
+        _ => return None,
+    };
+    let (b, end) = failed_test(&ops, next, reg)?;
     if ops[end].op != Op::Ret(reg) {
         return None;
     }

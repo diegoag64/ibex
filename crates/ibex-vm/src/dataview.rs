@@ -191,6 +191,7 @@ pub fn init_dataview_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("getUint16", BuiltinId::DataViewGetUint16),
         ("getInt32", BuiltinId::DataViewGetInt32),
         ("getUint32", BuiltinId::DataViewGetUint32),
+        ("getFloat16", BuiltinId::DataViewGetFloat16),
         ("getFloat32", BuiltinId::DataViewGetFloat32),
         ("getFloat64", BuiltinId::DataViewGetFloat64),
         ("getBigInt64", BuiltinId::DataViewGetBigInt64),
@@ -201,6 +202,7 @@ pub fn init_dataview_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("setUint16", BuiltinId::DataViewSetUint16),
         ("setInt32", BuiltinId::DataViewSetInt32),
         ("setUint32", BuiltinId::DataViewSetUint32),
+        ("setFloat16", BuiltinId::DataViewSetFloat16),
         ("setFloat32", BuiltinId::DataViewSetFloat32),
         ("setFloat64", BuiltinId::DataViewSetFloat64),
         ("setBigInt64", BuiltinId::DataViewSetBigInt64),
@@ -488,6 +490,7 @@ pub fn dispatch_dataview(
         | BuiltinId::DataViewGetUint16
         | BuiltinId::DataViewGetInt32
         | BuiltinId::DataViewGetUint32
+        | BuiltinId::DataViewGetFloat16
         | BuiltinId::DataViewGetFloat32
         | BuiltinId::DataViewGetFloat64
         | BuiltinId::DataViewGetBigInt64
@@ -511,7 +514,7 @@ pub fn dispatch_dataview(
             let (ab_ptr, view_off, view_len) = require_dataview(scope.vm(), this_v)?;
             let elem_size = match id {
                 BuiltinId::DataViewGetInt8 | BuiltinId::DataViewGetUint8 => 1,
-                BuiltinId::DataViewGetInt16 | BuiltinId::DataViewGetUint16 => 2,
+                BuiltinId::DataViewGetInt16 | BuiltinId::DataViewGetUint16 | BuiltinId::DataViewGetFloat16 => 2,
                 BuiltinId::DataViewGetInt32
                 | BuiltinId::DataViewGetUint32
                 | BuiltinId::DataViewGetFloat32 => 4,
@@ -544,10 +547,15 @@ pub fn dispatch_dataview(
                     let v = if le { i16::from_le_bytes(b) } else { i16::from_be_bytes(b) };
                     Ok(Value::from_f64(v as f64))
                 }
-                BuiltinId::DataViewGetUint16 => {
+                BuiltinId::DataViewGetUint16 | BuiltinId::DataViewGetFloat16 => {
                     let b = [raw[0], raw[1]];
                     let v = if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
-                    Ok(Value::from_f64(v as f64))
+                    let n = if id == BuiltinId::DataViewGetFloat16 {
+                        crate::typed_array::half::unpack(v)
+                    } else {
+                        f64::from(v)
+                    };
+                    Ok(Value::from_f64(n))
                 }
                 BuiltinId::DataViewGetInt32 => {
                     let b = [raw[0], raw[1], raw[2], raw[3]];
@@ -587,6 +595,7 @@ pub fn dispatch_dataview(
         | BuiltinId::DataViewSetUint16
         | BuiltinId::DataViewSetInt32
         | BuiltinId::DataViewSetUint32
+        | BuiltinId::DataViewSetFloat16
         | BuiltinId::DataViewSetFloat32
         | BuiltinId::DataViewSetFloat64
         | BuiltinId::DataViewSetBigInt64
@@ -623,7 +632,7 @@ pub fn dispatch_dataview(
             let (ab_ptr, view_off, view_len) = require_dataview(scope.vm(), this_v)?;
             let elem_size = match id {
                 BuiltinId::DataViewSetInt8 | BuiltinId::DataViewSetUint8 => 1,
-                BuiltinId::DataViewSetInt16 | BuiltinId::DataViewSetUint16 => 2,
+                BuiltinId::DataViewSetInt16 | BuiltinId::DataViewSetUint16 | BuiltinId::DataViewSetFloat16 => 2,
                 BuiltinId::DataViewSetInt32
                 | BuiltinId::DataViewSetUint32
                 | BuiltinId::DataViewSetFloat32 => 4,
@@ -637,8 +646,12 @@ pub fn dispatch_dataview(
                     let v = to_int32(num_v) as i16;
                     raw[..2].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
                 }
-                BuiltinId::DataViewSetUint16 => {
-                    let v = to_int32(num_v) as u16;
+                BuiltinId::DataViewSetUint16 | BuiltinId::DataViewSetFloat16 => {
+                    let v = if id == BuiltinId::DataViewSetFloat16 {
+                        crate::typed_array::half::pack(num_v)
+                    } else {
+                        to_int32(num_v) as u16
+                    };
                     raw[..2].copy_from_slice(&if le { v.to_le_bytes() } else { v.to_be_bytes() });
                 }
                 BuiltinId::DataViewSetInt32 => {

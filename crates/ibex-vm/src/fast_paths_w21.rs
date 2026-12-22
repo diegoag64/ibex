@@ -510,24 +510,6 @@ pub(crate) fn build_regexp_fast_entry_w21(
         };
     }
 
-    // Kind 20: React RichText capturing split `/(`[^`]+`|#INC-\d+)/g`
-    if !multiline
-        && !ignore_case
-        && !unicode
-        && (c.flags & (crate::regexp::FLAG_Y | crate::regexp::FLAG_D)) == 0
-        && c.dfa.as_ref().is_some_and(|d| d.full_cap1 && d.exact_end && !d.anchored_start)
-        && c.source == r"(`[^`]+`|#INC-\d+)"
-    {
-        return RegExpFastEntry {
-            mask_lo: 0,
-            mask_hi: 0,
-            kind: 20,
-            flat_replace: 0,
-            aux: 0,
-            lit_ptr: core::ptr::null(),
-        };
-    }
-
     // Kind 15: `^[-+]?0x[a-fA-F0-9]+$` (`hexRegex` in fast-xml-parser `toNumber`!).
     // Ops: `[Save(0), AnchorStart, Split(3, 4), Class(sign), LitBytes("0x"), GreedyClass/PossessiveClass(hex, 1), AnchorEnd, Save(1), Match]`.
     if !multiline
@@ -629,6 +611,12 @@ pub(crate) fn build_regexp_fast_entry_w21(
 pub unsafe extern "C" fn ibex_slow_throw_proxy_set_falsy(state: *mut VmState) {
     let mut vm_guard = unsafe { crate::slow::vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
+    // @ref LLP 0019.003#6-source-loader — the trap has run once. Only
+    // the restored caller determines whether a false result throws.
+    #[cfg(feature = "host-source-text")]
+    if crate::slow::non_strict_source(vm) {
+        return;
+    }
     let err = vm.make_type_error("'set' on proxy: trap returned falsish");
     vm.record_throw(err);
 }
@@ -1136,7 +1124,7 @@ mod tests {
                 attrOut.push([am[0], am[1], am[3] ?? am[4] ?? null, am.index]);
             }
 
-            // 5. Kind 20: React RichText capturing split
+            // 5. Capturing split with a whole-match DFA
             const splitRes = "Fix `parser` on #INC-42 and `gc`!".split(/(`[^`]+`|#INC-\d+)/g);
 
             // 6. Set.prototype.forEach & Map.prototype.forEach (empty + populated + thisArg + clear)

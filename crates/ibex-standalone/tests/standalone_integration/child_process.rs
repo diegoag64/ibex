@@ -56,7 +56,7 @@ fn windows_child_preserves_explicit_systemroot_spelling() {
     let src = r#"
 const cp = globalThis.__ibex_node_modules["node:child_process"];
 const env = { SYSTEMROOT: process.argv[2] };
-const args = ["-e", "console.log(process.env.SYSTEMROOT)"];
+const args = ["--allow-env=SYSTEMROOT", "-e", "console.log(process.env.SYSTEMROOT)"];
 globalThis.__test_out = cp.execFileSync(process.argv[1], args, { env, encoding: "utf8" }).trim();
 "#;
     let argv = vec![
@@ -74,7 +74,7 @@ fn windows_child_keeps_distinct_unicode_names() {
 const cp = globalThis.__ibex_node_modules["node:child_process"];
 const env = { "IBEX_STRA\u00dfe": "first", IBEX_STRASSE: "second" };
 const script = "console.log(process.env['IBEX_STRA\\u00dfe'], process.env.IBEX_STRASSE)";
-globalThis.__test_out = cp.execFileSync(process.argv[1], ["-e", script], { env, encoding: "utf8" }).trim();
+globalThis.__test_out = cp.execFileSync(process.argv[1], ["--allow-env=IBEX_STRA\u00dfe", "--allow-env=IBEX_STRASSE", "-e", script], { env, encoding: "utf8" }).trim();
 "#;
     let (out, _) = run_cli_js(src, vec!["ibex".into(), env!("CARGO_BIN_EXE_ibex").into()]);
     assert_eq!(out, "first second");

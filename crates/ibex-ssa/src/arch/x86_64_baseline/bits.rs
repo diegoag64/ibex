@@ -36,6 +36,17 @@ pub(super) fn select(
                 dst,
                 vm.unpack_small_value(forward::sample_upval(vm, module, closure, idx)?),
             ),
+            Op::GetUpvals { dst, start, count } => {
+                for i in 0..count {
+                    let uv = forward::sample_upval(vm, module, closure, start.checked_add(i)?)?;
+                    samples[usize::from(dst.checked_add(i)?)] = Some(vm.unpack_small_value(uv));
+                }
+                continue;
+            }
+            Op::Mov { dst, src } => {
+                samples[dst as usize] = samples[src as usize];
+                continue;
+            }
             Op::LoadCell { dst, cell } => (dst, forward::sample_cell(vm, samples[cell as usize]?)?),
             Op::GetByIdx { dst, obj, idx } => {
                 let ptr = is_array_cell(vm, samples[obj as usize]?)?;

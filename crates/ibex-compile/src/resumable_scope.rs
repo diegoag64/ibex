@@ -83,6 +83,9 @@ impl<'a> Analysis<'a> {
                 needs_driver.insert(owner);
             }
             match node.kind() {
+                AstKind::VariableDeclaration(d) if d.kind.is_using() => {
+                    needs_spill_set.insert(owner);
+                }
                 AstKind::TryStatement(t) if t.finalizer.is_some() => {
                     needs_spill_set.insert(owner);
                 }
@@ -306,10 +309,13 @@ impl<'a> Analysis<'a> {
                 if !driver_uvs.contains(&sym) {
                     driver_uvs.push(sym);
                 }
-                // Any block/loop-scoped `let`/`const` owned by a resumable function that is
+                // Each block, loop or catch binding owned by a resumable function that is
                 // captured by a nested closure needs a per-iteration box-in-cell so each loop
                 // iteration captures its own fresh binding without mutating the driver's upval.
-                if !self.scoping.symbol_flags(sym).is_function_scoped_declaration()
+                // Named expressions already allocate a fresh recursion cell in Lower::closure.
+                // Preserve that representation across suspension and nested captures.
+                if !self.self_bindings.contains(&sym)
+                    && self.fresh_on_scope_entry(sym)
                     && self.upvalues.iter().enumerate().any(|(fid, uvs)| {
                         fid != outer_id as usize
                             && fid != driver_id as usize

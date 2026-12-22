@@ -1088,7 +1088,9 @@ print(total);
     // Verify Rust record_regexp_ctor_cache and C regexp_ctor_lookup stay in lockstep on
     // both BID_REGEXP_CTOR (170) and BID_REGEXP_LIT_TEST (410) slow-path calls:
     // ~148 unique literals + 72 dynamic nursery RegExp(...) calls across ~8,100 lookups
-    // (288 RegExpLitTest calls on 4 fast literals -> 4..8 cold/post-GC slow calls).
+    // (288 RegExpLitTest calls on 4 fast literals). The cache hashes string heap addresses,
+    // so the miss count moves with boot heap layout: 8..55 measured across 12 layouts. A
+    // Rust/C hash mismatch sends all 288 calls slow, so 100 still catches it.
     let ctor_slow = vm.slow_stats.builtin_ids.get(&170).copied().unwrap_or(0);
     let lit_test_slow = vm.slow_stats.builtin_ids.get(&410).copied().unwrap_or(0);
     assert!(
@@ -1096,7 +1098,7 @@ print(total);
         "unexpected BID_REGEXP_CTOR (170) slow-path calls: {ctor_slow}"
     );
     assert!(
-        lit_test_slow > 0 && lit_test_slow < 50,
+        lit_test_slow > 0 && lit_test_slow < 100,
         "unexpected BID_REGEXP_LIT_TEST (410) slow-path calls: {lit_test_slow}"
     );
 
@@ -1331,5 +1333,51 @@ fn array_traversal_accounts_for_the_outer_backedge_after_borrowing() {
             Ok(RunOutcome::Completed(_))
         ));
         assert_eq!((vm.fuel_spent(), vm.fuel_remaining()), (1025, 1));
+    }
+}
+
+// @ref LLP 0007.019#2.5 — preserve the saved target across argument effects.
+#[test]
+fn saved_array_calls_recheck_the_receiver_and_preserve_the_callee() {
+    let src = r#"
+        "use strict";
+        function append(a, make) { return a.push(make()); }
+        function invoke(f, v) { return f(v); }
+        const a = [1, 2, 3];
+        a.pop();
+        const saved = append(a, () => {
+            Object.defineProperty(a, "push", {value: () => -7, configurable: true});
+            return -0;
+        });
+        const replaced = append(a, () => 5);
+        const b = ["x", "y"];
+        b.pop();
+        const item = {key: 17};
+        const added = append(b, () => item);
+        const other = [];
+        Object.defineProperty(b, "push", {value: Array.prototype.push.bind(other, 6)});
+        const bound = append(b, () => 9);
+        let failed = 0;
+        const locked = [4, 5];
+        locked.pop();
+        try { append(locked, () => { Object.freeze(locked); return 6; }); }
+        catch (e) { if (e instanceof TypeError) failed++; }
+        const pair = Proxy.revocable([], {});
+        const check = Array.isArray;
+        const active = invoke(check, pair.proxy);
+        pair.revoke();
+        try { invoke(check, pair.proxy); }
+        catch (e) { if (e instanceof TypeError) failed++; }
+        print([saved, Object.is(a[2], -0), replaced, added, b[1] === item, bound,
+               other.join(","), locked.length, failed, active, invoke(check, b),
+               invoke(check.bind(null, 42), b)].join("|"));
+    "#;
+    let expected = "3|true|-7|2|true|2|6,9|1|2|true|true|false";
+    let ibc = compile_js(src);
+    for lockdown in [true, false] {
+        let normal = run_vm(&ibc, false, lockdown);
+        assert_eq!(normal.0, expected);
+        assert_eq!(run_vm(&ibc, true, lockdown), normal);
+        assert_eq!(run_vm_stepped(&ibc, 1, lockdown), normal);
     }
 }

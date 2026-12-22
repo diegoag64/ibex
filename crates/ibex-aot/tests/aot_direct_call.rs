@@ -5,14 +5,22 @@
 //! @ref LLP 0021.000#3-acceptance-criteria--verification-gates — numeric twins & call-leaf loop tests
 //! @ref LLP 0021.003#3-acceptance-criteria--verification-gates — optimize_size binary test
 
+#[path = "aot_direct_call/collection.rs"]
+mod collection;
 #[path = "aot_direct_call/closure_guard.rs"]
 mod closure_guard;
 #[path = "aot_direct_call/proxy_calls.rs"]
 mod proxy_calls;
+#[path = "aot_direct_call/recursive_literals.rs"]
+mod recursive_literals;
 #[path = "aot_direct_call/records.rs"]
 mod records;
 #[path = "aot_direct_call/fields.rs"]
 mod fields;
+#[path = "aot_direct_call/typed_functions.rs"]
+mod typed_functions;
+#[path = "aot_direct_call/method_graphs.rs"]
+mod method_graphs;
 
 use ibex_aot::{
     CompileAotOptions, EmitOptions, analyze_module_report, compile_aot_binary,
@@ -341,6 +349,58 @@ fn call_leaf_loop_direct_method_arity_and_step_fuel_parity() {
 }
 
 #[test]
+fn call_leaf_loop_checks_the_lexical_target_only_on_entry() {
+    let ibc = compile_ts(r#"
+        const keep: any[] = [];
+        function init(f: any) {
+            console.log(sum(0));
+            try { sum(20); } catch (e: any) { console.log(e.name); }
+            keep.push(f);
+            return keep[0];
+        }
+        const value = init(function () { return 4; });
+        function sum(n: number) {
+            let s = 0;
+            for (let i = 0; i < n; i++) s += value();
+            return s;
+        }
+        console.log(sum(20));
+    "#);
+    assert_eq!(run_interpreted(&ibc).0, "0\nReferenceError\n80");
+    check_chunks(&ibc, "call_leaf", 1, true);
+}
+
+#[test]
+fn call_leaf_loop_rejects_variant_markers_and_other_control_edges() {
+    use ibex_aot::analyze::{DecodedOp::*, Inst};
+    use ibex_aot::loop_opt::detect_counted_loops;
+    use ibex_bc::spec::ERROR_KIND_REFERENCE;
+    use std::collections::BTreeSet;
+
+    let accepts = |marker, ready, labels: &[usize]| {
+        let ops = [
+            Mov { dst: 3, src: 2 },
+            JStrictNeq { a: 4, b: marker, target: ready },
+            ThrowError { kind: ERROR_KIND_REFERENCE, msg: 0 },
+            Call0 { dst: 6, callee: 4 },
+            Add { dst: 2, a: 3, b: 6 },
+            IncAndJLessN { ra: 0, rb: 1, target: 0 },
+        ];
+        let body: Vec<_> = ops.into_iter().enumerate()
+            .map(|(pc, op)| Inst { pc, len: 1, op })
+            .collect();
+        let mut labels = BTreeSet::from_iter(labels.iter().copied());
+        detect_counted_loops(&body, &mut labels).contains_key(&0)
+    };
+    assert!(accepts(5, 3, &[0, 3]));
+    for marker in [0, 1, 2, 3, 4, 6] {
+        assert!(!accepts(marker, 3, &[0, 3]));
+    }
+    assert!(!accepts(5, 4, &[0, 4]));
+    assert!(!accepts(5, 3, &[0, 2, 3]));
+}
+
+#[test]
 fn int64_loops_entry_proven_twins_and_global_call_leaf_parity() {
     // @ref LLP 0021.004#4-verification--acceptance-gates-same-host-apple-silicon — adversarial parity
     let rt = ensure_aot_rt_lib();
@@ -551,7 +611,7 @@ fn direct_args_arity_boundaries_frame_backed_gc_exceptions_and_fuel_resume() {
 }
 
 #[test]
-fn numeric_runs_guard_both_sides_of_calls_and_preserve_effects() {
+fn numeric_runs_guard_calls_and_scalar_entries_and_preserve_effects() {
     let ibc = compile_ts(
         r#"
         function normalize(root, x, y, z, u, v, w) {
@@ -567,6 +627,14 @@ fn numeric_runs_guard_both_sides_of_calls_and_preserve_effects() {
         function both(op,a,b,c,d,e,f) {
           let x=a*b + b*c, y=d*e + e*f;
           return op(y)+x;
+        }
+        function squared(a,b,c,d) {
+          let x=a-b, y=c-d, p=x*x, q=y*y;
+          return (p+q+x*y)/(x+y);
+        }
+        function exceeds(a,b,c,d) {
+          let x=a-b, y=c-d, p=x*x, q=y*y;
+          return (p+q+x*y)/(x+y)>3;
         }
         function negative(x){ return -1; }
         function echo(x){ print("input "+x); return x; }
@@ -588,15 +656,19 @@ fn numeric_runs_guard_both_sides_of_calls_and_preserve_effects() {
         print(normalize(boxed,2,3,4,5,6,7));
         try {combined(1,2,3,4,5,{valueOf(){trace+="t";throw 7;}});}catch(e){trace+=e;}
         try {combined(1,2,3,4,5,6n);}catch(e){trace+=e.name;}
+        print(squared(3,1,7,2));
+        print(exceeds(3,1,7,2));
+        print(squared(10n,4n,1n,1n));
+        print(squared(first,late,3,1));
         print(trace);
     "#,
     );
     let code = ibex_aot::emit_c_module(&ibc).unwrap();
-    // Two independent guards around root, one each in combined, diff and both.
-    assert_eq!(code.matches("/* numeric run */").count(), 5);
+    // Five call-adjacent guards and one entry guard in each scalar leaf.
+    assert_eq!(code.matches("/* numeric run */").count(), 7);
     let (expected, fuel) = run_interpreted(&ibc);
     assert!(expected.contains("input 50\n58\n-Infinity"));
-    assert!(expected.ends_with("flbvvvt7TypeError"));
+    assert!(expected.ends_with("flbvvvt7TypeErrorfl"));
     let dir = TempDir::new("numeric_runs");
     let bin = dir.path().join("runs").with_extension(EXE_EXTENSION);
     for ubsan in [false, true] {
@@ -659,6 +731,10 @@ fn check_chunks(ibc: &[u8], kind: &str, count: usize, lockdown: bool) {
         .filter(|lp| lp.kind == kind)
         .count();
     assert_eq!(matches, count);
+    check_stepped_parity(ibc, kind, lockdown);
+}
+
+fn check_stepped_parity(ibc: &[u8], kind: &str, lockdown: bool) {
     let (expected, fuel) = interpret_with_lockdown(ibc, lockdown);
     let dir = TempDir::new(kind);
     let bin = dir.path().join(kind).with_extension(EXE_EXTENSION);
@@ -716,6 +792,7 @@ fn external_caller_can_emit_a_single_function_without_a_prepared_module() {
         num_leaves: &[],
         numeric_twins: &[],
         selective_mode: false,
+        graph_roots: Default::default(),
     };
     let mut out = String::new();
     ibex_aot::emit::emit_function(&mut out, &view, &fa, "external", &[], false, &hints, None);
@@ -1297,9 +1374,7 @@ console.log(
     let c_src = emit_c_module_with_options(&ibc, &emit_opts).unwrap();
 
     let extract_fn = |fid: u32| -> &str {
-        let sig = format!(
-            "IBEX_AOT_FN_LINK int32_t ibex_aot_fn_{fid}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{"
-        );
+        let sig = format!("int32_t ibex_aot_fn_{fid}_body(VmState");
         let start = c_src.find(&sig).unwrap_or_else(|| panic!("missing fn#{fid}"));
         let rest = &c_src[start..];
         let end = rest[sig.len()..]

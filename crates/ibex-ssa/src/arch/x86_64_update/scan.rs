@@ -6,18 +6,11 @@ use crate::abi::*;
 use crate::arch::Label;
 use crate::arch::x86_64::{F_SCR0, R_CAGE, R_VM, SCR0, SCR1, SCR2, SCR3, X64Emitter};
 use crate::arch::x86_64_enc::{Cc, Gpr::*, X64Asm};
-use crate::arch::x86_64_ring::{branch, forward, live, number};
+use crate::arch::x86_64_ring::{branch, forward, live};
 use crate::hir::{CmpOp, HirFunction, HirInst, HirOp::*, NumBinOp, Terminator, ValId};
 use affine::Affine;
 
-#[derive(Clone, Debug, PartialEq)]
-struct Field {
-    exact: Option<u32>,
-    overflow: bool,
-    shape: u32,
-    cap: u16,
-    slot: u16,
-}
+use crate::arch::copy_walk::{self, Link as Field, Walk};
 
 #[derive(Clone, Debug)]
 pub(super) struct Scan {
@@ -34,31 +27,6 @@ pub(super) struct Scan {
     second: Option<(Vec<u8>, i32, Option<Affine>)>,
 }
 
-// No live instruction may intervene between the guards, reads and charges.
-// The sole write is to an ordinary object. Exclude even a potential alias
-// with any link in the path from this to the array.
-fn field(guard: &HirInst, read: &HirInst, base: ValId, written_shape: u32) -> Option<Field> {
-    let GuardObjShape {
-        val,
-        shape_id: shape,
-        min_inline_cap: cap,
-        ..
-    } = guard.op
-    else {
-        return None;
-    };
-    let LoadObjSlot { obj, slot } = read.op else {
-        return None;
-    };
-    (val == base && obj == guard.val && slot < cap && shape != written_shape).then_some(Field {
-        exact: None,
-        overflow: false,
-        shape,
-        cap,
-        slot,
-    })
-}
-
 pub(super) fn select(
     h: &HirFunction,
     site: ValId,
@@ -66,121 +34,20 @@ pub(super) fn select(
     method_epoch: u32,
     relay: Option<Relay>,
 ) -> Option<Scan> {
-    let entry = &h.blocks[0];
-    let mut it = live(h, entry);
-    let this = it.next()?;
-    let init = it.next()?;
-    if !matches!(this.op, LoadThis)
-        || !number(h, init.val, 0.)
-        || std::env::var_os("IBEX_JIT_NO_UPDATE_SCAN").is_some()
-    {
-        return None;
-    }
-
-    let bi = forward(&mut it, entry, &[init.val])?;
-    let head = &h.blocks[bi];
-    let &[index] = head.params.as_slice() else {
-        return None;
-    };
-    if bi == 0 || head.preds.len() != 2 {
-        return None;
-    }
-    let mut it = live(h, head);
-    let GuardProtoEpoch {
-        expected: epoch, ..
-    } = it.next()?.op
-    else {
-        return None;
-    };
-    if method_epoch != epoch {
-        return None;
-    }
-    let first = it.next()?;
-    let path = &h.blocks[forward(&mut it, head, &[])?];
-    let mut it = live(h, path);
-    let read = it.next()?;
-    let mut fields = vec![field(first, read, this.val, written_shape)?];
-    let mut base = read.val;
-    let arr = loop {
-        let guard = it.next()?;
-        if matches!(guard.op, GuardPackedValuesArr {val,..} if val == base) {
-            break guard.val;
-        }
-        let read = it.next()?;
-        fields.push(field(guard, read, base, written_shape)?);
-        base = read.val;
-    };
-    let len = it.next()?;
-    let size = it.next()?;
-    let ChargeCallFuel {
-        count: size_ticks, ..
-    } = it.next()?.op
-    else {
-        return None;
-    };
-    if !matches!(len.op,ArrOrTaLen(a) if a == arr) || !matches!(size.op,I32ToF64(v) if v == len.val)
-    {
-        return None;
-    }
-    let test = &h.blocks[forward(&mut it, path, &[size.val])?];
-    let &[limit] = test.params.as_slice() else {
-        return None;
-    };
-    let mut it = live(h, test);
-    let cmp = it.next()?;
-    if !matches!(cmp.op, F64Cmp {op:CmpOp::Lt,a,b} if a == index && b == limit)
-        || it.next().is_some()
-    {
-        return None;
-    }
-    let (body, _) = branch(h, test, cmp)?;
-    let body = &h.blocks[body];
-    let get = &h.blocks[forward(&mut live(h, body), body, &[])?];
-    let mut it = live(h, get);
-    let checked = it.next()?;
-    let item = it.next()?;
-    let ChargeCallFuel {
-        count: get_ticks, ..
-    } = it.next()?.op
-    else {
-        return None;
-    };
-    if !matches!(checked.op, GuardIndex {val,..} if val == index)
-        || !matches!(item.op, LoadPackedValuesElem {arr:a,idx,..} if a == arr && idx == checked.val)
-    {
-        return None;
-    }
-    let work = &h.blocks[forward(&mut it, get, &[item.val])?];
-    let &[object] = work.params.as_slice() else {
-        return None;
-    };
-    let mut it = live(h, work);
-    let call = it.next()?;
-    let one = it.next()?;
-    let next = it.next()?;
-    if call.val != site
-        || !matches!(call.op, CallProp {obj,ref args,..} if obj == object && args.is_empty())
-        || !number(h, one.val, 1.)
-        || !matches!(next.op,F64Bin {op:NumBinOp::Add,a,b} if a == index && b == one.val)
-        || !matches!(it.next()?.op, FuelCheck { .. })
-        || it.next().is_some()
-        || !matches!(&work.term,Terminator::Jump {target,args,is_backedge:true}
-            if target.0 as usize == bi && args.as_slice() == [next.val])
-    {
-        return None;
-    }
+    let Walk { index, receiver, header, fields, overhead } =
+        copy_walk::select(h, site, written_shape, method_epoch)?;
     Some(Scan {
         empty: None,
         written: written_shape,
         relay,
         hoist: None,
         index,
-        receiver: this.val,
-        header: bi,
+        receiver,
+        header,
         affine: None,
         second: None,
         fields,
-        overhead: i32::from(size_ticks) + i32::from(get_ticks) + 1,
+        overhead,
     })
 }
 

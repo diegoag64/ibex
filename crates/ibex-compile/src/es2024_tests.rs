@@ -406,6 +406,35 @@ fn for_of_protocol_close_and_iteration_bindings() {
 }
 
 #[test]
+fn for_await_resumes_the_pending_completion_after_closing() {
+    check(
+        r#"
+        async function benchMain() {
+          const log = [];
+          async function* values() {
+            try { yield 1; yield 2; }
+            finally { await 0; log.push('close'); }
+          }
+          async function first() {
+            for await (const n of values()) return n;
+            return 'miss';
+          }
+          log.push(await first());
+          outer: for (let i = 0; i < 2; i++) {
+            for await (const n of values()) {
+              if (i === 0) continue outer;
+              break outer;
+            }
+            log.push('fallthrough');
+          }
+          return log.join(',');
+        }
+        "#,
+        "close,1,close,close",
+    );
+}
+
+#[test]
 fn classes_inherit_initialize_and_keep_receivers() {
     for (source, expected) in [
         (
@@ -480,6 +509,57 @@ fn logical_assignment_evaluates_references_once() {
         "let value=null;function benchMain(){value??=2;value&&=3;value||=4;return value;}",
         "3",
     );
+}
+
+// @ref LLP 0019.003#35-large-argument-lists — exercise both sides of the call window.
+#[test]
+fn large_calls_preserve_receivers_and_suspension() {
+    let params = (0..300).map(|i| format!("x{i}")).collect::<Vec<_>>().join(",");
+    let args = (0..300).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let source = format!(
+        r#"
+function f({params}, last = x299, ...rest) {{
+  return [this.id, arguments.length, x0, x255, last, rest.length].join('/');
+}}
+f.apply = () => 'wrong';
+const obj = {{id: 7, f}};
+async function deferred({params}, extra = x299 + 1) {{
+  await 0;
+  return x0 + extra;
+}}
+function* gen({params}) {{ yield x256; }}
+async function benchMain() {{
+  const a = obj.f({args}, 6, 9);
+  const b = obj.f?.(...[3]);
+  const c = await deferred({args});
+  const d = gen({args}).next().value;
+  return [a, b, c, d, obj.f(await Promise.resolve(4), ...[2])].join('|');
+}}
+"#
+    );
+    check(&source, "7/302/0/255/6/1|7/1/3///0|300|256|7/2/4///0");
+}
+
+#[test]
+fn large_constructor_and_shadowed_apply() {
+    let args = (0..300).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let source = format!(
+        r#"
+class Base {{
+  constructor(...xs) {{ this.n = xs.length; }}
+  sum(...xs) {{ return this.n + xs[299]; }}
+}}
+class Derived extends Base {{
+  constructor() {{ super({args}); }}
+  run() {{ return super.sum({args}); }}
+}}
+function benchMain() {{
+  Object.defineProperty(Base.prototype.sum, 'apply', {{ get() {{ throw 1; }} }});
+  return new Derived().run() + new Base({args}).n;
+}}
+"#
+    );
+    check(&source, "899");
 }
 
 #[test]
@@ -786,6 +866,44 @@ fn derived_constructor_initialization_and_return_rules() {
     ] {
         check(source, expected);
     }
+}
+
+#[test]
+fn named_expressions_keep_their_recursion_cell_across_suspension() {
+    check(
+        r#"
+        function* outer() {
+          for (const x of [2, 3]) yield function* recur(n) {
+            if (n) return yield* recur(n - 1);
+            yield x;
+            return recur;
+          };
+        }
+        function benchMain() {
+          const [a, b] = [...outer()];
+          const it = a(2);
+          return it.next().value * 100 + (it.next().value === a) * 10 + b(1).next().value;
+        }
+        "#,
+        "213",
+    );
+    check(
+        r#"
+        async function benchMain() {
+          const fs = [];
+          for (let i = 0; i < 2; i++) {
+            await 0;
+            fs.push(async function recur(n) {
+              await 0;
+              if (n) return recur(n - 1);
+              return () => recur;
+            });
+          }
+          return ((await fs[0](2))() === fs[0]) * 10 + ((await fs[1](2))() === fs[1]);
+        }
+        "#,
+        "11",
+    );
 }
 
 #[test]

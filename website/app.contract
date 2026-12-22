@@ -168,13 +168,6 @@ component App:
             margin-bottom=20
           ):
             text(
-              "Ibex",
-              font-size=32,
-              line-height=1.14,
-              letter-spacing=-1.0,
-              font-weight=750
-            )
-            text(
               "The fastest JIT-less TypeScript VM\nMade for pairing with Rust",
               font-size=32,
               line-height=1.14,
@@ -197,10 +190,6 @@ component App:
               text-decoration="none"
             ):
               text("Get started")
-          row(align-items="center", justify-content="center", gap=4, margin-top=14, font-size=12, color=(dark ? "#a1a3ad" : "#606570")):
-            text("An open source project from")
-            link(href="https://expo.dev", color="inherit", text-decoration="underline"):
-              text("Expo")
 
         // Narrative essay + inline live benchmarks
         section(aria-label="Overview"):

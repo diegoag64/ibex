@@ -1,5 +1,7 @@
 //! ES2024 core object, primitive wrapper, TypedArray accessor, and Proxy reflection helpers.
 
+mod arguments;
+
 use crate::array::{alloc_array, array_push};
 use crate::builtin_ids::BuiltinId;
 use crate::descriptor::{builtin_define_properties, builtin_get_own_property_descriptor};
@@ -181,6 +183,12 @@ pub fn check_inherited_put(
     atom: u32,
     val: Value,
 ) -> Result<bool, Value> {
+    inherited_put(vm, receiver, atom, val, true)
+}
+
+pub(crate) fn inherited_put(
+    vm: &mut Vm, receiver: Value, atom: u32, val: Value, strict: bool,
+) -> Result<bool, Value> {
     let mut cur = crate::object::prototype_of(vm, receiver);
     for _ in 0..64 {
         if cur.is_null() {
@@ -191,7 +199,7 @@ pub fn check_inherited_put(
             if let Some(desc) = vm.shapes.lookup(hdr.extra, atom) {
                 if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, cur, desc.slot);
-                    crate::descriptor::invoke_setter(vm, receiver, slot_val, val)?;
+                    crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict)?;
                     return Ok(true);
                 }
                 if (desc.attrs & crate::shape::PROP_WRITABLE) == 0 {
@@ -200,7 +208,7 @@ pub fn check_inherited_put(
                     if hdr.has_immutable_proto() || vm.shapes.is_immutable_proto(hdr.extra) {
                         return Ok(false);
                     }
-                    return Err(vm.make_type_error("cannot assign to read-only property"));
+                    return crate::object::reject_read_only(vm, receiver, atom, strict).map(|()| true);
                 }
                 return Ok(false);
             }
@@ -228,14 +236,14 @@ pub fn check_inherited_put(
                 if let Some(desc) = vm.shapes.lookup(ps, atom) {
                     if (desc.attrs & crate::shape::PROP_ACCESSOR) != 0 {
                         let slot_val = read_own_slot(vm, props, desc.slot);
-                        crate::descriptor::invoke_setter(vm, receiver, slot_val, val)?;
+                        crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict)?;
                         return Ok(true);
                     }
                     if (desc.attrs & crate::shape::PROP_WRITABLE) == 0 {
                         if hdr.has_immutable_proto() || vm.shapes.is_immutable_proto(ps) {
                             return Ok(false);
                         }
-                        return Err(vm.make_type_error("cannot assign to read-only property"));
+                        return crate::object::reject_read_only(vm, receiver, atom, strict).map(|()| true);
                     }
                     return Ok(false);
                 }
@@ -247,7 +255,7 @@ pub fn check_inherited_put(
             }
             cur = unsafe { (*(vm.heap.ptr_to_raw(cur) as *const ibex_heap::TypedArrayCell)).proto };
         } else if hdr.kind() == Some(CellKind::Proxy) {
-            if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? {
+            if !crate::proxy::proxy_set(vm, cur, atom, val, receiver)? && strict {
                 return Err(vm.make_type_error("'set' on proxy: trap returned falsish"));
             }
             return Ok(true);
@@ -488,6 +496,23 @@ pub fn builtin_property_is_enumerable(
     // ES2024 §20.1.3.4 step 1: ToPropertyKey(V) BEFORE ToObject(this)!
     let atom = crate::es2024_wave2::to_property_key_atom(vm, vm.root_at(r_key))
         .inspect_err(|_| vm.pop_roots(saved))?;
+    // @ref LLP 0001#3.3 — obtain the current descriptor after key
+    // conversion, which may have changed the receiver or collected.
+    let receiver = vm.root_at(saved);
+    if receiver.is_object() && !vm.roots.atoms.is_oom() {
+        let ptr = receiver.as_ptr().unwrap();
+        // SAFETY: receiver is a live rooted object, and no heap borrow
+        // or pointer crosses another call into guest code.
+        let header = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if header.kind() == Some(CellKind::Object) {
+            let enumerable = match vm.shapes.lookup(header.extra, atom) {
+                Some(desc) => desc.attrs & crate::shape::PROP_ENUMERABLE != 0,
+                None => boxed_string_atom(vm, receiver, atom).is_some(),
+            };
+            vm.pop_roots(saved);
+            return Ok(Value::from_bool(enumerable));
+        }
+    }
     let key_norm = if let Some(sid) = vm.roots.atoms.symbol_for_atom(atom) {
         Value::from_symbol(sid)
     } else {
@@ -793,97 +818,8 @@ pub fn dispatch_es2024(
         BuiltinId::ThrowTypeErrorAccessor => {
             Err(vm.make_type_error("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"))
         }
-        BuiltinId::TagArgumentsObj => {
-            if !arg0.is_object() {
-                return Ok(arg0);
-            }
-            let ptr = arg0.as_ptr().unwrap();
-            let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
-            if hdr.kind() != Some(CellKind::Array) {
-                return Ok(arg0);
-            }
-            let len = crate::array::array_len(vm, ptr);
-            if let Some(fast) = crate::object_fast::try_fast_tag_arguments_obj(vm, arg0, len)? {
-                return Ok(fast);
-            }
-            let mut scope = vm.root_scope();
-            let h_arr = scope.root(arg0);
-            let op = scope.vm_ref().roots.intrinsics.object_proto;
-            let obj = alloc_object_with_proto(scope.vm(), op, (len + 4).min(32) as u16)
-                .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
-            let h_obj = scope.root(Value::from_object(obj));
-            for i in 0..len {
-                let v = crate::array::array_get(scope.vm_ref(), scope.get_ptr(h_arr), i);
-                let a = scope.vm().roots.atoms.intern(&i.to_string());
-                let op_p = scope.get_ptr(h_obj);
-                let _ = put_own_prop_unchecked(scope.vm(), op_p, a, v);
-            }
-            let op_p = scope.get_ptr(h_obj);
-            let _ = crate::es2024_wave::def_attrs_oom(
-                scope.vm(),
-                op_p,
-                "length",
-                Value::from_f64(len as f64),
-                true,
-                false,
-                true,
-            );
-            let a_iter_k = crate::collections::symbol_to_prop_key(crate::collections::SYM_ITERATOR);
-            let a_vals = scope.vm().roots.atoms.intern("values");
-            let ap = Value::from_object(scope.vm_ref().roots.intrinsics.array_proto);
-            let arr_vals = crate::object::get_prop_by_atom(scope.vm(), ap, a_vals);
-            let op_p = scope.get_ptr(h_obj);
-            let _ = crate::es2024_wave::def_attrs_oom(
-                scope.vm(),
-                op_p,
-                &a_iter_k,
-                arr_vals,
-                true,
-                false,
-                true,
-            );
-            // Install strict-mode non-configurable %ThrowTypeError% accessor for `callee`
-            // directly from Function.prototype's own `caller` accessor slot (zero temp objects/strings!).
-            let fp_ptr = scope.vm_ref().roots.intrinsics.function_proto;
-            let a_caller = scope.vm().roots.atoms.intern("caller");
-            let fp_sh = unsafe {
-                (*(scope.vm_ref().heap.ptr_to_raw(fp_ptr) as *const ibex_heap::ObjectCell))
-                    .header
-                    .extra
-            };
-            if let Some(cdesc) = scope.vm_ref().shapes.lookup(fp_sh, a_caller)
-                && (cdesc.attrs & crate::shape::PROP_ACCESSOR) != 0
-            {
-                let pair_val = crate::object::read_own_slot(scope.vm_ref(), fp_ptr, cdesc.slot);
-                let h_pair = scope.root(pair_val);
-                let a_callee = scope.vm().roots.atoms.intern("callee");
-                let op_p = scope.get_ptr(h_obj);
-                let pv = scope.get(h_pair);
-                let _ = crate::object::put_own_prop_with_attrs(
-                    scope.vm(),
-                    op_p,
-                    a_callee,
-                    pv,
-                    crate::shape::PROP_ACCESSOR,
-                );
-            }
-            let a_args = scope.vm().roots.atoms.intern_internal(ARGUMENTS_TAG_KEY);
-            let op_p = scope.get_ptr(h_obj);
-            let _ = put_own_prop_unchecked(scope.vm(), op_p, a_args, Value::TRUE);
-            if len <= 16 && scope.vm_ref().shapes.args_shapes[len] == 0 {
-                let op_p = scope.get_ptr(h_obj);
-                let final_sh = unsafe {
-                    (*(scope.vm_ref().heap.ptr_to_raw(op_p) as *const ibex_heap::ObjectCell))
-                        .header
-                        .extra
-                };
-                if !scope.vm_ref().shapes.is_dict(final_sh)
-                    && scope.vm_ref().shapes.get(final_sh).prop_count == (len + 4) as u32
-                {
-                    scope.vm().shapes.args_shapes[len] = final_sh;
-                }
-            }
-            Ok(scope.get(h_obj))
+        BuiltinId::TagArgumentsObj | BuiltinId::SloppyArguments => {
+            arguments::tag(vm, arg0, matches!(id, BuiltinId::SloppyArguments))
         }
         BuiltinId::SetGeneratorProto => {
             if arg0.is_object() {
@@ -917,6 +853,13 @@ pub fn dispatch_es2024(
                     // @ref LLP 0007.023#23-pure-c-setgeneratorproto503-64-entry-cache-abirs-dispatch_abih-vmrs-realm_templaters-es2024_opsrs-fast_paths_w18rs-dispatch_callincc-dispatch_fast_w18c — populate C SetGeneratorProto cache
                     let live_callee = vm.root_at(r_callee);
                     let live_iter = vm.root_at(saved).as_ptr().unwrap();
+                    // @ref LLP 0019.003#3-built-in-identity-and-discovery — cache the
+                    // branded shape so C hits retain the same generator identity.
+                    // SAFETY: deriving a shape never allocates on the JS heap.
+                    let header = unsafe { &mut *(vm.heap.ptr_to_raw(live_iter) as *mut CellHeader) };
+                    if header.kind() == Some(CellKind::Object) {
+                        header.extra = vm.shapes.derive_with_flags(header.extra, crate::shape::SHAPE_FLAG_GENERATOR, false);
+                    }
                     crate::fast_paths_w18::record_gen_proto_cache(
                         vm, live_callee, live_iter, old_sh, old_proto, target_proto,
                     );
@@ -970,7 +913,11 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
     }
 
 
-    let call_args: Vec<Value> = (0..len).map(|i| vm.root_at(arg_base + i)).collect();
+    // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — prototype getters
+    // and receiver allocation can move every argument. Copy them only at dispatch.
+    let live_args = |vm: &Vm| -> Vec<Value> {
+        (0..len).map(|i| vm.root_at(arg_base + i)).collect()
+    };
     let t_live = vm.root_at(saved);
     let ptr = t_live.as_ptr().unwrap();
     let hdr = unsafe { *(vm.heap.ptr_to_raw(ptr) as *const CellHeader) };
@@ -979,9 +926,9 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
     let mut pre_proto_root: Option<usize> = None;
     let res = match hdr.kind() {
         Some(CellKind::NativeFn) => {
-            let (extra, aux, bound_cap, name_str) = unsafe {
+            let (extra, bound_cap) = unsafe {
                 let nf = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::NativeFnCell);
-                (nf.header.extra, nf.header.aux(), nf.bound_cap, nf.name_str)
+                (nf.header.extra, nf.bound_cap)
             };
             let bid = BuiltinId::from_u32(extra);
             if !bid.is_constructor(bound_cap) {
@@ -995,7 +942,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
             if bid == BuiltinId::PromiseCtor
                 && !crate::proxy::is_callable(
                     vm,
-                    call_args.first().copied().unwrap_or(Value::UNDEFINED),
+                    if len == 0 { Value::UNDEFINED } else { vm.root_at(arg_base) },
                 )
             {
                 vm.pop_roots(saved);
@@ -1008,23 +955,34 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                     ..
                 }) = vm.roots.bound_callbacks.get(bound_cap as usize).cloned()
                 {
-                    let mut combined = preset_args;
-                    combined.extend_from_slice(&call_args);
                     let nt = vm.root_at(r_nt);
-                    let next_nt = if nt == vm.root_at(saved) { target } else { nt };
+                    let r_target = vm.push_root(target);
+                    let r_next = if nt == vm.root_at(saved) { r_target } else { r_nt };
+                    let preset_base = vm.roots.handles.len();
+                    let count = preset_args.len();
+                    for arg in preset_args {
+                        vm.push_root(arg);
+                    }
                     let arr = crate::array::alloc_array(
                         vm,
-                        combined.len().max(2),
+                        (count + len).max(2),
                         ibex_heap::ElementsKind::PackedValues,
                     )
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
+                    .map_err(|_| {
+                        vm.pop_roots(saved);
+                        vm.make_range_error("Out of memory")
+                    })?;
                     let r_a = vm.push_root(Value::from_object(arr));
-                    for v in combined {
-                        let _ = crate::array::array_push(vm, vm.root_at(r_a).as_ptr().unwrap(), v);
+                    for i in (preset_base..preset_base + count).chain(arg_base..arg_base + len) {
+                        let arr = vm.root_at(r_a).as_ptr().unwrap();
+                        let value = vm.root_at(i);
+                        crate::array::array_push(vm, arr, value).map_err(|_| {
+                            vm.pop_roots(saved);
+                            vm.make_range_error("Out of memory")
+                        })?;
                     }
-                    let al = vm.root_at(r_a);
-                    vm.pop_roots(r_a);
-                    builtin_reflect_construct(vm, &[target, al, next_nt])
+                    let args = [vm.root_at(r_target), vm.root_at(r_a), vm.root_at(r_next)];
+                    builtin_reflect_construct(vm, &args)
                 } else {
                     Err(vm.make_type_error("Reflect.construct target is not a constructor"))
                 }
@@ -1042,8 +1000,21 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                     }
                     pre_proto_root = Some(vm.push_root(p_val));
                 }
-                let r = if bid == BuiltinId::ObjectCtor && vm.root_at(r_nt) != vm.root_at(saved) {
-                    alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
+                let target = vm.root_at(saved).as_ptr().unwrap();
+                let (aux, name_str) = unsafe {
+                    let nf = &*(vm.heap.ptr_to_raw(target) as *const ibex_heap::NativeFnCell);
+                    (nf.header.aux(), nf.name_str)
+                };
+                let call_args = live_args(vm);
+                let r = if (bid == BuiltinId::ObjectCtor || bid == BuiltinId::IteratorCtor)
+                    && vm.root_at(r_nt) != vm.root_at(saved)
+                {
+                    let def_proto = if bid == BuiltinId::IteratorCtor {
+                        vm.roots.intrinsics.base_iter_proto
+                    } else {
+                        vm.roots.intrinsics.object_proto
+                    };
+                    alloc_object_with_proto(vm, def_proto, 4)
                         .map(Value::from_object)
                         .map_err(|_| vm.make_range_error("Out of memory"))
                 } else if bid == BuiltinId::DateCtor {
@@ -1095,7 +1066,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
             let r_inst = vm.push_root(inst_v);
             let expected_fp = unsafe { vm.state.fp.add(1) as usize };
             vm.construct_targets.push((expected_fp, r_nt));
-            let res = vm.construct_closure(vm.root_at(saved), inst_v, &call_args);
+            let res = vm.construct_closure(vm.root_at(saved), inst_v, &live_args(vm));
             vm.construct_targets.pop();
             let inst_live = vm.root_at(r_inst);
             match res {
@@ -1106,7 +1077,7 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
         }
         Some(CellKind::Proxy) => {
             let nt_live = vm.root_at(r_nt);
-            crate::proxy::proxy_construct(vm, ptr, &call_args, nt_live)
+            crate::proxy::proxy_construct(vm, ptr, &live_args(vm), nt_live)
         }
         _ => Err(vm.make_type_error("Reflect.construct target is not a constructor")),
     };
@@ -1135,8 +1106,9 @@ pub fn builtin_reflect_construct(vm: &mut Vm, args: &[Value]) -> Result<Value, V
                 p_val.as_ptr().unwrap(),
             );
         }
+        let result = vm.root_at(r_v);
         vm.pop_roots(saved);
-        return Ok(v_live);
+        return Ok(result);
     }
     vm.pop_roots(saved);
     res
@@ -1449,27 +1421,5 @@ pub(crate) fn delete_by_val(vm: &mut Vm, obj: Value, key: Value) -> Result<bool,
     delete_by_atom(scope.vm(), obj_live, atom)
 }
 
-/// Resolve `new.target` for the active frame, walking past fast-path `super(...)` frames.
-pub(crate) fn resolve_new_target(vm: &Vm) -> Value {
-    let mut f = vm.state.fp;
-    if f.is_null() || f < vm.state.frames_base {
-        return Value::UNDEFINED;
-    }
-    loop {
-        let cur = f as usize;
-        if let Some(&(_, root_idx)) = vm.construct_targets.iter().rev().find(|&&(fp, _)| fp == cur) {
-            return vm.root_at(root_idx);
-        }
-        unsafe {
-            if (*f).is_super_call() && f > vm.state.frames_base {
-                f = f.sub(1);
-                continue;
-            }
-            return if (*f).is_construct() {
-                (*f).closure
-            } else {
-                Value::UNDEFINED
-            };
-        }
-    }
-}
+mod new_target;
+pub(crate) use new_target::resolve_new_target;

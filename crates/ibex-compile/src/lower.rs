@@ -24,6 +24,7 @@ pub(crate) enum Key {
 #[derive(Clone)]
 pub(crate) enum Place {
     Binding(Option<SymbolId>, String),
+    WithBinding(u8, Option<SymbolId>, String),
     Property(u8, Key),
     PrivateField(u8, u16, u16),
     SuperProperty(u8, u8, Key),
@@ -63,6 +64,8 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub ir: Ir,
     pub locals: FxHashMap<SymbolId, u8>,
     pub tdz_regs: FxHashMap<SymbolId, u8>,
+    // A fixed value register and the position after its latest successful guard.
+    pub(crate) marked_values: FxHashMap<SymbolId, u8>,
     pub bindings: FxHashMap<SymbolId, u8>,
     pub numbers: FxHashSet<SymbolId>,
     pub(crate) plain_object_bindings: FxHashMap<SymbolId, crate::facts::PlainDataShape>,
@@ -115,10 +118,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         let num_params = if let Some((p, _)) = unit.fixed_signature() {
             p as usize
         } else {
-            crate::spill::fn_num_params(unit, analysis.is_module)
+            crate::spill::fn_num_params(unit, analysis)
         };
-        if num_params > 255 {
-            return Err(CompileError::new("more than 255 incoming parameters"));
+        if unit.params().is_some_and(|p| p.items.len() > u16::MAX as usize) {
+            return Err(CompileError::new("too many function parameters"));
         }
         let mut result = Self {
             module,
@@ -129,6 +132,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             ir: Ir::default(),
             locals: FxHashMap::default(),
             tdz_regs: FxHashMap::default(),
+            marked_values: FxHashMap::default(),
             bindings: FxHashMap::default(),
             numbers: analysis.numeric.clone(),
             plain_object_bindings: FxHashMap::default(),
@@ -162,7 +166,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             return Ok(result);
         }
         if let Some(params) = unit.params() {
-            for (index, param) in params.items.iter().enumerate() {
+            for (index, param) in params.items.iter().take(num_params).enumerate() {
                 if let BindingPattern::BindingIdentifier(binding) = &param.pattern
                     && let Some(symbol) = binding.symbol_id.get()
                     && !analysis.is_cell(symbol)
@@ -266,7 +270,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
             if matches!(
                 synth,
-                SynthId::ModulesArray
+                SynthId::ModulesArray | SynthId::ScriptImport
                     | SynthId::ResumableSpill(_)
                     | SynthId::ResumableThis(_)
                     | SynthId::AsyncRawParam(_, _)
@@ -323,8 +327,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                             self.statements_non_hoisted(&program.body)?;
                         }
                     } else {
-                        self.emit_script_var_hoists()?;
-                        fell_through = self.lower_script_body(program)?;
+                        fell_through = self.classic_script(program)?;
                     }
                     if self.analysis.is_cjs {
                         self.emit_cjs_export_bridge()?;
@@ -359,6 +362,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         }
         self.ir.typeof_strs = typeof_string_ids(self.module);
+        if !self.marked_values.is_empty() {
+            self.ir.remove_repeated_checks(self.marked_values.iter().filter_map(|(sym, &value)| {
+                Some((value, *self.tdz_regs.get(sym)?))
+            }));
+        }
         let (code, handlers, lines) = self.ir.finish_with_module(
             self.local_top,
             self.num_params,
@@ -461,7 +469,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         u16::try_from(sid).map_err(|_| sid)
     }
 
-    fn load_wide_key(&mut self, sid: u32) -> Result<u8> {
+    pub(crate) fn load_wide_key(&mut self, sid: u32) -> Result<u8> {
         let key = self.alloc()?;
         let [a, b, c, d] = sid.to_le_bytes();
         self.emit(Opcode::LoadStr, &[key, a, b, c, d]);
@@ -690,6 +698,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub fn mark_initialized(&mut self, symbol: SymbolId) -> Result<()> {
+        if self.analysis.uses_initialization_marker(symbol) {
+            return Ok(());
+        }
         if let Some(tdz_slot) = self.frame_spill.tdz_slot(symbol) {
             return self.mark_initialized_spilled(symbol, tdz_slot);
         }
@@ -707,7 +718,36 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(())
     }
 
+    fn read_before_publish(&mut self, symbol: SymbolId, name: &str, dst: Option<u8>) -> Result<()> {
+        // Do not clobber a live destination on the exceptional edge.
+        let mark = self.mark();
+        let value = if let Some(&reg) = self.marked_values.get(&symbol) {
+            reg
+        } else {
+            let value = self.alloc()?;
+            let cell = self.cell(symbol)?;
+            self.emit_cell_load(value, cell, false)?;
+            value
+        };
+        let ready = self.ir.label();
+        let marker = self.tdz_regs[&symbol];
+        self.ir.branch(Opcode::JStrictNeq, &[value, marker], ready);
+        self.throw_error(
+            "ReferenceError",
+            &format!("Cannot access '{name}' before initialization"),
+        )?;
+        self.ir.bind(ready);
+        if let Some(dst) = dst {
+            self.mov(dst, value);
+        }
+        self.release(mark);
+        Ok(())
+    }
+
     pub(crate) fn check_tdz(&mut self, symbol: SymbolId, name: &str) -> Result<()> {
+        if self.analysis.uses_initialization_marker(symbol) {
+            return self.read_before_publish(symbol, name, None);
+        }
         if self.inlining_depth == 0
             && !self.is_resumable()
             && self.analysis.owners.get(&symbol) == Some(&self.id)
@@ -827,6 +867,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             if let Some(slot) = self.frame_spill.binding_slot(symbol) {
                 return self.load_spilled_binding(dst, symbol, slot, name);
             }
+            if self.analysis.uses_initialization_marker(symbol) {
+                return self.read_before_publish(symbol, name, Some(dst));
+            }
             let reg = self.cell(symbol)?;
             self.check_tdz(symbol, name)?;
             if self.analysis.resumable_boxed_lets.contains(&symbol) {
@@ -838,6 +881,18 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         } else if symbol.is_none() && self.analysis.is_cjs && name == "module" {
             self.load_synth(dst, SynthId::CjsModule)?;
+        } else if symbol.is_none()
+            && self.analysis.cjs_binding(name) == Some(SynthId::CjsModule)
+        {
+            let prop = match name {
+                "__filename" => "filename",
+                "__dirname" => "path",
+                _ => "require",
+            };
+            self.load_synth(dst, SynthId::CjsModule)?;
+            self.get_id(dst, dst, prop)?;
+        } else if symbol.is_none() && self.analysis.is_cjs && name == "require" {
+            return Err(CompileError::new("dynamic require() is disabled in capability-safe mode"));
         } else if symbol.is_none() && self.analysis.is_cjs && name == "exports" {
             self.load_synth(dst, SynthId::CjsExports)?;
         } else if symbol.is_none()
@@ -856,6 +911,15 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
         {
             self.load_synth(dst, SynthId::FnArguments(target_fn))?;
+        } else if self.analysis.realm_bindings && symbol.is_some_and(|s| {
+            let flags = self.analysis.scoping.symbol_flags(s);
+            flags.is_function() || flags.is_function_scoped_declaration()
+        }) {
+            // Script declaration instantiation binds these names on the global object.
+            // Keep the ordinary cached read (including its late lookup on each call).
+            self.get_global(dst, name)?;
+        } else if self.analysis.realm_bindings {
+            self.realm_read(dst, name, false)?;
         } else if name == "globalThis" && symbol.is_none() {
             self.emit(Opcode::LoadGlobal, &[dst]);
         } else if name == "undefined" && symbol.is_none() {
@@ -866,117 +930,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(())
     }
 
-    pub fn init_binding(&mut self, symbol: Option<SymbolId>, name: &str, value: u8) -> Result<()> {
-        if let Some(symbol) = symbol
-            && self.analysis.owners.contains_key(&symbol)
-        {
-            if let Some(slot) = self.frame_spill.binding_slot(symbol) {
-                self.store_spilled_binding(symbol, slot, value)?;
-                self.mark_initialized(symbol)?;
-                return Ok(());
-            }
-            let reg = self.cell(symbol)?;
-            if self.analysis.resumable_boxed_lets.contains(&symbol) {
-                self.store_boxed_let(symbol, reg, value)?;
-            } else if self.analysis.is_cell(symbol) {
-                self.emit_cell_store(reg, value, self.is_array_boxed(symbol))?;
-            } else {
-                self.mov(reg, value);
-            }
-            self.mark_initialized(symbol)?;
-        } else {
-            if symbol.is_none() && self.analysis.is_cjs && name == "exports" {
-            self.store_synth(SynthId::CjsExports, value)?;
-            return Ok(());
-        }
-        if symbol.is_none() && self.analysis.is_cjs && name == "module" {
-            self.store_synth(SynthId::CjsModule, value)?;
-            return Ok(());
-        }
-        if symbol.is_none()
-            && name == "arguments"
-            && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
-        {
-            self.store_synth(SynthId::FnArguments(target_fn), value)?;
-            return Ok(());
-        }
-        self.put_global(value, name)?;
-        }
-        Ok(())
-    }
-
-    pub fn store_binding(&mut self, symbol: Option<SymbolId>, name: &str, value: u8) -> Result<()> {
-        if let Some(symbol) = symbol {
-            if self.analysis.module_imports.contains_key(&symbol) {
-                self.throw_error("TypeError", "Assignment to constant variable.")?;
-                return Ok(());
-            }
-            if self.analysis.owners.contains_key(&symbol) && self.analysis.needs_tdz(symbol) {
-                self.check_tdz(symbol, name)?;
-            }
-            if self.analysis.scoping.symbol_flags(symbol).is_const_variable()
-                || self.analysis.immutable_fn_names.contains(&symbol)
-            {
-                self.throw_error("TypeError", "Assignment to constant variable.")?;
-                return Ok(());
-            }
-            if self.frame_spill.binding_slot(symbol).is_none()
-                && let Some(&reg) = self.bindings.get(&symbol)
-            {
-                self.mov(reg, value);
-                return Ok(());
-            }
-            if self.analysis.owners.contains_key(&symbol) {
-                if let Some(slot) = self.frame_spill.binding_slot(symbol) {
-                    return self.store_spilled_binding(symbol, slot, value);
-                }
-                let reg = self.cell(symbol)?;
-                if self.analysis.resumable_boxed_lets.contains(&symbol) {
-                    self.store_boxed_let(symbol, reg, value)?;
-                } else if self.analysis.is_cell(symbol) {
-                    self.emit_cell_store(reg, value, self.is_array_boxed(symbol))?;
-                } else {
-                    self.mov(reg, value);
-                }
-                return Ok(());
-            }
-        }
-        if symbol.is_none() && self.analysis.is_cjs && name == "exports" {
-            self.store_synth(SynthId::CjsExports, value)?;
-            return Ok(());
-        }
-        if symbol.is_none() && self.analysis.is_cjs && name == "module" {
-            self.store_synth(SynthId::CjsModule, value)?;
-            return Ok(());
-        }
-        if symbol.is_none()
-            && name == "arguments"
-            && let Some(&target_fn) = self.analysis.fn_arguments_target.get(&self.id)
-        {
-            self.store_synth(SynthId::FnArguments(target_fn), value)?;
-            return Ok(());
-        }
-        if symbol.is_none() && self.is_strict_mode() && name != "arguments" && name != "module" {
-            let mark = self.mark();
-            let g = self.alloc()?;
-            let k = self.alloc()?;
-            let has = self.alloc()?;
-            let ok = self.ir.label();
-            self.emit(Opcode::LoadGlobal, &[g]);
-            self.string(k, name);
-            self.emit(Opcode::In, &[has, k, g]);
-            self.ir.branch(Opcode::JTrue, &[has], ok);
-            self.throw_error("ReferenceError", &format!("{name} is not defined"))?;
-            self.ir.bind(ok);
-            self.release(mark);
-        }
-        self.put_global(value, name)?;
-        Ok(())
-    }
-
     pub fn load_place(&mut self, dst: u8, place: &Place) -> Result<()> {
         match place {
             Place::Binding(symbol, name) => self.load_binding(dst, *symbol, name),
+            Place::WithBinding(obj, symbol, name) => self.load_with(dst, *obj, *symbol, name, false),
             Place::Property(obj, key) => self.get_key(dst, *obj, key),
             Place::PrivateField(obj, class_id, priv_idx) => {
                 self.emit_private_get(dst, *obj, *class_id, *priv_idx)
@@ -991,6 +948,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     pub fn store_place(&mut self, place: &Place, value: u8) -> Result<()> {
         match place {
             Place::Binding(symbol, name) => self.store_binding(*symbol, name, value),
+            Place::WithBinding(obj, symbol, name) => self.store_with(*obj, *symbol, name, value),
+            Place::Property(obj, key) if self.sloppy_script() => self.sloppy_set(*obj, key, value),
             Place::Property(obj, key) => self.put_key(*obj, key, value),
             Place::PrivateField(obj, class_id, priv_idx) => {
                 self.emit_private_set(*obj, *class_id, *priv_idx, value)
@@ -1013,12 +972,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .collect::<Vec<_>>();
         symbols.sort_by_key(|s| self.analysis.scoping.symbol_span(*s).start);
         for symbol in symbols {
-            if !self
-                .analysis
-                .scoping
-                .symbol_flags(symbol)
-                .is_function_scoped_declaration()
-            {
+            if self.analysis.fresh_on_scope_entry(symbol) {
                 if self.locals.contains_key(&symbol) {
                     let boxed = self.is_array_boxed(symbol);
                     if self.analysis.is_cell(symbol) {
@@ -1148,6 +1102,17 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.emit(Opcode::LoadStr, &[dst, a, b, c, d]);
     }
 
+    // @ref LLP 0001#3.5 — the same proof permits a literal load, a packed value
+    // or evaluating a method argument ahead of its getter.
+    pub(crate) fn unary_literal(&self, e: &UnaryExpression<'_>) -> Option<LiteralConst> {
+        let truthy = crate::opt::static_truthiness(&e.argument, self.boundary.is_some())?;
+        match e.operator.as_str() {
+            "!" => Some(LiteralConst::Bool(!truthy)),
+            "void" => Some(LiteralConst::Undefined),
+            _ => None,
+        }
+    }
+
     pub fn literal(&mut self, expression: &Expression<'_>) -> Option<LiteralConst> {
         use LiteralConst::*;
         if let Some(n) = self.numeric_constant(expression) {
@@ -1159,6 +1124,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         match expression {
             Expression::BooleanLiteral(b) => Some(Bool(b.value)),
             Expression::NullLiteral(_) => Some(Null),
+            Expression::UnaryExpression(e) => self.unary_literal(e),
             Expression::StringLiteral(s) => {
                 Some(Str(self.module.intern_wtf8_bytes(s.value.as_bytes())))
             }
@@ -1315,7 +1281,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             self.emit_cell_store(target, dst, self.is_array_boxed(symbol))?;
         }
         self.release(outer_mark);
-        Ok(())
+        self.set_wide_length(dst, unit)
     }
 
     pub fn call_registers(
@@ -1374,7 +1340,21 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
 
     pub(crate) fn init_import_meta(&mut self) -> Result<()> {
         let meta_reg = self.synth_locals[&SynthId::ImportMeta];
+        if self.analysis.packaged_location.is_some() {
+            return self.emit_packaged_location(meta_reg, None);
+        }
         let mark = self.mark();
+        // @ref LLP 0019.003#6-source-loader — only the host knows the process entry.
+        if let Some(hook) = self.analysis.source_loader {
+            let create = self.alloc()?;
+            self.get_global(create, hook)?;
+            self.get_id(create, create, "importMeta")?;
+            let url = self.alloc()?;
+            self.string(url, &self.analysis.module_url);
+            self.emit(Opcode::Call1, &[meta_reg, create, url]);
+            self.release(mark);
+            return Ok(());
+        }
         let obj_ctor = self.alloc()?;
         self.get_global(obj_ctor, "Object")?;
         let create_fn = self.alloc()?;

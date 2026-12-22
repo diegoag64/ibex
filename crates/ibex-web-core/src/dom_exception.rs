@@ -99,17 +99,7 @@ pub fn install_dom_exception(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
 
 /// Allocate a JS `DOMException(message, name)` instance.
 pub fn make_dom_exception(vm: &mut Vm, message: &str, name: &str) -> Result<Value, Value> {
-    let g = Value::from_object(vm.roots.intrinsics.global_obj);
-    let a_de = vm.roots.atoms.intern("DOMException");
-    let ctor = get_prop_by_atom(vm, g, a_de);
-    let proto = if ctor.is_object() {
-        let pv = get_prop_by_atom(vm, ctor, vm.wk.prototype);
-        pv.as_ptr()
-            .filter(|_| pv.is_object())
-            .unwrap_or(vm.roots.intrinsics.error_proto)
-    } else {
-        vm.roots.intrinsics.error_proto
-    };
+    let proto = crate::core_prototype(vm, "DOMException", vm.roots.intrinsics.error_proto);
     let err = vm.make_error_with_proto(proto, name, message);
     let r_err = vm.push_root(err);
     let code = dom_exception_code_for_name(name);

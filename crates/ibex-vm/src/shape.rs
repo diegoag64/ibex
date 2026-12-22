@@ -20,6 +20,9 @@ pub const SHAPE_FLAG_ITERATOR: u16 = 1 << 7;
 pub const SHAPE_FLAG_HAS_NON_CONFIG: u16 = 1 << 8;
 /// Dormant slot reclaimed from a dead dictionary shape during major GC and awaiting reuse.
 pub const SHAPE_FLAG_RECLAIMED: u16 = 1 << 9;
+/// Generator instances keep their brand when their methods or prototype change.
+/// Distinct from SHAPE_FLAG_ITERATOR, which requires reserved cursor slots.
+pub const SHAPE_FLAG_GENERATOR: u16 = 1 << 10;
 
 pub const DICT_PROPERTY_THRESHOLD: u32 = 256;
 const GLOBAL_DECLARATION_LIMIT: u32 = 1024;
@@ -876,16 +879,17 @@ impl ShapeTable {
             first_child = cur;
             cur = self.shapes[cur as usize].parent;
         }
-        if !unique {
+        // @ref LLP 0007.017#21-flag_cell_is_proto--zero-spurious-proto_epoch-bumps-cellrs-objectrs-shapers — preserve cached prototype shapes
+        // A chain ending at 0 can still be the cached result of marking a
+        // prototype. Freezing it in place would freeze later user classes.
+        if !unique || cur == 0 {
             return self.derive_with_flags(base_id, extra_flags, true);
         }
         // Detach `first_child` from its actual root shape (`cur`, e.g. shapes[1] or Error.prototype root)
         // so user objects never transition into a frozen/read-only intrinsic chain!
-        if cur != 0 {
-            self.shapes[cur as usize]
-                .transitions
-                .retain(|&(_, _, child)| child != first_child);
-        }
+        self.shapes[cur as usize]
+            .transitions
+            .retain(|&(_, _, child)| child != first_child);
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         self.shapes[base_id as usize].flags |= extra_flags;
         let mut c = base_id;

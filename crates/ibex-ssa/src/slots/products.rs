@@ -223,7 +223,7 @@ fn specialize(hir: &mut HirFunction, body: usize, exit: u32) -> Option<()> {
     Some(())
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn guarded_products_replay_at_entry_and_after_an_overwrite() {
     let source = r#"
@@ -375,7 +375,7 @@ pub(super) fn repeated_reads(h: &mut HirFunction, despec: &[u32]) {
     }
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn repeated_bitwise_reads_replay_observable_getters() {
     let source = r#"

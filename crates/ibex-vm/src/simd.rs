@@ -169,6 +169,37 @@ pub(crate) fn find_byte2_swar(haystack: &[u8], b1: u8, b2: u8) -> Option<usize> 
     None
 }
 
+/// First index in `haystack` equal to `b1`, `b2` or `b3`, eight bytes at a time in safe Rust.
+#[inline]
+pub(crate) fn find_byte3_swar(haystack: &[u8], b1: u8, b2: u8, b3: u8) -> Option<usize> {
+    let len = haystack.len();
+    let s1 = u64::from_le_bytes([b1; 8]);
+    let s2 = u64::from_le_bytes([b2; 8]);
+    let s3 = u64::from_le_bytes([b3; 8]);
+    let mut i = 0;
+    while i + 8 <= len {
+        let w = u64::from_le_bytes(haystack[i..i + 8].try_into().unwrap());
+        let x1 = w ^ s1;
+        let x2 = w ^ s2;
+        let x3 = w ^ s3;
+        let m = (x1.wrapping_sub(LO_U8) & !x1 & HI_U8)
+            | (x2.wrapping_sub(LO_U8) & !x2 & HI_U8)
+            | (x3.wrapping_sub(LO_U8) & !x3 & HI_U8);
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < len {
+        let b = haystack[i];
+        if b == b1 || b == b2 || b == b3 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 #[inline]
 pub(crate) fn find_u16_swar(haystack: &[u16], needle: u16) -> Option<usize> {
     let len = haystack.len();
@@ -810,6 +841,18 @@ mod tests {
                     assert_eq!(find_byte2_simd(slice, b'\n', b'\r'), Some(pos));
                     assert_eq!(find_byte2_swar(slice, b'\n', b'\r'), Some(pos));
                     slice[pos] = 0x41;
+                }
+                assert_eq!(find_byte3_swar(slice, b'<', b'>', b'&'), None);
+                for pos in 0..len {
+                    slice[pos] = b"<>&"[pos % 3];
+                    // A later hit must not hide the first one, in the same word or the next.
+                    for later in [pos + 1, pos + 9] {
+                        if later < len {
+                            slice[later] = b'&';
+                        }
+                    }
+                    assert_eq!(find_byte3_swar(slice, b'<', b'>', b'&'), Some(pos));
+                    slice[pos..].fill(0x41);
                 }
             }
         }

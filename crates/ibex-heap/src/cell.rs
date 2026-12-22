@@ -51,6 +51,26 @@ pub const FLAG_REMEMBERED: u32 = 1 << 14;
 /// Marks a `SmallValueArrayCell` owned by a `WeakMap` / `WeakSet` so Cheney scanning skips
 /// strongly tracing its entries (handled exclusively by the ephemeron fixpoint pass).
 pub const FLAG_WEAK_ENTRIES: u32 = 1 << 15;
+/// Marks a retired `Map`/`Set` `entries` `SmallValueArrayCell` acting as a tombstone forwarding
+/// node (`slots[0] = STAG_CELL(new_entries)`; `pad`: 0 = 28-bit SMI occupancy bitmap in
+/// `slots[1..len]`, 1 = 1:1 identity grow, 2 = `clear()` reset to index 0).
+/// (Bit 13 is unused on `CellKind::SmallValueArray` and disjoint from `FLAG_WEAK_ENTRIES` bit 15.)
+///
+/// @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — SmallValueArray tombstone flag
+pub const FLAG_ENTRIES_TOMBSTONE: u32 = 1 << 13;
+/// Marks a strong `Map`/`Set` `CollectionCell` that has had an iterator or native cursor opened on it
+/// (so `entries` replacements must leave a tombstone forwarding node instead of compacting in place).
+/// Cleared during major GC when no live iterator or active cursor references the collection.
+/// (Bit 13 is unused on `CellKind::Map` / `CellKind::Set`.)
+///
+/// @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — CollectionCell iterated flag
+pub const FLAG_COLL_HAS_ITER: u32 = 1 << 13;
+/// Tombstone `SmallValueArrayCell::pad` tag: compaction bitmap (`slots[1..len]` = 28-bit SMI words).
+pub const TOMBSTONE_KIND_COMPACT: u32 = 0;
+/// Tombstone `SmallValueArrayCell::pad` tag: 1:1 identity grow (`new_idx = old_idx`).
+pub const TOMBSTONE_KIND_GROW: u32 = 1;
+/// Tombstone `SmallValueArrayCell::pad` tag: `clear()` reset (`new_idx = 0`).
+pub const TOMBSTONE_KIND_CLEAR: u32 = 2;
 /// Callable (`NativeFn` / `Closure`) `length` property was deleted (`delete fn.length`).
 pub const FLAG_FN_LENGTH_DELETED: u32 = 1 << 15;
 /// Marks a `TypedArrayCell` whose `[[Prototype]]` was mutated via `setPrototypeOf` (so
@@ -165,6 +185,7 @@ pub enum TypedArrayKind {
     Float64 = 8,
     BigInt64 = 9,
     BigUint64 = 10,
+    Float16 = 11,
 }
 
 #[repr(C)]
@@ -374,7 +395,7 @@ pub struct CollectionCell {
     pub proto: HeapPtr32,
     pub entries: HeapPtr32, // SmallValueArray of [k, v, ...] (Map/WeakMap) or [k, ...] (Set/WeakSet)
     pub props: HeapPtr32,
-    pub clear_epoch: u32,
+    pub reserved: u32, // always 0
     pub hash_table: HeapPtr32, // Optional open-addressed SMI bucket SmallValueArray (Map/Set)
     pub pad: u32,
 }
@@ -404,7 +425,7 @@ pub struct ProxyCell {
 }
 
 /// ES2024 deterministic `WeakRef` cell (traced strongly on allocation-triggered GC;
-/// cleared weakly ONLY during explicit between-turn `clear_weak_refs()` checkpoints).
+/// cleared weakly during explicit host checkpoints).
 ///
 /// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — WeakRef cell layout
 #[repr(C)]
@@ -413,6 +434,7 @@ pub struct WeakRefCell {
     pub proto: HeapPtr32,
     pub target: SmallValue,
     pub props: HeapPtr32,
+    /// Optional index hint into the host's kept objects. Always verify the target.
     pub pad: u32,
 }
 
@@ -557,4 +579,25 @@ const _: () = {
     assert!(core::mem::size_of::<RegExpCell>() == 32);
     assert!(core::mem::size_of::<ProxyCell>() == 16);
     assert!(core::mem::size_of::<WeakRefCell>() == 24);
+    // @ref LLP 0036#24-cell-drop-assertions — GC moving collector never runs Rust Drop glue on in-cage cells
+    assert!(!core::mem::needs_drop::<CellHeader>());
+    assert!(!core::mem::needs_drop::<BoxedDoubleCell>());
+    assert!(!core::mem::needs_drop::<ObjectCell>());
+    assert!(!core::mem::needs_drop::<SmallValueArrayCell>());
+    assert!(!core::mem::needs_drop::<DoubleArrayCell>());
+    assert!(!core::mem::needs_drop::<ArrayCell>());
+    assert!(!core::mem::needs_drop::<StringInlineCell>());
+    assert!(!core::mem::needs_drop::<StringExternalCell>());
+    assert!(!core::mem::needs_drop::<StringSliceCell>());
+    assert!(!core::mem::needs_drop::<ClosureCell>());
+    assert!(!core::mem::needs_drop::<UpvalCell>());
+    assert!(!core::mem::needs_drop::<NativeFnCell>());
+    assert!(!core::mem::needs_drop::<ArrayBufferCell>());
+    assert!(!core::mem::needs_drop::<TypedArrayCell>());
+    assert!(!core::mem::needs_drop::<BigIntCell>());
+    assert!(!core::mem::needs_drop::<PromiseCell>());
+    assert!(!core::mem::needs_drop::<CollectionCell>());
+    assert!(!core::mem::needs_drop::<RegExpCell>());
+    assert!(!core::mem::needs_drop::<ProxyCell>());
+    assert!(!core::mem::needs_drop::<WeakRefCell>());
 };

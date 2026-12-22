@@ -157,39 +157,67 @@ impl<'a> Lower<'_, '_, 'a> {
 
     pub fn discard_expression(&mut self, expression: &Expression<'a>) -> Result<()> {
         let prev_span = self.ir.set_span(Some(expression.span().start));
+        let mark = self.mark();
         let result = self.discard_expression_inner(expression);
+        self.release(mark);
         self.ir.set_span(prev_span);
         result
     }
 
+    // Writing directly to a register may bypass a throw, an indirect binding or
+    // a suspended assignment's saved left operand. Keep those on the Place path.
+    fn discard_local(&self, id: &IdentifierReference<'_>) -> Option<(u8, bool)> {
+        let symbol = self.analysis.symbol(id)?;
+        if self.is_resumable()
+            || self.analysis.is_cell(symbol)
+            || self.analysis.needs_tdz(symbol)
+            || self.analysis.with_refs.contains_key(&id.span.start)
+            || self.analysis.class_inner_refs.contains_key(&id.span.start)
+            || self.analysis.module_imports.contains_key(&symbol)
+            || self.analysis.immutable_fn_names.contains(&symbol)
+            || self.analysis.scoping.symbol_flags(symbol).is_const_variable()
+            || self.bindings.contains_key(&symbol)
+        {
+            return None;
+        }
+        Some((*self.locals.get(&symbol)?, self.numbers.contains(&symbol)))
+    }
+
     fn discard_expression_inner(&mut self, expression: &Expression<'a>) -> Result<()> {
+        if opt::static_truthiness(expression, self.boundary.is_some()).is_some() {
+            return Ok(());
+        }
         match expression.without_parentheses() {
-            // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — discarded logical expressions branch directly.
-            Expression::LogicalExpression(e) if matches!(e.operator.as_str(), "&&" | "||") => {
+            // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — preserve only evaluated operands.
+            Expression::LogicalExpression(e) => {
                 let mark = self.mark();
                 let end = self.ir.label();
-                self.branch_condition(&e.left, end, e.operator.as_str() == "||")?;
+                if e.operator.as_str() == "??" {
+                    let left = self.expr(&e.left)?;
+                    self.branch_not_nullish(left, end)?;
+                } else {
+                    self.branch_condition(&e.left, end, e.operator.as_str() == "||")?;
+                }
                 self.release(mark);
                 self.discard_expression(&e.right)?;
                 self.ir.bind(end);
             }
+            Expression::ConditionalExpression(e) => self.lower_arms(e, Self::discard_expression)?,
+            Expression::SequenceExpression(e) => {
+                for effect in &e.expressions {
+                    self.discard_expression(effect)?;
+                }
+            }
+            Expression::UnaryExpression(e) if matches!(e.operator.as_str(), "!" | "void") => {
+                self.discard_expression(&e.argument)?;
+            }
             Expression::AssignmentExpression(e)
-                if e.operator.to_binary_operator().is_some()
+                if let Some(op) = e.operator.to_binary_operator()
                     && let AssignmentTarget::AssignmentTargetIdentifier(id) = &e.left
-                    && let Some(symbol) = self.analysis.symbol(id)
-                    && !self.analysis.is_cell(symbol)
-                    && !self.analysis.needs_tdz(symbol)
-                    && !self.analysis.class_inner_refs.contains_key(&id.span.start)
-                    && !self
-                        .analysis
-                        .scoping
-                        .symbol_flags(symbol)
-                        .is_const_variable()
-                    && let Some(&local) = self.locals.get(&symbol) =>
+                    && let Some((local, number)) = self.discard_local(id) =>
             {
-                let op = e.operator.to_binary_operator().unwrap().as_str();
-                let numeric = self.numbers.contains(&symbol)
-                    && opt::is_number(&e.right, self.analysis, &self.numbers);
+                let op = op.as_str();
+                let numeric = number && opt::is_number(&e.right, self.analysis, &self.numbers);
                 if !self.try_binary_imm(op, local, local, &e.right, numeric) {
                     let old = self.alloc()?;
                     self.mov(old, local);
@@ -199,17 +227,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::UpdateExpression(e)
                 if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &e.argument
-                    && let Some(symbol) = self.analysis.symbol(id)
-                    && self.numbers.contains(&symbol)
-                    && !self.analysis.is_cell(symbol)
-                    && !self.analysis.needs_tdz(symbol)
-                    && !self.analysis.class_inner_refs.contains_key(&id.span.start)
-                    && !self
-                        .analysis
-                        .scoping
-                        .symbol_flags(symbol)
-                        .is_const_variable()
-                    && let Some(&local) = self.locals.get(&symbol) =>
+                    && let Some((local, true)) = self.discard_local(id) =>
             {
                 let delta: i8 = if e.operator.as_str() == "++" { 1 } else { -1 };
                 self.emit(Opcode::AddI8N, &[local, local, delta as u8]);
@@ -275,13 +293,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.call_builtin(dst, crate::class::BUILTIN_REGEXP_CTOR, &[pat, flg])?;
                 self.release(mark);
             }
-            Expression::Identifier(id) => {
-                if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
-                    self.load_const_class_name(dst, cid, id.name.as_str())?
-                } else {
-                    self.load_binding(dst, self.analysis.symbol(id), id.name.as_str())?
-                }
-            }
+            Expression::Identifier(id) => self.read_name_value(id, dst)?,
             Expression::ThisExpression(_) => self.load_this(dst)?,
             Expression::ParenthesizedExpression(e) => self.expr_into(&e.expression, dst)?,
             Expression::BinaryExpression(e) => {
@@ -300,26 +312,27 @@ impl<'a> Lower<'_, '_, 'a> {
                 self.ir.bind(end);
             }
             Expression::ConditionalExpression(e) => {
-                let otherwise = self.ir.label();
-                let end = self.ir.label();
-                self.branch_condition(&e.test, otherwise, false)?;
-                self.release(mark);
-                self.expr_into(&e.consequent, dst)?;
-                self.ir.jump(end);
-                self.ir.bind(otherwise);
-                self.expr_into(&e.alternate, dst)?;
-                self.ir.bind(end);
+                self.lower_arms(e, |s, arm| s.expr_into(arm, dst))?;
             }
             Expression::SequenceExpression(e) => {
-                for e in &e.expressions {
-                    self.expr_into(e, dst)?;
+                if let Some((last, effects)) = e.expressions.split_last() {
+                    for effect in effects {
+                        self.discard_expression(effect)?;
+                    }
+                    self.expr_into(last, dst)?;
                 }
             }
             Expression::UnaryExpression(e) => self.unary(e, dst)?,
             Expression::UpdateExpression(e) => self.update(e, dst)?,
             Expression::AssignmentExpression(e) => self.assignment(e, dst)?,
             Expression::StaticMemberExpression(e) => {
-                if matches!(e.object, Expression::Super(_)) {
+                if self.analysis.is_cjs && self.analysis.source_loader.is_none()
+                    && e.property.name == "main"
+                    && let Expression::Identifier(id) = &e.object
+                    && id.name == "require" && self.analysis.symbol(id).is_none()
+                {
+                    self.emit_cjs_main(dst)?;
+                } else if matches!(e.object, Expression::Super(_)) {
                     let (target, recv, key) = self.eval_super_ref(
                         None,
                         Some(e.property.name.as_str()),
@@ -366,17 +379,17 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::PrivateFieldExpression(e) => {
                 let obj = self.expr(&e.object)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 self.emit_private_get(dst, obj, class_id, priv_idx)?;
             }
             Expression::PrivateInExpression(e) => {
                 let obj = self.expr(&e.right)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 self.emit_private_in(dst, obj, class_id, priv_idx)?;
             }
             Expression::CallExpression(e) => {
-                if let Some(&(dep_mod, dep_kind)) = self.analysis.cjs_requires.get(&e.span.start) {
-                    self.emit_cjs_require(dst, dep_mod, dep_kind)?;
+                if let Some(&(dep_mod, dep_kind)) = self.analysis.cjs_requires.get(&e.span) {
+                    self.emit_cjs_require(dst, dep_mod, dep_kind, e)?;
                 } else if e.arguments.is_empty()
                     && !e.optional
                     && let Expression::Identifier(id) = &e.callee
@@ -387,6 +400,8 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.call_builtin(dst, crate::class::BUILTIN_CALL_ARGC, &[])?;
                 } else if self.try_inline_leaf_call(e, dst)? {
                 } else {
+                    let pos = crate::debug_info::source_call_offset(self.analysis, e);
+                    self.ir.set_span(Some(pos));
                     self.call(&e.callee, &e.arguments, dst, false, e.optional)?;
                 }
             }
@@ -564,16 +579,6 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
-    pub(crate) fn check_strict_delete(&mut self, dst: u8) -> Result<()> {
-        if self.is_strict_mode() {
-            let ok = self.ir.label();
-            self.ir.branch(Opcode::JTrue, &[dst], ok);
-            self.throw_internal_type_error("Cannot delete property")?;
-            self.ir.bind(ok);
-        }
-        Ok(())
-    }
-
     fn unary(&mut self, expression: &UnaryExpression<'a>, dst: u8) -> Result<()> {
         if expression.operator.as_str() == "delete" {
             match crate::ts::unwrap_parens_and_ts(&expression.argument) {
@@ -589,7 +594,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         let obj = self.expr(&e.object)?;
                         let [a, b] = self.atom(e.property.name.as_str())?.to_le_bytes();
                         self.emit(Opcode::DeleteById, &[dst, obj, a, b]);
-                        self.check_strict_delete(dst)?;
+                        self.check_strict_delete(dst, obj, |s, key| s.string(key, e.property.name.as_str()))?;
                     }
                 }
                 Expression::ComputedMemberExpression(e) => {
@@ -610,14 +615,15 @@ impl<'a> Lower<'_, '_, 'a> {
                         self.load_spill(obj2, obj_slot)?;
                         self.emit(Opcode::DeleteByVal, &[dst, obj2, key]);
                         self.release_spill(sm);
-                        self.check_strict_delete(dst)?;
+                        self.check_strict_delete(dst, obj2, |s, out| s.mov(out, key))?;
                     } else {
                         let obj = self.expr(&e.object)?;
                         let key = self.expr(&e.expression)?;
                         self.emit(Opcode::DeleteByVal, &[dst, obj, key]);
-                        self.check_strict_delete(dst)?;
+                        self.check_strict_delete(dst, obj, |s, out| s.mov(out, key))?;
                     }
                 }
+                Expression::Identifier(id) if self.analysis.realm_bindings => self.delete_binding(id, dst)?,
                 Expression::ChainExpression(e) => {
                     self.delete_chain(&e.expression, dst)?;
                 }
@@ -630,33 +636,18 @@ impl<'a> Lower<'_, '_, 'a> {
         }
         if expression.operator.as_str() == "typeof"
             && let Expression::Identifier(id) = expression.argument.without_parentheses()
+            && self.typeof_global(id, dst)?
         {
-            let symbol = self.analysis.symbol(id);
-            let is_unbound_global = symbol
-                .map(|s| {
-                    !self.analysis.owners.contains_key(&s)
-                        && !self.analysis.module_imports.contains_key(&s)
-                })
-                .unwrap_or(true)
-                && !(self.analysis.is_cjs && (id.name == "module" || id.name == "exports"))
-                && !self
-                    .analysis
-                    .injected_globals
-                    .contains_key(id.name.as_str())
-                && !(id.name == "arguments"
-                    && self.analysis.fn_arguments_target.contains_key(&self.id))
-                && id.name != "globalThis"
-                && id.name != "undefined";
-            if is_unbound_global {
-                let mark = self.mark();
-                let g = self.alloc()?;
-                let val = self.alloc()?;
-                self.emit(Opcode::LoadGlobal, &[g]);
-                self.get_id(val, g, &id.name)?;
-                self.emit(Opcode::TypeOf, &[dst, val]);
-                self.release(mark);
-                return Ok(());
-            }
+            return Ok(());
+        }
+        if expression.operator.as_str() == "void" {
+            self.discard_expression(&expression.argument)?;
+            self.emit(Opcode::LoadUndef, &[dst]);
+            return Ok(());
+        }
+        if let Some(ibex_bc::LiteralConst::Bool(value)) = self.unary_literal(expression) {
+            self.emit(if value { Opcode::LoadTrue } else { Opcode::LoadFalse }, &[dst]);
+            return Ok(());
         }
         let argument = self.expr(&expression.argument)?;
         match expression.operator.as_str() {
@@ -664,7 +655,6 @@ impl<'a> Lower<'_, '_, 'a> {
             "!" => self.emit(Opcode::Not, &[dst, argument]),
             "~" => self.emit(Opcode::BitNot, &[dst, argument]),
             "typeof" => self.emit(Opcode::TypeOf, &[dst, argument]),
-            "void" => self.emit(Opcode::LoadUndef, &[dst]),
             "+" => {
                 let zero = self.alloc()?;
                 self.number(zero, 0.0)?;
@@ -701,10 +691,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
                     Ok(Place::ConstClassName(cid, id.name.to_string()))
                 } else {
-                    Ok(Place::Binding(
-                        self.analysis.symbol(id),
-                        id.name.to_string(),
-                    ))
+                    self.identifier_place(id)
                 }
             }
             SimpleAssignmentTarget::StaticMemberExpression(e) => {
@@ -748,7 +735,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             SimpleAssignmentTarget::PrivateFieldExpression(e) => {
                 let obj = self.expr(&e.object)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 Ok(Place::PrivateField(obj, class_id, priv_idx))
             }
             SimpleAssignmentTarget::TSAsExpression(e) => self.expr_as_place(&e.expression),
@@ -764,10 +751,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
                     Ok(Place::ConstClassName(cid, id.name.to_string()))
                 } else {
-                    Ok(Place::Binding(
-                        self.analysis.symbol(id),
-                        id.name.to_string(),
-                    ))
+                    self.identifier_place(id)
                 }
             }
             Expression::StaticMemberExpression(e) => {
@@ -811,7 +795,7 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             Expression::PrivateFieldExpression(e) => {
                 let obj = self.expr(&e.object)?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                 Ok(Place::PrivateField(obj, class_id, priv_idx))
             }
             _ => Err(CompileError::new("unsupported assignment reference")),
@@ -915,7 +899,7 @@ impl<'a> Lower<'_, '_, 'a> {
             Expression::PrivateFieldExpression(m) => {
                 let obj = self.expr(&m.object)?;
                 let f = self.alloc()?;
-                let (class_id, priv_idx) = self.analysis.private_refs[&m.span.start];
+                let (class_id, priv_idx) = self.analysis.private_refs[&m.span];
                 self.emit_private_get(f, obj, class_id, priv_idx)?;
                 self.emit_outer_ts_wrappers_parens(&t.tag, f)?;
                 (f, Some(obj))
@@ -946,6 +930,11 @@ impl<'a> Lower<'_, '_, 'a> {
             return self.resumable_assignment(expression, dst);
         }
         if expression.operator.as_str() == "=" {
+            if matches!(expression.right, Expression::AssignmentExpression(_))
+                && self.shared_assignment_receiver(expression, dst)?
+            {
+                return Ok(());
+            }
             if expression.left.as_simple_assignment_target().is_some() {
                 let place = self.place(&expression.left)?;
                 // ES2024 PutValue in strict mode: check whether an unresolved global exists
@@ -958,12 +947,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         && name != "module"
                         && !is_cjs_local
                     {
-                        let g = self.alloc()?;
-                        let k = self.alloc()?;
-                        let has = self.alloc()?;
-                        self.emit(Opcode::LoadGlobal, &[g]);
-                        self.string(k, name);
-                        self.emit(Opcode::In, &[has, k, g]);
+                        let has = self.has_global_binding(name)?;
                         Some((has, name.clone()))
                     } else {
                         None
@@ -1179,7 +1163,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 );
             }
         }
-        if arguments.iter().any(|a| a.as_expression().is_none()) {
+        if self.needs_argument_array(arguments) {
             return self.spread_call(orig_callee, arguments, dst, construct);
         }
         if !construct && !optional && self.inline_call(callee, arguments, dst)? {
@@ -1285,7 +1269,7 @@ impl<'a> Lower<'_, '_, 'a> {
                         obj = tmp;
                     }
                     let callee_reg = self.alloc()?;
-                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                     self.emit_private_get(callee_reg, obj, class_id, priv_idx)?;
                     self.emit_call_this_short(dst, callee_reg, obj, arguments)?;
                     self.release(mark);
@@ -1295,6 +1279,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 | Expression::ComputedMemberExpression(_)
                 | Expression::PrivateFieldExpression(_)
                 | Expression::ChainExpression(_) => {}
+                Expression::Identifier(id) if self.analysis.with_refs.contains_key(&id.span.start) => {}
                 _ if arguments.len() <= 3 => {
                     let mark = self.mark();
                     let callee_reg = self.expr(orig_callee)?;
@@ -1336,7 +1321,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 Expression::PrivateFieldExpression(e) => {
                     self.expr_into(&e.object, base + 1)?;
-                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span.start];
+                    let (class_id, priv_idx) = self.analysis.private_refs[&e.span];
                     self.emit_private_get(base, base + 1, class_id, priv_idx)?;
                     self.emit_outer_ts_wrappers_parens(orig_callee, base)?;
                 }
@@ -1345,6 +1330,9 @@ impl<'a> Lower<'_, '_, 'a> {
                     self.mov(base, fn_reg);
                     self.mov(base + 1, recv_reg);
                     self.emit_outer_ts_wrappers_parens(orig_callee, base)?;
+                }
+                Expression::Identifier(id) if self.analysis.with_refs.contains_key(&id.span.start) => {
+                    self.read_identifier(id, base, Some(base + 1), false)?;
                 }
                 _ => {
                     self.expr_into(orig_callee, base)?;
@@ -1399,6 +1387,7 @@ impl<'a> Lower<'_, '_, 'a> {
             | Expression::StringLiteral(_)
             | Expression::BooleanLiteral(_)
             | Expression::NullLiteral(_) => true,
+            Expression::UnaryExpression(u) if self.unary_literal(u).is_some() => true,
             Expression::UnaryExpression(u)
                 if matches!(u.operator.as_str(), "-" | "+" | "~")
                     && (matches!(
@@ -1426,7 +1415,8 @@ impl<'a> Lower<'_, '_, 'a> {
                         !self.analysis.is_cell(symbol)
                             && !self.analysis.needs_tdz(symbol)
                             && !self.analysis.module_imports.contains_key(&symbol)
-                            && !self.analysis.class_inner_refs.contains_key(&id.span.start)
+                            && !self.analysis.with_refs.contains_key(&id.span.start)
+                    && !self.analysis.class_inner_refs.contains_key(&id.span.start)
                             && (self.locals.contains_key(&symbol)
                                 || self.bindings.contains_key(&symbol)
                                 || self.analysis.const_literals.contains_key(&symbol))

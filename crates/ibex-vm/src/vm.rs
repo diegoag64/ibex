@@ -30,9 +30,6 @@ use ibex_value::{HeapPtr32, HostCap, SmallValue, Value};
 use std::collections::VecDeque;
 
 pub const DEFAULT_REG_STACK_LEN: usize = 65_536;
-/// Default and maximum call-frame depth. It is also what bounds native stack use: a builtin
-/// that calls back into JS recurses on the native stack once per re-entry, and no other
-/// guard limits that depth, so [`VmConfig::max_frames`] cannot be raised past this.
 pub const DEFAULT_MAX_FRAMES: usize = 4_096;
 pub const DEFAULT_FUEL_SLICE: u32 = 16_384;
 pub const DEFAULT_NESTED_OVERDRAW_CAP: u64 = 65_536;
@@ -108,6 +105,8 @@ pub struct VmRoots {
     pub frames: Box<[CallFrame]>,
     pub active_frames: usize,
     pub handles: Vec<Value>,
+    #[cfg(feature = "host-source-text")]
+    pub(crate) explicit_gc: Option<crate::weakref::ExplicitGc>,
     pub intrinsics: Intrinsics,
     pub atoms: AtomTable,
     pub mod_strings: Vec<Vec<HeapPtr32>>,
@@ -144,6 +143,8 @@ pub struct VmRoots {
     ///
     /// @ref LLP 0014.000#23-bounded-deterministic-unhandled-promise-rejection-tracking — bounded unhandled rejections
     pub unhandled_rejections: Vec<HeapPtr32>,
+    #[cfg(feature = "host-async-context")]
+    pub(crate) rejection_events: Option<Box<crate::diagnostics::RejectionEvents>>,
     /// GC-traced realm-side ES2024 tagged-template object cache keyed by `(loaded_mod_id, site_key)`.
     /// Unreachable from JS so packages cannot collide or poison each other's template arrays.
     pub template_cache: std::collections::HashMap<(u32, String), Value>,
@@ -154,16 +155,20 @@ pub struct VmRoots {
     pub(crate) live_object_shapes_committed: bool,
     /// Dedicated GC-traced temporary root stack for compiled SSA/JIT frames (`LLP 0029` §3.1).
     pub jit_root_stack: Box<[Value]>,
-    /// Active live prefix of `jit_root_stack` synced from `VmState::jit_root_sp` before GC
-    /// (`LLP 0032.000` §2.4).
+    /// Live prefix of `jit_root_stack`, synced from `VmState::jit_root_sp` before GC (`LLP 0032.000` §2.4).
     pub jit_root_active_len: usize,
     /// Optional GC-traced prototype/constant handle slots used by compiled code (`LLP 0029` §3.4).
     pub jit_handles: Vec<HeapPtr32>,
+    /// @ref LLP 0036#22-native-cursors — `(collection, entries, entry index)` of each active native cursor
+    pub(crate) active_coll_cursors: Vec<(HeapPtr32, HeapPtr32, u32)>,
 }
 
 include!("vm_config.rs");
 
 pub struct Vm {
+    /// @ref LLP 0019.003#61-native-addons — Drop first so native workers finish before heap storage is released.
+    #[cfg(feature = "host-native-state")]
+    pub host_native_state: Option<Box<dyn core::any::Any>>,
     pub heap: Heap,
     pub roots: VmRoots,
     pub shapes: ShapeTable,
@@ -183,7 +188,13 @@ pub struct Vm {
     pub host_cap_handler: Option<HostCapFn>,
     pub(crate) runtime_profile: crate::modules_rt::RuntimeProfile,
     pub(crate) capability_resolver: Option<Box<dyn crate::modules_rt::CapabilityResolver>>,
+    /// A separate, opt-in compiler for global-scope Function bodies.
+    pub function_compiler: Option<FunctionCompilerFn>,
     pub eval_compiler: Option<EvalCompilerFn>,
+    /// Trusted source hosts may check the calling thread's native stack
+    /// before continuing a deeply nested spread call.
+    #[cfg(feature = "host-source-text")]
+    pub spread_stack_available: Option<fn() -> bool>,
     /// Optional opt-in profiler sink (LLP 0005.004); `None` by default with zero hot-path overhead.
     pub profiler: Option<Box<dyn crate::inspect_hooks::ProfilerSink>>,
     pub locked_down: bool,
@@ -217,6 +228,7 @@ pub struct Vm {
     pub nested_overdraw_cap: u64,
     pub(crate) nested_rust_depth: u32,
     pub(crate) overdraw_slice_active: bool,
+    pub(crate) aot_serial: u32,
     pub(crate) overdraw_exceeded: bool,
     pub(crate) restore_unlimited_after_drain: bool,
     pub(crate) null_proto_root_shape: u32,
@@ -240,6 +252,7 @@ pub struct Vm {
     pub(crate) regexp_lit_cache: Box<[(u32, u32, u32, u32); 64]>,
     pub(crate) regexp_lit_cache_gc: u64,
     pub(crate) last_template_id: u64,
+    pub(crate) json_trial: Option<crate::subsystems::JsonTrial>,
     pub(crate) regexp_trial: Option<crate::subsystems::RegExpTrial>,
     pub(crate) regexp_scratch: Option<crate::regexp_exec::ExecScratch>,
     pub(crate) external_natives: Vec<crate::host::ExternalNativeEntry>,
@@ -255,6 +268,8 @@ pub struct Vm {
     pub console_state: crate::console::ConsoleState,
     /// Bytes currently charged to `Heap::aux_bytes` for kernel vectors outside the GC cage (`T2`).
     pub(crate) kernel_aux_charged_bytes: usize,
+    #[cfg(ibex_direct_dispatch)]
+    pub(crate) dispatch_map_bytes: usize,
     /// Surviving `bound_callbacks` count after the most recent major GC (prevents O(N^2) minor-GC scans).
     pub(crate) last_major_live_callbacks: usize,
     /// Surviving dictionary shape count after the most recent major GC (bounds dead dict shape accumulation).
@@ -306,17 +321,11 @@ impl Vm {
         }
         // @ref LLP 0021.005#3-settled-design-option-4a — demand-zeroed reg_stack, frames & VmCaches slab
         // SAFETY: `Value(0)` (+0.0) and `CallFrame::zeroed()` are all-zero bit patterns.
+        let (max_frames, registers) = cfg.stack_capacity()?;
         let mut reg_stack: Box<[Value]> =
-            unsafe { Box::<[Value]>::new_zeroed_slice(DEFAULT_REG_STACK_LEN).assume_init() };
-        if cfg.max_frames > DEFAULT_MAX_FRAMES {
-            return Err(VmError::Internal(format!(
-                "VmConfig::max_frames {} exceeds the supported maximum {DEFAULT_MAX_FRAMES}",
-                cfg.max_frames
-            )));
-        }
-        let max_frames = cfg.max_frames.max(8);
+            unsafe { Box::<[Value]>::new_zeroed_slice(registers).assume_init() };
         let mut frames: Box<[CallFrame]> =
-            unsafe { Box::<[CallFrame]>::new_zeroed_slice(max_frames).assume_init() };
+            unsafe { Box::<[CallFrame]>::new_zeroed_slice(max_frames + 1).assume_init() }; // a compiled caller writes the next frame before the limit check
         let cage_base = heap.cage_base();
         let nursery_start = heap.nursery_start;
         let nursery_end = heap.nursery_end;
@@ -339,7 +348,7 @@ impl Vm {
             nursery_size: heap.old_start_for(false) - nursery_start,
             fp: frames.as_mut_ptr(),
             frames_base: frames.as_mut_ptr(),
-            frames_end: unsafe { frames.as_mut_ptr().add(frames.len()) },
+            frames_end: unsafe { frames.as_mut_ptr().add(max_frames) },
             entry_fp: frames.as_mut_ptr(),
             reg_stack_base: reg_stack.as_mut_ptr() as *mut u64,
             reg_stack_end: unsafe { (reg_stack.as_mut_ptr() as *mut u64).add(reg_stack.len()) },
@@ -429,16 +438,17 @@ impl Vm {
             uint8_array_proto: HeapPtr32::NULL,
             int32_array_proto: HeapPtr32::NULL,
             float64_array_proto: HeapPtr32::NULL,
-            string_split_clean_epoch: 0,
+            #[cfg(feature = "host-async-context")]
+            async_context_atom: 0,
+            #[cfg(ibex_direct_dispatch)]
+            dispatch_window: [0; 3],
             proto_mutation_epoch: 1,
             match_props_shape: 0,
             obj_hash_epoch: 1,
             regexp_split_valid_epoch: 0,
-            record_box_floor: 0,
-            record_box_end: 0,
-            jit_root_sp: core::ptr::null_mut(),
-            jit_root_end: core::ptr::null_mut(),
-            jit_helpers: crate::jit_rt::jit_helper_table(),
+            record_box_floor: 0, record_box_end: 0,
+            jit_root_sp: core::ptr::null_mut(), jit_root_end: core::ptr::null_mut(),
+            jit_helpers: crate::jit_rt::initial_helper_table(),
             jit_stubs: core::ptr::null(),
             #[cfg(feature = "jit")]
             jit_fns: core::ptr::null_mut(),
@@ -446,11 +456,13 @@ impl Vm {
             jit_hotness: core::ptr::null_mut(),
             #[cfg(feature = "jit")]
             jit_depth: 0,
-            #[cfg(feature = "jit")]
+            #[cfg(any(feature = "jit", target_arch = "aarch64"))]
             map_key_slot: 0,
             #[cfg(feature = "jit")]
             jit_loops: core::ptr::null_mut(),
             concat_keys: [0; 2], concat_results: [0; 2],
+            #[cfg(any(feature = "jit", target_arch = "aarch64"))]
+            decimals: Default::default(),
             #[cfg(feature = "jit")]
             forward_cache: crate::abi::ForwardCache::new(),
             #[cfg(feature = "jit")]
@@ -463,6 +475,14 @@ impl Vm {
             wide_captures: u32::from(std::env::var_os("IBEX_JIT_NO_WIDE_CAPTURES").is_none()),
             #[cfg(feature = "jit")]
             no_regexp_route: u32::from(std::env::var_os("IBEX_JIT_NO_REGEXP_ROUTE").is_some()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            literals: crate::abi::LiteralCache::new(heap.max_heap_bytes),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            forward_index: u8::from(std::env::var_os("IBEX_JIT_NO_FORWARD_INDEX").is_none()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            direct_view: u8::from(std::env::var_os("IBEX_JIT_NO_DIRECT_VIEW").is_none()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            compiled_fields: u8::from(std::env::var_os("IBEX_JIT_NO_COMPILED_FIELDS").is_none()),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             numeric_powers: Default::default(),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -513,6 +533,8 @@ impl Vm {
                 frames,
                 active_frames: 0,
                 handles: Vec::with_capacity(64),
+                #[cfg(feature = "host-source-text")]
+                explicit_gc: None,
                 intrinsics: Intrinsics::default(),
                 atoms,
                 mod_strings: Vec::new(),
@@ -539,6 +561,8 @@ impl Vm {
                 web_slots: [Value::UNDEFINED; 4],
                 abort_signal_atom: 0,
                 unhandled_rejections: Vec::new(),
+                #[cfg(feature = "host-async-context")]
+                rejection_events: None,
                 template_cache: std::collections::HashMap::new(),
                 template_cache_bytes: 0,
                 live_object_shapes: Vec::new(),
@@ -546,6 +570,7 @@ impl Vm {
                 jit_root_stack: Box::default(),
                 jit_root_active_len: 0,
                 jit_handles: Vec::new(),
+                active_coll_cursors: Vec::new(),
             },
             shapes: ShapeTable::empty_for_init(),
             wk: WellKnownAtoms::default(),
@@ -561,6 +586,9 @@ impl Vm {
             host_cap_handler: None,
             runtime_profile: crate::modules_rt::RuntimeProfile::default(),
             capability_resolver: None,
+            function_compiler: None,
+            #[cfg(feature = "host-source-text")]
+            spread_stack_available: None,
             eval_compiler: None,
             profiler: None,
             locked_down: false,
@@ -592,6 +620,7 @@ impl Vm {
             nested_overdraw_cap: cfg.nested_overdraw_cap,
             nested_rust_depth: 0,
             overdraw_slice_active: false,
+            aot_serial: crate::aot_typed_rt::next_serial(),
             overdraw_exceeded: false,
             restore_unlimited_after_drain: false,
             null_proto_root_shape: 0,
@@ -615,6 +644,7 @@ impl Vm {
             regexp_lit_cache: Box::new([(0, 0, 0, 0); 64]),
             regexp_lit_cache_gc: u64::MAX,
             last_template_id: 0,
+            json_trial: None,
             regexp_trial: None,
             regexp_scratch: None,
             external_natives: cfg
@@ -636,6 +666,8 @@ impl Vm {
             unhandled_rejections_overflow: 0,
             console_state: crate::console::ConsoleState::default(),
             kernel_aux_charged_bytes: 0,
+            #[cfg(ibex_direct_dispatch)]
+            dispatch_map_bytes: 0,
             last_major_live_callbacks: 0,
             last_major_live_dict_shapes: 0,
             callback_gc_threshold: cfg.callback_gc_threshold.max(1024),
@@ -653,6 +685,8 @@ impl Vm {
             jit_engine_state: None,
             #[cfg(feature = "jit")]
             jit_hotness_threshold: 16,
+            #[cfg(feature = "host-native-state")]
+            host_native_state: None,
         })
     }
 
@@ -747,6 +781,9 @@ impl Vm {
     /// Register `cb` and bind it onto an already-allocated `NativeFnCell` with zero intervening allocations.
     pub fn attach_bound_callback(&mut self, nf_ptr: HeapPtr32, cb: BoundCallback) -> u32 {
         let id = self.register_bound_callback(cb);
+        if self.heap.is_nursery(nf_ptr) {
+            self.roots.callback_gc.note_young_owner(id as usize);
+        }
         unsafe {
             let nf = self.heap.ptr_to_raw(nf_ptr) as *mut ibex_heap::NativeFnCell;
             (*nf).bound_cap = id;
@@ -941,8 +978,7 @@ impl Vm {
         }
     }
 
-    /// Sweep unreachable dictionary shapes marked during a committed major GC and release their
-    /// `aux_bytes` back to `Heap`.
+    /// Sweep dictionary shapes left unreachable by a committed major GC; release their `aux_bytes`.
     #[inline]
     pub(crate) fn reclaim_dead_dict_shapes_after_major(&mut self) {
         if self.roots.live_object_shapes_committed {
@@ -976,21 +1012,6 @@ impl Vm {
             return;
         }
         self.clamp_nursery_to_heap_limit();
-    }
-
-    #[inline]
-    pub(crate) fn clamp_nursery_to_heap_limit(&mut self) {
-        let rem = self
-            .heap
-            .max_heap_bytes
-            .saturating_sub(self.heap.charged_bytes());
-        let cap_end = self
-            .state
-            .nursery_ptr
-            .saturating_add(rem.min(u32::MAX as usize) as u32);
-        if cap_end < self.state.nursery_end {
-            self.state.nursery_end = cap_end;
-        }
     }
 
     /// GC-safe `ShapeTable` aux-byte sync: if charging fails, runs a major GC to reclaim dead
@@ -1421,6 +1442,7 @@ impl Vm {
     /// runs a compacting major GC treating `WeakRef` target slots as weak after the strong +
     /// ephemeron fixpoint, clears unmarked targets to `undefined`, and rewrites surviving targets
     /// to their evacuated addresses. Returns the number of cleared `WeakRef` cells.
+    /// With `web-apis`, drain microtasks afterwards to run queued `FinalizationRegistry` callbacks.
     ///
     /// Refuses execution if a JS frame is currently active or fuel-paused.
     ///
@@ -1434,15 +1456,17 @@ impl Vm {
             ));
         }
         self.sync_heap_from_state();
+        let (minor, major) = (self.heap.minor_gcs, self.heap.major_gcs);
         let cleared = self
             .heap
             .collect_major_clearing_weak_refs(&mut self.roots)
             .map_err(|_| VmError::OutOfMemory)?;
-        self.reclaim_dead_dict_shapes_after_major();
-        self.bump_gc_proto_epoch();
-        self.last_major_live_callbacks = self.roots.bound_callbacks.len();
-        let _ = self.sync_kernel_aux_bytes();
+        self.after_gc_caches(minor, major);
         self.sync_state_from_heap();
+        #[cfg(feature = "web-apis")]
+        if cleared != 0 {
+            crate::web_apis::finalizers::queue_cleanups(self).map_err(|_| VmError::OutOfMemory)?;
+        }
         Ok(cleared)
     }
 
@@ -1459,17 +1483,6 @@ impl Vm {
         };
         let g = self.roots.intrinsics.global_obj;
         object::get_prop_by_atom(self, Value::from_object(g), atom)
-    }
-
-    /// Load and execute an `.ibc` module's entry function, returning its result `Value`.
-    pub fn run_module(&mut self, ibc_bytes: Vec<u8>) -> Result<Value, VmError> {
-        self.run_module_once(|vm| vm.run_module_stepped(ibc_bytes))
-    }
-
-    /// Load and execute a pre-verified [`crate::VerifiedModule`]'s entry function,
-    /// skipping redundant bytecode verification while enforcing all per-VM admission gates.
-    pub fn run_verified_module(&mut self, module: &crate::VerifiedModule) -> Result<Value, VmError> {
-        self.run_module_once(|vm| vm.run_verified_module_stepped(module))
     }
 }
 

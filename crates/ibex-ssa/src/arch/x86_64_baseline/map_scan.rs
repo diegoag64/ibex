@@ -179,103 +179,16 @@ fn filter_keys(
     pos: usize,
     labels: &[Label],
 ) -> Option<()> {
-    let [step, finished, tail @ ..] = &code[pos..] else {
-        return None;
-    };
-    let [moved, rest @ ..] = region::iterator::after_step(tail)? else {
-        return None;
-    };
-    let Op::LoadTrue(flag) = code.get(pos.checked_sub(1)?)?.op else {
-        return None;
-    };
-    let Op::IterNext {
-        iter, next, dst, ..
-    } = step.op
-    else {
-        return None;
-    };
-    let Op::LoadFalse(done) = finished.op else {
-        return None;
-    };
-    let Op::Mov {
-        dst: copy,
-        src: read,
-    } = moved.op
-    else {
-        return None;
-    };
-    // Match an optional empty-key exclusion before the pair of indexed reads.
-    let (exclude, skip, suffix) = match rest.first()?.op {
-        Op::JStrictEq { a, b, target } if a == copy => (b, Some(target), &rest[1..]),
-        _ => (iter, None, rest),
-    };
-    let [src, key, cmp, _, ..] = suffix else {
-        return None;
-    };
-    let Op::GetByVal {
-        obj,
-        key: index,
-        dst: left,
-    } = src.op
-    else {
-        return None;
-    };
-    let Op::GetByIdx {
-        obj: base,
-        idx,
-        dst: right,
-    } = key.op
-    else {
-        return None;
-    };
-    let Op::JStrictNeq { a: x, b: y, target } = cmp.op else {
-        return None;
-    };
-    let back = code.binary_search_by_key(&target, |d| d.pc).ok()?;
-    let (cond, start) = match code[back].op {
-        Op::Jmp { target: head } | Op::Jmp32 { target: head } if head < step.pc => {
-            let header = code.binary_search_by_key(&head, |d| d.pc).ok()?;
-            let Op::JFalse { cond, target } = code[header].op else {
-                return None;
-            };
-            (cond, target)
-        }
-        Op::JTrue { cond, .. } => {
-            let (Op::Jmp { target } | Op::Jmp32 { target }) = code.get(back + 1)?.op else {
-                return None;
-            };
-            (cond, target)
-        }
-        _ => return None,
-    };
-    let [lo, hi] = idx.to_le_bytes();
-    let inputs = [iter, next, obj, index, exclude, cond, lo, hi];
-    // The helper publishes a single iteration's final writes. Invariants
-    // must survive them even when the map has many consecutive rejects.
-    let outputs = [done, dst, copy, left, right, u8::from(skip.is_some()), 0, 0];
-    if flag != done
-        || dst != read
-        || base != copy
-        || (x, y) != (left, right)
-        || left == right
-        || skip.is_some_and(|t| t != target)
-        || target <= cmp.pc
-        || start != code[pos - 1].pc
-        || outputs[1..5].contains(&flag)
-        || left == copy
-        || inputs[..6].iter().any(|r| outputs[..5].contains(r))
-    {
-        return None;
-    }
+    let scan = crate::arch::key_filter::recognize(code, pos)?;
     a.mov_rr(Gpr::Rdi, R_VM);
     a.mov_rr(Gpr::Rsi, REGS);
-    a.mov_ri64(Gpr::Rdx, u64::from_le_bytes(inputs));
-    a.mov_ri64(Gpr::Rcx, u64::from_le_bytes(outputs));
+    a.mov_ri64(Gpr::Rdx, scan.inputs);
+    a.mov_ri64(Gpr::Rcx, scan.outputs);
     a.mov_rm64(SCR0, R_VM, VM_OFF_JIT_HELPERS as i32);
     a.mov_rm64(SCR0, SCR0, JitHelperId::FilterKeys as i32 * 8);
     a.call_r(SCR0);
     a.test32_rr(SCR0, SCR0);
-    a.jcc(Cc::Ne, labels[code.len() - suffix.len() + 3]);
+    a.jcc(Cc::Ne, labels[scan.accept]);
     Some(())
 }
 
@@ -287,71 +200,15 @@ fn compare_prefix(
     pos: usize,
     labels: &[Label],
 ) -> Option<()> {
-    let [jump, inc, test, end, sum, left, right, eq, done, ..] = &code[pos..] else {
-        return None;
-    };
-    let Op::JLess {
-        a: index,
-        b: limit,
-        target: enter,
-    } = test.op
-    else {
-        return None;
-    };
-    let Op::AddN {
-        dst: total,
-        a: offset,
-        b,
-    } = sum.op
-    else {
-        return None;
-    };
-    let Op::GetByVal {
-        dst: x,
-        obj: src,
-        key: ki,
-    } = left.op
-    else {
-        return None;
-    };
-    let Op::GetByVal {
-        dst: y,
-        obj: key,
-        key: kj,
-    } = right.op
-    else {
-        return None;
-    };
-    let args = [src, key, offset, index, limit, total, x, y];
-    if jump.op.jump_target() != Some(test.pc)
-        || inc.op
-            != (Op::AddI8N {
-                dst: index,
-                src: index,
-                imm: 1,
-            })
-        || enter != sum.pc
-        || end.op != (Op::Jmp { target: done.pc })
-        || (b, ki, kj) != (index, total, index)
-        || eq.op
-            != (Op::JStrictEq {
-                a: x,
-                b: y,
-                target: inc.pc,
-            })
-        || args.iter().enumerate().any(|(i, r)| args[..i].contains(r))
-        || std::env::var_os("IBEX_JIT_NO_COMPARE_PREFIX").is_some()
-    {
-        return None;
-    }
+    let (args, exit) = crate::arch::key_filter::prefix(code, pos)?;
     a.mov_rr(Gpr::Rdi, R_VM);
     a.mov_rr(Gpr::Rsi, REGS);
-    a.mov_ri64(Gpr::Rdx, u64::from_le_bytes(args));
+    a.mov_ri64(Gpr::Rdx, args);
     a.mov_rm64(SCR0, R_VM, VM_OFF_JIT_HELPERS as i32);
     a.mov_rm64(SCR0, SCR0, JitHelperId::ComparePrefix as i32 * 8);
     a.call_r(SCR0);
     a.test32_rr(SCR0, SCR0);
-    a.jcc(Cc::Ne, labels[pos + 8]);
+    a.jcc(Cc::Ne, labels[exit]);
     Some(())
 }
 
@@ -613,6 +470,20 @@ fn open_keys(
     a.mov_rm32(SCR0, R_VM, VM_OFF_NURSERY_END as i32);
     a.cmp_rr(SCR1, SCR0);
     a.jcc(Cc::A, miss);
+    // @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — slot 3 pins the entries cell; a map without one opens in Rust
+    a.mov_rm32(SCR0, REGS, offset(obj));
+    // Like ibex_try_coll_iter_create_fast, leave a template-region map to Rust.
+    a.cmp32_ri(SCR0, ibex_heap::TEMPLATE_END as i32);
+    a.jcc(Cc::B, miss);
+    a.mov_rm32_sib(
+        SCR2,
+        R_CAGE,
+        SCR0,
+        1,
+        offset_of!(ibex_heap::CollectionCell, entries) as i32,
+    );
+    a.test32_rr(SCR2, SCR2);
+    a.jcc(Cc::E, miss);
     // @ref LLP 0001#3.1 — publish the same four inline iterator
     // slots as ibex_try_coll_iter_create_fast. No safepoint intervenes.
     a.mov_mr32(R_VM, VM_OFF_NURSERY_PTR as i32, SCR1);
@@ -629,17 +500,12 @@ fn open_keys(
         u64::from(SV_TAG_SMI) | (u64::from((4 << 3) | SV_TAG_SMI) << 32),
     );
     a.mov_mr64_sib(R_CAGE, Gpr::R8, 1, 20, SCR1);
-    a.mov_rm32_sib(
-        SCR0,
-        R_CAGE,
-        SCR0,
-        1,
-        offset_of!(ibex_heap::CollectionCell, clear_epoch) as i32,
-    );
-    a.and32_ri(SCR0, 0x0fff_ffff);
-    a.shl32_imm(SCR0, 3);
-    a.or32_ri(SCR0, SV_TAG_SMI);
-    a.mov_mr32_sib(R_CAGE, Gpr::R8, 1, 28, SCR0);
+    a.or32_ri(SCR2, SV_TAG_CELL);
+    a.mov_mr32_sib(R_CAGE, Gpr::R8, 1, 28, SCR2);
+    // The map now has an iterator: growth and clear must retire its entries cell.
+    a.mov_rm32_sib(SCR2, R_CAGE, SCR0, 1, 0);
+    a.or32_ri(SCR2, ibex_heap::FLAG_COLL_HAS_ITER);
+    a.mov_mr32_sib(R_CAGE, SCR0, 1, 0, SCR2);
     a.mov_ri64(SCR0, VAL_PTAG_OBJECT);
     a.or_rr(Gpr::R8, SCR0);
     a.mov_mr64(REGS, offset(dst), Gpr::R8);
@@ -716,6 +582,19 @@ fn string_key_filters_resume_at_tombstones_and_accessors() {
         print(find(map,'ab','abc',3), find(map,'none','',8));
         print(1 / find(map,'a','',-0), find(map,'a','',NaN));
     "#;
+    let exhaust = r#"
+        const keys = new Map([['aa',1],['bb',2],['ccc',3],['dddd',4]]);
+        print(find(keys,'zz','',9), find(keys,'zd','',9));
+        keys.delete('bb');
+        print(find(keys,'zc','',9), find(keys,'z','',9));
+        keys.delete('dddd');
+        print(find(keys,'d','',9), find(new Map(),'a','',9));
+    "#;
+    let ascii_edges = r#"
+        const edges = new Map([['A',1],['\x00zero',2],['\x7flast',3],['é',4]]);
+        print(find(edges,'\x00','',8), find(edges,'z\x7f','',7));
+        print(find(edges,'é','',8), find(edges,'a','',8));
+    "#;
     let objects = r#"
         print(find(new Map([['bad',1],['',2],['abc',null]]),'abc','',3));
         print(find(new Map([['t',1],['é',null]]),'é','',2));
@@ -740,35 +619,49 @@ fn string_key_filters_resume_at_tombstones_and_accessors() {
         Map.prototype.keys = function() { ++reads; return ["ab"]; };
         print(find(map,"a","",5),reads);
     "#;
-    let deleted = r#"
+    let deleted = |count| {
+        format!(
+            r#"
         map.clear();
         for (let i=0; i<75; ++i) map.set(String(i),1);
         map.set('hello',null);
-        for (let i=0; i<70; ++i) map.delete(String(i));
+        for (let i=0; i<{count}; ++i) map.delete(String(i));
         print(find(map,'hello','',9));
-    "#;
+    "#
+        )
+    };
+    let run = |case: &str, step, jit, stress| {
+        let program = format!("{source}{case}");
+        super::tests::run_mode(&program, step, jit, stress, |op| {
+            matches!(op, Op::IterNext { .. })
+        })
+    };
     // Keep each case short enough that stress-mode allocation exits cannot
     // retire the entry before run_mode checks its installation.
     let compare = |case: &str, step| {
-        let program = format!("{source}{case}");
-        let run = |jit, stress| {
-            super::tests::run_mode(&program, step, jit, stress, |op| {
-                matches!(op, Op::IterNext { .. })
-            })
-        };
-        let expected = run(false, false);
+        let expected = run(case, step, false, false);
         for stress in [true, false] {
-            assert_eq!(expected, run(true, stress));
+            assert_eq!(expected, run(case, step, true, stress));
         }
     };
     for step in [1, 7, 17, u64::MAX] {
         compare(values, step);
+        compare(exhaust, step);
+        compare(ascii_edges, step);
         compare(objects, step);
         compare(methods, step);
     }
     // A long run of deleted entries uses the VM's metered slow path.
     // Give that operation enough fuel to complete in a single slice.
-    compare(deleted, u64::MAX);
+    compare(&deleted(70), u64::MAX);
+    compare(&deleted(65), u64::MAX);
+    // At exactly 64, GC stress forces both tiers through the Rust iterator,
+    // which charges four ticks for a complete block of skipped entries.
+    let boundary = deleted(64);
+    for stress in [false, true] {
+        let expected = run(&boundary, u64::MAX, false, stress);
+        assert_eq!(expected, run(&boundary, u64::MAX, true, stress));
+    }
 }
 
 #[test]
@@ -879,20 +772,13 @@ fn iter_string_key(a: &mut X64Asm<'_>, miss: Label, done: Label) {
     );
     a.test32_rr(SCR2, SCR2);
     a.jcc(Cc::E, miss);
-    a.add_rr(SCR2, R_CAGE);
-    a.mov_rm32_sib(
-        SCR1,
-        R_CAGE,
-        SCR0,
-        1,
-        offset_of!(ibex_heap::CollectionCell, clear_epoch) as i32,
-    );
-    a.and32_ri(SCR1, 0x0fff_ffff);
-    a.shl32_imm(SCR1, 3);
-    a.or32_ri(SCR1, SV_TAG_SMI);
+    // @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — a replaced or cleared entries cell is resolved in Rust
+    a.mov32_rr(SCR1, SCR2);
+    a.or32_ri(SCR1, SV_TAG_CELL);
     a.mov_rm32(SCR0, SCR3, AT + 12);
     a.cmp32_rr(SCR1, SCR0);
     a.jcc(Cc::Ne, miss);
+    a.add_rr(SCR2, R_CAGE);
     // A nonnegative SMI cursor plus one must still fit a signed SMI.
     let idx = Gpr::Rdi;
     a.mov_rm32(idx, SCR3, AT + 4);
@@ -977,6 +863,45 @@ fn string_key_steps_keep_mutation_and_fallback_order() {
             })
         };
         let expected = run(false, false);
+        for stress in [true, false] {
+            assert_eq!(expected, run(true, stress));
+        }
+    }
+}
+
+// @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — every tier follows a replaced entries cell
+// The baseline JIT does not compile this walker, so unlike its neighbours this test asserts no
+// compiled wrapper: only that a VM with the JIT installed agrees with the interpreter, fuel
+// included, when a callee compacts and grows the Map under a live iterator. The inline step's
+// own miss on a replaced entries cell is covered by the `clear()` in
+// `string_key_steps_keep_mutation_and_fallback_order`.
+#[test]
+fn jit_and_interpreter_agree_when_a_map_is_compacted_under_a_live_iterator() {
+    let source = r#"
+        function churn(node) {
+            node.delete('a');
+            for (let j = 0; j < 20; j++) { node.set(j, j); node.delete(j); }
+            node.set('zzzzz', 1);
+        }
+        function walk(node, flip) {
+            let seen = 0;
+            for (const key of node.keys()) {
+                if (typeof key !== "string") continue;
+                for (let i = 0; i < key.length; i++) seen = seen * 7 + i + key.length;
+                if (key === 'bb' && flip) { flip = false; churn(node); }
+            }
+            return seen;
+        }
+        const mk = () => new Map([['a',1],['bb',2],['ccc',3],['dddd',4]]);
+        const m = mk();
+        for (let n=0; n<10; n++) print(walk(m,false));
+        for (let n=0; n<4; n++) { const c = mk(); print(walk(c,true), walk(c,false), c.size); }
+    "#;
+    for step in [5, 23, u64::MAX] {
+        let run = |jit, stress| super::tests::run_probing(source, step, jit, stress, None);
+        let expected = run(false, false);
+        // 'bb' stays, so the cursor moves from pair 2 to pair 1: a stale 2 would skip 'ccc'.
+        assert!(expected.0.contains("920816619459 242593546610 4"), "{}", expected.0);
         for stress in [true, false] {
             assert_eq!(expected, run(true, stress));
         }

@@ -792,33 +792,34 @@ pub fn builtin_object_keys_values_entries(
                 push_kv_item(scope.vm(), arr_r, mode, Some(atom), "", val)?;
             }
         }
-        Some(CellKind::TypedArray) => {
-            let len = hdr.extra as usize;
-            for i in 0..len {
-                let val = if mode != 0 { typed_array_get(scope.vm_ref(), scope.get_ptr(h_target), i) } else { Value::UNDEFINED };
-                push_kv_item(scope.vm(), arr_r, mode, None, &i.to_string(), val)?;
+        Some(CellKind::TypedArray | CellKind::Closure | CellKind::NativeFn) => {
+            use crate::object_es2024::aux_props_of;
+            // @ref LLP 0019.003#32-binary-data — typed array indices precede
+            // named properties. Detached and resized views use their live length.
+            if hdr.kind() == Some(CellKind::TypedArray) {
+                let ta = unsafe { &*scope.vm_ref().heap.ptr_to_raw(ptr).cast::<TypedArrayCell>() };
+                let len = crate::typed_array::typed_array_effective_len(scope.vm_ref(), ta);
+                for i in 0..len {
+                    let live = scope.get_ptr(h_target);
+                    let val = if mode == 0 { Value::UNDEFINED } else { scope.vm().ta_get_val(live, i)? };
+                    push_kv_item(scope.vm(), arr_r, mode, None, &i.to_string(), val)?;
+                }
             }
-        }
-        Some(CellKind::Closure | CellKind::NativeFn) => {
-            let is_cl = hdr.kind() == Some(CellKind::Closure);
-            let props = if is_cl {
-                unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const ClosureCell)).props }
-            } else {
-                unsafe { (*(scope.vm_ref().heap.ptr_to_raw(ptr) as *const NativeFnCell)).props }
-            };
+            let props = aux_props_of(scope.vm_ref(), scope.get_ptr(h_target));
             if !props.is_null() {
                 let ps = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
                 let keys = order_own_prop_keys(&scope.vm_ref().roots.atoms, scope.vm_ref().shapes.own_keys_in_order(ps));
-                for (atom, desc) in keys {
-                    if (desc.attrs & PROP_ENUMERABLE) == 0 || scope.vm_ref().roots.atoms.is_hidden_atom(atom) { continue; }
+                // A getter can collect the receiver or delete the next key.
+                for (atom, _) in keys {
+                    if scope.vm_ref().roots.atoms.is_hidden_atom(atom) { continue; }
+                    let props = aux_props_of(scope.vm_ref(), scope.get_ptr(h_target));
+                    if props.is_null() { break; }
+                    let shape = unsafe { (*(scope.vm_ref().heap.ptr_to_raw(props) as *const ObjectCell)).header.extra };
+                    let Some(desc) = scope.vm_ref().shapes.lookup(shape, atom) else { continue };
+                    if desc.attrs & PROP_ENUMERABLE == 0 { continue; }
                     let val = if mode != 0 {
-                        let fn_v = scope.get(h_target);
-                        let p_live = if is_cl {
-                            unsafe { (*(scope.vm_ref().heap.ptr_to_raw(fn_v.as_ptr().unwrap()) as *const ClosureCell)).props }
-                        } else {
-                            unsafe { (*(scope.vm_ref().heap.ptr_to_raw(fn_v.as_ptr().unwrap()) as *const NativeFnCell)).props }
-                        };
-                        read_own_prop_value(scope.vm(), fn_v, p_live, desc)?
+                        let receiver = scope.get(h_target);
+                        read_own_prop_value(scope.vm(), receiver, props, desc)?
                     } else { Value::UNDEFINED };
                     push_kv_item(scope.vm(), arr_r, mode, Some(atom), "", val)?;
                 }

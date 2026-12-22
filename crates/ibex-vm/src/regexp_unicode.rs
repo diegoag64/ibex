@@ -17,8 +17,12 @@ pub enum UnicodeProperty {
     M, Mn, Mc, Me,
     C, Cc, Cf, Cs, Co, Cn,
     // Binary properties
-    Ascii, AsciiHexDigit, Alphabetic, WhiteSpace, HexDigit, IdStart, IdContinue,
+    Ascii, AsciiHexDigit, Alphabetic, WhiteSpace, HexDigit, IdStart, IdContinue, JoinControl,
     ExtendedPictographic, RegionalIndicator, DefaultIgnorableCodePoint,
+    #[cfg(feature = "intl")]
+    ScriptExtensions(icu_properties::props::Script),
+    #[cfg(feature = "intl")]
+    ScriptValue(icu_properties::props::Script),
     // Scripts
     ScriptLatin, ScriptGreek, ScriptCyrillic, ScriptArabic, ScriptHebrew,
     ScriptHan, ScriptHiragana, ScriptKatakana, ScriptHangul, ScriptDevanagari, ScriptCommon,
@@ -30,6 +34,13 @@ impl UnicodeProperty {
         if let Some((key, val)) = spec.split_once('=') {
             match key {
                 "General_Category" | "gc" => Self::parse_gc(val),
+                #[cfg(feature = "intl")]
+                "Script_Extensions" | "scx" | "Script" | "sc" => {
+                    let script = icu_properties::PropertyParser::<icu_properties::props::Script>::new()
+                        .get_strict(val).ok_or_else(|| format!("Unknown Unicode Script={val} in RegExp"))?;
+                    Ok(if matches!(key, "Script" | "sc") { Self::ScriptValue(script) } else { Self::ScriptExtensions(script) })
+                }
+                #[cfg(not(feature = "intl"))]
                 "Script" | "sc" => Self::parse_script(val),
                 _ => Err(format!("Unsupported Unicode property \\p{{{spec}}} in RegExp")),
             }
@@ -88,6 +99,7 @@ impl UnicodeProperty {
             "Hex_Digit" | "Hex" => Ok(Self::HexDigit),
             "ID_Start" | "IDS" => Ok(Self::IdStart),
             "ID_Continue" | "IDC" => Ok(Self::IdContinue),
+            "Join_Control" | "Join_C" => Ok(Self::JoinControl),
             "Extended_Pictographic" | "ExtPict" => Ok(Self::ExtendedPictographic),
             "Regional_Indicator" | "RI" => Ok(Self::RegionalIndicator),
             "Default_Ignorable_Code_Point" | "DI" => Ok(Self::DefaultIgnorableCodePoint),
@@ -95,6 +107,7 @@ impl UnicodeProperty {
         }
     }
 
+    #[cfg(not(feature = "intl"))]
     fn parse_script(val: &str) -> Result<Self, String> {
         match val {
             "Latin" | "Latn" => Ok(Self::ScriptLatin),
@@ -115,6 +128,8 @@ impl UnicodeProperty {
     /// Match this property (with optional `\P` negation) under `/iu` Unicode simple case-folding:
     /// per ES2024, `\P{X}` complements BEFORE case closure, so `cp` matches iff `cp` or any
     /// simple-case-folding equivalent `x` satisfies `self.matches(x) != negated`.
+    ///
+    /// @ref LLP 0035#23-exact-ecma-262-222282-canonicalize-sound-charclass-wb-p-and-backref-regexp_unicoders-regexprs-regexp_execrs — exact Simple Case Folding equivalence for Unicode properties
     #[inline]
     pub fn matches_with_case(self, cp: u32, negated: bool, icase: bool) -> bool {
         if self.matches(cp) != negated {
@@ -123,58 +138,7 @@ impl UnicodeProperty {
         if !icase {
             return false;
         }
-        // Check multi-way Unicode Simple Case Folding equivalence classes first.
-        let special: &[u32] = match cp {
-            0x0053 | 0x0073 | 0x017F => &[0x0053, 0x0073, 0x017F],
-            0x004B | 0x006B | 0x212A => &[0x004B, 0x006B, 0x212A],
-            0x00C5 | 0x00E5 | 0x212B => &[0x00C5, 0x00E5, 0x212B],
-            0x01C4..=0x01C6 => &[0x01C4, 0x01C5, 0x01C6],
-            0x01C7..=0x01C9 => &[0x01C7, 0x01C8, 0x01C9],
-            0x01CA..=0x01CC => &[0x01CA, 0x01CB, 0x01CC],
-            0x01F1..=0x01F3 => &[0x01F1, 0x01F2, 0x01F3],
-            0x0392 | 0x03B2 | 0x03D0 => &[0x0392, 0x03B2, 0x03D0],
-            0x0395 | 0x03B5 | 0x03F5 => &[0x0395, 0x03B5, 0x03F5],
-            0x0398 | 0x03B8 | 0x03D1 | 0x03F4 => &[0x0398, 0x03B8, 0x03D1, 0x03F4],
-            0x0399 | 0x03B9 | 0x1FBE => &[0x0399, 0x03B9, 0x1FBE],
-            0x039A | 0x03BA | 0x03F0 => &[0x039A, 0x03BA, 0x03F0],
-            0x039C | 0x03BC | 0x00B5 => &[0x039C, 0x03BC, 0x00B5],
-            0x03A0 | 0x03C0 | 0x03D6 => &[0x03A0, 0x03C0, 0x03D6],
-            0x03A1 | 0x03C1 | 0x03F1 => &[0x03A1, 0x03C1, 0x03F1],
-            0x03A3 | 0x03C3 | 0x03C2 => &[0x03A3, 0x03C3, 0x03C2],
-            0x03A6 | 0x03C6 | 0x03D5 => &[0x03A6, 0x03C6, 0x03D5],
-            0x03A9 | 0x03C9 | 0x2126 => &[0x03A9, 0x03C9, 0x2126],
-            0x1E60 | 0x1E61 | 0x1E9B => &[0x1E60, 0x1E61, 0x1E9B],
-            _ => &[],
-        };
-        if !special.is_empty() {
-            return special.iter().any(|&v| self.matches(v) != negated);
-        }
-        // Greek extended prosgegrammeni / ypogegrammeni (Ll <-> Lt pairs)
-        if (0x1F80..=0x1FAF).contains(&cp) {
-            let peer = if ((cp - 0x1F80) & 0xF) < 8 { cp + 8 } else { cp - 8 };
-            if self.matches(peer) != negated {
-                return true;
-            }
-        }
-        let Some(ch) = char::from_u32(cp) else {
-            return false;
-        };
-        // Only single-code-point simple case mappings participate in ES2024 RegExp /iu!
-        let mut lo = ch.to_lowercase();
-        if let (Some(c1), None) = (lo.next(), lo.next()) {
-            let v = c1 as u32;
-            if v != cp && self.matches(v) != negated {
-                return true;
-            }
-        }
-        let mut up = ch.to_uppercase();
-        if let (Some(c1), None) = (up.next(), up.next()) {
-            let v = c1 as u32;
-            if v != cp && self.matches(v) != negated {
-                return true;
-            }
-        }
-        false
+        crate::regexp_canon::any_iu_case_equiv(cp, |v| v != cp && self.matches(v) != negated)
     }
 
     /// Test whether Unicode code point `cp` satisfies this property.
@@ -249,6 +213,7 @@ impl UnicodeProperty {
                 let c = gc_cat(cp);
                 c <= 4 || c == 6 || in_ranges(ALPHA_ADD_RANGES, cp)
             }
+            Self::JoinControl => matches!(cp, 0x200C | 0x200D),
             Self::IdStart => is_id_start(cp),
             Self::IdContinue => {
                 if in_ranges(IDC_REM_RANGES, cp) {
@@ -262,6 +227,10 @@ impl UnicodeProperty {
             Self::ExtendedPictographic => in_ranges(EXTENDED_PICTOGRAPHIC, cp),
             Self::RegionalIndicator => (0x1F1E6..=0x1F1FF).contains(&cp),
             Self::DefaultIgnorableCodePoint => in_ranges(DEFAULT_IGNORABLE_RANGES, cp),
+            #[cfg(feature = "intl")]
+            Self::ScriptExtensions(script) => icu_properties::script::ScriptWithExtensions::new().has_script32(cp, script),
+            #[cfg(feature = "intl")]
+            Self::ScriptValue(script) => icu_properties::script::ScriptWithExtensions::new().get_script_val32(cp) == script,
             Self::ScriptLatin => in_ranges(SCRIPT_LATIN, cp),
             Self::ScriptGreek => in_ranges(SCRIPT_GREEK, cp),
             Self::ScriptCyrillic => in_ranges(SCRIPT_CYRILLIC, cp),

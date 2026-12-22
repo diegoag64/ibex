@@ -253,6 +253,12 @@ static __attribute__((always_inline)) inline void aot_fill_undef_fast(uint64_t *
     uint32_t n = to - from;
     uint64_t *p = dst + from;
     uint64_t u = ETAG_UNDEFINED;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    if (n <= 8u) {
+        fill_undef_regs(dst, from, to);
+        return;
+    }
+#endif
     while (n >= 8u) {
         p[0] = u; p[1] = u; p[2] = u; p[3] = u;
         p[4] = u; p[5] = u; p[6] = u; p[7] = u;
@@ -645,6 +651,30 @@ int ibex_aot_try_put_arr_len(
     return 1;
 }
 
+static int has_cached_setter(const uint8_t *cage, uint64_t obj, const Pic4 *pic) {
+    if ((obj & PTAG_MASK) != PTAG_OBJECT) return 0;
+    uint64_t header;
+    memcpy(&header, cage + (uint32_t)obj, sizeof(header));
+    if ((uint8_t)header != CELL_OBJECT) return 0;
+    uint32_t shape = (uint32_t)(header >> 32);
+    for (unsigned i = 0; i < 4; ++i) {
+        const PicEntry *entry = &pic->entries[i];
+        if (entry->shape_id == shape) {
+            unsigned kind = entry->kind_epoch & 0xffu;
+            return kind == PIC_OWN_SETTER || kind == PIC_PROTO_SETTER;
+        }
+    }
+    return 0;
+}
+
+/* @ref LLP 0004#cached-setter-calls — only replay a store before any effect. */
+int ibex_aot_put_by_id_or_defer(VmState *vm, uint64_t obj, uint64_t val, uint32_t atom, Pic4 *pic) {
+    if (has_cached_setter(vm->cage_base, obj, pic)) return 1;
+    uint64_t setter = 0;
+    int32_t err = ibex_slow_put_by_id_dispatch(vm, obj, val, atom, pic, &setter);
+    return err == 0 && vm->status == DISPATCH_OK && setter != 0;
+}
+
 int ibex_aot_compact_put_by_id(
     VmState *vm,
     uint8_t *cage,
@@ -947,6 +977,18 @@ extern int32_t ibex_dispatch_enter(
     uint32_t budget
 );
 
+/* @ref LLP 0004#super-constructor-calls — this frame already paid its entry charge. */
+int32_t ibex_aot_finish_interpreted(VmState *vm, uint64_t *out_ret) {
+    CallFrame *fp = vm->fp;
+    CallFrame *previous_entry = vm->entry_fp;
+    vm->entry_fp = fp;
+    int32_t status = ibex_dispatch_enter(vm, vm->cur_ip, fp->regs, vm->cage_base,
+                                         vm->funcs[fp->fn_id].ics, vm->fuel_budget_left);
+    vm->entry_fp = previous_entry;
+    if (status == DISPATCH_OK) *out_ret = vm->return_val;
+    return status;
+}
+
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
 #include "ibex_isa_gen.h"
 
@@ -964,22 +1006,19 @@ static unsigned expand_capture_groups(const uint8_t *src, uint64_t *dst, unsigne
     const __m256i table = _mm256_setr_epi32((int)(PTAG_OBJECT >> 32), (int)(PTAG_STRING >> 32),
                                             (int)(PTAG_BIGINT >> 32), 1, 0,
                                             (int)(PTAG_CELL >> 32), 1, 1);
+    const unsigned last_start = count - 8;
     unsigned i = 0;
-    do {
-        /* count >= 8. The immutable input and register file are disjoint, so
-         * a short final group may repeat earlier lanes without reading past it. */
-        if (i + 8 > count) i = count - 8;
+    for (;;) {
         __m256i raw;
         memcpy(&raw, src + i * 4, sizeof(raw));
-        __m256i high = _mm256_permutevar8x32_epi32(table, raw);
+        /* [0 1 4 5 | 2 3 6 7] makes the two lane-local unpacks yield
+         * slots 0..3 and 4..7. Convert integers in the original order. */
+        __m256i ordered = _mm256_permute4x64_epi64(raw, _MM_SHUFFLE(3, 1, 2, 0));
+        __m256i high = _mm256_permutevar8x32_epi32(table, ordered);
         if (!_mm256_testz_si256(high, _mm256_set1_epi32(1))) return i;
-        __m256i low = _mm256_and_si256(raw, _mm256_set1_epi32(-8));
-        /* Unpack works within each 128-bit half. Join the two pairs in
-         * capture order before selecting pointers or converted integers. */
-        __m256i a = _mm256_unpacklo_epi32(low, high);
-        __m256i b = _mm256_unpackhi_epi32(low, high);
-        __m256d first = _mm256_castsi256_pd(_mm256_permute2x128_si256(a, b, 0x20));
-        __m256d last = _mm256_castsi256_pd(_mm256_permute2x128_si256(a, b, 0x31));
+        __m256i low = _mm256_and_si256(ordered, _mm256_set1_epi32(-8));
+        __m256d first = _mm256_castsi256_pd(_mm256_unpacklo_epi32(low, high));
+        __m256d last = _mm256_castsi256_pd(_mm256_unpackhi_epi32(low, high));
         __m256i ints = _mm256_srai_epi32(raw, 3);
         __m256d x = _mm256_cvtepi32_pd(_mm256_castsi256_si128(ints));
         __m256d y = _mm256_cvtepi32_pd(_mm256_extracti128_si256(ints, 1));
@@ -987,9 +1026,11 @@ static unsigned expand_capture_groups(const uint8_t *src, uint64_t *dst, unsigne
         y = _mm256_blendv_pd(y, last, last);
         memcpy(dst + i, &x, sizeof(x));
         memcpy(dst + i + 4, &y, sizeof(y));
-        i += 8;
-    } while (i < count);
-    return count;
+        if (i >= last_start) return count;
+        /* The immutable input and register file are disjoint. Overlap
+         * the last group to stay inside the closure on a short tail. */
+        i = i + 8 < last_start ? i + 8 : last_start;
+    }
 }
 #endif
 
@@ -1020,12 +1061,16 @@ static int32_t capture_chain(VmState *vm, CallFrame *fp, const uint8_t *ip) {
     // a transfer from its published frame. On continue, slot already
     // names the child entry just checked against its resume PC.
     struct JitLoop *slot = &vm->jit_loops[fp->fn_id];
+    // A transfer reuses this native activation. Only bookkeeping separates
+    // entries, so restore the depth when the chain exits.
+    ++vm->jit_depth;
     for (;;) {
         uint64_t result;
-        ++vm->jit_depth;
         int32_t status = slot->entry(vm, fp, &result);
-        --vm->jit_depth;
-        if (status != DISPATCH_OK) return status;
+        if (status != DISPATCH_OK) {
+            --vm->jit_depth;
+            return status;
+        }
         uint32_t pc = (uint32_t)result;
         // A completed call can move the cage and replace the entire table.
         // On throw route the saved call PC through the dispatch unwinder.
@@ -1049,6 +1094,7 @@ static int32_t capture_chain(VmState *vm, CallFrame *fp, const uint8_t *ip) {
         ip = vm->funcs[fp->fn_id].code + pc;
         break;
     }
+    --vm->jit_depth;
     // Return only through ordinary frames. Install each result before
     // reading the next return operand, which can select a different value.
     while (ip && *ip == OP_RET && fp->mod_id == vm->cur_module_id) {
@@ -1158,6 +1204,12 @@ int32_t ibex_aot_enter_interp_prepared(VmState *vm, CallFrame *nxt, FuncExecMeta
 }
 
 extern int ibex_begin_proxy_call(VmState *vm, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v, const uint64_t *call_args, uint32_t call_argc, CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_res);
+extern int ibex_try_fn_call_fast(
+    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ret_ip, uint8_t dst, uint64_t target,
+    const uint64_t *call_args, uint32_t call_argc, int is_apply,
+    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
+);
 extern int ibex_try_bound_fn_fast(
     VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
     const uint8_t *ret_ip, uint8_t dst, const uint8_t *nf,

@@ -84,7 +84,14 @@ pub fn root_shape_for_proto(vm: &mut Vm, proto: HeapPtr32) -> u32 {
         }
     }
     let sh = vm.shapes.new_root_shape();
-    if vm.roots.proto_root_shapes.len() < 256 {
+    // A cached prototype is a strong GC root. Never pin a host payload
+    // just because a transient JS object inherited from its wrapper.
+    if vm.roots.proto_root_shapes.len() < 256
+        && !vm.roots.atoms.lookup_internal(crate::cap_table::HOST_DATA).is_some_and(|atom| {
+            let hdr = unsafe { *vm.heap.ptr_to_raw(proto).cast::<CellHeader>() };
+            hdr.kind() == Some(CellKind::Object) && vm.shapes.lookup(hdr.extra, atom).is_some()
+        })
+    {
         vm.roots.proto_root_shapes.push((proto, sh));
     }
     sh
@@ -595,6 +602,16 @@ fn get_prop_result_with_getter(
             let hdr = unsafe { *(vm.heap.ptr_to_raw(receiver.as_ptr().unwrap()) as *const CellHeader) };
             return Ok(Value::from_f64(hdr.extra as f64));
         }
+        // @ref LLP 0001#3.3 — ToPropertyKey can produce an index only
+        // after running guest code. The receiver has already been reloaded.
+        if let Some(index) = vm.roots.atoms.try_get_str(atom)
+            .and_then(crate::descriptor::parse_array_index_str)
+            && let Some(unit) = crate::string_ops::string_get_index(
+                vm, receiver.as_ptr().unwrap(), index as usize,
+            ).map_err(|_| vm.make_range_error("Out of memory"))?
+        {
+            return Ok(unit);
+        }
         let sp = vm.roots.intrinsics.string_proto;
         return lookup_proto_chain(vm, receiver, sp, atom, pic, crate::abi::SYNTH_SHAPE_STRING);
     }
@@ -637,7 +654,7 @@ fn get_prop_result_with_getter(
                 let inline_cap = hdr.aux() as u32;
                 if atom != vm.wk.proto_key && !vm.shapes.is_dict(shape_id) && let Some(p) = pic {
                     let (kind, slot, aux_u32) = if desc.slot < inline_cap {
-                        (PIC_OWN_INLINE, desc.slot, 0)
+                        (PIC_OWN_INLINE, desc.slot, PicEntry::own_key(inline_cap))
                     } else {
                         (PIC_OWN_OVERFLOW, desc.slot - inline_cap, inline_cap)
                     };
@@ -1027,6 +1044,7 @@ fn lookup_proto_with_getter(
 #[path = "object_put.rs"]
 mod object_put;
 pub use object_put::put_prop_with_ic;
+pub(crate) use object_put::{reject_read_only, set_property, set_property_for_dispatch};
 
 pub fn has_prop_by_atom(vm: &Vm, receiver: Value, atom: u32) -> bool {
     crate::object_es2024::has_prop_by_atom_impl(vm, receiver, atom)
@@ -1040,7 +1058,14 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
     let raw = vm.heap.ptr_to_raw(ptr);
     let hdr = unsafe { *(raw as *const CellHeader) };
     if hdr.is_frozen_cell() {
-        return false;
+        // A frozen object rejects deletion only for an existing own key.
+        let mut scope = vm.root_scope();
+        let target = scope.root(receiver);
+        let Ok(key) = crate::proxy::key_val_from_atom(scope.vm(), atom) else {
+            return false;
+        };
+        let receiver = scope.get(target);
+        return !crate::descriptor::has_own_property(scope.vm(), receiver, key);
     }
     let obj_ptr = match hdr.kind() {
         Some(CellKind::Object) => {
@@ -1191,3 +1216,44 @@ pub fn delete_prop_by_atom(vm: &mut Vm, receiver: Value, atom: u32) -> bool {
 pub(crate) use crate::pic_cache::insert_pic;
 pub use crate::pic_cache::to_int32;
 pub use crate::object_fast::{js_abstract_eq, js_strict_eq, value_to_array_index, value_to_number};
+
+// @ref LLP 0019.003#61-native-addons — diagnostics cannot call a getter,
+// a proxy trap or a user-supplied string conversion while formatting a throw.
+pub(crate) fn mutation_target(vm: &mut Vm, receiver: Value) -> String {
+    if !receiver.is_object() {
+        return vm.format_diagnostic(receiver);
+    }
+    if crate::array_generic::is_array_cell(vm, receiver).is_some() {
+        return "[object Array]".into();
+    }
+    if crate::proxy::is_proxy(vm, receiver) || prototype_of(vm, receiver).is_null() {
+        return "[object Object]".into();
+    }
+    format!("#<{}>", receiver_class_name(vm, receiver))
+}
+
+// @ref LLP 0019.003#61-native-addons — report the receiver in getter-only write errors.
+// Read only a data slot and the stored function name. Reporting an error must
+// never run a user-defined constructor getter or a proxy trap.
+pub(crate) fn receiver_class_name(vm: &mut Vm, receiver: Value) -> String {
+    let name = (|| {
+        let proto = prototype_of(vm, receiver);
+        if proto.is_null() {
+            return None;
+        }
+        let header = unsafe { *vm.heap.ptr_to_raw(proto).cast::<CellHeader>() };
+        if header.kind() != Some(CellKind::Object) {
+            return None;
+        }
+        let desc = vm.shapes.lookup(header.extra, vm.wk.constructor)?;
+        if desc.attrs & PROP_ACCESSOR != 0 {
+            return None;
+        }
+        let ctor = read_own_slot(vm, proto, desc.slot);
+        let ptr = ctor.as_ptr().filter(|_| ctor.is_object())?;
+        let kind = unsafe { (*vm.heap.ptr_to_raw(ptr).cast::<CellHeader>()).kind()? };
+        let value = crate::descriptor::fn_implicit_prop(vm, ptr, kind, vm.wk.name)?;
+        Some(vm.format_value(value))
+    })();
+    name.filter(|s| !s.is_empty()).unwrap_or_else(|| "Object".into())
+}

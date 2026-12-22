@@ -4,7 +4,7 @@ use std::fs;
 
 #[test]
 fn windows_terminal_redirected() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ibex"))
+    let output = crate::compat::trusted(std::process::Command::new(env!("CARGO_BIN_EXE_ibex")))
         .args([
             "-e",
             r#"
@@ -122,7 +122,7 @@ fn check_console(case: &str) {
     let size = |w: SMALL_RECT| format!("{}x{}", w.Right - w.Left + 1, w.Bottom - w.Top + 1);
     let run = |src: &str| {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
-        Command::new(env!("CARGO_BIN_EXE_ibex"))
+        crate::compat::trusted(Command::new(env!("CARGO_BIN_EXE_ibex")))
             // New process groups start with Ctrl+C disabled.
             .creation_flags(if case == "windows_terminal_signals" {
                 0
@@ -353,6 +353,7 @@ fn check_embedded_teardown() {
             install_signal_bridge: true,
             ..Default::default()
         };
+        ibex_standalone::capabilities::allow_all().unwrap();
         let host =
             install_cli_host_embedded(&mut vm, vec!["ibex".into()], true, true, true, config)
                 .unwrap();
@@ -407,7 +408,7 @@ export function main() {
 "#
     };
     fs::write(dir.join("entry.ts"), source).unwrap();
-    let mut build = Command::new(env!("CARGO_BIN_EXE_ibex"));
+    let mut build = crate::compat::trusted(Command::new(env!("CARGO_BIN_EXE_ibex")));
     build.current_dir(&dir).args([
         "build",
         "entry.ts",
@@ -442,3 +443,5 @@ export function main() {
         assert_eq!(results, [(Some(21), true), (Some(22), true)]);
     }
 }
+
+mod compat;

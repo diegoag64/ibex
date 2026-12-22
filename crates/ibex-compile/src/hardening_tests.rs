@@ -542,6 +542,67 @@ fn issue_7_generator_iterator_protocol() {
 }
 
 #[test]
+fn collection_iterators_resume_after_tombstones_and_clear() {
+    check_vm_and_node(
+        r#"function benchMain() {
+            function scan(collection, write, iterator) {
+                for (let i = 0; i < 100; i++) write(i);
+                const seen = [];
+                for (const value of iterator) {
+                    seen.push(Array.isArray(value) ? value.join(':') : value);
+                    if (seen.length === 1) {
+                        for (let i = 1; i <= 80; i++) collection.delete(i);
+                    } else if (seen.length === 2) {
+                        collection.clear(); write(300); write(301);
+                    }
+                }
+                write(400);
+                return seen.join('/') + '/' + iterator.next().done;
+            }
+            const a = new Map(), b = new Map(), c = new Set();
+            return [scan(a, i => a.set(i, -i), a.values()),
+                    scan(b, i => b.set(i, -i), b.entries()),
+                    scan(c, i => c.add(i), c.values())].join(';');
+        }"#,
+        "0/-81/-300/-301/true;0:0/81:-81/300:-300/301:-301/true;0/81/300/301/true",
+    );
+}
+
+#[test]
+fn for_of_iterator_methods_use_live_results_and_close_after_the_step() {
+    check_vm_and_node(
+        r#"function benchMain() {
+            let closed = 0;
+            const source = { values() { return [2, 3]; } };
+            let sum = 0;
+            for (const x of source.values()) sum += x;
+            function run(failure) {
+                const array = [99];
+                array[Symbol.iterator] = () => ({
+                    next() {
+                        if (failure === 'step') throw 1;
+                        return { done: false, get value() {
+                            if (failure === 'value') throw 2;
+                            return { get x() { if (failure === 'binding') throw 3; return 7; } };
+                        } };
+                    },
+                    return() { closed++; return {}; }
+                });
+                const source = { entries() { return array; } };
+                try {
+                    for (const {x} of source.entries()) {
+                        if (failure === 'body') throw 4;
+                        return x;
+                    }
+                } catch (e) { return e; }
+            }
+            return [sum, run('step'), run('value'), run('binding'), run('body'), run('return'), closed].join(',');
+        }"#,
+        "5,1,2,3,4,7,3",
+    );
+}
+
+#[test]
 fn issue_8_for_of_close_on_value_error() {
     for (source, expected) in [
         // Exact issue repro: throwing .value getter must NOT close iterator

@@ -48,13 +48,14 @@ It's easy to move between these tiers, and you don't have to carefully plan out 
 
 ## Built-in Capability Security
 
-Ibex has a capability security model built into its core. For every module/package, you can specify exactly which capabilities it is granted.
+The standalone Node runner starts with one set of permissions for the
+whole invocation. Give a report generator read access to the input and
+write access to the report. Its dependencies share those permissions.
+It has no network access unless you grant it.
 
-If `left-pad` gets compromised by hackers, it still shouldn't be able to read your env vars and make a network request to exfiltrate them to a remote server, because your agent wouldn't have granted those capabilities to `left-pad`.
-
-This concept has been around for a long time, but no one had ever built per-package capability security into the core of a mainstream language — doing the bookkeeping for grants was a pain for people to author by hand, and malware in libraries was never an actual big problem.
-
-All of those things are different now. Your agent can write the grants easily, and we find out about malware in npm modules every week.
+Ibex's [agent runtime](./llp/0013-agent-authored-capability-grants.rfc.md)
+can assign capabilities per package. Use that separate model when
+dependencies need different levels of access.
 
 ## Built for Agents
 
@@ -66,6 +67,160 @@ Ibex is built for coding agents from the ground up. Instead of Chrome DevTools, 
 - Heap checkpoints & rollback
 - Deterministic **fuel** instead of wall-clock timeouts
 - Hard control over memory caps
+
+## Trying a Node application
+
+The standalone runner has [experimental Node compatibility](./llp/0019.003-node-compatibility.rfc.md).
+It starts with [capability checks enabled](./llp/0019.004-standalone-node-capabilities.rfc.md).
+A script can use its own entry, built-ins, arguments, timers and output
+streams. Grant any additional files, imports, environment names and network
+endpoints explicitly. Every dependency and worker shares the same grants.
+
+```sh
+cargo build --locked --release -p ibex-standalone --features net,sqlite --bins
+./target/release/ibex app.cjs
+./target/release/ibex --allow-import=./src/ --allow-read=sales.csv --allow-write=report.txt src/report.js
+./target/release/ibex --allow-listen=127.0.0.1:3000 --profile net server.js
+./target/release/ibex --allow-all app.js
+```
+
+Use `--allow-all` for trusted programs that need normal OS user access.
+Put grants before other options or immediately after `run`. After the entry
+they are application arguments. A trailing slash on a read or write grant
+selects a tree. An import tree exposes JS, TS and package metadata. JSON data
+and other assets need their own read grants. Restricted file launches require
+Unix with descriptor-relative file access. On Linux they require `openat2`.
+
+For repeated runs, select a [versioned policy](./llp/0019.004-standalone-node-capabilities.rfc.md#3-who-can-grant)
+with `--grants=FILE`. To see caught denials, use
+`ibex --grant-report-fd=3 app.cjs 3>../denials.jsonl` with a private destination.
+For noisy applications, use `--grant-report-distinct-fd=3` instead. It
+groups repeated requests and reserves space for late file denials. Read
+through EOF even after a group reports truncation. See
+[how to draft and review a narrow policy](./llp/0019.006-supervised-node-grants.rfc.md#2-how-an-agent-authors-a-policy).
+Treat reported requests as untrusted input. Review them against the job.
+These controls do not isolate native code or limit CPU or memory.
+
+For example, compile a single `square.ts` with an installed TypeScript 5.9.2.
+The compiler can probe for optional caches and ancestor directories.
+Check the emitted JavaScript before widening access for those probes.
+
+```sh
+ts="$PWD/node_modules/typescript"
+ibex --allow-import="$ts/" --allow-read="$ts/lib/" \
+  --allow-read=square.ts --allow-write=square.js \
+  "$ts/bin/tsc" --skipLibCheck --target es2020 --module commonjs square.ts
+```
+
+Builds and native launchers require trust. New packages run with baseline
+authority unless built with `ibex build --allow-all`. Use
+`ibex run --allow-read=sales.csv --package ./report` for a bytecode package
+that needs data selected at launch.
+
+Some servers embed JavaScript in HTML with `fn.toString()`. For those apps,
+use `ibex build --keep-function-source app.cjs` with the native bundler.
+This also works with `--aot-all`. The executable includes function bodies
+and comments, so review what you ship. The default omits that text.
+This option grants no access to source files at runtime.
+
+In compatibility mode, the native source runner can launch [child processes](./llp/0019.003-node-compatibility.rfc.md#44-child-processes)
+and run [file-based workers](./llp/0019.003-node-compatibility.rfc.md#45-worker-threads).
+The default `workers` feature includes message ports, shared memory and Atomics
+for trusted source files. Worker scripts supplied as strings and workers in
+packaged applications remain unsupported.
+
+Use `execFile` or `execFileSync` for a program and a list of literal
+arguments. `exec` and `execSync` interpret a shell command. Both async
+helpers also work with `util.promisify`.
+
+On Unix, `child_process.fork()` runs child scripts in Ibex. The default
+JSON channel supports `send()`, message events and disconnect. Packaged
+programs can receive IPC messages or specify an external `execPath` to
+fork a script. Advanced serialization and handle transfer remain unsupported.
+
+On Unix, use `./target/release/ibex --allow-all --test` to discover tests or pass file
+paths after the flag. For example, run
+`./target/release/ibex --allow-all --test --test-reporter=tap test/routes.test.js`.
+Each file runs in a separate Ibex process. The experimental
+[`node:test` implementation](./llp/0019.003-node-compatibility.rfc.md#46-test-runner)
+supports suites, hooks, subtests and scoped mocks. Snapshot assertions,
+mock timers and coverage remain unsupported.
+
+The [TCP example](./llp/0019.003-node-compatibility.rfc.md#51-duplex-tcp)
+uses `127.0.0.1` to stay local. Omitting the host in `net.Server.listen()`
+can expose the service on other interfaces.
+
+The [tested workflows and gaps](./llp/0019.003-node-compatibility.rfc.md#7-evidence-and-next-decisions)
+include separate results for source and packaged execution.
+For trusted native dependencies, add `node-api` to the Cargo feature list
+to try the [experimental Node-API loader](./llp/0019.003-node-compatibility.rfc.md#61-native-addons)
+in source mode. Native code runs with the process's full permissions.
+The loader exports the 155 stable Node-API 10 functions checked against
+Node 26.7.0. Addon behavior is still experimental. Packaged executables
+cannot load addons. Add the separate `intl` feature for applications such
+as Pi that use Unicode emoji properties of strings.
+
+To try Vite with an existing trusted project, build the standalone runner
+from this repository, then switch to the project with dependencies installed.
+Run the two Vite commands separately.
+
+```sh
+cargo build --locked --release -p ibex-standalone --all-features --bins
+IBEX="$PWD/target/release/ibex"
+cd /path/to/vite-project
+"$IBEX" --allow-all node_modules/vite/bin/vite.js build
+"$IBEX" --allow-all node_modules/vite/bin/vite.js --host 127.0.0.1
+```
+
+On macOS arm64, the [Vite 7.1.12 and React 19.2.4 example](./llp/0019.003-node-compatibility.rfc.md#7-evidence-and-next-decisions)
+passed production builds, lazy imports and Fast Refresh in Chromium.
+Other plugin combinations and platforms need separate testing.
+
+For package engine checks, `process.version` reports the Node compatibility
+target, currently v26.7.0. Check `process.versions.ibex` for the actual runtime
+version and test the features your application needs.
+
+## Embedding page scripts in Rust
+
+Use one VM per page realm and compile each classic script separately.
+`CompileOptions::classic_script()` sets both `is_script` and
+`shared_script_realm`. Plain `is_script` keeps top-level lexical bindings
+local to one entry, as before.
+This example uses mutable browser-style globals for trusted code.
+Keep the default lockdown for capability-constrained applications.
+
+```rust
+use ibex_compile::{CompileOptions, compile_source};
+use ibex_vm::{Vm, VmConfig};
+
+let mut page = Vm::new(VmConfig { lockdown: false, ..Default::default() })?;
+let script = CompileOptions::classic_script();
+page.run_module(compile_source("let clicks = 0", &script)?)?;
+let result = page.run_module(compile_source("++clicks", &script)?)?;
+assert_eq!(page.format_value(result), "1");
+```
+
+For separate module entries, pass `shared_module_registry: true` to
+`compile_with_resolver`. Return canonical URLs as `ResolvedModule::id` and
+use the same resolver for the whole realm. This shares live exports and
+evaluation results across pure ESM bundles. Cyclic top-level await remains
+unsupported. For runtime imports, `dynamic_import_hook: Some("importModule")`
+names a global function that accepts the referrer URL, specifier and
+optional import options. It must enforce your loading policy and return
+a Promise for the namespace.
+
+Synchronous iterator helpers ship with the default VM subsystems.
+Enable the `ibex-vm` feature `web-apis` for browser string and date methods
+and `FinalizationRegistry`. Between turns,
+call `page.clear_weak_refs()?` after draining microtasks, then call
+`page.drain_microtasks()?` to run queued cleanup callbacks.
+Templates that generate JS require a trusted host to install a
+`function_compiler`. The VM leaves that hook disabled by default.
+The [embedding tests](crates/ibex-vm/src/classic/tests.rs) show how to
+wire it up, attach typed Rust data to a wrapper and call JS from a DOM
+method. Release unused trailing scripts with
+`page.collect_unused_modules(keep_prefix)` between turns. Pin values
+you need after collection and preserve any module IDs the host retains.
 
 ## In Practice
 

@@ -3,6 +3,7 @@
 use super::*;
 mod batch;
 mod cell_index;
+mod cell_read;
 mod closure;
 mod constructor;
 mod fields;
@@ -77,7 +78,7 @@ pub(super) fn compile(
     };
     if get.pc == 0
         && matches!(get.op, Op::LoadThis(_))
-        && matches!(undef.op, Op::GetUpvals { .. })
+        && matches!(undef.op, Op::GetUpval { .. } | Op::GetUpvals { .. })
         && ordinary_flags(meta)
     {
         return batch::compile(vm, module, id, meta, code);
@@ -280,7 +281,7 @@ pub(super) fn compile(
                     }
                     a.mov_rm64(SCR0, Gpr::Rsp, slot);
                 } else {
-                    read_cell(&mut a, REGS, cell, miss);
+                    cell_read::emit(&mut a, cell, miss);
                 }
                 dst
             }
@@ -1314,6 +1315,17 @@ fn keys(vm: &Vm, module: u32, id: u32, code: &[DecodedInst], entry: Entry) -> Op
                 visitor.as_ref()?.emit(&mut a, miss)?;
                 #[cfg(test)]
                 TEXT_VISITOR.set(true);
+            }
+            // @ref LLP 0032.003#2.3 — the compiler boxes the RHS once.
+            // ToObject preserves an object. Leave primitive boxing to the VM.
+            CallBuiltin { dst, bid, base, argc: 1 }
+                if i + 3 == loop_start && bid == BuiltinId::ObjectAssign as u16
+                    && matches!(code[loop_start - 1].op, CallBuiltin { base, .. } if base == dst) =>
+            {
+                a.mov_rm64(SCR0, REGS, offset(base));
+                check_tag(&mut a, VAL_PTAG_OBJECT);
+                a.jcc(Cc::Ne, miss);
+                a.mov_mr64(REGS, offset(dst), SCR0);
             }
             // Only the matched enumeration and length are eligible. No
             // other iteration pattern can use a partial copy of this loop.

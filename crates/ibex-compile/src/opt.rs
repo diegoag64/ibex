@@ -1039,13 +1039,15 @@ fn number_expression(
                         && let Some(symbol) = id.symbol_id.get()
                     {
                         callee_numbers.remove(&symbol);
+                        // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — later defaults can overwrite earlier parameters.
                         if !saw_spread
+                            && param.initializer.is_none()
+                            && analysis.writes[&symbol].is_empty()
                             && call
                                 .arguments
                                 .get(index)
                                 .and_then(|a| a.as_expression())
                                 .is_some_and(number)
-                            && param.initializer.is_none()
                         {
                             callee_numbers.insert(symbol);
                         }

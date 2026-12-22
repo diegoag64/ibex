@@ -589,7 +589,9 @@ impl<'a> Analysis<'a> {
                 .map(|(cid, pidx, _)| (cid, pidx))
                 .ok_or_else(|| CompileError::new(format!("unresolved private member #{name}")))?;
 
-            self.private_refs.insert(span.start, (owner_cid, priv_idx));
+            // @ref LLP 0005.003#step-1--reverse-pipeline-direct-lowering-green-at-every-step — in
+            // obj.#child.#key both field expressions start at obj but end at different keys.
+            self.private_refs.insert(span, (owner_cid, priv_idx));
             let ref_fn = self.effective_owner_for_span(node.scope_id(), span);
             let member = &self.classes[owner_cid as usize].privates[priv_idx as usize];
             let is_static = member.is_static;
@@ -736,6 +738,8 @@ impl<'a> Analysis<'a> {
             if !matches!(
                 node.kind(),
                 AstKind::IdentifierReference(_)
+                    | AstKind::JSXElement(_)
+                    | AstKind::JSXFragment(_)
                     | AstKind::CallExpression(_)
                     | AstKind::NewExpression(_)
                     | AstKind::Function(_)
@@ -762,8 +766,18 @@ impl<'a> Analysis<'a> {
                 continue;
             };
             match node.kind() {
-                AstKind::IdentifierReference(id) => {
-                    if let Some(sym) = self.symbol(id) {
+                AstKind::IdentifierReference(_) | AstKind::JSXElement(_) | AstKind::JSXFragment(_) => {
+                    // @ref LLP 0001#3.5 — the implicit JSX factory is a read by
+                    // the synthetic field closure just like an explicit reference.
+                    let (symbol, name) = match node.kind() {
+                        AstKind::IdentifierReference(id) => (self.symbol(id), id.name.as_str()),
+                        _ if self.jsx_runtime_mod.is_some() => {
+                            modules_arr_fns.insert(field_fn);
+                            continue;
+                        }
+                        _ => (self.jsx_react_symbols.get(&span.start).copied(), "React"),
+                    };
+                    if let Some(sym) = symbol {
                         if self.module_imports.contains_key(&sym) {
                             modules_arr_fns.insert(field_fn);
                         } else if let Some(&sym_owner) = self.owners.get(&sym)
@@ -772,9 +786,15 @@ impl<'a> Analysis<'a> {
                         {
                             sym_captures.push((field_fn, class_owner, sym));
                         }
-                    } else if self.injected_globals.contains_key(id.name.as_str()) {
+                    } else if self.injected_globals.contains_key(name) {
                         modules_arr_fns.insert(field_fn);
+                    } else if let Some(binding) = self.cjs_binding(name) {
+                        self.capture_synth(field_fn, binding);
                     }
+                }
+                // Field initializers run in synthetic closures outside the wrapper.
+                AstKind::CallExpression(call) if self.cjs_requires.contains_key(&call.span) => {
+                    modules_arr_fns.insert(field_fn);
                 }
                 AstKind::Function(f) if f.body.is_some() => {
                     if let Some(scope) = f.scope_id.get()
@@ -961,6 +981,16 @@ pub(crate) fn inferred_binding_name<'a>(
     }
 }
 
+pub(crate) fn function_length(params: &FormalParameters<'_>) -> usize {
+    params
+        .items
+        .iter()
+        .take_while(|p| {
+            p.initializer.is_none() && !matches!(p.pattern, BindingPattern::AssignmentPattern(_))
+        })
+        .count()
+}
+
 /// Compute `FunctionMeta::flags` (class ctor, argc, async, generator, non-ctor, and ES2024 `.length`).
 pub(crate) fn compute_fn_flags(
     unit: Unit<'_>,
@@ -1005,39 +1035,11 @@ pub(crate) fn compute_fn_flags(
                     fn_flags |= ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
                 }
             }
-            let spec_len = f
-                .params
-                .items
-                .iter()
-                .take_while(|p| {
-                    p.initializer.is_none()
-                        && !matches!(p.pattern, BindingPattern::AssignmentPattern(_))
-                })
-                .count()
-                .min(255) as u16;
-            if spec_len != num_params {
-                fn_flags |= ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH
-                    | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
-            }
         }
         Unit::Arrow(f) => {
             fn_flags |= ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
             if f.r#async {
                 fn_flags |= ibex_bc::FUNC_FLAG_ASYNC;
-            }
-            let spec_len = f
-                .params
-                .items
-                .iter()
-                .take_while(|p| {
-                    p.initializer.is_none()
-                        && !matches!(p.pattern, BindingPattern::AssignmentPattern(_))
-                })
-                .count()
-                .min(255) as u16;
-            if spec_len != num_params {
-                fn_flags |= ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH
-                    | (spec_len << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
             }
         }
         Unit::ResumableDriver(_)
@@ -1060,6 +1062,13 @@ pub(crate) fn compute_fn_flags(
             fn_flags |= ibex_bc::FUNC_FLAG_NON_CONSTRUCTOR | ibex_bc::FUNC_FLAG_NO_PROTOTYPE;
         }
         _ => {}
+    }
+    if let Some(params) = unit.params()
+        && let Ok(len) = u8::try_from(function_length(params))
+        && u16::from(len) != num_params
+    {
+        fn_flags |= ibex_bc::FUNC_FLAG_HAS_SPEC_LENGTH
+            | (u16::from(len) << ibex_bc::FUNC_SPEC_LENGTH_SHIFT);
     }
     fn_flags
 }

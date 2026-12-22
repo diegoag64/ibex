@@ -81,6 +81,14 @@ static STANDALONE_AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_find_handler_in_frame as *const ()),
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_allowed as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_refill_fuel as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_own_slot as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_layout as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_atoms as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_child as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_addable as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_fix_varargs as *const ()),
     Anchor(ibex_rt_instanceof_fast as *const ()),
 ];
 
@@ -92,6 +100,12 @@ fn report_error(vm: &Vm, err: &VmError) {
         }
         other => eprintln!("ibex-aot-cli: {other}"),
     }
+}
+
+/// @ref LLP 0019.004#packaged-tools — required by restricted AOT drivers.
+#[unsafe(no_mangle)]
+pub extern "C" fn ibex_standalone_restrict_v1() -> i32 {
+    i32::from(ibex_standalone::capabilities::install(Default::default()).is_err())
 }
 
 /// Standalone CLI C-ABI entry point invoked by `ibex build --aot` generated `main()` (`LLP 0020.027 §3.3`).
@@ -114,6 +128,13 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
         return 1;
     }
     let ibc_bytes = unsafe { core::slice::from_raw_parts(ibc_ptr, ibc_len) }.to_vec();
+    let (ibc_bytes, files) = match ibex_standalone::function_text::unpack(ibc_bytes) {
+        Ok(parts) => parts,
+        Err(e) => {
+            eprintln!("ibex-aot-cli: {e}");
+            return 1;
+        }
+    };
     let fns: &[Option<IbexAotFn>] = if fns_ptr.is_null() || num_fns == 0 {
         &[]
     } else {
@@ -149,11 +170,18 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
         return 3;
     }
 
+    // @ref LLP 0019.004#packaged-tools — only the linked publisher chooses the default.
+    if flags & ibex_standalone::trailer::FLAG_RESTRICTED == 0
+        && ibex_standalone::capabilities::allow_all().is_err()
+    {
+        return 1;
+    }
     let no_lockdown = (flags & FLAG_NO_LOCKDOWN) != 0;
     let web_fetch = (flags & FLAG_WEB_FETCH) != 0;
 
     let cfg = VmConfig {
         lockdown: false,
+        adaptive_nursery: true,
         ..VmConfig::default()
     };
     let mut vm = match Vm::new(cfg) {
@@ -209,9 +237,9 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
             restore_tty_on_exit();
             return 1;
         }
-        vm.run_module(ibc_bytes)
+        vm.run_source_module(ibc_bytes, files)
     } else {
-        vm.run_aot_module(ibc_bytes, expected_hash, abi_version, fns)
+        vm.run_aot_source_module(ibc_bytes, files, expected_hash, abi_version, fns)
     };
     match run_res {
         Ok(v) => {
