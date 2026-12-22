@@ -1,19 +1,25 @@
 # Ibex website
 
-The Ibex website, built with [exact3](https://github.com/expo/exact3) as a static site and hosted on [EAS Hosting](https://docs.expo.dev/eas/hosting/introduction/) at https://ibex.expo.dev (the EAS Hosting alias is https://ibex.expo.app).
+The Ibex website, hosted on [EAS Hosting](https://docs.expo.dev/eas/hosting/introduction/) at https://ibex.expo.dev (the EAS Hosting alias is https://ibex.expo.app).
 
 ## Build it
 
-The build runs the exact3 CLI with Cargo. It reads an exact3 checkout next to this repo (`../../exact3` from this folder). Set `EXACT3` to use a checkout somewhere else.
+Run these commands from website/ with Bun 1.3.13 or newer.
 
 ```sh
-git clone https://github.com/expo/exact3.git   # next to ibex
-cd ibex/website
-bun run build    # writes dist/
-bun run start    # serves dist/ locally
+bun run build
+bun run start
 ```
 
-The first build compiles the CLI, which takes about a minute.
+Edit page copy and links in `app.contract` and chart data in the three benchmark JSON files.
+The build fills `landing/index.html` in Contract order and inlines the animated SVGs.
+When adding or moving content, keep the corresponding template slots in the same order.
+The build checks slot types and counts. Keep the release and FAQ metadata in
+`scripts/inject-meta.mjs` in sync with the copy.
+
+To render the original Contract layout separately, run `bun run build:exact` with Cargo
+and [exact3](https://github.com/expo/exact3) checked out at `../../exact3` or set `EXACT3`.
+Both builds write to `dist/`. Run `bun run build` again to restore the animated page.
 
 ## Deploy it
 
