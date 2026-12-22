@@ -1293,3 +1293,37 @@ fn script_declarations_do_not_call_user_code_before_lexical_initialization() {
         assert_eq!(vm.format_value(value), "0,42,false,false");
     }
 }
+
+#[test]
+fn register_loop_tests_can_branch_directly() {
+    let bytes = compile("function spin(i,n){for(;i<n;){if(++i===2)continue;if(i===4)break;}return i}");
+    let body = code(&bytes, "spin");
+    let ops = ibex_bc::decode_all(&body).unwrap();
+    assert!(ops.iter().any(|i| canonical_op(i.opcode) == Opcode::JLess
+        && i.op.jump_target().is_some_and(|target| target < i.pc)));
+    assert_number(
+        "let n=6,i=0,r=0; outer:for(;i<n;){++i; if(i===2)continue outer;
+         if(i===4)break; r+=i;} return r*10+i;",
+        44.0,
+    );
+}
+
+#[test]
+fn for_initializer_helpers_must_dominate_their_calls() {
+    for init in ["x => x + 2", "function (x) { return x + 2; }"] {
+        let src = format!(
+            "function work(n) {{ let sum = 0; if (n) for (var i = 0, f = {init}; i < n; ++i) sum += f(i); return sum; }}"
+        );
+        assert_eq!(call_count(&code(&compile(&src), "work")), 0);
+        assert_number(&format!("{src} return work(3) + work(0);"), 9.0);
+    }
+    for body in [
+        "if (n) for (var f = x => x; false;) {} return f(2);",
+        "let s = f(1); for (var f = x => x; false;) {} return s;",
+        "for (var f = x => x; n; n--) { f = x => x + 1; return f(1); }",
+        "var f; for (var f = x => x; n; n--) return f(1);",
+    ] {
+        let bytes = compile(&format!("function work(n) {{ {body} }}"));
+        assert_eq!(call_count(&code(&bytes, "work")), 1, "{body}");
+    }
+}

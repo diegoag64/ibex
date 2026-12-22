@@ -492,8 +492,24 @@ impl<'a> Lower<'_, '_, 'a> {
         // drains by the comparison at the header, including numeric fallbacks.
         let condition = statement.test.as_ref();
         let bound = condition.filter(|test| {
-            matches!(test.without_parentheses(), Expression::BinaryExpression(e)
-                if e.operator.is_compare() || e.operator.is_equality())
+            let Expression::BinaryExpression(e) = test.without_parentheses() else {
+                return false;
+            };
+            // When the comparison itself can be the backedge, use the same
+            // lowering as while. Keep scans with a computed bound at the header.
+            let local = |operand: &Expression<'a>| {
+                matches!(operand.without_parentheses(), Expression::Identifier(id)
+                    if !self.analysis.with_refs.contains_key(&id.span.start)
+                        && self.analysis.symbol(id).is_some_and(|s|
+                            self.locals.contains_key(&s) && !self.analysis.is_cell(s)))
+            };
+            let direct = statement.update.is_none()
+                && !matches!(&statement.init, Some(ForStatementInit::VariableDeclaration(d))
+                    if d.kind != VariableDeclarationKind::Var)
+                && matches!(e.operator.as_str(), "<" | "===" | "!==")
+                && local(&e.left)
+                && local(&e.right);
+            !direct && (e.operator.is_compare() || e.operator.is_equality())
         });
         if let Some(condition) = bound {
             self.ir.bind(test);

@@ -149,12 +149,33 @@ impl<'a> Facts<'a> {
         facts
             .callables
             .retain(|symbol, _| declarations.get(symbol) == Some(&1));
-        let mut var_decl_ends = FxHashMap::<SymbolId, (u32, Span)>::default();
+        let mut var_decl_ends = FxHashMap::<SymbolId, (u32, Span, bool)>::default();
         for node in nodes.iter() {
             let block: Option<(&[Statement<'a>], Span)> = match node.kind() {
                 AstKind::Program(prog) => Some((prog.body.as_slice(), prog.span)),
                 AstKind::FunctionBody(body) => Some((body.statements.as_slice(), body.span)),
                 AstKind::BlockStatement(blk) => Some((blk.body.as_slice(), blk.span)),
+                // A local var in a for initializer dominates the loop body even
+                // when the surrounding statement is conditional. A closure may
+                // run at a different time, so require direct same-owner uses.
+                AstKind::ForStatement(stmt)
+                    if !analysis.realm_bindings && analysis.with_refs.is_empty() =>
+                {
+                    if let Some(ForStatementInit::VariableDeclaration(vd)) = &stmt.init
+                        && vd.kind == VariableDeclarationKind::Var
+                    {
+                        for d in &vd.declarations {
+                            if let BindingPattern::BindingIdentifier(id) = &d.id
+                                && let Some(sym) = id.symbol_id.get()
+                                && facts.callables.contains_key(&sym)
+                                && analysis.owners.get(&sym).is_some_and(|&owner| owner != 0)
+                            {
+                                var_decl_ends.insert(sym, (d.span.end, stmt.body.span(), true));
+                            }
+                        }
+                    }
+                    None
+                }
                 _ => None,
             };
             if let Some((stmts, blk_span)) = block {
@@ -164,7 +185,7 @@ impl<'a> Facts<'a> {
                             if let BindingPattern::BindingIdentifier(id) = &d.id
                                 && let Some(sym) = id.symbol_id.get()
                             {
-                                var_decl_ends.insert(sym, (d.span.end, blk_span));
+                                var_decl_ends.insert(sym, (d.span.end, blk_span, false));
                             }
                         }
                     }
@@ -209,7 +230,7 @@ impl<'a> Facts<'a> {
                     continue;
                 }
             } else {
-                let Some(&(decl_end, blk_span)) = var_decl_ends.get(&symbol) else {
+                let Some(&(decl_end, blk_span, loop_init)) = var_decl_ends.get(&symbol) else {
                     continue;
                 };
                 let is_top_of_fn = sym_scope == analysis.scoping.root_scope_id()
@@ -217,7 +238,7 @@ impl<'a> Facts<'a> {
                         nodes.kind(analysis.scoping.get_node_id(sym_scope)),
                         AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) | AstKind::Program(_)
                     );
-                if !is_top_of_fn {
+                if !is_top_of_fn || loop_init {
                     same_owner_only = true;
                 }
                 let safe_order = analysis
@@ -229,6 +250,9 @@ impl<'a> Facts<'a> {
                             return false;
                         }
                         let mut cur = analysis.owner(r.scope_id());
+                        if loop_init && cur != decl_owner {
+                            return false;
+                        }
                         while cur != decl_owner {
                             match analysis.functions[cur as usize] {
                                 Unit::Function(ef) => {
