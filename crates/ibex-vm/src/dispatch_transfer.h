@@ -16,7 +16,8 @@ enum {
     XF_CHOOSE,
     XF_READ,
     XF_WRITE,
-    XF_PUT
+    XF_PUT,
+    XF_TRUTH
 };
 typedef struct {
     uint8_t tag, dst, a, b;
@@ -149,21 +150,25 @@ static __attribute__((noinline)) int transfer_plan(const VmState *vm, const uint
             s->b = p[2];
             write = 0;
             break;
+        case OP_JTRUE8:
+        case OP_JFALSE8:
         case OP_JSTRICT_EQ_I8_8:
         case OP_JSTRICT_NEQ_I8_8: {
             const uint8_t *q = p + off;
-            int took = *p == OP_JSTRICT_EQ_I8_8;
+            int truth = *p == OP_JTRUE8 || *p == OP_JFALSE8;
+            int took = *p == OP_JTRUE8 || *p == OP_JSTRICT_EQ_I8_8;
+            unsigned jump = p[off - 1];
             int left = transfer_literal(q, end, s->choices + !took);
             if (!left || end - q < left + OP_LEN_JMP8 || q[left] != OP_JMP8 ||
-                p[3] != off + left + OP_LEN_JMP8)
+                jump != off + left + OP_LEN_JMP8)
                 return 0;
-            const uint8_t *alt = p + p[3];
+            const uint8_t *alt = p + jump;
             int right = transfer_literal(alt, end, s->choices + took);
             if (!right || q[left + 1] != OP_LEN_JMP8 + right || q[1] != alt[1]) return 0;
-            s->tag = XF_CHOOSE;
+            s->tag = truth ? XF_TRUTH : XF_CHOOSE;
             s->a = dst;
             s->b = p[2];
-            off = p[3] + right;
+            off = jump + right;
             dst = s->dst = q[1];
             break;
         }
@@ -524,6 +529,12 @@ static __attribute__((noinline)) uint32_t series_run(Series *v, Transfer *body, 
             case XF_ADDI: q[d] = q[s->a] + s->number; break;
             case XF_AND: q[d] = js_to_i32(q[s->a]) & s->number; break;
             case XF_CHOOSE: q[d] = s->choices[q[s->a] == (int8_t)s->b]; break;
+            case XF_TRUTH: {
+                // series_plan proved a number. Both signed zeros and NaN are falsy.
+                double x = q[s->a];
+                q[d] = s->choices[x != 0.0 && x == x];
+                break;
+            }
             case XF_READ: q[d] = dataview_number(s->read + j * v->step[i], s->kind, s->le); break;
             case XF_WRITE:
             case XF_PUT:

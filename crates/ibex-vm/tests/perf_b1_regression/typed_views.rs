@@ -151,3 +151,63 @@ fn scaled_indices_preserve_view_offsets_and_fall_back_at_the_live_read() {
         assert_eq!(run_metered(src, false, grant), reference);
     }
 }
+
+#[test]
+fn integer_filter_truth_tests_preserve_nan_and_mask_polarity() {
+    let src = r#"
+        function keep(a, n, mask) {
+            let k = 0;
+            for (let i = 0; i < n; ++i) {
+                if (a[i] && ((1 << a[i]) & mask)) k++;
+            }
+            return k;
+        }
+        function zero(a, n) {
+            let k = 0;
+            for (let i = 0; i < n; ++i) if (!a[i]) k++;
+            return k;
+        }
+        const words = new Int32Array(1028);
+        const floats = new Float64Array(1028);
+        for (let i = 0; i < 1028; ++i) {
+            words[i] = i % 4 - 1;
+            floats[i] = i % 4 ? words[i] : NaN;
+        }
+        const mask = (1 << 31) | 3;
+        globalThis.__out = [keep(words, 1028, mask), zero(words, 1028),
+                            keep(floats, 1028, mask), zero(floats, 1028)].join(':');
+    "#;
+    let reference = run_metered(src, true, None);
+    assert_eq!(reference.0, "514:257:257:514");
+    for grant in [None, Some(1), Some(7), Some(257)] {
+        assert_eq!(run_metered(src, false, grant), reference);
+    }
+}
+
+#[test]
+fn dataview_truth_choices_use_number_truthiness_and_keep_store_order() {
+    let src = r#"
+        const n = 1024, input = new DataView(new ArrayBuffer(n * 8));
+        const output = new DataView(new ArrayBuffer(n * 2));
+        for (let i = 0; i < n; ++i)
+            input.setFloat64(i * 8, [NaN, -0, 0, -1, Infinity, 2, -Infinity, 0.5][i & 7], true);
+        function copy(a, b, n) {
+            for (let i = 0; i < n; ++i) {
+                b.setUint8(i * 2, a.getFloat64(i * 8, true) ? 9 : 2);
+                b.setUint8(i * 2 + 1, !a.getFloat64(i * 8, true) ? 8 : 1);
+            }
+        }
+        copy(input, output, n);
+        let total = 0;
+        for (let i = 0; i < n; i++) {
+            if (output.getUint8(i * 2) !== ((i & 7) < 3 ? 2 : 9)) throw 1;
+            total += output.getUint8(i * 2 + 1);
+        }
+        globalThis.__out = total;
+    "#;
+    let reference = run_metered(src, true, None);
+    assert_eq!(reference.0, "3712");
+    for grant in [None, Some(1), Some(7), Some(257)] {
+        assert_eq!(run_metered(src, false, grant), reference);
+    }
+}

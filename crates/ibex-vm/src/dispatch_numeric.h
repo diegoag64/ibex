@@ -603,7 +603,15 @@ static __attribute__((noinline)) const uint8_t *column_guard(
 
     t->cmp = *p;
     t->test = 256;
-    if (*p == OP_JSTRICT_EQ_I8_8 || *p == OP_JSTRICT_NEQ_I8_8) {
+    // @ref LLP 0001#8 — an integer truth test is a zero comparison.
+    // A raw float can be NaN, but the result of a bit mask cannot.
+    if (*p == OP_JFALSE8 || *p == OP_JTRUE8) {
+        if ((!t->bit && t->view.kind > 6) || p[1] != k || latch - p != (int8_t)p[2]) return NULL;
+        t->cmp = OP_JSTRICT_EQ_I8_8;
+        t->limit = 0;
+        t->take = *p == OP_JFALSE8;
+        p += OP_LEN_JTRUE8;
+    } else if (*p == OP_JSTRICT_EQ_I8_8 || *p == OP_JSTRICT_NEQ_I8_8) {
         if (p[1] != k || latch - p != (int8_t)p[3]) return NULL;
         t->limit = (double)(int8_t)p[2];
         t->take = *p == OP_JSTRICT_EQ_I8_8;
