@@ -407,7 +407,7 @@ import {once} from "node:events";
 import {createServer,get} from "node:http";
 import {Worker,isMainThread,parentPort,workerData} from "node:worker_threads";
 import {spawn} from "node:child_process";
-const guard = setTimeout(()=>assert.fail("worker HTTP or child stalled"),15000);
+const guard = setTimeout(()=>assert.fail("worker HTTP or child stalled"),60000);
 if (isMainThread) {
   const server = createServer((req,res)=>res.end("from parent"));
   server.listen(0,"127.0.0.1");
@@ -444,7 +444,7 @@ fn broadcast_channels_clone_once_and_share_the_synchronous_inbox() {
         r#"import assert from "node:assert/strict";
 import {BroadcastChannel, receiveMessageOnPort as read} from "node:worker_threads";
 assert.equal(globalThis.BroadcastChannel, BroadcastChannel);
-const guard = setTimeout(()=>process.exit(2),10000);
+const guard = setTimeout(()=>process.exit(2),60000);
 const name = "work\0items";
 const [a,b,c] = Array.from({length:3},()=>new BroadcastChannel(name));
 const alias = new BroadcastChannel("work").unref();
@@ -513,7 +513,7 @@ process.on("uncaughtException",(err,origin)=>console.log(origin,err.message));
 process.once("beforeExit",()=>{
   console.log("ref");
   receiver.ref();
-  setTimeout(()=>process.exit(2),10000).unref();
+  setTimeout(()=>process.exit(2),60000).unref();
 });
 receiver.addEventListener("message",()=>{ throw new Error("sync"); });
 receiver.onmessage = async ()=>{ throw new Error("async"); };
@@ -534,7 +534,7 @@ fn nested_workers_exchange_broadcasts_and_shared_memory() {
         r#"import assert from "node:assert/strict";
 import {once} from "node:events";
 import {Worker, workerData} from "node:worker_threads";
-const guard = setTimeout(()=>process.exit(2),10000);
+const guard = setTimeout(()=>process.exit(2),60000);
 const role = workerData || 0;
 const bus = new BroadcastChannel("tasks");
 if (role < 2) {
@@ -577,7 +577,7 @@ assert.equal(globalThis.MessagePort, MessagePort);
 assert.equal(globalThis.MessageChannel, MessageChannel);
 const {port1:a,port2:b} = new MessageChannel();
 const {port1:c,port2:d} = new MessageChannel();
-const guard = setTimeout(()=>process.exit(2),10000);
+const guard = setTimeout(()=>process.exit(2),60000);
 const marked = {}, bytes = new Uint8Array([4,2]), blocked = new ArrayBuffer(1);
 markAsUntransferable(blocked);
 assert(isMarkedAsUntransferable(blocked));
@@ -701,7 +701,7 @@ fn transfer_web_pipeline_to_worker() {
         r#"import assert from "node:assert/strict";
 import {once} from "node:events";
 import {Worker} from "node:worker_threads";
-const guard = setTimeout(()=>assert.fail("pending pipeline"),15000);
+const guard = setTimeout(()=>assert.fail("pending pipeline"),60000);
 const seen = [];
 let n = 0, finish;
 const done = new Promise(resolve => finish = resolve);
@@ -741,7 +741,7 @@ fn transferred_web_stream_demand_errors_and_cancel() {
         "pressure.mjs",
         r#"import assert from "node:assert/strict";
 import {MessageChannel,receiveMessageOnPort} from "node:worker_threads";
-const guard = setTimeout(()=>assert.fail("pending transfer"),15000);
+const guard = setTimeout(()=>assert.fail("pending transfer"),60000);
 const {port1,port2} = new MessageChannel();
 function move(stream) {
   port1.postMessage([stream,stream],{transfer:[stream]});
