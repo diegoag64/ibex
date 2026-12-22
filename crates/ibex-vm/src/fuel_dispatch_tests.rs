@@ -1032,3 +1032,67 @@ fn mixed_captures_preserve_exact_fractions_on_resume() {
         assert_eq!(out.trim(), "correct");
     }
 }
+
+#[cfg(ibex_direct_dispatch)]
+#[test]
+fn call_fill_stays_inside_the_register_slab() {
+    use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
+    use ibex_value::Value;
+
+    // @ref LLP 0001#3.4 — one cached call site, with zero to eight slots
+    // after its last live register. The caller keeps its counter and limit.
+    for width in [1u16, 2, 8, 9, 10, 17] {
+        let mut m = ModuleBuilder::new();
+        let name_str = m.intern_string("callee");
+        let mut f = Emitter::new();
+        f.emit_u8_u8_i8(Opcode::AddI8N, 0, 0, 1);
+        f.emit_u8(Opcode::Ret, 0);
+        let callee = m.add_function(FuncBuild {
+            name_str,
+            num_regs: width,
+            num_params: 1,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: f.finish(),
+            handlers: vec![],
+        });
+        let mut e = Emitter::new();
+        e.emit_u8_u16_u8(Opcode::NewClosure, 0, callee, 0);
+        e.emit_u8(Opcode::LoadZero, 1);
+        e.emit_u8_i8(Opcode::LoadI8, 2, 8);
+        let start = e.pos();
+        e.emit_u8_u8_u8(Opcode::Call1, 1, 0, 1);
+        let offset = (start as isize - e.pos() as isize) as i8;
+        e.emit_u8_u8_i8(Opcode::JLess8, 1, 2, offset);
+        e.emit_u8(Opcode::Ret, 1);
+        let name_str = m.intern_string("entry");
+        let entry = m.add_function(FuncBuild {
+            name_str,
+            num_regs: 3,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        m.set_entry(u32::from(entry));
+        let code = m.finish();
+        let end = 3 + usize::from(width);
+        for spare in [0, 1, 7, 8] {
+            let mut vm = Vm::new(VmConfig::default()).unwrap();
+            vm.state.reg_stack_end = vm.state.reg_stack_base.wrapping_add(end + spare);
+            vm.roots.reg_stack[3..end + 16].fill(Value::TRUE);
+            let answer = vm.run_module(code.clone()).unwrap();
+            assert_eq!(answer.as_f64(), Some(8.0));
+            let slab = &vm.roots.reg_stack;
+            assert!(slab[4..end].iter().all(|v| v.is_undefined()));
+            assert!(slab[end + spare..end + 16].iter().all(|v| *v == Value::TRUE));
+            if width == 1 && spare == 8 {
+                // With exactly one group available, exercise the wide store.
+                assert!(slab[end..end + 8].iter().all(|v| v.is_undefined()));
+            }
+        }
+    }
+}

@@ -33,6 +33,16 @@
         };
 #undef EDGE_ACTION
         uintptr_t *row = dispatch_words(jt, ip);
+        if (*ip == OP_GET_LENGTH) {
+            static void *const cursors[CURSOR_COUNT] = {
+                NULL, &&L_cursor_read, &&L_cursor_step, &&L_cursor_ref, &&L_cursor_ref_step
+            };
+            enum CursorKind kind = select_cursor(vm->funcs + fp->fn_id, cage, ip, regs, row);
+            if (kind != CURSOR_PLAIN) {
+                *row = (uintptr_t)cursors[kind];
+                goto *cursors[kind];
+            }
+        }
         unsigned role = train_edge(ip, row);
         void *action = edge_action[role];
         /* @ref LLP 0001#3.4 — an existing fused condition takes
@@ -57,6 +67,18 @@
         *row = (uintptr_t)action;
         goto *action;
     }
+#define CURSOR_ACTION(name_, step_, ref_, mixed_) \
+    L_cursor_##name_: { \
+        const uint8_t *next = cursor_next(cage, ip, regs, dispatch_words(jt, ip), \
+                                          step_, ref_, &&L_cursor_##mixed_); \
+        if (!next) goto L_edge_deopt; \
+        NEXT_AT(next); \
+    }
+    CURSOR_ACTION(read, 0, 0, read)
+    CURSOR_ACTION(step, 1, 0, step)
+    CURSOR_ACTION(ref, 0, 1, read)
+    CURSOR_ACTION(ref_step, 1, 1, step)
+#undef CURSOR_ACTION
     L_string_length: {
         uint64_t value = regs[ip[2]];
         if ((value & PTAG_MASK) != PTAG_STRING) goto L_edge_deopt;

@@ -196,6 +196,7 @@ reject:
     "ldr %x[undef], [%x[vm], #%c[regs_end]]\n\t" \
     "add %x[end], %x[base], %x[size], lsl #3\n\t" \
     "cmp %x[tmp], %x[module], lsr #32\n\t" \
+    "sub %x[undef], %x[undef], #64\n\t" \
     "ccmp %x[undef], %x[end], #0, eq\n\t" \
     "ccmp %x[cursor], %x[frame_next], #0, hs\n\t" \
     "ccmp %w[budget], #1, #0, hi\n\t" \
@@ -208,13 +209,20 @@ reject:
     "stp %x[callee], %x[" #receiver_ "], [%x[frame], #96]\n\t" \
     "stp %x[id], %x[module], [%x[frame], #112]\n\t" \
     "dup v0.2d, %x[undef]\n\t"
+/* @ref LLP 0001#3.4 — REC_TEST requires eight spare slots after the frame.
+ * argc never exceeds the register count. Even an empty suffix can write
+ * one full group without touching a live argument or leaving the slab. */
 #define REC_N(n_) \
-    "sub %w[size], %w[size], #" #n_ "\n\t" \
     "add %x[cursor], %x[base], #8*" #n_ "\n\t"
 #define REC_DYN \
     "mov %w[count], %w[module]\n\t" \
-    "sub %w[size], %w[size], %w[count]\n\t" \
     "add %x[cursor], %x[base], %x[count], lsl #3\n\t"
+#define REC_FILL \
+    "8:\n\t" \
+    "stp q0, q0, [%x[cursor]], #32\n\t" \
+    "stp q0, q0, [%x[cursor]], #32\n\t" \
+    "cmp %x[cursor], %x[end]\n\t" \
+    "b.lo 8b\n\t"
 
 #define REC_SOURCE \
     "ldrb %w[src], [%x[pc], #2]\n\t"
@@ -266,56 +274,56 @@ IBEX_ALWAYS_INLINE Arm64Entry arm64_call_template(
     switch (op) {
         case OP_CALL0:
             __asm__ volatile goto(
-                REC_SOURCE A64_DIRECT REC_START REC_TAG REC_TEST(undef) REC_N(0) A64_UNDEFINED_SUFFIX REC_GO
+                REC_SOURCE A64_DIRECT REC_START REC_TAG REC_TEST(undef) REC_N(0) REC_FILL REC_GO
                 : REC_OUTPUT, A64_TMP(src), A64_TMP(callee), A64_TMP(hdr)
                 : A64_CALL_INPUTS(CALL0)
                 : "v0", "v1", "v2", "v3", "v4", "cc", "memory" : miss);
             break;
         case OP_CALL1:
             __asm__ volatile goto(
-                REC_SOURCE A64_DIRECT REC_START REC_TAG REC_TEST(undef) REC_N(1) A64_ONE_ARG A64_UNDEFINED_SUFFIX REC_GO
+                REC_SOURCE A64_DIRECT REC_START REC_TAG REC_TEST(undef) REC_N(1) A64_ONE_ARG REC_FILL REC_GO
                 : REC_OUTPUT, A64_TMP(src), A64_TMP(callee), A64_TMP(hdr)
                 : A64_CALL_INPUTS(CALL1)
                 : "v0", "v1", "v2", "v3", "v4", "cc", "memory" : miss);
             break;
         case OP_CALL2:
             __asm__ volatile goto(
-                REC_SOURCE A64_DIRECT REC_START REC_TAG REC_TEST(undef) REC_N(2) A64_TWO_ARGS A64_UNDEFINED_SUFFIX REC_GO
+                REC_SOURCE A64_DIRECT REC_START REC_TAG REC_TEST(undef) REC_N(2) A64_TWO_ARGS REC_FILL REC_GO
                 : REC_OUTPUT, A64_TMP(src), A64_TMP(callee), A64_TMP(hdr)
                 : A64_CALL_INPUTS(CALL2)
                 : "v0", "v1", "v2", "v3", "v4", "cc", "memory" : miss);
             break;
         case OP_CALL3:
             __asm__ volatile goto(
-                REC_SOURCE A64_DIRECT REC_START REC_TAG REC_TEST(undef) REC_N(3) A64_THREE_ARGS A64_UNDEFINED_SUFFIX REC_GO
+                REC_SOURCE A64_DIRECT REC_START REC_TAG REC_TEST(undef) REC_N(3) A64_THREE_ARGS REC_FILL REC_GO
                 : REC_OUTPUT, A64_TMP(src), A64_TMP(callee), A64_TMP(hdr)
                 : A64_CALL_INPUTS(CALL3)
                 : "v0", "v1", "v2", "v3", "v4", "cc", "memory" : miss);
             break;
         case OP_CALL:
             __asm__ volatile goto(
-                REC_SOURCE REC_CALL REC_START REC_TAG REC_TEST(receiver) REC_DYN A64_COPY_WINDOW A64_UNDEFINED_SUFFIX REC_GO
+                REC_SOURCE REC_CALL REC_START REC_TAG REC_TEST(receiver) REC_DYN A64_COPY_WINDOW REC_FILL REC_GO
                 : REC_OUTPUT, A64_TMP(src), A64_TMP(callee), A64_TMP(hdr), A64_TMP(receiver), A64_TMP(count)
                 : A64_CALL_INPUTS(CALL)
                 : "v0", "v1", "v2", "v3", "v4", "cc", "memory" : miss);
             break;
         case OP_CALL_THIS0:
             __asm__ volatile goto(
-                REC_SOURCE A64_DIRECT REC_THIS REC_START REC_TAG REC_TEST(receiver) REC_N(0) A64_UNDEFINED_SUFFIX REC_RECEIVER
+                REC_SOURCE A64_DIRECT REC_THIS REC_START REC_TAG REC_TEST(receiver) REC_N(0) REC_FILL REC_RECEIVER
                 : REC_OUTPUT, A64_TMP(src), A64_TMP(callee), A64_TMP(hdr), A64_TMP(receiver)
                 : A64_CALL_INPUTS(CALL_THIS0), [load_this] "i"(OP_LOAD_THIS)
                 : "v0", "v1", "v2", "v3", "v4", "cc", "memory" : miss);
             break;
         case OP_CALL_THIS1:
             __asm__ volatile goto(
-                REC_SOURCE A64_DIRECT REC_THIS REC_START REC_TAG REC_TEST(receiver) REC_N(1) REC_ARG A64_UNDEFINED_SUFFIX REC_RECEIVER
+                REC_SOURCE A64_DIRECT REC_THIS REC_START REC_TAG REC_TEST(receiver) REC_N(1) REC_ARG REC_FILL REC_RECEIVER
                 : REC_OUTPUT, A64_TMP(src), A64_TMP(callee), A64_TMP(hdr), A64_TMP(receiver)
                 : A64_CALL_INPUTS(CALL_THIS1), [load_this] "i"(OP_LOAD_THIS)
                 : "v0", "v1", "v2", "v3", "v4", "cc", "memory" : miss);
             break;
         case OP_CALL_THIS2:
             __asm__ volatile goto(
-                REC_SOURCE A64_DIRECT REC_THIS REC_START REC_TAG REC_TEST(receiver) REC_N(2) REC_TWO A64_UNDEFINED_SUFFIX REC_RECEIVER
+                REC_SOURCE A64_DIRECT REC_THIS REC_START REC_TAG REC_TEST(receiver) REC_N(2) REC_TWO REC_FILL REC_RECEIVER
                 : REC_OUTPUT, A64_TMP(src), A64_TMP(callee), A64_TMP(hdr), A64_TMP(receiver)
                 : A64_CALL_INPUTS(CALL_THIS2), [load_this] "i"(OP_LOAD_THIS)
                 : "v0", "v1", "v2", "v3", "v4", "cc", "memory" : miss);
@@ -323,7 +331,7 @@ IBEX_ALWAYS_INLINE Arm64Entry arm64_call_template(
 #define CALL_METHOD_TEMPLATE(name_, argc_, args_) \
         case OP_##name_: \
             __asm__ volatile goto( \
-                REC_START REC_TEST(receiver) REC_N(argc_) args_ A64_UNDEFINED_SUFFIX REC_RECEIVER \
+                REC_START REC_TEST(receiver) REC_N(argc_) args_ REC_FILL REC_RECEIVER \
                 : REC_OUTPUT \
                 : A64_CALL_INPUTS(name_), [load_this] "i"(OP_LOAD_THIS), \
                   [callee] "r"(method.callee), [hdr] "r"(method.header), [receiver] "r"(ov) \

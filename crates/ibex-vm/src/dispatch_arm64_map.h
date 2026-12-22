@@ -214,3 +214,4 @@ IBEX_ALWAYS_INLINE uint64_t capture_mask(uint32_t sv) {
 #endif
 
 #include "dispatch_storage.h"
+#include "dispatch_cursor.h"
