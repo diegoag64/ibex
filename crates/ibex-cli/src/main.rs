@@ -1114,6 +1114,11 @@ fn main() {
             realm: realm_desc,
         };
         println!("{}", render_json_report(&rep));
+    } else if vm.console_state.write_failed {
+        // @ref LLP 0014.001#2.4 — report incomplete output after guest execution.
+        if exit_code == EXIT_OK {
+            exit_code = EXIT_USAGE_OR_IO;
+        }
     } else {
         if let Some(ref desc) = realm_desc {
             println!("{}", render_realm_human(desc));

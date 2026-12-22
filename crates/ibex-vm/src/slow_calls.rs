@@ -459,7 +459,7 @@ pub unsafe extern "C" fn ibex_slow_begin_proxy_apply(
         Ok(ProxyApply::Trap(call)) => {
             let mut scope = vm.root_scope();
             let roots = call.map(|v| scope.root(v));
-            let ready = trap_frame_fits(scope.vm(), call[0]);
+            let ready = trap_frame_fits(scope.vm(), call[0], 0);
             let call = roots.map(|h| scope.get(h));
             if ready {
                 unsafe { core::ptr::copy_nonoverlapping(call.as_ptr() as *const u64, out, 5) };
@@ -476,7 +476,7 @@ pub unsafe extern "C" fn ibex_slow_begin_proxy_apply(
 }
 
 /// Whether the dispatcher can enter `trap` as an ordinary call from the current frame.
-fn trap_frame_fits(vm: &mut Vm, trap: Value) -> bool {
+fn trap_frame_fits(vm: &mut Vm, trap: Value, extra: u16) -> bool {
     let Some(ptr) = trap.as_ptr().filter(|_| trap.is_object()) else {
         return false;
     };
@@ -492,11 +492,112 @@ fn trap_frame_fits(vm: &mut Vm, trap: Value) -> bool {
         return false;
     }
     let fm = &vm.modules[mod_id as usize].funcs[fn_id as usize];
-    let (fp, num_regs) = (vm.state.fp, usize::from(fm.num_regs.max(3)));
+    // @ref LLP 0032.003#2.1 — dispatch owns the call tick and the
+    // post-trap check, including after a compiled read exits to the VM.
+    let Some(num_regs) = fm.num_regs.max(3).checked_add(extra) else { return false };
+    let fp = vm.state.fp;
     (fm.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) == 0 && unsafe {
         fp.add(1) < vm.state.frames_end
             && vm.state.reg_stack_end.offset_from((*fp).regs.add(usize::from((*fp).num_regs))) >= num_regs as isize
     }
+}
+
+/// A miss includes the first named read, an empty handler hint and a numeric key
+/// that needs allocation. None of these changes the cost of entering the trap.
+/// @ref LLP 0001#8 — preserve the lookup and normalized arguments across a pause
+///
+/// # Safety
+/// The dispatcher supplies an active state, a Proxy, and a module string index,
+/// -1 for a computed key or -2 for length. Consume the five outputs before GC.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_begin_proxy_get(
+    state: *mut VmState,
+    proxy_raw: u64,
+    key_raw: u64,
+    name: i32,
+    out: *mut u64,
+) -> i32 {
+    use crate::proxy::ProxyGet;
+    let mut guard = unsafe { vm_from_state(state) };
+    let vm = &mut *guard;
+    let mut proxy = Value(proxy_raw);
+    let atom = if name >= 0 {
+        vm.slow_get_by_id_cnt += 1;
+        let Some(atom) = vm.resolve_mod_atom(name as u32) else {
+            vm.state.status = DISPATCH_OOM;
+            return 0;
+        };
+        atom
+    } else if name == -2 {
+        vm.slow_stats.get_length += 1;
+        vm.wk.length
+    } else {
+        vm.slow_stats.get_by_val += 1;
+        // ToPropertyKey may run guest code, move or revoke the receiver.
+        let mut scope = vm.root_scope();
+        let saved = scope.root(proxy);
+        let atom = match crate::es2024_wave2::to_property_key_atom(scope.vm(), Value(key_raw)) {
+            Ok(atom) => atom,
+            Err(err) => {
+                if scope.vm_ref().state.status != DISPATCH_OOM {
+                    scope.vm().record_throw(err);
+                }
+                return 0;
+            }
+        };
+        if scope.vm_ref().roots.atoms.is_oom() || scope.vm().sync_atom_aux_bytes().is_err() {
+            scope.vm().state.status = DISPATCH_OOM;
+            return 0;
+        }
+        proxy = scope.get(saved);
+        atom
+    };
+    let resolved = crate::proxy::begin_proxy_get(vm, proxy.as_ptr().unwrap(), atom, proxy);
+    if name >= 0 {
+        crate::object_fast::sync_proxy_mod_str_cached(vm, name as u32, atom);
+    }
+    let result = match resolved {
+        Ok(ProxyGet::Trap(_)) if vm.end_turn_if_spent() || vm.state.status != DISPATCH_OK => return 0,
+        Ok(ProxyGet::Trap(call)) => {
+            let mut scope = vm.root_scope();
+            let roots = call.map(|v| scope.root(v));
+            let raw = scope.vm_ref().heap.ptr_to_raw(call[2].as_ptr().unwrap());
+            let kind = unsafe { (*raw.cast::<CellHeader>()).kind() };
+            let ready = matches!(kind, Some(CellKind::Object | CellKind::Array))
+                && trap_frame_fits(scope.vm(), call[0], 2);
+            let call = roots.map(|h| scope.get(h));
+            if ready {
+                unsafe { core::ptr::copy_nonoverlapping(call.as_ptr().cast::<u64>(), out, 5) };
+                return 1;
+            }
+            crate::proxy::call_proxy_get(scope.vm(), atom, call)
+        }
+        Ok(ProxyGet::Done(v)) => Ok(v),
+        Err(e) => Err(e),
+    };
+    unsafe { *out = crate::slow::settle_slow_call(vm, result) };
+    0
+}
+
+/// # Safety
+/// The caller has already popped the trap. The target, normalized property key
+/// and result are live values from that frame, passed before any other VM work.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_finish_proxy_get(
+    state: *mut VmState,
+    target: u64,
+    key: u64,
+    value: u64,
+) -> u64 {
+    let mut guard = unsafe { vm_from_state(state) };
+    let vm = &mut *guard;
+    let atom = crate::collections::prop_key_to_atom(vm, Value(key));
+    if vm.roots.atoms.is_oom() || vm.sync_atom_aux_bytes().is_err() {
+        vm.state.status = DISPATCH_OOM;
+        return Value::UNDEFINED.raw();
+    }
+    let res = crate::proxy::verify_proxy_get_invariants(vm, Value(target), atom, Value(key), Value(value));
+    crate::slow::settle_slow_call(vm, res)
 }
 
 /// Estimate inline slot capacity for a constructor by counting distinct `PutById` property

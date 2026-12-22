@@ -106,23 +106,29 @@
 
     OP_LABEL(OP_RET, ret) {
         uint64_t ret_v = regs[ip[1]];
-        if (__builtin_expect((int32_t)fp->mod_id < 0 && (ret_v & PTAG_MASK) != PTAG_OBJECT, 0)) {
-            if (__builtin_expect((vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
-                if (fp == vm->entry_fp) {
+        if (__builtin_expect(fp->mod_id >= PROXY_GET_FRAME, 0)) {
+            if ((int32_t)fp->mod_id >= 0) {
+                slow_this = ret_v;
+                goto L_finish_proxy_get;
+            }
+            if ((ret_v & PTAG_MASK) != PTAG_OBJECT) {
+                if (__builtin_expect((vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
+                    if (fp == vm->entry_fp) {
+                        vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
+                        ibex_slow_derived_ctor_bad_ret(vm, ret_v);
+                        return DISPATCH_THROW;
+                    }
+                    const uint8_t *nip = fp->saved_ip;
+                    uint8_t op_len = fp->call_len;
+                    uint64_t *pregs = fp->saved_regs;
+                    Pic4 *pics = fp->saved_ics;
+                    fp--; regs = pregs; ics = pics; ip = nip - op_len;
                     vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
                     ibex_slow_derived_ctor_bad_ret(vm, ret_v);
-                    return DISPATCH_THROW;
+                    HANDLE_THROW(vm->exception);
                 }
-                const uint8_t *nip = fp->saved_ip;
-                uint8_t op_len = fp->call_len;
-                uint64_t *pregs = fp->saved_regs;
-                Pic4 *pics = fp->saved_ics;
-                fp--; regs = pregs; ics = pics; ip = nip - op_len;
-                vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
-                ibex_slow_derived_ctor_bad_ret(vm, ret_v);
-                HANDLE_THROW(vm->exception);
+                ret_v = fp->this_val;
             }
-            ret_v = fp->this_val;
         }
         if (__builtin_expect(fp == vm->entry_fp, 0)) {
             vm->fp = fp;
@@ -142,20 +148,26 @@
     }
 
     OP_LABEL(OP_RET_UNDEF, ret_undef) {
-        if (__builtin_expect((int32_t)fp->mod_id < 0 && (vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
-            if (fp == vm->entry_fp) {
+        if (__builtin_expect(fp->mod_id >= PROXY_GET_FRAME, 0)) {
+            if ((int32_t)fp->mod_id >= 0) {
+                slow_this = ETAG_UNDEFINED;
+                goto L_finish_proxy_get;
+            }
+            if ((vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u) {
+                if (fp == vm->entry_fp) {
+                    vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
+                    ibex_slow_derived_ctor_bad_ret(vm, ETAG_UNDEFINED);
+                    return DISPATCH_THROW;
+                }
+                const uint8_t *nip = fp->saved_ip;
+                uint8_t op_len = fp->call_len;
+                uint64_t *pregs = fp->saved_regs;
+                Pic4 *pics = fp->saved_ics;
+                fp--; regs = pregs; ics = pics; ip = nip - op_len;
                 vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
                 ibex_slow_derived_ctor_bad_ret(vm, ETAG_UNDEFINED);
-                return DISPATCH_THROW;
+                HANDLE_THROW(vm->exception);
             }
-            const uint8_t *nip = fp->saved_ip;
-            uint8_t op_len = fp->call_len;
-            uint64_t *pregs = fp->saved_regs;
-            Pic4 *pics = fp->saved_ics;
-            fp--; regs = pregs; ics = pics; ip = nip - op_len;
-            vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
-            ibex_slow_derived_ctor_bad_ret(vm, ETAG_UNDEFINED);
-            HANDLE_THROW(vm->exception);
         }
         uint64_t ret_v = __builtin_expect((int32_t)fp->mod_id < 0, 0) ? fp->this_val : ETAG_UNDEFINED;
         if (__builtin_expect(fp == vm->entry_fp, 0)) {

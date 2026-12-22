@@ -99,6 +99,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/dispatch_strings.h");
     println!("cargo:rerun-if-changed=src/dispatch_string_copy.h");
     println!("cargo:rerun-if-changed=src/dispatch_conditions.h");
+    println!("cargo:rerun-if-changed=src/dispatch_cursor.h");
     println!("cargo:rerun-if-changed=src/dispatch_conditions.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_field_condition.inc.c");
     println!("cargo:rerun-if-changed=src/dispatch_storage.h");

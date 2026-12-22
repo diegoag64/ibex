@@ -451,6 +451,12 @@
             }
         }
     L_get_by_val_slow:
+        /* @ref LLP 0001#8 — coercible keys and signed numbers take the same trap entry. */
+        if ((ov & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)ov] == CELL_PROXY) {
+            slow_this = ov; slow_callee = kv; slow_dst = dst;
+            slow_ret_ip = ip + OP_LEN_GET_BY_VAL; slow_argc = OP_LEN_GET_BY_VAL;
+            goto L_call_proxy_get_slow;
+        }
         if ((ov == ETAG_TRUE || ov == ETAG_FALSE) && (kv & PTAG_MASK) == PTAG_STRING) {
             uint64_t bv;
             if (__builtin_expect(ibex_try_get_by_val_bool_str(vm, cage, kv, &bv), 1)) {
@@ -689,6 +695,11 @@
                     slow_callee = lv; slow_this = ov; slow_dst = ip[1]; slow_ret_ip = ip + OP_LEN_GET_LENGTH;
                     goto L_call_getter_slow;
                 }
+            }
+            if (kind == CELL_PROXY) {
+                slow_this = ov; slow_callee = ETAG_UNDEFINED; slow_dst = ip[1];
+                slow_ret_ip = ip + OP_LEN_GET_LENGTH; slow_argc = OP_LEN_GET_LENGTH;
+                goto L_call_proxy_get_slow;
             }
             if (kind == CELL_TYPED_ARRAY && (meta & FLAG_TA_AUTO_LEN) == 0u) {
                 uint32_t ab_off, ta_props;
