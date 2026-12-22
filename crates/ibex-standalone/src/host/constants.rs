@@ -29,7 +29,10 @@ const FS: Group = &[
     ("S_IFCHR", libc::S_IFCHR as i32),
     #[cfg(unix)]
     ("S_IFBLK", libc::S_IFBLK as i32),
+    #[cfg(unix)]
     ("S_IFIFO", libc::S_IFIFO as i32),
+    #[cfg(windows)]
+    ("S_IFIFO", 0x1000), // UCRT _S_IFIFO, absent from the Rust libc bindings.
     #[cfg(unix)]
     ("S_IFLNK", libc::S_IFLNK as i32),
     #[cfg(unix)]

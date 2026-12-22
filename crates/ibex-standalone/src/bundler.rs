@@ -570,12 +570,14 @@ fn bundle_with_bun_mode(
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let cand = base.join(format!("ibex-build-{}-{ns:x}-{seq}", process::id()));
-            let mut db = fs::DirBuilder::new();
+            let db = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let db = {
+                let mut db = db;
                 use std::os::unix::fs::DirBuilderExt;
                 db.mode(0o700);
-            }
+                db
+            };
             match db.create(&cand) {
                 Ok(()) => {
                     created = Some(cand);

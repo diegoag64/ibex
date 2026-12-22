@@ -154,6 +154,10 @@ futures-util = { version = "0.3", default-features = false, features = ["sink"],
 # Optional `+sqlite` feature: Node 22 `node:sqlite` (`DatabaseSync`) via bundled SQLite
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache"], optional = true }
 
+# Use the crate's bundled objects only when NASM is unavailable on Windows x64.
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+aws-lc-sys = { version = "0.48", optional = true, default-features = false, features = ["prebuilt-nasm"] }
+
 [target.'cfg(windows)'.dependencies]
 junction = { version = "2.1", default-features = false }
 tempfile = { version = "3", default-features = false }

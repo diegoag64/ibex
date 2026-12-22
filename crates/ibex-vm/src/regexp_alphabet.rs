@@ -104,7 +104,8 @@ impl Alphabet {
         groups[0] = u128::MAX;
         let mut count = 1;
         let mut refine = |mask: u128| {
-            for i in 0..count {
+            let existing = count;
+            for i in 0..existing {
                 let part = groups[i] & mask;
                 if part != 0 && part != groups[i] {
                     groups[i] ^= part;
