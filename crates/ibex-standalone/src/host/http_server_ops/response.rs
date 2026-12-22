@@ -16,6 +16,32 @@ pub(super) struct Fields {
     pub trailers: Option<Trailers>,
 }
 
+// @ref LLP 0019.003#5-http-server — keep the owned bytes from the VM
+// when possible. Hyper still validates the value and needs a bare decimal
+// length. Node represents each wire byte as a Latin-1 code point.
+pub(super) fn field_value(name: &str, text: String, node: bool) -> Option<HeaderValue> {
+    let bytes = if node && !text.is_ascii() {
+        // With exact capacity Bytes can take the allocation without a
+        // separate sharing record for the unused UTF-8 capacity.
+        let mut wire = Vec::with_capacity(text.chars().count());
+        for ch in text.chars() {
+            wire.push(u8::try_from(ch).ok()?);
+        }
+        Bytes::from(wire)
+    } else {
+        Bytes::from(text)
+    };
+    let bytes = if node && name.eq_ignore_ascii_case("content-length") {
+        let start = bytes.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+        let rest = &bytes[start..];
+        let trim = rest.iter().rev().take_while(|&&b| b == b' ' || b == b'\t').count();
+        bytes.slice(start..bytes.len() - trim)
+    } else {
+        bytes
+    };
+    HeaderValue::from_maybe_shared(bytes).ok()
+}
+
 fn append_fields(out: &mut Vec<u8>, pairs: Vec<(String, String)>, trailer: bool) -> Option<()> {
     for (name, text) in pairs {
         let key = HeaderName::from_bytes(name.as_bytes()).ok()?;
@@ -413,6 +439,20 @@ mod tests {
     use super::*;
     use std::future::poll_fn;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn response_fields_keep_node_bytes_and_validate_both_encodings() {
+        let value = |name: &str, s: &str, node| field_value(name, s.to_owned(), node);
+        let node = value("X-Test", " é ", true).unwrap();
+        assert_eq!(node.as_bytes(), b" \xe9 ");
+        assert_eq!(value("X-Test", "é", false).unwrap().as_bytes(), "é".as_bytes());
+        assert!(value("X-Test", "Ā", true).is_none());
+        assert_eq!(value("content-LENGTH", " \t42\t ", true).unwrap(), "42");
+        for node in [false, true] {
+            assert!(value("Content-Length", "3\r\n", node).is_none());
+            assert!(value("X-Test", "é\n", node).is_none());
+        }
+    }
 
     // The first batch ends at the real zero chunk, even if the body
     // contains a lookalike and the next response is already buffered.

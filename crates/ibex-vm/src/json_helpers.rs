@@ -51,6 +51,35 @@ pub(super) fn bytes_eq_short(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
+// @ref LLP 0007.012#2.2 — for short keys compare exactly the first n
+// bytes of a little-endian word. Never read past either slice at end of input.
+#[inline(always)]
+pub(super) fn predicted_key_matches(input: &[u8], key: &[u8], n: usize) -> bool {
+    if (1..=8).contains(&n)
+        && let (Some(a), Some(b)) = (input.first_chunk(), key.first_chunk())
+    {
+        let diff = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
+        return diff << ((8 - n) * 8) == 0;
+    }
+    if n > input.len() || n > key.len() {
+        return false;
+    }
+    if (9..=16).contains(&n) {
+        // @ref LLP 0007.012#2.2 — the first and last words cover the
+        // key and colon without examining the following value.
+        let words = |bytes: &[u8]| {
+            (
+                u64::from_ne_bytes(bytes[..8].try_into().unwrap()),
+                u64::from_ne_bytes(bytes[n - 8..n].try_into().unwrap()),
+            )
+        };
+        let a = words(input);
+        let b = words(key);
+        return (a.0 == b.0) & (a.1 == b.1);
+    }
+    bytes_eq_short(&input[..n], &key[..n])
+}
+
 const RECORD_SLOTS: u16 = 8;
 
 #[derive(Clone, Copy)]
@@ -79,11 +108,20 @@ pub(crate) fn try_inline_record(vm: &mut Vm, input: Value) -> Option<Value> {
         return None;
     }
     let (raw, _, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
-    if raw.len() > LIMIT || raw.first() != Some(&b'{') || !crate::simd::is_ascii_simd(raw) {
+    if raw.len() > LIMIT || raw.first() != Some(&b'{') {
         return None;
     }
     let mut fields = [RecordField::Immediate(SmallValue::EMPTY); RECORD_SLOTS as usize];
-    let (shape, count) = scan_record(vm, raw, &mut fields)?;
+    let (shape, count) = match use_layout(&vm.caches.json_layout, raw, &mut fields) {
+        Some(hit) => hit,
+        None => {
+            let hit = scan_record(vm, raw, true, &mut fields)?;
+            // The current predictor supplied every transition. The layout
+            // uses the same reset bit, even if later calls replace the chain.
+            learn_layout(&mut vm.caches, vm.shapes.root_shape_id(), hit.0, &fields[..hit.1]);
+            hit
+        }
+    };
     let object = vm.state.nursery_ptr;
     let mut next = object + ibex_heap::object_size(RECORD_SLOTS) as u32;
     // The capacity check covers the object, every inline string, and alignment.
@@ -135,18 +173,156 @@ pub(crate) fn try_inline_record(vm: &mut Vm, input: Value) -> Option<Value> {
     Some(Value::from_object(HeapPtr32::new(object)))
 }
 
-// The predictor contains only successful, unique own-data transitions from the general
-// parser. Stage scalars before allocating so a miss can restart at the opening brace.
+// The ordinary one-argument builtin already tried the no-GC entry.
 // @ref LLP 0007.011#21-jsonparse--jsonstringify-fast-paths-cratesibex-vmsrcjsonrs-json_stringifyrs-vmrs — predict short scalar records
+#[cfg_attr(all(feature = "jit", target_os = "linux", target_arch = "x86_64"), cold)]
 pub(super) fn try_scalar_record(vm: &mut Vm, bytes: &[u8]) -> Option<Result<Value, Value>> {
     let mut fields = [RecordField::Immediate(SmallValue::EMPTY); RECORD_SLOTS as usize];
-    let (shape, count) = scan_record(vm, bytes, &mut fields)?;
+    let (shape, count) = scan_record(vm, bytes, false, &mut fields)?;
     Some(alloc_scalar_record(vm, shape, &fields[..count]).map_err(|_| vm.make_range_error("out of memory")))
+}
+
+// @ref LLP 0007.011#2.1 — compare the complete key through the colon.
+// Overlapping words also check the high bits without rescanning the record.
+// A Latin-1 input may match a UTF-8 prediction only for an ASCII key.
+#[inline]
+fn record_key_matches(prefix: &[u8], key: &[u8], latin1: bool) -> bool {
+    let n = prefix.len();
+    debug_assert_eq!(key.len(), n);
+    match n {
+        4..=8 => {
+            let left = u32::from_ne_bytes(prefix[..4].try_into().unwrap());
+            let right = u32::from_ne_bytes(prefix[n - 4..].try_into().unwrap());
+            (!latin1 || (left | right) & 0x8080_8080 == 0)
+                && prefix[..4] == key[..4]
+                && prefix[n - 4..] == key[n - 4..]
+        }
+        9..=16 => {
+            let left = u64::from_ne_bytes(prefix[..8].try_into().unwrap());
+            let right = u64::from_ne_bytes(prefix[n - 8..].try_into().unwrap());
+            (!latin1 || (left | right) & 0x8080_8080_8080_8080 == 0)
+                && prefix[..8] == key[..8]
+                && prefix[n - 8..] == key[n - 8..]
+        }
+        _ => (!latin1 || prefix.is_ascii()) && prefix == key,
+    }
+}
+
+// @ref LLP 0007.011#2.1 — A successful full lookup supplies an ordered set of key prefixes. The
+// punctuation before each name and the opening quote of a text value are
+// included. Only the structural bytes are retained across calls.
+#[cold]
+fn learn_layout(caches: &mut crate::abi::VmCaches, root: u32, shape: u32, fields: &[RecordField<'_>]) {
+    let mut layout = crate::abi::JsonLayout {
+        shape,
+        count: fields.len() as u8,
+        ..Default::default()
+    };
+
+    let mut cur = root;
+    for (i, field) in fields.iter().enumerate() {
+        let pred = &caches.json_pred[record_prediction_slot(cur, root)];
+        debug_assert_eq!((pred.parent_shape, usize::from(pred.slot)), (cur, i));
+        cur = pred.next_shape;
+        let key = &pred.raw_bytes[..usize::from(pred.raw_len)];
+        let text = usize::from(matches!(field, RecordField::Text(_)));
+        let n = key.len() + 1 + text;
+        if n > 16 || !key.is_ascii() {
+            return;
+        }
+        let mut prefix = [0; 16];
+        prefix[0] = if i == 0 { b'{' } else { b',' };
+        prefix[1..1 + key.len()].copy_from_slice(key);
+        if text != 0 {
+            prefix[n - 1] = b'"';
+        }
+        layout.heads[i] = crate::abi::JsonHead {
+            length: n as u8,
+            quoted: text as u8,
+            first: u64::from_le_bytes(prefix[..8].try_into().unwrap()),
+            last: u64::from_le_bytes(prefix[n.saturating_sub(8)..][..8].try_into().unwrap()),
+        };
+    }
+    debug_assert_eq!(cur, shape);
+    caches.json_layout = layout;
+}
+
+#[inline]
+fn use_layout<'a>(
+    layout: &crate::abi::JsonLayout,
+    mut rest: &'a [u8],
+    fields: &mut [RecordField<'a>; RECORD_SLOTS as usize],
+) -> Option<(u32, usize)> {
+    let count = usize::from(layout.count);
+    if count == 0 {
+        return None;
+    }
+    for (head, field) in layout.heads[..count].iter().zip(fields.iter_mut()) {
+        let n = usize::from(head.length);
+        if let Some(&word) = rest.first_chunk() {
+            let first = u64::from_le_bytes(word);
+            if n <= 8 {
+                if (first ^ head.first) << ((8 - n) * 8) != 0 {
+                    return None;
+                }
+            } else {
+                let last = u64::from_le_bytes(rest.get(n - 8..n)?.try_into().unwrap());
+                if ((first ^ head.first) | (last ^ head.last)) != 0 {
+                    return None;
+                }
+            }
+        } else if rest.get(..n)? != &head.first.to_le_bytes()[..n] {
+            return None;
+        }
+        rest = &rest[n..];
+        if head.quoted != 0 {
+            let len = record_string_len(rest)?;
+            *field = RecordField::Text(&rest[..len]);
+            rest = &rest[len + 1..];
+        } else {
+            let value;
+            (value, rest) = record_primitive(rest)?;
+            *field = RecordField::Immediate(value);
+        }
+    }
+    (rest == b"}").then_some((layout.shape, count))
+}
+
+#[inline(always)]
+fn record_primitive(mut rest: &[u8]) -> Option<(SmallValue, &[u8])> {
+    let value = match *rest.first()? {
+        digit @ b'0'..=b'9' => {
+            let mut number = i32::from(digit - b'0');
+            rest = &rest[1..];
+            if number != 0 {
+                while let Some(&digit @ b'0'..=b'9') = rest.first() {
+                    number = number.checked_mul(10)?.checked_add(i32::from(digit - b'0'))?;
+                    rest = &rest[1..];
+                }
+            }
+            SmallValue::from_smi(number)?
+        }
+        b't' => {
+            rest = rest.strip_prefix(b"true")?;
+            SmallValue::TRUE
+        }
+        b'f' => {
+            rest = rest.strip_prefix(b"false")?;
+            SmallValue::FALSE
+        }
+        b'n' => {
+            rest = rest.strip_prefix(b"null")?;
+            SmallValue::NULL
+        }
+        _ => return None,
+    };
+    Some((value, rest))
 }
 
 fn scan_record<'a>(
     vm: &Vm,
     bytes: &'a [u8],
+    latin1: bool,
     fields: &mut [RecordField<'a>; RECORD_SLOTS as usize],
 ) -> Option<(u32, usize)> {
     let mut rest = bytes.strip_prefix(b"{")?;
@@ -156,42 +332,25 @@ fn scan_record<'a>(
         if key.parent_shape != shape || usize::from(key.slot) != slot || key.raw_len == 0 {
             return None;
         }
-        rest = rest.strip_prefix(&key.raw_bytes[..usize::from(key.raw_len)])?;
+        let n = usize::from(key.raw_len);
+        let prefix = rest.get(..n)?;
+        if !record_key_matches(prefix, &key.raw_bytes[..n], latin1) {
+            return None;
+        }
+        rest = &rest[n..];
         shape = key.next_shape;
         match *rest.first()? {
             b'"' => {
                 let tail = &rest[1..];
-                let (len, ascii) = scan_json_string_ascii(tail);
-                if !ascii || tail.get(len) != Some(&b'"') {
-                    return None;
-                }
+                let len = record_string_len(tail)?;
                 *field = RecordField::Text(&tail[..len]);
                 rest = &tail[len + 1..];
             }
-            digit @ b'0'..=b'9' => {
-                let mut number = i32::from(digit - b'0');
-                rest = &rest[1..];
-                if number != 0 {
-                    while let Some(&digit @ b'0'..=b'9') = rest.first() {
-                        number = number.checked_mul(10)?.checked_add(i32::from(digit - b'0'))?;
-                        rest = &rest[1..];
-                    }
-                }
-                *field = RecordField::Immediate(SmallValue::from_smi(number)?);
+            _ => {
+                let value;
+                (value, rest) = record_primitive(rest)?;
+                *field = RecordField::Immediate(value);
             }
-            b't' => {
-                rest = rest.strip_prefix(b"true")?;
-                *field = RecordField::Immediate(SmallValue::TRUE);
-            }
-            b'f' => {
-                rest = rest.strip_prefix(b"false")?;
-                *field = RecordField::Immediate(SmallValue::FALSE);
-            }
-            b'n' => {
-                rest = rest.strip_prefix(b"null")?;
-                *field = RecordField::Immediate(SmallValue::NULL);
-            }
-            _ => return None,
         }
         if rest == b"}" {
             return Some((shape, slot + 1));
@@ -199,6 +358,29 @@ fn scan_record<'a>(
         rest = rest.strip_prefix(b",")?;
     }
     None
+}
+
+// @ref LLP 0007.011#2.1 — only the closing quote can end a plain
+// ASCII field. Any other special byte sends the record to the full parser.
+#[inline]
+fn record_string_len(mut bytes: &[u8]) -> Option<usize> {
+    let len = bytes.len();
+    while let Some(&chunk) = bytes.first_chunk::<8>() {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let w = u64::from_le_bytes(chunk);
+        // Subtraction can borrow into later bytes, but the first set
+        // high bit is exact. A non-ASCII byte stops the scan on its own.
+        let mask = (w | w.wrapping_sub(0x20 * ONES)
+            | (w ^ (0x22 * ONES)).wrapping_sub(ONES)
+            | (w ^ (0x5c * ONES)).wrapping_sub(ONES)) & (0x80 * ONES);
+        if mask != 0 {
+            let at = mask.trailing_zeros() as usize / 8;
+            return (chunk[at] == b'"').then_some(len - bytes.len() + at);
+        }
+        bytes = &bytes[8..];
+    }
+    let (at, ascii) = scan_json_string_ascii_scalar(bytes);
+    (ascii && bytes.get(at) == Some(&b'"')).then_some(len - bytes.len() + at)
 }
 
 fn alloc_scalar_record(vm: &mut Vm, shape: u32, fields: &[RecordField<'_>]) -> Result<Value, ibex_heap::OutOfMemory> {
@@ -257,15 +439,16 @@ pub(super) fn alloc_ascii_nursery_json(vm: &mut Vm, slice: &[u8]) -> Result<Heap
                 (*cell).byte_len = len as u32;
                 let dst = raw.add(core::mem::size_of::<ibex_heap::StringInlineCell>());
                 let src = slice.as_ptr();
-                if len <= 32 {
-                    let mut i = 0usize;
-                    while i + 8 <= len {
-                        core::ptr::write_unaligned(
-                            dst.add(i) as *mut u64,
-                            core::ptr::read_unaligned(src.add(i) as *const u64),
-                        );
-                        i += 8;
-                    }
+                // @ref LLP 0007.012#2.2 — each copy stays in bounds. The
+                // two writes may cover the same bytes of the fresh cell.
+                if (17..=32).contains(&len) {
+                    core::ptr::copy_nonoverlapping(src, dst, 16);
+                    core::ptr::copy_nonoverlapping(src.add(len - 16), dst.add(len - 16), 16);
+                } else if (8..=16).contains(&len) {
+                    core::ptr::copy_nonoverlapping(src, dst, 8);
+                    core::ptr::copy_nonoverlapping(src.add(len - 8), dst.add(len - 8), 8);
+                } else if len < 8 {
+                    let mut i = 0;
                     if i + 4 <= len {
                         core::ptr::write_unaligned(
                             dst.add(i) as *mut u32,
@@ -350,6 +533,35 @@ pub(super) fn store_inline_slot_deferred(
         vm.heap.write_barrier_sv(cur_obj, sv);
     }
     Ok(())
+}
+
+// @ref LLP 0008#1.2 — fill only the inline-packable prefix of a new
+// PackedValues array. A collection can move the array or its storage as
+// soon as the next number needs boxing. Publish both lengths before returning.
+#[inline]
+pub(super) fn pack_nursery_prefix(vm: &mut Vm, arr: HeapPtr32, base: usize) -> usize {
+    // SAFETY: alloc_array created both cells for these rooted values. This
+    // loop cannot allocate. New nursery storage needs no write barrier.
+    unsafe {
+        let array = vm.heap.ptr_to_raw(arr).cast::<ArrayCell>();
+        let storage = (*array).storage;
+        if !vm.heap.is_nursery(storage) {
+            return 0;
+        }
+        let data = vm.heap.ptr_to_raw(storage).cast::<SmallValueArrayCell>();
+        let slots = data.add(1).cast::<SmallValue>();
+        let mut count = 0;
+        for &value in &vm.roots.handles[base..] {
+            let Ok(sv) = SmallValue::try_pack_inline(value) else {
+                break;
+            };
+            slots.add(count).write(sv);
+            count += 1;
+        }
+        (*data).len = count as u32;
+        (*array).header.extra = count as u32;
+        count
+    }
 }
 
 /// Single-pass SIMD scan finding the first JSON special byte (`< 0x20`, `"`, `\`)
@@ -489,8 +701,14 @@ const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809\
 
 #[inline]
 pub(crate) fn write_i64(out: &mut Vec<u8>, n: i64) {
-    if n == 0 {
-        out.push(b'0');
+    // @ref LLP 0007.011#2.1 — avoid the backwards digit buffer for short fields.
+    if (n as u64) < 100 {
+        if n < 10 {
+            out.push(b'0' + n as u8);
+        } else {
+            let at = n as usize * 2;
+            out.extend_from_slice(&DIGIT_PAIRS[at..at + 2]);
+        }
         return;
     }
     let mut u: u64 = if n < 0 {
@@ -526,6 +744,65 @@ mod tests {
     use crate::vm::VmConfig;
 
     #[test]
+    fn short_record_checks_each_predicted_key_byte() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        for len in 0..=25 {
+            let text = format!(r#"{{"{}":"ok"}}"#, "x".repeat(len));
+            json_parse(&mut vm, &text).unwrap();
+            let matches = |bytes: &[u8]| {
+                let mut fields = [RecordField::Immediate(SmallValue::EMPTY); RECORD_SLOTS as usize];
+                scan_record(&vm, bytes, true, &mut fields).is_some()
+            };
+            assert!(matches(text.as_bytes()));
+            for i in 1..len + 4 {
+                let mut other = text.as_bytes().to_vec();
+                other[i] ^= 1;
+                assert!(!matches(&other), "{len} {i}");
+            }
+            for end in 1..text.len() {
+                assert!(!matches(&text.as_bytes()[..end]));
+            }
+        }
+    }
+
+    #[test]
+    fn latin1_bytes_cannot_reuse_a_utf8_record_key() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        for len in 0..=23 {
+            let text = format!(r#"{{"{}é":0}}"#, "x".repeat(len));
+            json_parse(&mut vm, &text).unwrap();
+            let mut fields = [RecordField::Immediate(SmallValue::EMPTY); RECORD_SLOTS as usize];
+            assert!(scan_record(&vm, text.as_bytes(), false, &mut fields).is_some());
+            let input = Value::from_string(vm.alloc_ascii_fast(text.as_bytes()).unwrap());
+            assert_ne!(vm.format_value(input), text);
+            let start = vm.state.nursery_ptr;
+            assert!(try_inline_record(&mut vm, input).is_none());
+            assert_eq!(vm.state.nursery_ptr, start);
+            assert_eq!(vm.heap.nursery_ptr, start);
+        }
+    }
+
+    #[test]
+    fn record_string_matches_scalar_at_each_byte() {
+        for size in 0..=32 {
+            let mut text = vec![b'x'; size];
+            text.push(b'"');
+            for index in 0..=size {
+                for b in 0..=255 {
+                    let before = text[index];
+                    text[index] = b;
+                    let (at, ascii) = scan_json_string_ascii_scalar(&text);
+                    let expected = (ascii && text.get(at) == Some(&b'"')).then_some(at);
+                    assert_eq!(record_string_len(&text), expected, "{size} {index} {b}");
+                    text[index] = before;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn first_record_key_survives_later_shape_collisions() {
         let root = 1;
         for parent in [2, 63, 64, 65, 1089, u32::MAX] {
@@ -533,6 +810,128 @@ mod tests {
             assert_ne!(slot, record_prediction_slot(root, root));
             assert!(slot < 64);
         }
+    }
+
+    #[test]
+    fn nested_record_commits_only_after_the_last_field() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        let text = r#"{"parent":{"child":"hello"}}"#;
+        let misses = [
+            r#"{"parent":{"child":"hello"}"#,
+            r#"{"parent":{"child":"hello"},"parent":null}"#,
+            r#"{"parent":{"child":"hello"}!}"#,
+            r#"{"parent":{"child":"hi\t"}}"#,
+            r#"{"parent":{"child":"é"}}"#,
+            r#"{"parent":{"other":"hello"}}"#,
+        ];
+        let input = format!("{text}{}", misses.concat());
+        let mut parser = Parser::<32, 64> {
+            bytes: input.as_bytes(),
+            pos: 0,
+            depth: 1,
+            allow_wtf8: false,
+            key_cache: [(0, 0, 0); 32],
+            trans_cache: [(0, 0, 0, 0); 32],
+            key_pred: [KeyPred::EMPTY; 64],
+            layout: Default::default(),
+        };
+        parser.parse_value(&mut vm).unwrap();
+        parser.pos = 0;
+        // The two first keys share a parent shape. Force the outer one
+        // through the VM cache, leaving the nested one in the parser.
+        let root = vm.shapes.root_shape_id();
+        parser.key_pred[(root as usize ^ b'p' as usize) & 63] = KeyPred::EMPTY;
+        let start = vm.state.nursery_ptr;
+        let end = vm.state.nursery_end;
+        let size = (ibex_heap::object_size(8) * 2 + ibex_heap::string_inline_size(5)) as u32;
+        vm.state.nursery_end = start + size - 1;
+        assert!(parser.try_record(&mut vm).is_none());
+        vm.state.nursery_end = start + size;
+        let mut offset = text.len();
+        for miss in misses {
+            parser.pos = offset;
+            assert!(parser.try_record(&mut vm).is_none(), "{miss}");
+            assert_eq!(parser.pos, offset);
+            assert_eq!((vm.heap.nursery_ptr, vm.state.nursery_ptr), (start, start));
+            offset += miss.len();
+        }
+        parser.pos = 0;
+        parser.depth = 509;
+        assert!(parser.try_record(&mut vm).is_none());
+        parser.depth = 508;
+        let record = parser.try_record(&mut vm).unwrap();
+        assert_eq!(parser.pos, text.len());
+        assert_eq!(vm.heap.nursery_ptr, start + size);
+        assert_eq!(vm.state.nursery_ptr, start + size);
+        vm.state.nursery_end = end;
+        let out = json_stringify(&mut vm, record).unwrap();
+        assert_eq!(vm.format_value(out), text);
+    }
+
+    #[test]
+    fn nested_record_fallback_keeps_the_prefix_and_json_errors() {
+        let row = r#"{"data":{"name":"some text","url":null}}"#;
+        let prefix = format!("[{},", [row; 8].join(","));
+        for stress in [false, true] {
+            let mut vm = Vm::new(VmConfig::default()).unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let text = format!(r#"{prefix}{{"data":{{"name":"x","name":"\u00e9"}}}},{{"data":false}},42]"#);
+            let value = json_parse(&mut vm, &text).unwrap();
+            let out = json_stringify(&mut vm, value).unwrap();
+            assert_eq!(vm.format_value(out), format!(r#"{prefix}{{"data":{{"name":"é"}}}},{{"data":false}},42]"#));
+            for bad in [r#"{"data":{"name":"ok","url":nul}}"#, r#"{"data":{"name":"ok"}"#, r#"{"data":null,}"#] {
+                assert!(json_parse(&mut vm, &format!("{prefix}{bad}]")).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn short_layout_revalidates_structure_and_payload_and_clears_on_reset() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        let template = vm.capture_realm_template().unwrap();
+        let seed = r#"{"abcdefghijk":"abc","key":7,"x":1}"#;
+        json_parse(&mut vm, seed).unwrap();
+        let input = Value::from_string(vm.alloc_str(seed).unwrap());
+        try_inline_record(&mut vm, input).unwrap();
+        let layout = vm.caches.json_layout;
+        assert_eq!(layout.count, 3);
+        let mut fields = [RecordField::Immediate(SmallValue::EMPTY); RECORD_SLOTS as usize];
+        for good in [
+            r#"{"abcdefghijk":"","key":false,"x":0}"#,
+            r#"{"abcdefghijk":"a long value","key":null,"x":true}"#,
+            r#"{"abcdefghijk":"!","key":212,"x":23}"#,
+        ] {
+            assert!(use_layout(&layout, good.as_bytes(), &mut fields).is_some());
+            let input = Value::from_string(vm.alloc_str(good).unwrap());
+            let result = try_inline_record(&mut vm, input).unwrap();
+            let out = json_stringify(&mut vm, result).unwrap();
+            assert_eq!(vm.format_value(out), good);
+        }
+        for cut in 0..seed.len() {
+            assert!(use_layout(&layout, &seed.as_bytes()[..cut], &mut fields).is_none());
+        }
+        for bad in [
+            r#"{"abcxefghijk":"abc","key":7,"x":1}"#,
+            r#"{"abcdefghijk":"abc","kez":7,"x":1}"#,
+            r#"{"abcdefghijk":"abc","key":7,"y":1}"#,
+            r#"{"abcdefghijk":"é","key":7,"x":1}"#,
+            r#"{"abcdefghijk":"a\t","key":7,"x":1}"#,
+            r#"{"abcdefghijk":0,"key":7,"x":1}"#,
+            r#"{"abcdefghijk":"abc","key":01,"x":1}"#,
+            r#"{"abcdefghijk":"abc","key":7,"x":1}!"#,
+        ] {
+            assert!(
+                use_layout(&layout, bad.as_bytes(), &mut fields).is_none(),
+                "{bad}"
+            );
+        }
+        vm.reset_from_template(&template).unwrap();
+        assert_eq!(vm.caches.json_layout.count, 0);
     }
 
     #[test]
@@ -645,11 +1044,47 @@ mod tests {
             "1e10",
             "-2.5e-7",
             "1.7976931348623157e308",
+            "12345678901234567890123456789012345678901234567890",
+            "-0.00000000000000000000000009",
+            "-0.00000000000000000000000000",
+            "4.9406564584124654e-324",
         ];
         for s in cases {
             let parsed = json_parse(&mut vm, s).unwrap().as_f64().unwrap();
             let expected = s.parse::<f64>().unwrap();
             assert_eq!(parsed.to_bits(), expected.to_bits(), "mismatch for {s}");
+        }
+    }
+
+    #[test]
+    fn predicted_keys_match_through_the_colon_only() {
+        let key = b"\"different_key_name\":";
+        for n in 1..=key.len() {
+            for len in 0..=key.len() {
+                for diff in 0..=key.len() {
+                    let mut input = *key;
+                    if diff < key.len() {
+                        input[diff] ^= 1;
+                    }
+                    assert_eq!(
+                        predicted_key_matches(&input[..len], key, n),
+                        len >= n && diff >= n,
+                        "n={n}, len={len}, diff={diff}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_nursery_strings_preserve_every_byte_at_word_boundaries() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        for len in 0..=34 {
+            let text = &"0123456789abcdefghijklmnopqrstuvwxyz"[..len];
+            let json = format!(r#"["{text}","z","{text}"]"#);
+            let parsed = json_parse(&mut vm, &json).unwrap();
+            let out = json_stringify(&mut vm, parsed).unwrap();
+            assert_eq!(vm.format_value(out), json);
         }
     }
 

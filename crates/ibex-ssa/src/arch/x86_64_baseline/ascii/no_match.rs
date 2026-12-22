@@ -187,6 +187,10 @@ impl Search {
         a.movzx_rm16(SCR1, SCR0, offset_of!(RegExpFastEntry, kind) as i32);
         a.cmp32_ri(SCR1, 1);
         a.jcc(Cc::Ne, miss);
+        // @ref LLP 0007.018#2.4 — a mask alone cannot prove the miss cost.
+        a.movzx_rm16(SCR1, SCR0, offset_of!(RegExpFastEntry, flat_replace) as i32);
+        a.test32_rr(SCR1, SCR1);
+        a.jcc(Cc::E, miss);
         a.mov_rr(Gpr::R9, SCR0);
 
         a.mov_rm64(SCR0, REGS, offset(src));
@@ -233,6 +237,22 @@ impl Search {
         a.jcc(Cc::Ne, next);
         a.buf.bind(done);
     }
+}
+
+// @ref LLP 0032.002#2.4 — commit the scan only once replay of the
+// conversion is impossible. The source is still a live inline string.
+pub(in super::super) fn charge_miss(a: &mut X64Asm<'_>, src: u8) {
+    const SPENT: i32 = offset_of!(VmState, fuel_spent) as i32;
+    a.mov_rm32(SCR0, REGS, offset(src));
+    a.mov_rm32_sib(SCR0, R_CAGE, SCR0, 1, 4);
+    a.mov_ri32(SCR1, 1);
+    a.shr32_imm(SCR0, 5);
+    a.cmov32(Cc::E, SCR0, SCR1);
+    a.mov_rm64(SCR1, R_VM, SPENT);
+    a.add_rr(SCR0, SCR1);
+    a.mov_ri64(SCR1, u64::MAX);
+    a.cmov64(Cc::B, SCR0, SCR1);
+    a.mov_mr64(R_VM, SPENT, SCR0);
 }
 
 #[test]
@@ -282,6 +302,36 @@ fn no_match_rechecks_live_masks_last_index_and_accessors() {
             for stress in [false, true] {
                 assert_eq!(expected, run_probing(source, step, true, stress, probe));
             }
+        }
+    }
+}
+
+#[test]
+fn repeated_class_misses_preserve_multi_tick_charges() {
+    use super::super::tests::run_probing;
+    let src = r#"
+        function make(rx) {
+            return function clean(s) {
+                if (typeof s === "number") return "" + s;
+                s = "" + s;
+                const m = rx[0].exec(s);
+                if (m) return "match " + m.index;
+                return s;
+            };
+        }
+        const clean = make([/[<>&]/]);
+        const input = "01234567890123456789012345678901234567890123456789012345678901234";
+        for (let i = 0; i < 24; ++i) print(clean(input));
+    "#;
+    let search = |op| matches!(op, Op::CallProp1 { .. });
+    let probe = std::env::var_os("IBEX_JIT_NO_TEXT_TEST")
+        .is_none()
+        .then_some(search as fn(Op) -> bool);
+    for step in [1, 2, 3, 7, 17, u64::MAX] {
+        let expected = run_probing(src, step, false, false, None);
+        assert_eq!(expected.0.len(), 24 * 65);
+        for stress in [false, true] {
+            assert_eq!(expected, run_probing(src, step, true, stress, probe));
         }
     }
 }

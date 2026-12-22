@@ -18,7 +18,8 @@ use crate::ept::{EPT_KIND_STRING, ExternalPointerTable};
 pub use crate::external::{ExternalBacking, ExternalPayload};
 pub use crate::gc_telemetry::scan_cell_pointers;
 use crate::gc_telemetry::{
-    HeapStats, PauseTelemetry, PromotedCallbacks, resolve_weak_refs_after_major, scan_cell_pointers_with,
+    HeapStats, PauseTelemetry, PromotedCallbacks, resolve_weak_refs_after_major,
+    scan_cell_pointers_with,
 };
 use crate::live_cell_index::LiveCellIndex;
 use core::cell::RefCell;
@@ -98,6 +99,8 @@ pub struct Heap {
     pub(crate) old_reserved: u32,
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     moderate_survival: bool,
+    adaptive_nursery: bool,
+    low_survival: u8,
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     next_nursery_batch: core::cell::Cell<u32>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -234,6 +237,8 @@ impl Heap {
             old_reserved: 0,
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             moderate_survival: false,
+            adaptive_nursery: false,
+            low_survival: 0,
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             next_nursery_batch: core::cell::Cell::new(u32::MAX),
             old_limit: layout.old_a_start + layout.old_space_size,
@@ -458,7 +463,8 @@ impl Heap {
     #[inline(always)]
     pub fn is_nursery(&self, ptr: HeapPtr32) -> bool {
         let off = ptr.raw();
-        off >= self.nursery_start && off < self.nursery_end
+        // The whole reservation: a minor can shrink the nursery before stale pointers are swept.
+        off >= self.nursery_start && off < self.old_a_start
     }
 
     #[inline(always)]
@@ -779,10 +785,7 @@ impl Heap {
     /// Keep the large-cell cutoff independent of growth and collection history.
     #[inline]
     pub fn nursery_cell_limit(&self) -> usize {
-        let initial = self.nursery_end - self.nursery_start;
-        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
-        let initial = initial.min(DEFAULT_NURSERY_BYTES);
-        initial as usize / 4
+        (self.nursery_end - self.nursery_start).min(DEFAULT_NURSERY_BYTES) as usize / 4
     }
 
     /// Allocate `size` bytes with automatic minor/major GC and hard byte-cap enforcement.
@@ -1077,6 +1080,7 @@ impl Heap {
         self.minor_gcs += 1;
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         self.consider_nursery_growth(old_nursery_ptr, scan_start);
+        self.adapt_nursery(old_nursery_ptr, scan_start);
         self.minor_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();
         assert!(
@@ -1149,11 +1153,20 @@ impl Heap {
         let mut status = GC_STATUS_OK;
         let base = self.cage.base_ptr();
         let mut seen_shapes = [0u64; 16];
+        // Retarget native Map/Set cursors before anything is copied, so no retired entries survive.
+        roots.visit_native_cursors(&mut |entries, idx| {
+            if !entries.is_null() {
+                let resolve = crate::gc_tombstone::resolve_tombstone_chain_compressing;
+                (*entries, *idx) = unsafe { resolve(base, *entries, *idx, &mut |_, _| {}) };
+            }
+        });
         roots.begin_major_gc();
         {
             let mut evac = MajorEvac::new(self, &mut status);
             roots.visit_roots(&mut evac);
         }
+
+        let mut iters = IterTrack::new();
 
         // Also scan the template region `[8, template_ptr)` since templates can hold pointers to old-gen objects.
         let mut tscan = 8u32;
@@ -1167,10 +1180,16 @@ impl Heap {
                 }
             }
             let cell_sz = unsafe { cell_byte_size(p) };
+            let is_iter = unsafe {
+                crate::gc_tombstone::collapse_iter_obj_before_scan(base, HeapPtr32::new(tscan))
+            };
             let mut evac = MajorEvac::new(self, &mut status);
             unsafe { scan_cell_pointers_with(base, HeapPtr32::new(tscan), &mut evac) };
             if hdr.kind() == Some(CellKind::Object) {
                 record_live_shape(&mut seen_shapes, hdr.extra, roots);
+                if is_iter {
+                    unsafe { iters.push_target(p) };
+                }
             } else if hdr.kind() == Some(CellKind::NativeFn) {
                 let nf = unsafe { &mut *(p as *mut NativeFnCell) };
                 roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
@@ -1192,6 +1211,7 @@ impl Heap {
                 seen_shapes: &mut seen_shapes,
                 roots,
                 weak_refs: if clear_weak_refs { Some(&mut weak_refs) } else { None },
+                iters: &mut iters,
             }),
             None,
             &mut status,
@@ -1304,6 +1324,7 @@ impl Heap {
                         seen_shapes: &mut seen_shapes,
                         roots,
                         weak_refs: if clear_weak_refs { Some(&mut weak_refs) } else { None },
+                        iters: &mut iters,
                     }),
             None,
                     &mut status,
@@ -1346,6 +1367,11 @@ impl Heap {
         } else {
             0
         };
+
+        // A surviving Map/Set that no surviving iterator or native cursor targets may compact in place again.
+        if status == GC_STATUS_OK {
+            unsafe { iters.clear_untargeted_flags(base, roots) };
+        }
 
         if status != GC_STATUS_OK {
             self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
@@ -1438,7 +1464,6 @@ impl Heap {
         }
 
         // Release the high-water mark using the previous full extent before shrinking.
-        #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         self.reset_growth_after_compaction();
         self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
         self.assert_structural_invariants();
@@ -1467,7 +1492,7 @@ pub use crate::gc_telemetry::{RootVisitor, SlotVisitor};
 mod gc_compact;
 #[path = "gc_snapshot.rs"]
 mod gc_snapshot;
-use gc_snapshot::{MajorEvac, MajorScanCtx, MinorEvac, record_live_shape};
+use gc_snapshot::{IterTrack, MajorEvac, MajorScanCtx, MinorEvac, record_live_shape};
 
 pub(super) const GC_STATUS_OK: u8 = 0;
 pub(super) const GC_STATUS_OOM: u8 = 1;

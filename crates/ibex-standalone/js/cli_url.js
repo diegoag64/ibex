@@ -5,6 +5,123 @@ export function init(host, handle, files) {
   const ctx = handle._ctx;
   const {modules,proc,Buffer} = ctx;
   const {URL,URLSearchParams} = globalThis;
+
+  // @ref LLP 0019.003#3-built-in-identity-and-discovery — node:util exposes the MIME
+  // parser and its live, insertion-ordered parameter list independently of Fetch.
+  const invalidToken = /[^!#$%&'*+.^_\x60|~0-9A-Za-z-]/;
+  const invalidValue = /[^\t\x20-\x7e\x80-\xff]/;
+  const httpSpace = /[\t\n\r ]/;
+  const asString = value => "".concat(value);
+  function mimeError(kind,input,index) {
+    const at = index >= 0 ? " at " + index : "";
+    const error = new TypeError('The MIME syntax for a ' + kind + ' in "' + input + '" is invalid' + at);
+    error.code = "ERR_INVALID_MIME_SYNTAX";
+    Object.defineProperty(error,"toString",{configurable:true,writable:true,value() {
+      return this.name + " [" + this.code + "]: " + this.message;
+    }});
+    throw error;
+  }
+  function mimeToken(kind,value,input = value) {
+    const index = value.search(invalidToken);
+    if (!value || index >= 0) mimeError(kind,input,index);
+    return value.toLowerCase();
+  }
+  class MIMEParams {
+    #values = new Map();
+    get(name) { return this.#values.get(asString(name).toLowerCase()) ?? null; }
+    has(name) { return this.#values.has(asString(name).toLowerCase()); }
+    delete(name) { this.#values.delete(asString(name).toLowerCase()); }
+    set(name,value) {
+      name = mimeToken("parameter name",asString(name));
+      value = asString(value);
+      const index = value.search(invalidValue);
+      if (index >= 0) mimeError("parameter value",value,index);
+      this.#values.set(name,value);
+    }
+    entries() { return this.#values.entries(); }
+    keys() { return this.#values.keys(); }
+    values() { return this.#values.values(); }
+    toString() {
+      const parts = [];
+      for (const [name,value] of this.#values) {
+        const encoded = value && !invalidToken.test(value) ? value :
+          '"' + value.replace(/["\\]/g,'\\$&') + '"';
+        parts.push(name + "=" + encoded);
+      }
+      return parts.join(";");
+    }
+    toJSON() { return this.toString(); }
+  }
+  Object.defineProperty(MIMEParams.prototype,Symbol.iterator,{
+    value:MIMEParams.prototype.entries,writable:true,configurable:true,
+  });
+  function parseParams(params,s,i) {
+    while (i < s.length) {
+      i++;
+      while (i < s.length && httpSpace.test(s[i])) i++;
+      const begin = i;
+      while (i < s.length && s[i] !== "=" && s[i] !== ";") i++;
+      if (s[i] !== "=") continue;
+      const name = s.slice(begin,i++);
+      let value = "";
+      if (s[i] === '"') {
+        i++;
+        while (i < s.length && s[i] !== '"') {
+          if (s[i] === "\\" && i + 1 < s.length) i++;
+          value += s[i++];
+        }
+        while (i < s.length && s[i] !== ";") i++;
+      } else {
+        const start = i;
+        while (i < s.length && s[i] !== ";") i++;
+        let end = i;
+        while (end > start && httpSpace.test(s[end-1])) end--;
+        if (end === start) continue;
+        value = s.slice(start,end);
+      }
+      if (name && !invalidToken.test(name) && !invalidValue.test(value) && !params.has(name))
+        params.set(name,value);
+    }
+  }
+  class MIMEType {
+    #type;
+    #subtype;
+    #params = new MIMEParams();
+    constructor(input) {
+      const s = asString(input);
+      let start = 0;
+      while (start < s.length && httpSpace.test(s[start])) start++;
+      const slash = s.indexOf("/",start);
+      if (slash < 0) mimeError("type",s,-1);
+      this.#type = mimeToken("type",s.slice(start,slash),s);
+      const semi = s.indexOf(";",slash+1);
+      let end = semi < 0 ? s.length : semi;
+      while (end > slash+1 && httpSpace.test(s[end-1])) end--;
+      this.#subtype = mimeToken("subtype",s.slice(slash+1,end),s);
+      if (semi >= 0) parseParams(this.#params,s,semi);
+    }
+    get type() { return this.#type; }
+    set type(value) { this.#type = mimeToken("type",asString(value)); }
+    get subtype() { return this.#subtype; }
+    set subtype(value) { this.#subtype = mimeToken("subtype",asString(value)); }
+    get essence() { return this.#type + "/" + this.#subtype; }
+    get params() { return this.#params; }
+    toString() {
+      const tail = this.#params.toString();
+      return tail ? this.essence + ";" + tail : this.essence;
+    }
+    toJSON() { return this.toString(); }
+  }
+  ctx.textUtilities = {
+    MIMEType, MIMEParams,
+    toUSVString(value) { return asString(value).toWellFormed(); },
+    convertProcessSignalToExitCode(signalCode) {
+      const signals = modules["node:os"].constants.signals;
+      if (typeof signalCode !== "string" || !Object.hasOwn(signals,signalCode))
+        throw Object.assign(new TypeError("Invalid signalCode"),{code:"ERR_INVALID_ARG_VALUE"});
+      return 128 + signals[signalCode];
+    },
+  };
   const {posix,win32} = modules["node:path"];
   const windows = options => options?.windows ?? (proc.platform === "win32");
   const badType = (name,type,value) => ctx.argumentTypeError(name,type,value);
@@ -84,7 +201,8 @@ export function init(host, handle, files) {
   // scalar to an empty value. Loaders distinguish that from a missing key.
   function queryStrings() {
     function qsEscape(value) {
-      const text = `${value}`;
+      const text = typeof value === "string" ? value : `${value}`;
+      if (!/[^a-zA-Z0-9_.!~*'()-]/.test(text)) return text;
       try { return encodeURIComponent(text); }
       catch (err) {
         if (err.name !== "URIError") throw err;
@@ -115,7 +233,8 @@ export function init(host, handle, files) {
       const encode = typeof custom === "function" ? custom : api.escape;
       function encodeValue(value) {
         const t = typeof value;
-        return encode(t === "string" || t === "boolean" || t === "bigint" || Number.isFinite(value)
+        if (t === "string") return encode(value);
+        return encode(t === "boolean" || t === "bigint" || Number.isFinite(value)
           ? String(value) : "");
       }
       const parts = [];
@@ -138,10 +257,12 @@ export function init(host, handle, files) {
       let left = typeof limit === "number" ? limit : 1000;
       const custom = options?.decodeURIComponent;
       const decode = typeof custom === "function" ? custom : api.unescape;
+      // Never scan a long suffix that maxKeys may exclude.
+      const plain = decode === qsUnescape && text.length <= 1024 && !text.includes("+") && !text.includes("%");
       function component(raw) {
         if (!raw) return "";
         if (raw.includes("+")) raw = raw.replaceAll("+",decode === qsUnescape ? " " : "%20");
-        if (decode === qsUnescape && !/%[0-9a-fA-F]{2}/.test(raw)) return raw;
+        if (decode === qsUnescape && (!raw.includes("%") || !/%[0-9a-fA-F]{2}/.test(raw))) return raw;
         try { return decode(raw); }
         catch { return api.unescape(raw,true); }
       }
@@ -152,8 +273,12 @@ export function init(host, handle, files) {
         const part = text.slice(start,next < 0 ? text.length : next);
         if (part) {
           const split = part.indexOf(eq);
-          const key = component(split < 0 ? part : part.slice(0,split));
-          const value = split < 0 ? "" : component(part.slice(split + eq.length));
+          let key = split < 0 ? part : part.slice(0,split);
+          let value = split < 0 ? "" : part.slice(split + eq.length);
+          if (!plain) {
+            key = component(key);
+            value = component(value);
+          }
           if (!Object.hasOwn(result,key)) result[key] = value;
           else if (Array.isArray(result[key])) result[key].push(value);
           else result[key] = [result[key],value];

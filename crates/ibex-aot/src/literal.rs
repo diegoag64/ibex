@@ -1,4 +1,4 @@
-//! Strict branches against short ASCII constants in framed and fast-leaf code.
+//! Literal branches, fresh object initialization, and short string addition.
 
 use crate::analyze::{DecodedOp, FuncAnalysis};
 use ibex_bc::ModuleView;
@@ -69,4 +69,84 @@ pub(crate) fn emit_branch(
     let label = if leaf { "L_fl_pc" } else { "L_pc" };
     let _ = writeln!(out, "      }} if ({test}) goto {label}_{target}; }}");
     true
+}
+
+// @ref LLP 0004#literal-initialization-and-string-addition — retain the ordinary instructions at every miss.
+pub(crate) fn emit_group(out: &mut String, fa: &FuncAnalysis, index: usize) -> Option<usize> {
+    use DecodedOp::{Add, LoadStr, NewObjectWithBuffer, PutOwnBySlot};
+
+    let insts = &fa.insts[index..];
+    match insts[0].op {
+        NewObjectWithBuffer { dst, tid } => {
+            // No allocation or write may precede the last guard. Keeping the
+            // destination out of the inputs also excludes self-references.
+            let fields: Vec<u8> = insts[1..]
+                .iter()
+                .enumerate()
+                .take(8)
+                .map_while(|(i, inst)| match inst.op {
+                    PutOwnBySlot { obj, slot, val }
+                        if obj == dst
+                            && val != dst
+                            && usize::from(slot) == i
+                            && !fa.label_pcs.contains(&inst.pc) =>
+                    {
+                        Some(val)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let count = fields.len();
+            if count < 2 {
+                return None;
+            }
+            let end = insts.get(1 + count)?.pc;
+            let _ = writeln!(out, "    {{ uint32_t _fields[{count}]; uint64_t _obj;");
+            out.push_str("      if (");
+            for (i, reg) in fields.iter().enumerate() {
+                if i != 0 {
+                    out.push_str(" && ");
+                }
+                let _ = write!(out, "pack_sv_noalloc(r{reg}, &_fields[{i}])");
+            }
+            let _ = writeln!(
+                out,
+                " && inline_new_object_buf_prefix(vm, cage, {tid}u, _fields, {count}u, &_obj)) {{ r{dst} = _obj; goto literal_end_{end}; }} }}"
+            );
+            Some(index + 1 + count)
+        }
+        Add { dst: sum, a, b } => {
+            let LoadStr { dst: text, sid } = insts.get(1)?.op else {
+                return None;
+            };
+            let Add {
+                dst,
+                a: left,
+                b: right,
+            } = insts.get(2)?.op
+            else {
+                return None;
+            };
+            if dst != sum
+                || left != sum
+                || right != text
+                || text == sum
+                || fa.label_pcs.contains(&insts[1].pc)
+                || fa.label_pcs.contains(&insts[2].pc)
+            {
+                return None;
+            }
+            let end = insts.get(3)?.pc;
+            let _ = writeln!(
+                out,
+                "    {{ uint32_t _lit = vm->mod_strings[{sid}u]; uint64_t _sum;"
+            );
+            let _ = writeln!(
+                out,
+                "      if (aot_concat_three_inline(vm, cage, r{a}, r{b}, _lit, &_sum)) {{ r{sum} = _sum; r{text} = PTAG_STRING | _lit; goto literal_end_{end}; }} }}"
+            );
+            Some(index + 3)
+        }
+        _ => None,
+    }
 }

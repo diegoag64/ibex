@@ -12,9 +12,14 @@ export function init(lockdown,host) {
   const token = {};
   const marks = new Map();
   const observers = new Set();
-  const types = Object.freeze(["dns","gc","mark","measure","resource"]);
+  const types = Object.freeze(["dns","function","gc","mark","measure","resource"]);
   const clone = globalThis.structuredClone;
-  const nodeTiming = Object.freeze({nodeStart:0,bootstrapComplete:clock.now()});
+  const nodeTiming = Object.freeze({
+    name:"node",entryType:"node",startTime:0,nodeStart:0,bootstrapComplete:clock.now(),
+    get duration() { return clock.now(); },
+    get loopStart() { return host.loopStartMs(); },
+    get idleTime() { return host.idleTimeNs() / 1e6; },
+  });
   let entries = [], secondary = [], resourceLimit = 250, resourceCount = 0;
   const invalid = message => Object.assign(new TypeError(message),{code:"ERR_INVALID_ARG_TYPE"});
   function string(x) {
@@ -30,7 +35,7 @@ export function init(lockdown,host) {
     if (typeof value === "number") return stamp(value);
     const name = string(value);
     if (marks.has(name)) return marks.get(name);
-    if (Object.hasOwn(nodeTiming,name)) return nodeTiming[name];
+    if (Object.hasOwn(nodeTiming,name) && typeof nodeTiming[name] === "number") return nodeTiming[name];
     throw new DOMException('The "' + name + '" performance mark has not been set', "SyntaxError");
   }
   function tagged(cls) {
@@ -41,9 +46,13 @@ export function init(lockdown,host) {
     constructor(key,data) {
       if (key !== token) throw Object.assign(new TypeError("Illegal constructor"),{code:"ERR_ILLEGAL_CONSTRUCTOR"});
       for (const name of Object.keys(data))
-        Object.defineProperty(this,name,{value:data[name],enumerable:true});
+        Object.defineProperty(this,name,{value:data[name],enumerable:data.entryType !== "function"});
     }
-    toJSON() { return {...this}; }
+    toJSON() {
+      if (this.entryType !== "function") return {...this};
+      const {name,entryType,startTime,duration,detail} = this;
+      return {name,entryType,startTime,duration,detail};
+    }
   }
   class PerformanceMark extends PerformanceEntry {
     constructor(name,options) {
@@ -187,7 +196,51 @@ export function init(lockdown,host) {
     }
   }
 
+  function eventLoopUtilization(first,second) {
+    const start = nodeTiming.loopStart;
+    if (start < 0) return {idle:0,active:0,utilization:0};
+    let idle,active;
+    if (second) {
+      idle = first.idle - second.idle;
+      active = first.active - second.active;
+    } else {
+      idle = nodeTiming.idleTime;
+      active = Math.max(0,clock.now() - start - idle);
+      if (first) { idle -= first.idle; active -= first.active; }
+    }
+    return {idle,active,utilization:active / (active + idle)};
+  }
+  function timerify(fn,options = {}) {
+    if (typeof fn !== "function") throw invalid('The "fn" argument must be of type function');
+    if (!options || typeof options !== "object") throw invalid("Expected timerify options");
+    const {histogram} = options;
+    if (histogram !== undefined && !host.isRecordableHistogram(histogram))
+      throw invalid("Expected a RecordableHistogram");
+    function wrapped(...args) {
+      const startTime = clock.now();
+      function complete() {
+        const duration = clock.now() - startTime;
+        if (histogram) histogram.record(Math.max(1,Math.floor(duration * 1e6)));
+        if (!observers.size) return;
+        const entry = new PerformanceEntry(token,{
+          name:fn.name,entryType:"function",startTime,duration,detail:args,
+        });
+        Object.assign(entry,args);
+        for (const observer of observers) observer._enqueue(entry);
+      }
+      const result = new.target ? Reflect.construct(fn,args,new.target === wrapped ? fn : new.target)
+                                : Reflect.apply(fn,this,args);
+      if (result && typeof result.finally === "function") return result.finally(complete);
+      complete();
+      return result;
+    }
+    return Object.defineProperties(wrapped,{
+      name:{value:"timerified " + fn.name,configurable:true},
+      length:{value:fn.length,configurable:true},
+    });
+  }
   const methods = {
+    eventLoopUtilization, timerify,
     getEntries() { return select(entries); },
     getEntriesByName(name,type) {
       if (!arguments.length) required("name");

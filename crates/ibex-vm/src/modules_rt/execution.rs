@@ -1,6 +1,16 @@
 use super::*;
 
 impl Vm {
+    #[inline]
+    pub fn current_module(&self) -> Option<&LoadedModule> {
+        self.modules.get(self.active_module as usize)
+    }
+
+    #[inline]
+    pub fn current_module_mut(&mut self) -> Option<&mut LoadedModule> {
+        self.modules.get_mut(self.active_module as usize)
+    }
+
     #[cfg(feature = "host-source-text")]
     fn function_source_file(&self, val: Value) -> Option<(&FunctionSourceFile, usize)> {
         let ptr = val.as_ptr().filter(|_| val.is_object())?;

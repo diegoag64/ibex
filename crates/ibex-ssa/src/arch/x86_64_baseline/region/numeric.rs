@@ -902,6 +902,14 @@ fn emit_reduce(
                 a.jmp(target(t)?);
                 continue;
             }
+            // @ref LLP 0032.003#2.3 — a folded comparison has no result
+            // register. Both successors must be present in this reduction.
+            Op::JStrictEq { target: t, .. } | Op::JStrictNeq { target: t, .. }
+                if path.is_none() =>
+            {
+                super::pop::walk_branch(&mut a, d.op, target(t)?, miss);
+                continue;
+            }
             Op::JFalse { cond, target: t } | Op::JTrue { cond, target: t } => {
                 if path.is_some() {
                     let accept = if matches!(d.op, Op::JFalse { .. }) {

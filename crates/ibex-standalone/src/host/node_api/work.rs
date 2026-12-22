@@ -313,5 +313,5 @@ pub(super) fn dispatch_context(
     host(vm).unwrap().workers.delivering = None;
     result
         .map(|_| ())
-        .map_err(|e| VmError::Thrown(vm.format_value(e)))
+        .map_err(|e| callback_error(vm, e))
 }

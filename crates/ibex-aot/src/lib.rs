@@ -6,7 +6,13 @@
 //!
 //! @ref LLP 0004#settled-decisions-post-blind-panel — ibex-aot C11 backend & build pipeline
 
+mod append_loop;
 pub mod analyze;
+mod closed_world;
+mod typed;
+mod typed_cells;
+mod typed_cert;
+mod typed_emit;
 pub mod dataview_opt;
 pub mod direct_call;
 pub mod emit;
@@ -14,10 +20,20 @@ pub mod emit_ic;
 pub mod fast_leaf;
 pub mod leaf_cache;
 mod leaf_link;
+mod entries;
+mod lazy_captures;
 mod literal;
+mod map_filter;
+mod edit_distance;
+mod ascii_decode;
+mod nullish_walk;
+mod indexed_walk;
+mod record_diff;
+pub use record_diff::record_comparison;
 mod method_targets;
 pub mod loop_opt;
 pub mod loop_opt_call;
+mod interval_search;
 mod loop_opt_grid;
 pub mod loop_opt_int;
 mod loop_opt_str;
@@ -63,7 +79,7 @@ const DISPATCH_AOT_INLINE_H: &str = include_str!("../../ibex-vm/src/dispatch_aot
 
 /// Current AOT ABI version (lockstep with `ibex_vm::abi::IBEX_AOT_ABI_VERSION`).
 /// @ref LLP 0031.020#revised-ownership-boundary — v9 places the private bounds before the JIT tables
-pub const IBEX_AOT_ABI_VERSION: u32 = 9;
+pub const IBEX_AOT_ABI_VERSION: u32 = 10;
 
 /// Deterministic 64-bit FNV-1a content hash of an `.ibc` module (lockstep with `ibex_vm::aot_rt::fnv1a64`).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -124,6 +140,29 @@ struct PreparedModule<'a> {
     upval_fn_hints: std::collections::BTreeMap<(u32, u8), u32>,
     num_leaves: Vec<(u32, u16, Option<u64>)>,
     numeric_twins: Vec<Option<direct_call::NumericTwinInfo>>,
+}
+
+impl PreparedModule<'_> {
+    fn emit_typed(&self, prefix: &str, hints: &emit::ModuleCallHints<'_>, feedback: Option<&pgo_feedback::PgoFeedback>) -> typed_emit::Graph {
+        let emit = |fa: &analyze::FuncAnalysis, module| {
+            let mut out = String::new();
+            emit::emit_function_inner(&mut out, &self.view, fa, prefix, &self.inline_leaves, !self.dispatch_leaves.is_empty(), hints, feedback, module);
+            out
+        };
+        typed_emit::helpers(
+            prefix,
+            &self.view,
+            &self.compiled,
+            |fa| emit::has_special_loop(self, fa, prefix),
+            // The first 3,200 bytes of a function are declarations and entries, which compile in no time.
+            || self.analyses.iter().flatten().map(|fa| emit(fa, Some(self)).len().saturating_sub(3200)).sum(),
+            |id, start| {
+                let mut fa = analyze::analyze_function(&self.view, id).expect("analyzed for the tier");
+                fa.start = start;
+                emit(&fa, None)
+            },
+        )
+    }
 }
 
 fn prepare_module<'a>(ibc_bytes: &'a [u8], opts: &EmitOptions) -> Result<PreparedModule<'a>, String> {
@@ -311,6 +350,8 @@ fn emit_preamble(out: &mut String, prefix: &str, embed_abi_header: bool) {
     } else {
         out.push_str("#include \"dispatch_cell_layout.h\"\n#include \"dispatch_abi.h\"\n#include \"dispatch_fast_inline.h\"\n#include \"dispatch_ctor_inline.h\"\n#include \"dispatch_aot_inline.h\"\n\n");
     }
+    out.push_str(include_str!("../../ibex-vm/src/dispatch_decimal.h"));
+    out.push_str(include_str!("char_apply.c"));
     // Shared out-of-line helpers live once in `libibex_aot_rt.a` (`dispatch_aot_helpers.c`)
     // instead of being duplicated `static` in every AOT module TU (`LLP 0024.003` §2.1).
     // @ref LLP 0005.006#2-liveness-filtered-safepoint-spills-in-ibex-aot — out-of-line helpers
@@ -349,6 +390,18 @@ fn emit_module_footer(out: &mut String, ibc_bytes: &[u8], prep: &PreparedModule<
         }
     }
     let _ = writeln!(out, "}};\n");
+    let callable = |&id: &u32| {
+        prep.compiled[id as usize]
+            && prep.view.function_meta(id).is_some_and(|m| m.flags & ibex_bc::FUNC_FLAG_CLASS_CTOR == 0)
+    };
+    for id in (0..nf).filter(callable) {
+        let _ = writeln!(out, "extern __attribute__((visibility(\"hidden\"))) AotRes {prefix}_fn_{id}_reg(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);");
+    }
+    let _ = writeln!(out, "__attribute__((visibility(\"hidden\"))) const IbexAotRegFn {prefix}_reg_fns[] = {{");
+    for id in 0..nf {
+        let _ = if callable(&id) { writeln!(out, "    {prefix}_fn_{id}_reg,") } else { writeln!(out, "    NULL,") };
+    }
+    let _ = writeln!(out, "}};");
     let _ = writeln!(out, "const uint64_t {prefix}_ibc_hash = UINT64_C(0x{hash:016x});");
     let _ = writeln!(out, "const uint32_t {prefix}_abi_version = {IBEX_AOT_ABI_VERSION}u;");
     let _ = writeln!(out, "const size_t {prefix}_num_fns = {nf}u;\n");
@@ -467,7 +520,7 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         direct_call::emit_numeric_twin_decl(&mut out, twin, prefix);
     }
     out.push('\n');
-    emit_ic::emit_cold_ic_helpers(&mut out, prefix, has_dispatch_leaves, has_dispatch_ctors);
+    emit_ic::emit_cold_ic_helpers(&mut out, prefix, has_dispatch_ctors);
     for &(lid, _, ib) in &prep.num_leaves {
         if let Some(fa) = prep.analyses[lid as usize].as_ref() {
             loop_opt_call::emit_pure_numeric_leaf(&mut out, &prep.view, fa, prefix);
@@ -500,8 +553,9 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
     let selective_mode =
         opts.compile_mask.is_some() && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
     let word_calls = loop_opt::affine::word_call::helpers(&mut out, &prep.analyses, prefix);
-    let call_hints = emit::ModuleCallHints {
+    let mut call_hints = emit::ModuleCallHints {
         word_calls: &word_calls,
+        graph_roots: Default::default(),
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         dispatch_ctor_set: &prep.dispatch_ctor_set,
@@ -516,6 +570,10 @@ fn emit_single_tu(ibc_bytes: &[u8], prep: &PreparedModule<'_>, opts: &EmitOption
         .pgo_feedback
         .as_deref()
         .filter(|fb| fb.matches_hash(prep.hash));
+    let graph = prep.emit_typed(prefix, &call_hints, active_fb);
+    out += &graph.decls;
+    out += &graph.code;
+    call_hints.graph_roots = graph.roots;
     for fa in prep.analyses.iter().flatten() {
         emit::emit_function_inner(
             &mut out,
@@ -873,7 +931,7 @@ fn compile_aot_sharded(
     if prep.numeric_twins.iter().any(|t| t.is_some()) {
         direct_call::emit_numeric_twin_ctx_typedef(&mut hdr, prefix);
     }
-    emit_ic::emit_cold_ic_helpers(&mut hdr, prefix, has_dispatch_leaves, has_dispatch_ctors);
+    emit_ic::emit_cold_ic_helpers(&mut hdr, prefix, has_dispatch_ctors);
     for &(lid, _, ib) in &prep.num_leaves {
         if let Some(fa) = prep.analyses[lid as usize].as_ref() {
             loop_opt_call::emit_pure_numeric_leaf(&mut hdr, &prep.view, fa, prefix);
@@ -888,8 +946,6 @@ fn compile_aot_sharded(
         }
     }
     let word_calls = loop_opt::affine::word_call::helpers(&mut hdr, &prep.analyses, prefix);
-    std::fs::write(dir.join("ibex_aot_shared.h"), &hdr)
-        .map_err(|e| format!("failed to write shared shard header: {e}"))?;
 
     // 2. Entry/dispatch shard: fast-leaf table + function table + embedded .ibc + main().
     let mut entry_c = String::with_capacity(ibc_bytes.len() * 6 + 8192);
@@ -944,8 +1000,9 @@ fn compile_aot_sharded(
     }
     let selective_mode = emit_opts.compile_mask.is_some()
         && prep.compiled_fns.len().saturating_mul(2) <= prep.nf as usize;
-    let call_hints = emit::ModuleCallHints {
+    let mut call_hints = emit::ModuleCallHints {
         word_calls: &word_calls,
+        graph_roots: Default::default(),
         compiled_fns: &prep.compiled_fns,
         dispatch_leaf_set: &prep.dispatch_leaf_set,
         dispatch_ctor_set: &prep.dispatch_ctor_set,
@@ -960,6 +1017,17 @@ fn compile_aot_sharded(
         .pgo_feedback
         .as_deref()
         .filter(|fb| fb.matches_hash(prep.hash));
+    let graph = prep.emit_typed(prefix, &call_hints, active_fb);
+    call_hints.graph_roots = graph.roots;
+    hdr += &graph.decls;
+    std::fs::write(dir.join("ibex_aot_shared.h"), &hdr)
+        .map_err(|e| format!("failed to write shared shard header: {e}"))?;
+    if !graph.code.is_empty() {
+        let cp = dir.join("shard_typed.c");
+        std::fs::write(&cp, format!("#include \"ibex_aot_shared.h\"\n{}", graph.code))
+            .map_err(|e| format!("failed to write {}: {e}", cp.display()))?;
+        shard_files.push((cp, dir.join("shard_typed.o")));
+    }
     for (si, fns) in buckets.into_iter().enumerate() {
         if fns.is_empty() {
             continue;
@@ -1278,3 +1346,6 @@ fn link_standalone_frameworks(cmd: &mut Command, rt_lib: &Path) {
 
 #[cfg(test)]
 mod aot_inline_and_selective_tests;
+
+#[cfg(test)]
+mod typed_flow_tests;

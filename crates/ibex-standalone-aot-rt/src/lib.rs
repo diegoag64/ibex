@@ -81,6 +81,14 @@ static STANDALONE_AOT_EXPORT_ANCHORS: &[Anchor] = &[
     Anchor(slow::ibex_slow_find_handler_in_frame as *const ()),
     Anchor(slow::ibex_slow_stack_overflow as *const ()),
     Anchor(slow::ibex_aot_dispatch_interpreted as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_allowed as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_refill_fuel as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_own_slot as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_layout as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_atoms as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_child as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_addable as *const ()),
+    Anchor(ibex_vm::aot_typed_rt::ibex_aot_ty_fix_varargs as *const ()),
     Anchor(ibex_rt_instanceof_fast as *const ()),
 ];
 
@@ -120,6 +128,13 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
         return 1;
     }
     let ibc_bytes = unsafe { core::slice::from_raw_parts(ibc_ptr, ibc_len) }.to_vec();
+    let (ibc_bytes, files) = match ibex_standalone::function_text::unpack(ibc_bytes) {
+        Ok(parts) => parts,
+        Err(e) => {
+            eprintln!("ibex-aot-cli: {e}");
+            return 1;
+        }
+    };
     let fns: &[Option<IbexAotFn>] = if fns_ptr.is_null() || num_fns == 0 {
         &[]
     } else {
@@ -166,6 +181,7 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
 
     let cfg = VmConfig {
         lockdown: false,
+        adaptive_nursery: true,
         ..VmConfig::default()
     };
     let mut vm = match Vm::new(cfg) {
@@ -221,9 +237,9 @@ pub unsafe extern "C" fn ibex_standalone_aot_main(
             restore_tty_on_exit();
             return 1;
         }
-        vm.run_module(ibc_bytes)
+        vm.run_source_module(ibc_bytes, files)
     } else {
-        vm.run_aot_module(ibc_bytes, expected_hash, abi_version, fns)
+        vm.run_aot_source_module(ibc_bytes, files, expected_hash, abi_version, fns)
     };
     match run_res {
         Ok(v) => {

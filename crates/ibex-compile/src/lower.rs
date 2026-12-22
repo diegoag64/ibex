@@ -64,6 +64,8 @@ pub(crate) struct Lower<'m, 's, 'a> {
     pub ir: Ir,
     pub locals: FxHashMap<SymbolId, u8>,
     pub tdz_regs: FxHashMap<SymbolId, u8>,
+    // A fixed value register and the position after its latest successful guard.
+    pub(crate) marked_values: FxHashMap<SymbolId, u8>,
     pub bindings: FxHashMap<SymbolId, u8>,
     pub numbers: FxHashSet<SymbolId>,
     pub(crate) plain_object_bindings: FxHashMap<SymbolId, crate::facts::PlainDataShape>,
@@ -130,6 +132,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             ir: Ir::default(),
             locals: FxHashMap::default(),
             tdz_regs: FxHashMap::default(),
+            marked_values: FxHashMap::default(),
             bindings: FxHashMap::default(),
             numbers: analysis.numeric.clone(),
             plain_object_bindings: FxHashMap::default(),
@@ -323,11 +326,8 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                             self.emit_module_dep_prologue()?;
                             self.statements_non_hoisted(&program.body)?;
                         }
-                    } else if self.analysis.realm_bindings {
-                        fell_through = self.classic_script(program)?;
                     } else {
-                        self.emit_script_var_hoists()?;
-                        fell_through = self.lower_script_body(program)?;
+                        fell_through = self.classic_script(program)?;
                     }
                     if self.analysis.is_cjs {
                         self.emit_cjs_export_bridge()?;
@@ -362,6 +362,11 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             }
         }
         self.ir.typeof_strs = typeof_string_ids(self.module);
+        if !self.marked_values.is_empty() {
+            self.ir.remove_repeated_checks(self.marked_values.iter().filter_map(|(sym, &value)| {
+                Some((value, *self.tdz_regs.get(sym)?))
+            }));
+        }
         let (code, handlers, lines) = self.ir.finish_with_module(
             self.local_top,
             self.num_params,
@@ -693,6 +698,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
     }
 
     pub fn mark_initialized(&mut self, symbol: SymbolId) -> Result<()> {
+        if self.analysis.uses_initialization_marker(symbol) {
+            return Ok(());
+        }
         if let Some(tdz_slot) = self.frame_spill.tdz_slot(symbol) {
             return self.mark_initialized_spilled(symbol, tdz_slot);
         }
@@ -710,7 +718,36 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         Ok(())
     }
 
+    fn read_before_publish(&mut self, symbol: SymbolId, name: &str, dst: Option<u8>) -> Result<()> {
+        // Do not clobber a live destination on the exceptional edge.
+        let mark = self.mark();
+        let value = if let Some(&reg) = self.marked_values.get(&symbol) {
+            reg
+        } else {
+            let value = self.alloc()?;
+            let cell = self.cell(symbol)?;
+            self.emit_cell_load(value, cell, false)?;
+            value
+        };
+        let ready = self.ir.label();
+        let marker = self.tdz_regs[&symbol];
+        self.ir.branch(Opcode::JStrictNeq, &[value, marker], ready);
+        self.throw_error(
+            "ReferenceError",
+            &format!("Cannot access '{name}' before initialization"),
+        )?;
+        self.ir.bind(ready);
+        if let Some(dst) = dst {
+            self.mov(dst, value);
+        }
+        self.release(mark);
+        Ok(())
+    }
+
     pub(crate) fn check_tdz(&mut self, symbol: SymbolId, name: &str) -> Result<()> {
+        if self.analysis.uses_initialization_marker(symbol) {
+            return self.read_before_publish(symbol, name, None);
+        }
         if self.inlining_depth == 0
             && !self.is_resumable()
             && self.analysis.owners.get(&symbol) == Some(&self.id)
@@ -830,6 +867,9 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             if let Some(slot) = self.frame_spill.binding_slot(symbol) {
                 return self.load_spilled_binding(dst, symbol, slot, name);
             }
+            if self.analysis.uses_initialization_marker(symbol) {
+                return self.read_before_publish(symbol, name, Some(dst));
+            }
             let reg = self.cell(symbol)?;
             self.check_tdz(symbol, name)?;
             if self.analysis.resumable_boxed_lets.contains(&symbol) {
@@ -932,12 +972,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .collect::<Vec<_>>();
         symbols.sort_by_key(|s| self.analysis.scoping.symbol_span(*s).start);
         for symbol in symbols {
-            if !self
-                .analysis
-                .scoping
-                .symbol_flags(symbol)
-                .is_function_scoped_declaration()
-            {
+            if self.analysis.fresh_on_scope_entry(symbol) {
                 if self.locals.contains_key(&symbol) {
                     let boxed = self.is_array_boxed(symbol);
                     if self.analysis.is_cell(symbol) {
@@ -1067,6 +1102,17 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         self.emit(Opcode::LoadStr, &[dst, a, b, c, d]);
     }
 
+    // @ref LLP 0001#3.5 — the same proof permits a literal load, a packed value
+    // or evaluating a method argument ahead of its getter.
+    pub(crate) fn unary_literal(&self, e: &UnaryExpression<'_>) -> Option<LiteralConst> {
+        let truthy = crate::opt::static_truthiness(&e.argument, self.boundary.is_some())?;
+        match e.operator.as_str() {
+            "!" => Some(LiteralConst::Bool(!truthy)),
+            "void" => Some(LiteralConst::Undefined),
+            _ => None,
+        }
+    }
+
     pub fn literal(&mut self, expression: &Expression<'_>) -> Option<LiteralConst> {
         use LiteralConst::*;
         if let Some(n) = self.numeric_constant(expression) {
@@ -1078,6 +1124,7 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         match expression {
             Expression::BooleanLiteral(b) => Some(Bool(b.value)),
             Expression::NullLiteral(_) => Some(Null),
+            Expression::UnaryExpression(e) => self.unary_literal(e),
             Expression::StringLiteral(s) => {
                 Some(Str(self.module.intern_wtf8_bytes(s.value.as_bytes())))
             }

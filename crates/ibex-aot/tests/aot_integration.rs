@@ -167,6 +167,269 @@ fn aot_tight_loops_and_fuel_parity() {
 }
 
 #[test]
+fn aot_named_store_resumes_cached_setters_with_the_same_fuel() {
+    let ibc = compile_js(
+        r#"
+        let effects = 0;
+        class Parent {
+            set item(value) { ++effects; if (value === 5) throw value; this.result = 2 * value; }
+        }
+        const own = { set item(value) { effects += 3; this.result = value; } };
+        const inherited = new Parent();
+        function write(obj, n) {
+            const live = n + 10;
+            try { obj.item = n; } catch (e) { return live + e; }
+            return live;
+        }
+        let sum = 0;
+        for (let i = 0; i < 20; ++i) sum += write(i % 2 ? inherited : own, i);
+        console.log([sum, effects, own.result, inherited.result].join('|'));
+    "#,
+    );
+    assert_selected_fuel_parity(&ibc, &[b"write"], &[(&[], "395|40|18|38")]);
+}
+
+fn assert_selected_fuel_parity(ibc: &[u8], names: &[&[u8]], cases: &[(&[&str], &str)]) {
+    let view = ibex_bc::verify_module_header(ibc).unwrap();
+    let dir = TempDir::new("selected-fuel");
+    let build = |native: bool| {
+        let bin = dir
+            .path()
+            .join(if native { "selected" } else { "interpreted" })
+            .with_extension(EXE_EXTENSION);
+        let mask: Vec<_> = (0..view.header.num_functions)
+            .map(|id| {
+                native
+                    && view
+                        .string_entry(view.function_meta(id).unwrap().name_str)
+                        .is_some_and(|name| names.contains(&name.raw))
+            })
+            .collect();
+        assert_eq!(
+            mask.iter().filter(|&&x| x).count(),
+            if native { names.len() } else { 0 }
+        );
+        compile_aot_binary_with_emit(
+            ibc,
+            &bin,
+            &CompileAotOptions {
+                rt_lib_path: Some(ensure_aot_rt_lib()),
+                ubsan: true,
+                ..Default::default()
+            },
+            &EmitOptions {
+                compile_mask: Some(mask),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        bin
+    };
+    let interpreter = build(false);
+    let selected = build(true);
+    for &(args, expected_output) in cases {
+        for stress in ["0", "1"] {
+            for step in [None, Some("1"), Some("3"), Some("31")] {
+                let observe = |bin: &Path| {
+                    let mut cmd = Command::new(bin);
+                    cmd.args(args);
+                    if let Some(n) = step {
+                        cmd.args(["--step-fuel", n]);
+                    }
+                    let out = cmd
+                        .arg("--print-fuel")
+                        .env("IBEX_GC_STRESS", stress)
+                        .output()
+                        .unwrap();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    assert!(out.status.success(), "{stderr}");
+                    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected_output);
+                    parse_fuel_from_stderr(&stderr)
+                };
+                assert_eq!(
+                    observe(&selected),
+                    observe(&interpreter),
+                    "step {step:?}, GC stress {stress}"
+                );
+            }
+        }
+    }
+}
+
+#[path = "aot_integration/forwarded_calls.rs"]
+mod forwarded_calls;
+#[path = "aot_integration/indexed_walk.rs"]
+mod indexed_walk;
+#[path = "aot_integration/interval_search.rs"]
+mod interval_search;
+#[path = "aot_integration/record_diff.rs"]
+mod record_diff;
+#[path = "aot_integration/text_loops.rs"]
+mod text_loops;
+#[path = "aot_integration/map_value_filter.rs"]
+mod map_value_filter;
+
+#[test]
+fn literal_fields_and_string_addition_preserve_layout_coercion_and_fuel() {
+    let ibc = compile_js(include_str!("fixtures/literal_initialization.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(generated.contains("&& inline_new_object_buf_prefix(vm, cage,"));
+    assert!(generated.contains("if (aot_concat_three_inline(vm, cage, r"));
+    let expected = concat!(
+        "true|[object Object]|a,b,c,constant|17|one|two|9|41|true|true|true|17|",
+        "2.25|ab!|7!|éÿ!|55296|1|258|7!|ab|7|ab"
+    );
+    assert_selected_fuel_parity(&ibc, &[b"make", b"join"], &[(&[], expected)]);
+}
+
+#[test]
+fn decimal_calls_preserve_rounding_lookup_and_fuel() {
+    let ibc = compile_js(include_str!("fixtures/decimal_builtins.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(generated.contains("&& try_short_decimal(vm, r"));
+    assert!(generated.contains("&& try_to_fixed_two(vm, cage, _tv, r"));
+    let base = concat!(
+        "0|9.5|999999.99|-0|2.5|NaN|NaN|16|0.00|-0.00|0.00|0.01|0.01|0.13|",
+        "1.00|2.67|9.99|10.00|100.00|1000000.00|1000000.00|NaN|Infinity|3|3.8|RangeError|2"
+    );
+    let unlocked = format!("{base}|overridden:1.25|getter:2|4");
+    assert_selected_fuel_parity(&ibc, &[b"parse", b"format"], &[(&[], base), (&["--no-lockdown"], &unlocked)]);
+}
+
+#[test]
+fn aot_custom_length_getter_matches_bytecode_fuel_and_exceptions() {
+    let ibc = compile_js(
+        r#"
+        let trace = 0;
+        class Counter {
+            get length() {
+                if (++trace === 4) throw 11;
+                return this.n + trace;
+            }
+        }
+        class Plain { get length() { return this.n + 1; } }
+        function read(obj) { return obj.length; }
+        const calls = [read], plain = new Plain(), counter = new Counter();
+        plain.n = 4; counter.n = 7;
+        let sum = 0;
+        for (let i = 0; i < 8; i++) {
+            try { sum += calls[0](i % 3 ? counter : plain); }
+            catch (e) { sum += e; }
+        }
+        console.log(sum + ":" + trace);
+    "#,
+    );
+    let (expected, fuel) = run_interpreted(&ibc);
+    assert_eq!(expected.trim(), "65:5");
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let mask: Vec<_> = (0..view.header.num_functions)
+        .map(|id| {
+            let meta = view.function_meta(id).unwrap();
+            view.string_entry(meta.name_str)
+                .is_some_and(|name| name.raw == b"read")
+        })
+        .collect();
+    assert_eq!(mask.iter().filter(|&&selected| selected).count(), 1);
+    let dir = TempDir::new("length-getter");
+    let bin = dir.path().join("read").with_extension(EXE_EXTENSION);
+    compile_aot_binary_with_emit(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ..Default::default()
+        },
+        &EmitOptions {
+            compile_mask: Some(mask),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for step in [None, Some("1"), Some("3"), Some("8"), Some("53")] {
+        let mut command = Command::new(&bin);
+        if let Some(step) = step {
+            command.args(["--step-fuel", step]);
+        }
+        let output = command.arg("--print-fuel").output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), expected);
+        assert_eq!(parse_fuel_from_stderr(&stderr).0, fuel, "step {step:?}");
+    }
+}
+
+#[test]
+fn selective_super_calls_match_interpreted_fuel_and_pauses() {
+    let ibc = compile_js(
+        r#"
+        let trace = 0;
+        class Base {
+          constructor(x, y) {
+            trace++;
+            if (x < 0) throw x;
+            this.val = x + (y || 0);
+          }
+        }
+        class Direct extends Base { constructor(x, y) { super(x, y); this.val *= 2; } }
+        class Spread extends Base { constructor(...args) { super(...args); this.val++; } }
+        class Forward extends Base {}
+        class Replace { constructor(x) { return {val:x+70}; } }
+        class Replaced extends Replace { constructor(x) { super(x); this.val++; } }
+        class InnerCatch extends Base { constructor(x) { try { super(x); } catch (e) { return {val:100-e}; } } }
+        let sum = 0;
+        for (let i = 0; i < 16; i++) {
+         sum += new Direct(i, 4).val + new Spread(i, 3).val + new Forward(i, 2).val;
+         sum += new Replaced(i).val + new InnerCatch(-i - 1).val;
+         try { new Spread(-1, i); } catch (e) { sum += e; }
+        }
+        console.log(sum, trace);
+    "#,
+    );
+    let (expected, fuel) = run_interpreted(&ibc);
+    assert_eq!(expected.trim(), "3680 80");
+    let view = ibex_bc::verify_module_header(&ibc).unwrap();
+    let names: &[&[u8]] = &[b"Direct", b"Spread", b"Forward", b"Replaced", b"InnerCatch"];
+    let mask: Vec<_> = (0..view.header.num_functions)
+        .map(|id| {
+            view.function_meta(id)
+                .and_then(|meta| view.string_entry(meta.name_str))
+                .is_some_and(|name| names.contains(&name.raw))
+        })
+        .collect();
+    assert_eq!(mask.iter().filter(|&&enabled| enabled).count(), names.len());
+    let dir = TempDir::new("super-fuel");
+    let bin = dir.path().join("super").with_extension(EXE_EXTENSION);
+    compile_aot_binary_with_emit(
+        &ibc,
+        &bin,
+        &CompileAotOptions {
+            rt_lib_path: Some(ensure_aot_rt_lib()),
+            ..Default::default()
+        },
+        &EmitOptions {
+            compile_mask: Some(mask),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for grant in [0, 1, 2, 5, 12, 24, 113] {
+        let mut command = Command::new(&bin);
+        if grant > 0 {
+            command.args(["--step-fuel", &grant.to_string()]);
+        }
+        let run = command.arg("--print-fuel").output().unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), expected);
+        let (spent, pauses) = parse_fuel_from_stderr(&stderr);
+        assert_eq!(spent, fuel, "grant {grant}");
+        if let Some(expected_pauses) = fuel.checked_div(grant) {
+            assert_eq!(pauses, Some(expected_pauses), "grant {grant}");
+        }
+    }
+}
+
+#[test]
 fn aot_stepped_osr_pause_resume_exact_fuel() {
     let rt = ensure_aot_rt_lib();
     let dir = TempDir::new("osr");
@@ -1162,7 +1425,7 @@ fn captured_limit_loops_preserve_results_and_fuel() {
     let report = ibex_aot::analyze_module_report(&ibc).unwrap();
     for (name, expected) in [("sweep", true), ("scale", true), ("rows", true), ("counter", true), ("change", false)] {
         let f = report.functions.iter().find(|f| f.name == name).unwrap();
-        let signature = format!("_fn_{}(VmState *vm, CallFrame *fp, uint64_t *out_ret) {{", f.fn_id);
+        let signature = format!("_fn_{}_body(VmState", f.fn_id);
         let body = c.split_once(&signature).unwrap().1.split("\n}").next().unwrap();
         assert_eq!(body.contains("captured cursor ranges"), expected, "{name}");
         assert_eq!(f.counted_loops.iter().any(|l| l.kind == "typed_numeric"), expected, "{name}");
@@ -1195,4 +1458,31 @@ fn captured_limit_loops_preserve_results_and_fuel() {
         assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), output);
         assert_eq!(parse_fuel_from_stderr(&stderr).0, fuel);
     }
+}
+
+#[test]
+fn named_native_calls_preserve_lookup_coercions_and_fuel() {
+    let ibc = compile_js(include_str!("fixtures/named_native.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    for id in ["BID_STRING_CTOR", "BID_ARRAY_IS_ARRAY", "BID_MATH_MAX"] {
+        assert!(generated.contains(&format!("if (_nbid == {id} &&")));
+    }
+    assert_selected_fuel_parity(
+        &ibc,
+        &[b"identityText", b"actualArray", b"maximum", b"longer"],
+        &[
+            (&[], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab"),
+            (&["--no-lockdown"], "ab|-13|converted|false|false|true|true|true|TypeError|4|Infinity|-5|0|-Infinity|NaN|11|5|ab|60|60|true|false|abab"),
+        ],
+    );
+}
+
+#[test]
+fn indexed_appends_keep_captures_lookups_and_fuel() {
+    let ibc = compile_js(include_str!("fixtures/captured_append.js"));
+    let generated = ibex_aot::emit_c_module(&ibc).unwrap();
+    assert!(generated.contains("uint32_t n = ibex_aot_append_loop("));
+    assert_selected_fuel_parity(
+        &ibc, &[b"push", b"flush"], &[(&[], "aβdexyz123a11c|aβde|aβdex!!!")],
+    );
 }

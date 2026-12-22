@@ -28,8 +28,30 @@ fn rejected(vm: &mut Vm, strict: bool, message: &str) -> Result<(), Value> {
     if strict { Err(vm.make_type_error(message)) } else { Ok(()) }
 }
 
+// @ref LLP 0019.003#61-native-addons — an inherited descriptor still reports
+// the attempted receiver. Never run application code for a diagnostic.
+pub(crate) fn reject_read_only(
+    vm: &mut Vm, receiver: Value, atom: u32, strict: bool,
+) -> Result<(), Value> {
+    if !strict {
+        return Ok(());
+    }
+    let key = property_label(vm, atom);
+    let target = mutation_target(vm, receiver);
+    let msg = format!("Cannot assign to read only property '{key}' of object '{target}'");
+    Err(vm.make_type_error(&msg))
+}
+
 pub(crate) fn set_property(
     vm: &mut Vm, receiver: Value, atom: u32, val: Value, pic: Option<&mut Pic4>, strict: bool,
+) -> Result<(), Value> {
+    set_property_for_dispatch(vm, receiver, atom, val, pic, strict, None)
+}
+
+// @ref LLP 0001#8 — only dispatch can resume a setter at its entry.
+pub(crate) fn set_property_for_dispatch(
+    vm: &mut Vm, receiver: Value, atom: u32, val: Value, pic: Option<&mut Pic4>, strict: bool,
+    setter: Option<&mut u64>,
 ) -> Result<(), Value> {
     if !receiver.is_object() {
         if !receiver.is_null() && !receiver.is_undefined()
@@ -63,24 +85,23 @@ pub(crate) fn set_property(
             if let Some(desc) = vm.shapes.lookup(shape_id, atom) {
                 if (desc.attrs & PROP_ACCESSOR) != 0 {
                     let slot_val = read_own_slot(vm, ptr, desc.slot);
-                    if atom != vm.wk.proto_key && !hdr.has_immutable_proto() {
-                        crate::fast_paths_w18::try_record_setter_pic(
-                            vm, shape_id, None, desc.slot, slot_val, pic,
-                        );
+                    if atom != vm.wk.proto_key && !hdr.has_immutable_proto()
+                        && crate::fast_paths_w18::try_record_setter_pic(
+                            vm, shape_id, None, desc.slot, slot_val, pic, setter,
+                        )
+                    {
+                        return Ok(());
                     }
                     return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
                 }
                 if hdr.is_frozen_cell() || vm.shapes.is_frozen(shape_id) || desc.attrs & PROP_WRITABLE == 0 {
-                    let key = property_label(vm, atom);
-                    let target = mutation_target(vm, receiver);
-                    let msg = format!("Cannot assign to read only property '{key}' of object '{target}'");
-                    return rejected(vm, strict, &msg);
+                    return reject_read_only(vm, receiver, atom, strict);
                 }
                 let inline_cap = hdr.aux() as u32;
                 let is_proto = vm.shapes.is_proto(shape_id);
                 if atom != vm.wk.proto_key && !vm.shapes.is_dict(shape_id) && !is_proto && let Some(p) = pic {
                     let (kind, slot, aux_u32) = if desc.slot < inline_cap {
-                        (PIC_OWN_INLINE, desc.slot, 0)
+                        (PIC_OWN_INLINE, desc.slot, PicEntry::own_key(inline_cap))
                     } else {
                         (PIC_OWN_OVERFLOW, desc.slot - inline_cap, inline_cap)
                     };
@@ -114,7 +135,7 @@ pub(crate) fn set_property(
 
             let mut can_pic_add = true;
             match crate::es2024_ops::boxed_string_key(vm, receiver, atom) {
-                Some((Some(_), _)) => return rejected(vm, strict, "cannot assign to read-only property"),
+                Some((Some(_), _)) => return reject_read_only(vm, receiver, atom, strict),
                 Some((None, _)) => can_pic_add = false,
                 None => {}
             }
@@ -132,15 +153,11 @@ pub(crate) fn set_property(
                                 if atom != vm.wk.proto_key
                                     && !hdr.has_immutable_proto()
                                     && !vm.shapes.is_dict(chdr.extra)
+                                    && crate::fast_paths_w18::try_record_setter_pic(
+                                        vm, shape_id, Some(cur), desc.slot, slot_val, pic, setter,
+                                    )
                                 {
-                                    crate::fast_paths_w18::try_record_setter_pic(
-                                        vm,
-                                        shape_id,
-                                        Some(cur),
-                                        desc.slot,
-                                        slot_val,
-                                        pic,
-                                    );
+                                    return Ok(());
                                 }
                                 return crate::descriptor::set_accessor(vm, receiver, atom, slot_val, val, strict);
                             }
@@ -148,12 +165,12 @@ pub(crate) fn set_property(
                                 && !chdr.has_immutable_proto()
                                 && !vm.shapes.is_immutable_proto(chdr.extra)
                             {
-                                return rejected(vm, strict, "cannot assign to read-only property");
+                                return reject_read_only(vm, receiver, atom, strict);
                             }
                             break;
                         }
                         match crate::es2024_ops::boxed_string_key(vm, Value::from_object(cur), atom) {
-                            Some((Some(_), _)) => return rejected(vm, strict, "cannot assign to read-only property"),
+                            Some((Some(_), _)) => return reject_read_only(vm, receiver, atom, strict),
                             Some((None, _)) => can_pic_add = false,
                             None => {}
                         }
@@ -196,7 +213,7 @@ pub(crate) fn set_property(
                                     && !chdr.has_immutable_proto()
                                     && !vm.shapes.is_immutable_proto(ps)
                                 {
-                                    return rejected(vm, strict, "cannot assign to read-only property");
+                                    return reject_read_only(vm, receiver, atom, strict);
                                 }
                                 break;
                             }
@@ -271,6 +288,7 @@ pub(crate) fn set_property(
                     vm.shapes.bump_proto_epoch();
                     vm.sync_epoch_and_caches();
                 } else if can_pic_add && atom != vm.wk.proto_key
+                    && new_shape & 0xffff != PicEntry::own_key(0)
                     && let Some(p) = pic
                 {
                     let kind = if slot < inline_cap {

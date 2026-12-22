@@ -61,31 +61,24 @@ impl FlatMatches {
 }
 
 #[derive(Copy, Clone)]
-enum BtEntry {
-    Branch {
-        pc: usize,
-        sp: usize,
-        caps_off: usize,
-        prog_off: usize,
-    },
-    Range {
-        pc: usize,
-        sp_cur: usize,
-        sp_min: usize,
-        caps_off: usize,
-        prog_off: usize,
-    },
+struct BtEntry {
+    pc: usize,
+    sp: usize,
+    // A single alternative has sp_min == sp. A greedy run retries down to sp_min.
+    sp_min: usize,
+    caps_off: usize,
+    prog_off: usize,
 }
 
 #[derive(Default)]
 pub(crate) struct ExecScratch {
+    pub(super) short: crate::regexp_exec_fast::ShortMatches,
     pub(crate) caps: Vec<usize>,
     pub(crate) prog: Vec<usize>,
     bt: Vec<BtEntry>,
     bt_caps: Vec<usize>,
     bt_prog: Vec<usize>,
     sub_pool: Option<Box<ExecScratch>>,
-    #[cfg(feature = "jit")]
     costs: TrialCosts,
     #[cfg(feature = "jit")]
     pub(crate) scans: crate::jit_rt::regexp_scan::ScanCosts,
@@ -93,17 +86,16 @@ pub(crate) struct ExecScratch {
 
 // @ref LLP 0003#2 — retain the charge and, for indexed exec, the end.
 // Neither the immutable subject nor any match is rooted.
-#[cfg(feature = "jit")]
 #[derive(Default)]
 struct TrialCosts {
     epoch: u64,
     seen: u8,
     evictions: u8,
     scattered: bool,
+    skip_replay: bool,
     entries: Box<[[u64; 2]]>,
 }
 
-#[cfg(feature = "jit")]
 #[derive(Clone, Copy)]
 pub(crate) enum Trial {
     Exec,
@@ -112,7 +104,6 @@ pub(crate) enum Trial {
     ExecAt,
 }
 
-#[cfg(feature = "jit")]
 impl Trial {
     // @ref LLP 0003#2 — keep zero-start keys unchanged. For a nonzero
     // start, split the program field instead of truncating either value.
@@ -131,7 +122,6 @@ impl Trial {
     }
 }
 
-#[cfg(feature = "jit")]
 impl TrialCosts {
     const BUCKETS: usize = 8192;
     const KEY_MASK: u64 = (1 << 48) - 1;
@@ -181,6 +171,7 @@ impl TrialCosts {
             slots.resize(Self::BUCKETS, [0, 0]);
             self.entries = slots.into_boxed_slice();
             self.scattered = std::env::var_os("IBEX_JIT_NO_LOCAL_TRIAL").is_some();
+            self.skip_replay = std::env::var_os("IBEX_JIT_NO_TRIAL_REPLAY").is_some();
         }
     }
 
@@ -238,10 +229,8 @@ impl TrialCosts {
     }
 }
 
-#[cfg(feature = "jit")]
 pub(crate) const TRIAL_MIN_HEAP: usize = 64 * 1024 * 1024;
 
-#[cfg(feature = "jit")]
 impl ExecScratch {
     // @ref LLP 0003#2 — replay only an exact hit from the current heap
     // epoch. On a miss the caller still runs all trial admission checks.
@@ -253,12 +242,8 @@ impl ExecScratch {
         text: ibex_value::HeapPtr32,
         mode: Trial,
     ) -> Option<usize> {
-        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_TRIAL_REPLAY").is_some()) {
-            return None;
-        }
         let c = &self.costs;
-        if c.epoch != heap.major_gcs || c.entries.is_empty() || program > u16::MAX as u32 {
+        if c.skip_replay || c.epoch != heap.major_gcs || c.entries.is_empty() || program > u16::MAX as u32 {
             return None;
         }
         let key = TrialCosts::key(program, text, mode);
@@ -400,6 +385,60 @@ impl ExecScratch {
 }
 
 impl ExecScratch {
+    #[inline]
+    fn branch(&mut self, pc: usize, sp: usize, sp_min: usize) -> Result<(), RegExpError> {
+        if self.bt.len() >= MAX_BT_STACK {
+            return Err(RegExpError::StackOverflow);
+        }
+        self.bt.push(BtEntry {
+            pc,
+            sp,
+            sp_min,
+            caps_off: self.bt_caps.len(),
+            prog_off: self.bt_prog.len(),
+        });
+        Ok(())
+    }
+
+    // @ref LLP 0003#2 — branches share a checkpoint until the first write.
+    // Save the two arrays independently. Restoring a checkpoint also removes
+    // its copy, so another write on a shorter retry will save it again.
+    #[inline]
+    fn captures_mut(&mut self) -> &mut [usize] {
+        if self
+            .bt
+            .last()
+            .is_some_and(|b| b.caps_off == self.bt_caps.len())
+        {
+            self.bt_caps.extend_from_slice(&self.caps);
+        }
+        &mut self.caps
+    }
+
+    // @ref LLP 0003#2 — save one old counter until the branch writes a second.
+    // A slice of two words is a (slot, value) pair only for longer arrays.
+    #[inline]
+    fn progress_mut(&mut self, slot: usize) -> &mut usize {
+        if let Some(b) = self.bt.last() {
+            let offset = b.prog_off;
+            let saved = &mut self.bt_prog;
+            if saved.len() == offset {
+                if self.prog.len() > 2 {
+                    saved.extend_from_slice(&[slot, self.prog[slot]]);
+                } else {
+                    saved.extend_from_slice(&self.prog);
+                }
+            } else if self.prog.len() > 2 && saved.len() == offset + 2 && saved[offset] != slot {
+                let first = saved[offset];
+                let old = saved[offset + 1];
+                saved.truncate(offset);
+                saved.extend_from_slice(&self.prog);
+                saved[offset + first] = old;
+            }
+        }
+        &mut self.prog[slot]
+    }
+
     pub(crate) fn new(num_cap_slots: usize, num_prog_slots: usize) -> Self {
         Self {
             caps: vec![UNSET; num_cap_slots],
@@ -408,7 +447,7 @@ impl ExecScratch {
             bt_caps: Vec::with_capacity(num_cap_slots * 8),
             bt_prog: Vec::with_capacity(num_prog_slots * 8),
             sub_pool: None,
-            #[cfg(feature = "jit")]
+            short: Default::default(),
             costs: TrialCosts::default(),
             #[cfg(feature = "jit")]
             scans: Default::default(),
@@ -423,9 +462,10 @@ impl ExecScratch {
         self.bt_caps.clear();
         self.bt_prog.clear();
         self.sub_pool = None;
+        self.short = Default::default();
+        self.costs = TrialCosts::default();
         #[cfg(feature = "jit")]
         {
-            self.costs = TrialCosts::default();
             self.scans = Default::default();
         }
         if self.bt.capacity() > 4096 {
@@ -464,6 +504,69 @@ impl ExecScratch {
 
 
 impl CompiledRegExp {
+    // @ref LLP 0003#2 — a new assertion has no pending alternatives. Only skip arms that
+    // fail at the current unit. Count the split and every visited atom.
+    #[inline]
+    fn assertion_miss(&self, ops: &[Op], input: RegExpInput<'_>, sp: usize) -> Option<usize> {
+        let len = input.len();
+        let icase = self.flags & FLAG_I != 0;
+        let unicode = self.flags & FLAG_U != 0;
+        let word = |p| {
+            p < len
+                && crate::regexp_canon::is_word_cp_mode(u32::from(input.unit(p)), icase, unicode)
+        };
+        let class = |p, id: u16| {
+            p < len && self.classes[id as usize].matches_mode(input.unit(p), icase, unicode)
+        };
+        let mut pc = 0;
+        let mut cost = 0;
+        for _ in 0..6 {
+            let next = match ops[pc] {
+                Op::Split(a, b) if b > pc => {
+                    pc = a;
+                    cost += 1;
+                    Some(b)
+                }
+                _ => None,
+            };
+            if matches!(ops[pc], Op::SetCounter(..)) {
+                pc += 1;
+                cost += 1;
+            }
+            cost += 1;
+            let hit = match &ops[pc] {
+                Op::Lit(u) => sp < len && units_eq(input.unit(sp), *u, icase, unicode),
+                Op::LitBytes(lit) => sp < len && input.unit(sp) == u16::from(lit[0]),
+                Op::Class(id) => class(sp, *id),
+                Op::AnchorEnd => {
+                    sp == len || (self.flags & FLAG_M != 0 && is_line_term(input.unit(sp)))
+                }
+                Op::WordBoundary(neg) => (word(sp.wrapping_sub(1)) != word(sp)) != *neg,
+                Op::Lookaround(id, positive, behind) => {
+                    let p = if *behind { sp.wrapping_sub(1) } else { sp };
+                    let found = match self.sub_progs[*id as usize].ops.as_slice() {
+                        [Op::Class(i), Op::Match] => class(p, *i),
+                        [Op::Lit(u), Op::Match] => {
+                            p < len && units_eq(input.unit(p), *u, icase, unicode)
+                        }
+                        _ => return None,
+                    };
+                    cost += 1 + usize::from(*behind && found);
+                    found == *positive
+                }
+                _ => return None,
+            };
+            if hit {
+                return None;
+            }
+            let Some(target) = next else {
+                return Some(cost);
+            };
+            pc = target;
+        }
+        None
+    }
+
     pub(crate) fn exec_ops(
         &self,
         ops: &[Op],
@@ -571,6 +674,46 @@ impl CompiledRegExp {
                         false
                     }
                 }
+                // @ref LLP 0003#2 — try the longest word first. Save each shorter
+                // match as the continuation to use if a later term fails.
+                Op::Strings(words) => {
+                    let mut candidates = words.as_ref();
+                    let mut cursor = sp;
+                    let mut depth = 0;
+                    let mut matched = false;
+                    while !candidates.is_empty() && if reverse { cursor > 0 } else { cursor < len } {
+                        if *steps_left == 0 {
+                            return Err(RegExpError::BudgetExceeded);
+                        }
+                        *steps_left -= 1;
+                        let (mut cp, width) = if reverse {
+                            input.decode_backward(cursor, true)
+                        } else {
+                            input.decode_forward(cursor, true)
+                        };
+                        if icase {
+                            cp = crate::regexp_canon::canonicalize_cp(cp, true);
+                        }
+                        let lo = candidates.partition_point(|s| s[depth] < cp);
+                        candidates = &candidates[lo..];
+                        let hi = candidates.partition_point(|s| s[depth] == cp);
+                        candidates = &candidates[..hi];
+                        cursor = if reverse { cursor - width } else { cursor + width };
+                        depth += 1;
+                        if candidates.first().is_some_and(|word| word.len() == depth) {
+                            if matched {
+                                scratch.branch(pc + 1, sp, sp)?;
+                            }
+                            sp = cursor;
+                            matched = true;
+                            candidates = &candidates[1..];
+                        }
+                    }
+                    if matched {
+                        pc += 1;
+                    }
+                    matched
+                }
                 Op::Class(cid) => {
                     let cc = &self.classes[*cid as usize];
                     if !unicode_utf16 {
@@ -677,7 +820,7 @@ impl CompiledRegExp {
                             } else {
                                 sp - 1
                             };
-                            push_range(scratch, pc + 1, prev, min_sp)?;
+                            scratch.branch(pc + 1, prev, min_sp)?;
                         }
                         pc += 1;
                         true
@@ -705,7 +848,7 @@ impl CompiledRegExp {
                             } else {
                                 sp - 1
                             };
-                            push_range(scratch, pc + 1, prev, min_sp)?;
+                            scratch.branch(pc + 1, prev, min_sp)?;
                         }
                         pc += 1;
                         true
@@ -735,7 +878,7 @@ impl CompiledRegExp {
                             } else {
                                 sp - 1
                             };
-                            push_range(scratch, pc + 1, prev, min_sp)?;
+                            scratch.branch(pc + 1, prev, min_sp)?;
                         }
                         pc += 1;
                         true
@@ -771,7 +914,7 @@ impl CompiledRegExp {
                             } else {
                                 sp - 1
                             };
-                            push_range(scratch, pc + 1, prev, min_sp)?;
+                            scratch.branch(pc + 1, prev, min_sp)?;
                         }
                         pc += 1;
                         true
@@ -801,7 +944,7 @@ impl CompiledRegExp {
                             } else {
                                 sp - 1
                             };
-                            push_range(scratch, pc + 1, prev, min_sp)?;
+                            scratch.branch(pc + 1, prev, min_sp)?;
                         }
                         pc += 1;
                         true
@@ -1080,15 +1223,12 @@ impl CompiledRegExp {
                     }
                 }
                 Op::Save(slot) => {
-                    scratch.caps[*slot as usize] = sp;
+                    scratch.captures_mut()[*slot as usize] = sp;
                     pc += 1;
                     true
                 }
                 Op::ClearCaptures(lo, hi) => {
-                    for g in (*lo as usize)..=(*hi as usize) {
-                        scratch.caps[g * 2] = UNSET;
-                        scratch.caps[g * 2 + 1] = UNSET;
-                    }
+                    scratch.captures_mut()[*lo as usize * 2..*hi as usize * 2 + 2].fill(UNSET);
                     pc += 1;
                     true
                 }
@@ -1101,19 +1241,41 @@ impl CompiledRegExp {
                         return Err(RegExpError::StackOverflow);
                     }
                     // @ref LLP 0003#2 — an immediate failure on the first
-                    // alternative would undo its capture and progress writes.
+                    // alternative would undo its capture, progress and counter writes.
                     // Keep the stack overflow check above and bound the probe.
                     if !reverse {
                         let mut probe = *first;
                         while probe - *first < 4
                             && matches!(
                                 ops[probe],
-                                Op::Save(_) | Op::ClearCaptures(_, _) | Op::MarkProgress(_)
+                                Op::Save(_)
+                                    | Op::ClearCaptures(_, _)
+                                    | Op::MarkProgress(_)
+                                    | Op::DecCounter(_)
                             )
                         {
                             probe += 1;
                         }
                         let miss = match &ops[probe] {
+                            Op::Class(cid) if !unicode_utf16 => {
+                                let hit = sp < len
+                                    && self.classes[*cid as usize].matches_mode(
+                                        input.unit(sp),
+                                        icase,
+                                        unicode,
+                                    );
+                                if hit && probe == *first {
+                                    // No preceding writes to replay. Save the original
+                                    // position for the second arm before consuming one unit.
+                                    scratch.branch(*second, sp, sp)?;
+                                    charge_steps(steps_left, 1)?;
+                                    sp += 1;
+                                    pc = probe + 1;
+                                    continue;
+                                }
+                                !hit
+                            }
+                            Op::Dot => sp == len || (!dot_all && is_line_term(input.unit(sp))),
                             Op::Lit(u) => {
                                 sp == len || !units_eq(input.unit(sp), *u, icase, unicode)
                             }
@@ -1134,6 +1296,9 @@ impl CompiledRegExp {
                             Op::AnchorStart => {
                                 sp != 0 && !(multiline && is_line_term(input.unit(sp - 1)))
                             }
+                            Op::AnchorEnd => {
+                                sp != len && !(multiline && is_line_term(input.unit(sp)))
+                            }
                             _ => false,
                         };
                         if miss {
@@ -1142,21 +1307,12 @@ impl CompiledRegExp {
                             continue;
                         }
                     }
-                    let caps_off = scratch.bt_caps.len();
-                    let prog_off = scratch.bt_prog.len();
-                    scratch.bt_caps.extend_from_slice(&scratch.caps);
-                    scratch.bt_prog.extend_from_slice(&scratch.prog);
-                    scratch.bt.push(BtEntry::Branch {
-                        pc: *second,
-                        sp,
-                        caps_off,
-                        prog_off,
-                    });
+                    scratch.branch(*second, sp, sp)?;
                     pc = *first;
                     true
                 }
                 Op::MarkProgress(slot) => {
-                    scratch.prog[*slot as usize] = sp;
+                    *scratch.progress_mut(*slot as usize) = sp;
                     pc += 1;
                     true
                 }
@@ -1169,18 +1325,18 @@ impl CompiledRegExp {
                     }
                 }
                 Op::SetCounter(slot, val) => {
-                    scratch.prog[*slot as usize] = *val;
+                    *scratch.progress_mut(*slot as usize) = *val;
                     pc += 1;
                     true
                 }
                 Op::DecCounter(slot) => {
-                    scratch.prog[*slot as usize] -= 1;
+                    *scratch.progress_mut(*slot as usize) -= 1;
                     pc += 1;
                     true
                 }
                 Op::DecAndJnz(slot, target) => {
                     let v = scratch.prog[*slot as usize] - 1;
-                    scratch.prog[*slot as usize] = v;
+                    *scratch.progress_mut(*slot as usize) = v;
                     pc = if v > 0 { *target } else { pc + 1 };
                     true
                 }
@@ -1190,101 +1346,95 @@ impl CompiledRegExp {
                 }
                 Op::Lookaround(sub_id, positive, behind) => {
                     let sub = &self.sub_progs[*sub_id as usize];
-                    if !*behind && !unicode_utf16 && sub.ops.len() == 2 && matches!(sub.ops[1], Op::Match) {
-                        let quick = match sub.ops[0] {
-                            Op::Lit(u) => Some(sp < len && units_eq(input.unit(sp), u, icase, unicode)),
-                            Op::Class(cid) => Some(
-                                sp < len
-                                    && self.classes[cid as usize]
-                                        .matches_mode(input.unit(sp), icase, unicode),
-                            ),
-                            _ => None,
+                    // @ref LLP 0003#2 — these assertions cannot write captures.
+                    // Existing single-atom lookahead costs one even on success.
+                    // Lookbehind and alternation also owe Match on success.
+                    let pos = if *behind { sp.wrapping_sub(1) } else { sp };
+                    let quick = if !unicode_utf16 {
+                        let literal = |u| pos < len && units_eq(input.unit(pos), u, icase, unicode);
+                        let class = |id: u16| {
+                            pos < len
+                                && self.classes[id as usize].matches_mode(
+                                    input.unit(pos),
+                                    icase,
+                                    unicode,
+                                )
                         };
-                        if let Some(hit) = quick {
-                            if *steps_left == 0 { return Err(RegExpError::BudgetExceeded); }
-                            *steps_left -= 1;
-                            if hit == *positive { pc += 1; true } else { false }
-                        } else {
-                            let mut sub_s = scratch.sub_pool.take().unwrap_or_default();
-                            sub_s.prepare(cap_len, prog_len);
-                            sub_s.caps.copy_from_slice(&scratch.caps);
-                            let res = self.exec_ops(&sub.ops, input, sp, false, &mut sub_s, steps_left);
-                            let hit = match res {
-                                Ok(h) => { if h && *positive { scratch.caps.copy_from_slice(&sub_s.caps); } scratch.sub_pool = Some(sub_s); h }
-                                Err(e) => { scratch.sub_pool = Some(sub_s); return Err(e); }
-                            };
-                            if hit == *positive { pc += 1; true } else { false }
+                        let atom = |hit| (hit, 1 + usize::from(*behind && hit));
+                        match sub.ops.as_slice() {
+                            [Op::Lit(u), Op::Match] => Some(atom(literal(*u))),
+                            [Op::Class(id), Op::Match] => Some(atom(class(*id))),
+                            [
+                                Op::Split(1, 3),
+                                Op::Class(id),
+                                Op::Jump(4),
+                                Op::Lit(u),
+                                Op::Match,
+                            ] => {
+                                // Split, class, then either jump or literal.
+                                let hit = class(*id) || literal(*u);
+                                Some((hit, 3 + usize::from(hit)))
+                            }
+                            _ if !*behind => self
+                                .assertion_miss(&sub.ops, input, sp)
+                                .map(|cost| (false, cost)),
+                            _ => None,
                         }
+                    } else {
+                        None
+                    };
+                    let hit = if let Some((hit, cost)) = quick {
+                        charge_steps(steps_left, cost)?;
+                        hit
                     } else {
                         let mut sub_s = scratch.sub_pool.take().unwrap_or_default();
                         sub_s.prepare(cap_len, prog_len);
                         sub_s.caps.copy_from_slice(&scratch.caps);
                         let res = self.exec_ops(&sub.ops, input, sp, *behind, &mut sub_s, steps_left);
-                        let hit = match res {
-                            Ok(h) => { if h && *positive { scratch.caps.copy_from_slice(&sub_s.caps); } scratch.sub_pool = Some(sub_s); h }
-                            Err(e) => { scratch.sub_pool = Some(sub_s); return Err(e); }
-                        };
-                        if hit == *positive { pc += 1; true } else { false }
+                        if *positive && matches!(res, Ok(true)) {
+                            scratch.captures_mut().copy_from_slice(&sub_s.caps);
+                        }
+                        scratch.sub_pool = Some(sub_s);
+                        res?
+                    };
+                    if hit == *positive {
+                        pc += 1;
+                        true
+                    } else {
+                        false
                     }
                 }
             };
 
             if !matched {
-                if let Some(entry) = scratch.bt.pop() {
-                    match entry {
-                        BtEntry::Branch {
-                            pc: bpc,
-                            sp: bsp,
-                            caps_off,
-                            prog_off,
-                        } => {
-                            pc = bpc;
-                            sp = bsp;
-                            scratch
-                                .caps
-                                .copy_from_slice(&scratch.bt_caps[caps_off..caps_off + cap_len]);
-                            scratch
-                                .prog
-                                .copy_from_slice(&scratch.bt_prog[prog_off..prog_off + prog_len]);
-                            scratch.bt_caps.truncate(caps_off);
-                            scratch.bt_prog.truncate(prog_off);
-                        }
-                        BtEntry::Range {
-                            pc: bpc,
-                            sp_cur,
-                            sp_min,
-                            caps_off,
-                            prog_off,
-                        } => {
-                            pc = bpc;
-                            sp = sp_cur;
-                            scratch
-                                .caps
-                                .copy_from_slice(&scratch.bt_caps[caps_off..caps_off + cap_len]);
-                            scratch
-                                .prog
-                                .copy_from_slice(&scratch.bt_prog[prog_off..prog_off + prog_len]);
-                            if sp_cur > sp_min {
-                                let next_sp = if unicode_utf16 {
-                                    sp_cur - input.decode_backward(sp_cur, true).1
-                                } else {
-                                    sp_cur - 1
-                                };
-                                scratch.bt.push(BtEntry::Range {
-                                    pc: bpc,
-                                    sp_cur: next_sp,
-                                    sp_min,
-                                    caps_off,
-                                    prog_off,
-                                });
-                            } else {
-                                scratch.bt_caps.truncate(caps_off);
-                                scratch.bt_prog.truncate(prog_off);
-                            }
-                        }
-                    }
-                } else {
+                let Some(entry) = scratch.bt.last_mut() else {
                     return Ok(false);
+                };
+                pc = entry.pc;
+                sp = entry.sp;
+                if entry.caps_off != scratch.bt_caps.len() {
+                    scratch
+                        .caps
+                        .copy_from_slice(&scratch.bt_caps[entry.caps_off..]);
+                    scratch.bt_caps.truncate(entry.caps_off);
+                }
+                if entry.prog_off != scratch.bt_prog.len() {
+                    let saved = &scratch.bt_prog[entry.prog_off..];
+                    if saved.len() == 2 && scratch.prog.len() > 2 {
+                        scratch.prog[saved[0]] = saved[1];
+                    } else {
+                        scratch.prog.copy_from_slice(saved);
+                    }
+                    scratch.bt_prog.truncate(entry.prog_off);
+                }
+                if sp > entry.sp_min {
+                    entry.sp -= if unicode_utf16 {
+                        input.decode_backward(sp, true).1
+                    } else {
+                        1
+                    };
+                } else {
+                    scratch.bt.pop();
                 }
             }
         }
@@ -1298,30 +1448,6 @@ pub(crate) fn charge_steps(steps_left: &mut usize, units: usize) -> Result<(), R
         return Err(RegExpError::BudgetExceeded);
     }
     *steps_left -= units;
-    Ok(())
-}
-
-#[inline(always)]
-fn push_range(
-    scratch: &mut ExecScratch,
-    pc: usize,
-    sp_cur: usize,
-    sp_min: usize,
-) -> Result<(), RegExpError> {
-    if scratch.bt.len() >= MAX_BT_STACK {
-        return Err(RegExpError::StackOverflow);
-    }
-    let caps_off = scratch.bt_caps.len();
-    let prog_off = scratch.bt_prog.len();
-    scratch.bt_caps.extend_from_slice(&scratch.caps);
-    scratch.bt_prog.extend_from_slice(&scratch.prog);
-    scratch.bt.push(BtEntry::Range {
-        pc,
-        sp_cur,
-        sp_min,
-        caps_off,
-        prog_off,
-    });
     Ok(())
 }
 

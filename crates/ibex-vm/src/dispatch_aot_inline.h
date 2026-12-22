@@ -252,4 +252,113 @@ IBEX_ALWAYS_INLINE uint32_t aot_fl_pic_probe_sv(
 #define inline_typeof_val ibex_aot_typeof
 #define inline_in_dense_array ibex_aot_in_dense_array
 
+/* @ref LLP 0004#literal-initialization-and-string-addition — copy three flat Latin-1 strings once. */
+static inline int aot_concat_three_inline(
+    VmState *vm, uint8_t *cage, uint64_t left, uint64_t right, uint32_t literal, uint64_t *result
+) {
+    if (!literal || (left & PTAG_MASK) != PTAG_STRING || (right & PTAG_MASK) != PTAG_STRING || vm->gc_stress) return 0;
+    uint32_t offsets[3] = {(uint32_t)left, (uint32_t)right, literal};
+    uint32_t lengths[3], total = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        const uint8_t *src = cage + offsets[i];
+        uint32_t meta, units, bytes;
+        memcpy(&meta, src + OFF_HDR_META, 4);
+        if ((meta & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE) return 0;
+        memcpy(&units, src + OFF_HDR_EXTRA, 4);
+        memcpy(&bytes, src + OFF_STR_INLINE_BYTE_LEN, 4);
+        if (units != bytes || units > 256u - total) return 0;
+        lengths[i] = units;
+        total += units;
+    }
+    uint32_t off = vm->nursery_ptr, size = (OFF_STR_INLINE_DATA + total + 7u) & ~7u;
+    if (off > vm->nursery_end || size > vm->nursery_end - off) return 0;
+    uint8_t *dst = cage + off;
+    uint64_t header[2] = {CELL_STRING_INLINE | ((uint64_t)total << 32), (uint64_t)total << 32};
+    memcpy(dst, header, sizeof(header));
+    dst += OFF_STR_INLINE_DATA;
+    for (unsigned i = 0; i < 3; i++) {
+        memcpy(dst, cage + offsets[i] + OFF_STR_INLINE_DATA, lengths[i]);
+        dst += lengths[i];
+    }
+    vm->nursery_ptr = off + size;
+    *result = PTAG_STRING | off;
+    return 1;
+}
+
+/* @ref LLP 0004#map-value-filters — only commit items whose whole rejecting path is pure. */
+static inline uint32_t aot_skip_map_value_rejects(
+    VmState *vm, uint8_t *cage, uint64_t iter, uint64_t next, uint64_t needle,
+    const PicEntry *entry, uint32_t budget, uint64_t *last_item, uint64_t *last_field
+) {
+    if (vm->gc_stress || budget <= 1u || !vm->iter_obj_shape ||
+        (iter & PTAG_MASK) != PTAG_OBJECT || (next & PTAG_MASK) != PTAG_OBJECT ||
+        (needle & PTAG_MASK) != PTAG_STRING || !entry->shape_id ||
+        (entry->kind_epoch & 0xffu) != PIC_OWN_INLINE) return 0;
+    uint64_t nh, ih, wanted;
+    const uint8_t *str = cage + (uint32_t)needle;
+    uint8_t *it = cage + (uint32_t)iter;
+    memcpy(&nh, cage + (uint32_t)next, 8);
+    memcpy(&ih, it, 8);
+    memcpy(&wanted, str, 8);
+    if ((uint8_t)nh != CELL_NATIVE_FN || (nh >> 32) != BID_ITERATOR_NEXT ||
+        (uint8_t)ih != CELL_OBJECT || (ih >> 32) != vm->iter_obj_shape ||
+        (wanted & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE) return 0;
+    uint32_t *state = (uint32_t *)(it + OFF_OBJ_SLOTS);
+    if ((state[0] & STAG_MASK) != STAG_OBJECT || (state[1] & STAG_MASK) != STAG_SMI ||
+        state[2] != ((5u << 3) | STAG_SMI)) return 0;
+    const uint8_t *map = cage + (state[0] & ~7u);
+    if (*map != CELL_MAP) return 0;
+    uint32_t entries;
+    memcpy(&entries, map + OFF_COLL_ENTRIES, 4);
+    if (!entries || state[3] != (entries | STAG_CELL)) return 0;
+    const uint8_t *storage = cage + entries;
+    uint32_t used, cap;
+    memcpy(&used, storage + OFF_SVA_LEN, 4);
+    memcpy(&cap, storage + OFF_HDR_EXTRA, 4);
+    uint32_t start = state[1] >> 3, end = used >> 1;
+    if (used > cap || end > 0x0fffffffu || start >= end) return 0;
+    uint32_t limit = end - start;
+    if (limit >= budget) limit = budget - 1u;
+    const uint32_t *pairs = (const uint32_t *)(storage + OFF_SVA_SLOTS) + 2u * start;
+    uint32_t count = 0, item = 0, field = 0, len = (uint32_t)(wanted >> 32);
+    for (; count < limit; ++count, pairs += 2) {
+        if (pairs[0] == SV_EMPTY || (pairs[1] & STAG_MASK) != STAG_OBJECT) break;
+        const uint8_t *obj = cage + (pairs[1] & ~7u);
+        uint64_t oh;
+        memcpy(&oh, obj, 8);
+        if ((uint8_t)oh != CELL_OBJECT || (oh >> 32) != entry->shape_id ||
+            entry->slot >= ((uint32_t)oh >> 16)) break;
+        uint32_t sv;
+        memcpy(&sv, obj + OFF_OBJ_SLOTS + entry->slot * 4u, 4);
+        if ((sv & STAG_MASK) != STAG_STRING) break;
+        uint32_t off = sv & ~7u;
+        if (off == (uint32_t)needle) break;
+        const uint8_t *candidate = cage + off;
+        uint64_t sh;
+        memcpy(&sh, candidate, 8);
+        if ((sh & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE) break;
+        if ((sh >> 32) == len && (len > 64u || !memcmp(candidate + OFF_STR_INLINE_DATA, str + OFF_STR_INLINE_DATA, len))) break;
+        item = pairs[1] & ~7u;
+        field = off;
+    }
+    if (count) {
+        state[1] = ((start + count) << 3) | STAG_SMI;
+        *last_item = PTAG_OBJECT | item;
+        *last_field = PTAG_STRING | field;
+    }
+    return count;
+}
+
+typedef AotRes (*IbexAotRegFn)(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+extern AotRes ibex_aot_reg_slow(VmState *vm, CallFrame *fp, uint64_t cv, uint64_t tv, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) IBEX_COLD;
+/* The register entry of a compiled closure of this module, or NULL. */
+IBEX_ALWAYS_INLINE IbexAotRegFn aot_reg_entry(const VmState *vm, const uint8_t *cage, const IbexAotRegFn *entries, uint64_t cv) {
+    if (__builtin_expect((cv & PTAG_MASK) != PTAG_OBJECT, 0)) return NULL;
+    uint64_t head; uint32_t module;
+    memcpy(&head, cage + (uint32_t)cv, 8);
+    if (__builtin_expect((uint8_t)head != CELL_CLOSURE, 0)) return NULL;
+    memcpy(&module, cage + (uint32_t)cv + 20u, 4);
+    return __builtin_expect(module == vm->cur_module_id, 1) ? entries[head >> 32] : NULL;
+}
+
 #endif /* IBEX_DISPATCH_AOT_INLINE_H */

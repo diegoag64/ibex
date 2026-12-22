@@ -688,7 +688,7 @@ fn spill_call_regs(out: &mut String, ctx: &EmitCtx<'_>, inst_idx: usize, require
     ctx.spill_regs(out, required);
 }
 
-/// Emit a call site as one `{prefix}_compact_call[_reg]` runtime call. Only the fast paths that
+/// Emit a call that passes its arguments and result in registers. Only the fast paths that
 /// avoid work stay inline: a devirtualized leaf known at compile time, and (when registers live in
 /// C locals, so a call means spilling them) zero-safepoint native leaves.
 ///
@@ -710,8 +710,9 @@ fn emit_compact_call_site(
     let prefix = ctx.prefix;
     let argc = arg_exprs.len();
     let arg = |i: usize| arg_exprs.get(i).map_or("ETAG_UNDEFINED", String::as_str);
-    let hint_leaf = hint.filter(|id| argc <= 3 && ctx.hints.dispatch_leaf_set.contains(id));
-    let pre_spill = hint_leaf.is_some() || !ctx.frame_backed;
+    let hint_leaf = hint.filter(|id| !ctx.after_exit() && argc <= 3 && ctx.hints.dispatch_leaf_set.contains(id));
+    let native_leaf = !ctx.frame_backed || ctx.after_exit();
+    let pre_spill = hint_leaf.is_some() || native_leaf;
     let _ = writeln!(out, "    {{ uint64_t _cv = {callee_expr}, _tv = {this_expr}, _cret = ETAG_UNDEFINED;");
     if pre_spill {
         let _ = writeln!(out, "      int _fl_hit = 0;");
@@ -728,7 +729,7 @@ fn emit_compact_call_site(
         emit_ta_invalidate(out, &ctx.ta_plan, inst_idx);
         let _ = writeln!(out, " }}\n              }}\n          }}\n      }}");
     }
-    if !ctx.frame_backed {
+    if native_leaf {
         let _ = write!(out, "      if (!_fl_hit && (_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN) {{ ");
         // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — arity-specialized inline CapFast/Math leaf in loops
         if !ctx.use_ool_helpers && ctx.fa.has_loops && argc > 0 {
@@ -745,27 +746,30 @@ fn emit_compact_call_site(
     } else {
         out.push_str("      ");
     }
-    out.push_str("{ ");
-    spill_call_regs(out, ctx, inst_idx, live_after);
-    let site = call_site(pc, len, dst, argc);
-    let skip_leaf_wrap = hint.is_some() && hint_leaf.is_none();
-    if argc <= 2 {
-        let callee_fn = if skip_leaf_wrap {
-            "ibex_aot_compact_call_reg_noleaf".to_string()
-        } else {
-            format!("{prefix}_compact_call_reg")
-        };
-        let _ = write!(out, " int32_t _cst = {callee_fn}(vm, fp, _cv, _tv, {}, {}, {site}, &_cret); ", arg(0), arg(1));
-    } else {
-        let callee_fn = if skip_leaf_wrap {
-            "ibex_aot_compact_call_noleaf".to_string()
-        } else {
-            format!("{prefix}_compact_call")
-        };
-        let _ = write!(out, " uint64_t _ca[{argc}] = {{ {} }}; int32_t _cst = {callee_fn}(vm, fp, _cv, _tv, _ca, {site}, &_cret); ", arg_exprs.join(", "));
+    if !ctx.compact_calls {
+        // Code after a graph exit charges fuel like the inline calls of the ordinary copy, which treat
+        // bound functions differently. Native ones can pause or read the position.
+        out.push_str("{ ");
+        spill_call_regs(out, ctx, inst_idx, live_after);
+        let args = if argc == 0 { "NULL".to_owned() } else { format!("(const uint64_t[]){{ {} }}", arg_exprs.join(", ")) };
+        let _ = write!(out, " vm->fp = fp; vm->cur_ip = fm->code + {pc}u; int32_t _cst = ((_cv & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)_cv] == CELL_NATIVE_FN ? ibex_aot_call_fallback : ibex_aot_compact_call_noleaf)(vm, fp, _cv, _tv, {args}, {}, &_cret); ", call_site(pc, len, dst, argc));
+        ctx.check_call(out, inst_idx, pc, live_after);
+        let _ = writeln!(out, " }} r{dst} = _cret; }}");
+        return;
     }
+    // Natives, proxies, other modules and interpreted callees share one entry with the same signature.
+    let _ = write!(out, "{{ IbexAotRegFn _rf = aot_reg_entry(vm, cage, {prefix}_reg_fns, _cv); if (__builtin_expect(_rf == NULL, 0)) {{ _rf = ibex_aot_reg_slow; ");
+    // Such a call can pause and retry the instruction, which needs its last-use operands.
+    for r in ctx.fa.live_in[inst_idx].difference(live_after).iter().filter(|_| !ctx.frame_backed) {
+        let _ = write!(out, "fp->regs[{r}] = r{r}; ");
+    }
+    out.push_str("} ");
+    ctx.spill_regs(out, live_after);
+    let _ = write!(out, " CallFrame *_n = fp + 1; _n->dst_reg = {dst}u; _n->call_len = {len}u; _n->argc = {argc}u; _n->saved_ip = fm->code + {}u; _n->saved_regs = fp->regs; _n->saved_ics = fm->ics; ", pc + len);
+    let _ = write!(out, "AotRes _ar = _rf(vm, fp, _cv, _tv, {}, {}, {}, {}); ", arg(0), arg(1), arg(2), arg(3));
+    out.push_str("int32_t _cst = (int32_t)_ar.status; vm->aot_depth--; if (__builtin_expect(_cst != DISPATCH_BUDGET, 1)) vm->fp = fp; ");
     ctx.check_call(out, inst_idx, pc, live_after);
-    let _ = writeln!(out, " }} r{dst} = _cret; }}");
+    let _ = writeln!(out, " _cret = _ar.value; }} r{dst} = _cret; }}");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -786,7 +790,7 @@ pub(super) fn emit_call(
     let post_pc = pc + len;
     let this_r = base + 1;
     let hint = resolve_call_hint_with_pgo(ctx, inst_idx, pc, len, base);
-    if ctx.compact_calls && argc <= 4 {
+    if (ctx.compact_calls || ctx.after_exit()) && argc <= 4 {
         let arg_exprs: Vec<String> = (0..argc)
             .map(|i| format!("r{}", (base as usize) + 2 + (i as usize)))
             .collect();
@@ -972,7 +976,7 @@ pub(super) fn emit_direct_call(
     let fast_leaves = ctx.fast_leaves;
     let post_pc = pc + len;
     let argc = args.len();
-    if ctx.compact_calls && argc <= 4 {
+    if (ctx.compact_calls || ctx.after_exit()) && argc <= 4 {
         let arg_exprs: Vec<String> = args.iter().map(|r| format!("r{r}")).collect();
         emit_compact_call_site(
             out,
@@ -1096,6 +1100,10 @@ pub(super) fn emit_direct_call(
             let _ = writeln!(out, "              uint64_t _na[{argc}] = {{ {} }};", nvals.join(", "));
             "_na"
         };
+        // @ref LLP 0004#named-native-calls — predict the operation after resolving its live callee.
+        if let Some((builtin, call)) = named_native_call(ctx, inst_idx) {
+            let _ = write!(out, "              if (_nbid == {builtin} && !rd_u32(_cl + OFF_NF_BOUND_CAP) && {call}) {{ r{dst} = _nret; _called = 1; }} else ");
+        }
         let _ = writeln!(out, "              if (_nbid == 7u) {{ if (ibex_try_call_cap_fast(vm, _cl, _cw0, {arg_ptr}, {argc}u, &_nret)) {{ r{dst} = _nret; _called = 1; }} }}");
         if argc == 2 {
             let _ = writeln!(out, "              else if (_nbid == BID_MATH_IMUL && (_na[0] < FIRST_TAG_BITS) & (_na[1] < FIRST_TAG_BITS)) {{ double _im = (double)(int32_t)((uint32_t)js_to_i32(u64_to_f64(_na[0])) * (uint32_t)js_to_i32(u64_to_f64(_na[1]))); uint64_t _iu; memcpy(&_iu, &_im, 8); r{dst} = _iu; _called = 1; }}");
@@ -1249,7 +1257,7 @@ pub(super) fn emit_call_prop(
         atom_raw.and_then(|raw| ctx.hints.unique_fn_by_name.get(raw).copied())
     });
     let fb_cold = matches!(
-        ctx.feedback.and_then(|fb| fb.ic_kind(ctx.fa.fn_id, ic)),
+        ctx.ic_kind(ic),
         Some(crate::pgo_feedback::IcFeedbackKind::Cold)
     );
 

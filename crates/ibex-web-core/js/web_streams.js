@@ -515,7 +515,7 @@ export function init(bridge) {
   }
 
   // ---- tee & pipeTo ----
-  function rsTee(stream, rs) {
+  function rsTee(stream, rs, cloneForBranch2 = false) {
     const reader = new ReadableStreamDefaultReader(stream), isByte = rs.isByteStream;
     let reading = false, readAgain = false;
     const canceled = [false, false], reasons = [undefined, undefined], ctrls = [null, null], cancelDef = deferred();
@@ -529,7 +529,19 @@ export function init(bridge) {
           for (let i = 0; i < 2; i++) if (!canceled[i]) { try { ctrls[i].close(); } catch (_) {} }
           cancelDef.resolve(undefined); return;
         }
-        const c1 = res.value, c2 = isByte && !canceled[0] && !canceled[1] ? c1.slice() : c1;
+        const c1 = res.value;
+        let c2 = c1;
+        if (!canceled[1]) {
+          if (isByte && !canceled[0]) c2 = c1.slice();
+          else if (!isByte && cloneForBranch2) {
+            try { c2 = structuredClone(c1); }
+            catch (e) {
+              errorBoth(e);
+              markHandled(rsCancel(rs, e));
+              return;
+            }
+          }
+        }
         if (!canceled[0]) { try { ctrls[0].enqueue(c1); } catch (_) {} }
         if (!canceled[1]) { try { ctrls[1].enqueue(c2); } catch (_) {} }
         if (readAgain) { readAgain = false; pullAlgo(); }
@@ -1198,6 +1210,12 @@ export function init(bridge) {
   });
 
   const streamAccess = {
+    // @ref LLP 0019.003#47-node-and-web-streams — clone before either reader can mutate a chunk.
+    ReadableStreamTee(stream, cloneForBranch2 = false) {
+      const rs = getRS(stream);
+      if (!rs || rs.reader !== null) throw new TypeError("Expected an unlocked ReadableStream");
+      return rsTee(stream, rs, cloneForBranch2);
+    },
     isReadableStream, isWritableStream: v => getWS(v) !== null,
     transformEnds, joinTransform: (readable, writable) => new TransformStream(INTERNAL, writable, readable),
     isLocked: v => !!(getRS(v)?.reader || getWS(v)?.writer),

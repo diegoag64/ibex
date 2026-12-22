@@ -1,6 +1,7 @@
 //! ES2024 `Map`, `Set`, `WeakMap`, `WeakSet` constructors, methods, and iterable collection helpers.
 
 use super::*;
+use crate::vm::IterKind;
 
 #[inline]
 pub(crate) fn is_intrinsic_native(vm: &Vm, val: Value, expected: BuiltinId) -> bool {
@@ -679,11 +680,13 @@ pub fn builtin_map_method(
         2 => Ok(Value::from_bool(crate::collection_hash::map_get_refresh(vm, ptr, k).is_some())),
         3 => Ok(Value::from_bool(map_delete(vm, ptr, k))),
         4 => {
-            collection_clear(vm, ptr);
+            collection_clear(vm, ptr).map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::UNDEFINED)
         }
         5 => {
-            // forEach(cb, thisArg)
+            // forEach(cb, thisArg) — GC-visible native cursor with tombstone-chain resolution
+            // @ref LLP 0036#22-native-cursors — Map.prototype.forEach cursor
+            crate::iter_ops::ensure_iter_obj_shape(vm);
             let cb = k;
             if !crate::proxy::is_callable(vm, cb) {
                 return Err(vm.make_type_error("Map.prototype.forEach callback is not a function"));
@@ -692,45 +695,39 @@ pub fn builtin_map_method(
             let saved = vm.push_root(this);
             vm.push_root(cb);
             vm.push_root(this_arg);
-            let mut idx = 0usize;
-            let mut last_epoch =
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).clear_epoch };
-            loop {
-                let col = vm.root_at(saved).as_ptr().unwrap();
-                let (entries, cur_epoch) = unsafe {
-                    let c = &*(vm.heap.ptr_to_raw(col) as *const CollectionCell);
-                    (c.entries, c.clear_epoch)
-                };
-                if cur_epoch != last_epoch {
-                    idx = 0;
-                    last_epoch = cur_epoch;
-                }
+            let cursor = super::ActiveCollCursor::push(vm, ptr);
+            let res: Result<Value, Value> = loop {
+                let (entries, entry_idx) = cursor.resolve(vm);
                 if entries.is_null() {
-                    break;
+                    break Ok(Value::UNDEFINED);
                 }
                 let raw = vm.heap.ptr_to_raw(entries);
                 let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
-                if idx + 2 > len {
-                    break;
+                let slot_i = (entry_idx as usize).saturating_mul(2);
+                if slot_i + 2 > len {
+                    break Ok(Value::UNDEFINED);
                 }
                 let (sk, sv) = unsafe {
                     let s =
                         raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue;
-                    (*s.add(idx), *s.add(idx + 1))
+                    (*s.add(slot_i), *s.add(slot_i + 1))
                 };
-                idx += 2;
+                cursor.set_idx(vm, entry_idx + 1);
                 if sk != SmallValue::EMPTY {
                     let kv = vm.unpack_small_value(sk);
                     let vv = vm.unpack_small_value(sv);
-                    vm.call_value(
+                    if let Err(e) = vm.call_value(
                         vm.root_at(saved + 1),
                         vm.root_at(saved + 2),
                         &[vv, kv, vm.root_at(saved)],
-                    )?;
+                    ) {
+                        break Err(e);
+                    }
                 }
-            }
+            };
+            cursor.pop(vm);
             vm.pop_roots(saved);
-            Ok(Value::UNDEFINED)
+            res
         }
         6 => make_iterator_obj(vm, IterKind::MapKeys, this)
             .map_err(|_| vm.make_range_error("Out of memory")),
@@ -764,51 +761,50 @@ pub fn builtin_set_method(
         1 => Ok(Value::from_bool(crate::collection_hash::set_has_refresh(vm, ptr, k))),
         2 => Ok(Value::from_bool(set_delete(vm, ptr, k))),
         3 => {
-            collection_clear(vm, ptr);
+            collection_clear(vm, ptr).map_err(|_| vm.make_range_error("Out of memory"))?;
             Ok(Value::UNDEFINED)
         }
         4 => {
-            // forEach(cb, thisArg)
+            // forEach(cb, thisArg) — GC-visible native cursor with tombstone-chain resolution
+            // @ref LLP 0036#22-native-cursors — Set.prototype.forEach cursor
+            crate::iter_ops::ensure_iter_obj_shape(vm);
+            if !crate::proxy::is_callable(vm, k) {
+                return Err(vm.make_type_error("Set.prototype.forEach callback is not a function"));
+            }
             let saved = vm.push_root(this);
             vm.push_root(k);
             vm.push_root(this_arg);
-            let mut idx = 0usize;
-            let mut last_epoch =
-                unsafe { (*(vm.heap.ptr_to_raw(ptr) as *const CollectionCell)).clear_epoch };
-            loop {
-                let col = vm.root_at(saved).as_ptr().unwrap();
-                let (entries, cur_epoch) = unsafe {
-                    let c = &*(vm.heap.ptr_to_raw(col) as *const CollectionCell);
-                    (c.entries, c.clear_epoch)
-                };
-                if cur_epoch != last_epoch {
-                    idx = 0;
-                    last_epoch = cur_epoch;
-                }
+            let cursor = super::ActiveCollCursor::push(vm, ptr);
+            let res: Result<Value, Value> = loop {
+                let (entries, entry_idx) = cursor.resolve(vm);
                 if entries.is_null() {
-                    break;
+                    break Ok(Value::UNDEFINED);
                 }
                 let raw = vm.heap.ptr_to_raw(entries);
                 let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
-                if idx >= len {
-                    break;
+                let slot_i = entry_idx as usize;
+                if slot_i >= len {
+                    break Ok(Value::UNDEFINED);
                 }
                 let sv = unsafe {
                     *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
-                        .add(idx)
+                        .add(slot_i)
                 };
-                idx += 1;
+                cursor.set_idx(vm, entry_idx + 1);
                 if sv != SmallValue::EMPTY {
                     let vv = vm.unpack_small_value(sv);
-                    vm.call_value(
+                    if let Err(e) = vm.call_value(
                         vm.root_at(saved + 1),
                         vm.root_at(saved + 2),
                         &[vv, vv, vm.root_at(saved)],
-                    )?;
+                    ) {
+                        break Err(e);
+                    }
                 }
-            }
+            };
+            cursor.pop(vm);
             vm.pop_roots(saved);
-            Ok(Value::UNDEFINED)
+            res
         }
         5 => make_iterator_obj(vm, IterKind::SetValues, this)
             .map_err(|_| vm.make_range_error("Out of memory")),

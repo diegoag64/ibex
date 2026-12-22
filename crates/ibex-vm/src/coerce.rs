@@ -121,6 +121,52 @@ pub fn to_primitive(vm: &mut Vm, val: Value, hint: PrimHint) -> Result<Value, Va
     Err(vm.make_type_error("Cannot convert object to primitive value"))
 }
 
+// @ref LLP 0007.018#2.3 — borrow ASCII for ToNumber. Latin-1 and UTF-16
+// still use the same conversion as the rest of the runtime.
+#[inline]
+fn number_from_string(vm: &Vm, value: Value) -> f64 {
+    debug_assert!(value.is_string());
+    let ptr = value.as_ptr().unwrap();
+    // SAFETY: the primitive string is live in this VM. Parsing cannot
+    // call guest code or collect, and the view never escapes.
+    let (bytes, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
+    if !wide {
+        if let Some(number) = short_integer(bytes) {
+            return number;
+        }
+        if bytes.is_ascii() {
+            // SAFETY: every ASCII byte is valid UTF-8.
+            return js_str_to_f64(unsafe { std::str::from_utf8_unchecked(bytes) });
+        }
+    }
+    // SAFETY: the same live primitive string, without any intervening collection.
+    let owned = unsafe { heap_string_to_rust(&vm.heap, ptr) };
+    js_str_to_f64(&owned)
+}
+
+// Fifteen decimal digits fit exactly in a binary64 significand. Negate
+// after conversion so a spelling such as "-000" produces negative zero.
+#[inline]
+fn short_integer(bytes: &[u8]) -> Option<f64> {
+    let (negative, digits) = match bytes {
+        [b'-', digits @ ..] => (true, digits),
+        [b'+', digits @ ..] => (false, digits),
+        _ => (false, bytes),
+    };
+    if !(1..=15).contains(&digits.len()) {
+        return None;
+    }
+    let mut value = 0u64;
+    for &digit in digits {
+        let digit = digit.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        value = value * 10 + u64::from(digit);
+    }
+    Some(if negative { -(value as f64) } else { value as f64 })
+}
+
 /// ECMA-262 `ToNumber(argument)`.
 pub fn to_number(vm: &mut Vm, val: Value) -> Result<f64, Value> {
     if let Some(n) = val.as_f64() {
@@ -136,8 +182,7 @@ pub fn to_number(vm: &mut Vm, val: Value) -> Result<f64, Value> {
         return Ok(if b { 1.0 } else { 0.0 });
     }
     if val.is_string() {
-        let s = unsafe { heap_string_to_rust(&vm.heap, val.as_ptr().unwrap()) };
-        return Ok(js_str_to_f64(&s));
+        return Ok(number_from_string(vm, val));
     }
     if val.is_symbol() {
         return Err(vm.make_type_error("Cannot convert a Symbol value to a number"));
@@ -284,23 +329,33 @@ pub fn js_add(vm: &mut Vm, a: Value, b: Value) -> Result<Value, Value> {
 /// Dispatch all numeric binary operators (`-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `>>>`, `AddN`)
 /// with full `ToNumeric` (`ToPrimitive`) and BigInt semantics.
 pub fn js_num_binop(vm: &mut Vm, op: u32, a: Value, b: Value) -> Result<Value, Value> {
-    let saved = vm.push_root(a);
-    vm.push_root(b);
-    let na = match to_numeric(vm, vm.root_at(saved)) {
-        Ok(v) => v,
-        Err(e) => {
-            vm.pop_roots(saved);
-            return Err(e);
-        }
+    // Both conversions are pure and cannot collect. Keep the rooted
+    // left-to-right path for any operand that may call guest code or throw.
+    let (na, nb) = if (a.is_string() || a.is_number()) && (b.is_string() || b.is_number()) {
+        let convert = |val: Value| {
+            NumericVal::Number(val.as_f64().unwrap_or_else(|| number_from_string(vm, val)))
+        };
+        (convert(a), convert(b))
+    } else {
+        let saved = vm.push_root(a);
+        vm.push_root(b);
+        let na = match to_numeric(vm, vm.root_at(saved)) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        };
+        let nb = match to_numeric(vm, vm.root_at(saved + 1)) {
+            Ok(v) => v,
+            Err(e) => {
+                vm.pop_roots(saved);
+                return Err(e);
+            }
+        };
+        vm.pop_roots(saved);
+        (na, nb)
     };
-    let nb = match to_numeric(vm, vm.root_at(saved + 1)) {
-        Ok(v) => v,
-        Err(e) => {
-            vm.pop_roots(saved);
-            return Err(e);
-        }
-    };
-    vm.pop_roots(saved);
 
     match (na, nb) {
         (NumericVal::Number(x), NumericVal::Number(y)) => {

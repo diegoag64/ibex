@@ -8,7 +8,8 @@ use ibex_vm::builtin_ids::BuiltinId;
 pub(crate) struct Scan {
     pub header: u32,
     pub test: u32,
-    pub call: u32,
+    pub helper: ibex_vm::jit_rt::JitHelperId,
+    pub operand: u32,
     pub layout: u64,
     pub names: u32,
     pub outputs: u32,
@@ -20,9 +21,15 @@ pub(crate) fn select(
     code: &[DecodedInst],
     sampled_pc: Option<u32>,
     view: ModuleView<'_>,
+    allow_regexp: bool,
     emit: impl Fn(Scan) -> Option<CompiledCode>,
 ) -> Option<Vec<Option<Region>>> {
-    if std::env::var_os("IBEX_JIT_NO_REGEXP_SCAN").is_some() {
+    if let Some(pc) = sampled_pc
+        && let Some(scan) = super::string_fold::select(code, pc, view)
+    {
+        return Some(vec![None, Some((pc, emit(scan)?))]);
+    }
+    if !allow_regexp || std::env::var_os("IBEX_JIT_NO_REGEXP_SCAN").is_some() {
         return None;
     }
     let candidate = |body: &[DecodedInst]| {
@@ -39,7 +46,7 @@ pub(crate) fn select(
             }
             // Direct inputs or two captures, optionally with a string literal.
             // IncDec replaces a move, a literal and BigIntStep.
-            for distance in [7, 9, 10, 11, 12] {
+            for distance in [7, 8, 9, 10, 11, 12] {
                 if let Some(start) = end.checked_sub(distance)
                     && code[start].pc == target
                 {
@@ -189,6 +196,30 @@ fn replace_inputs(reads: &[DecodedInst], call: Op, index: u8, limit: u8) -> Opti
         return None;
     }
     let literal = u16::try_from(sid).ok()?.checked_add(1)?;
+    // Direct inputs may still have a separate method read.
+    let method = |m: &DecodedInst| match m.op {
+        Op::GetById { dst, obj, atom, .. } if dst == callee && obj == limit => Some(atom),
+        _ => None,
+    };
+    let direct = |e: &DecodedInst, result, recv, arg, atom| {
+        let Op::GetByVal { dst, obj, key } = e.op else {
+            return None;
+        };
+        if dst != limit || key != index || arg != literal_reg {
+            return None;
+        }
+        Some(Inputs {
+            dst: result,
+            array: obj,
+            recv,
+            arg,
+            captured: None,
+            source: 0,
+            slot: 0,
+            atom,
+            literal,
+        })
+    };
     match (reads, call) {
         (
             [e],
@@ -200,30 +231,17 @@ fn replace_inputs(reads: &[DecodedInst], call: Op, index: u8, limit: u8) -> Opti
                 atom,
                 ..
             },
-        ) if obj == limit && a1 == literal_reg => {
-            let Op::GetByVal {
-                dst: text,
-                obj: list,
-                key,
-            } = e.op
-            else {
-                return None;
-            };
-            if text != limit || key != index {
-                return None;
-            }
-            Some(Inputs {
+        ) if obj == limit => direct(e, dst, a0, a1, atom),
+        (
+            [e, m],
+            Op::CallThis2 {
                 dst,
-                array: list,
-                recv: a0,
-                arg: a1,
-                captured: None,
-                source: 0,
-                slot: 0,
-                atom,
-                literal,
-            })
-        }
+                callee: f,
+                this_r,
+                a0,
+                a1,
+            },
+        ) if this_r == limit && f == callee => direct(e, dst, a0, a1, method(m)?),
         (
             [a, e, m, r],
             Op::CallThis2 {
@@ -234,21 +252,11 @@ fn replace_inputs(reads: &[DecodedInst], call: Op, index: u8, limit: u8) -> Opti
                 a1,
             },
         ) if this_r == limit && f == callee && a1 == literal_reg => {
-            let Op::GetById {
-                dst: fun,
-                obj,
-                atom,
-                ..
-            } = m.op
-            else {
-                return None;
-            };
+            let atom = method(m)?;
             let Op::LoadCell { dst: tmp, cell } = r.op else {
                 return None;
             };
-            if fun != f
-                || obj != limit
-                || tmp != a0
+            if tmp != a0
                 || e.op
                     != (Op::GetByVal {
                         dst: limit,
@@ -352,9 +360,10 @@ fn one(view: ModuleView<'_>, body: &[DecodedInst]) -> Option<Scan> {
     if captured.is_some_and(|tmp| used.contains(tmp)) {
         return None;
     }
-    // IncDec leaves the method temporary alone. Carry this bit separately
-    // from the two-bit input source and the full-width array slot.
-    let flags = source | (u8::from(compact) << 7);
+    // IncDec preserves the method register. An explicit GetById writes
+    // it even when the array and RegExp come from direct registers.
+    let explicit = matches!(call.op, Op::CallThis2 { .. });
+    let flags = source | (u8::from(explicit) << 6) | (u8::from(compact) << 7);
     let outputs = u32::from_le_bytes([dst, captured.unwrap_or(0), flags, slot]);
     let [lo, hi] = count.to_le_bytes();
     let layout = u64::from_le_bytes([index, array, recv, limit, callee, arg, lo, hi]);
@@ -363,7 +372,8 @@ fn one(view: ModuleView<'_>, body: &[DecodedInst]) -> Option<Scan> {
     Some(Scan {
         header: header.pc as u32,
         test: test.pc as u32,
-        call: call.pc as u32,
+        helper: ibex_vm::jit_rt::JitHelperId::RegExpScan,
+        operand: call.pc as u32,
         layout,
         names,
         outputs,
@@ -388,6 +398,13 @@ mod tests {
                 if (r.test(miss) || miss.match(r) || miss.replace(r,"!") !== miss) throw 1;
                 if (!r.test(s) || s.match(r)[0] !== "AbcZ" || s.replace(r,"!") !== lead + "!") throw 2;
                 if (!p.test(lead + "#q7") || p.test(lead + "#x7")) throw 3;
+                // Exercise each lane with trailing input, including a full
+                // group of false candidates before the last matching lane.
+                const tail = "a".repeat(17);
+                if (r.exec(s + tail).index !== i || r.test(miss + tail)) throw 4;
+                const pairs = "aB".repeat(i), tag = /@a[0-9]/i;
+                if (r.exec(pairs + "AbcZ" + tail).index !== 2 * i) throw 5;
+                if (tag.test("`A7".repeat(i + 8)) || !tag.test(lead + "@A7" + tail)) throw 6;
                 sum += r.exec(s).index;
             }
             globalThis.result = sum;
@@ -641,7 +658,19 @@ mod tests {
                 r = /x/; a = [];
                 return n;
             }
-            globalThis.result = setup();
+            // Read-only captures occupy direct registers, but the
+            // compiler still emits GetById followed by CallThis2.
+            function immutable() {
+                var r = /^q*|q*$/gu, a = new Array(32).fill("a‰😀q");
+                function walk() {
+                    for (var i = 0; i < 32; i++) a[i].replace(r, "");
+                    return i;
+                }
+                walk(); // Reach the second-call compilation threshold.
+                r.lastIndex = 99;
+                return walk() + r.lastIndex;
+            }
+            globalThis.result = setup() + immutable();
             "#,
             &CompileOptions::default(),
         )
@@ -658,7 +687,7 @@ mod tests {
                 install_runtime_jit(&mut vm, CompileConfig::default(), 2);
             }
             vm.run_module(bytes.clone()).unwrap();
-            assert_eq!(vm.get_global("result").as_f64(), Some(256.0));
+            assert_eq!(vm.get_global("result").as_f64(), Some(288.0));
             if jit {
                 let table = vm.modules[0].jit_loops.as_ref().unwrap();
                 assert_eq!(
@@ -666,12 +695,39 @@ mod tests {
                         .iter()
                         .filter(|e| e.entry.is_some() && e.misses == 0)
                         .count(),
-                    2
+                    3
                 );
             }
             vm.fuel_spent()
         };
         assert_eq!(run(false), run(true));
+    }
+
+    #[test]
+    fn explicit_replace_resumes_before_a_custom_method() {
+        compare_refill(
+            r#"
+            function setup() {
+                var r = /^q*|q*$/gu, a = ["q", "é", "q", "q"];
+                function walk() {
+                    for (var i = 0; i < 4; i++) a[i].replace(r, "");
+                    return i;
+                }
+                print(walk());
+                a[2] = {replace(rx, sub) {
+                    print(rx === r, rx.lastIndex, sub === "");
+                    rx.lastIndex = 11;
+                    a[3] = {replace(rx) { print(rx.lastIndex); }};
+                }};
+                r.lastIndex = 42;
+                print(walk(), r.lastIndex);
+            }
+            setup();
+            "#,
+            Some(false),
+            2,
+            4096,
+        );
     }
 
     #[test]

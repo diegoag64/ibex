@@ -7,12 +7,7 @@ mod whole;
 use super::*;
 use crate::hir::{HirInst, InstId};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Operation {
-    Add,
-    Sub,
-    Mul,
-}
+pub(super) use crate::arch::composition::{Operation, operation};
 
 #[derive(Clone, Copy, Debug)]
 struct Step {
@@ -323,37 +318,6 @@ fn sample(vm: &Vm, module: u32, h: &HirFunction, ins: &[InstId], single: bool) -
         path,
         steps,
         scalar: scalar?,
-    })
-}
-
-pub(super) fn operation(
-    vm: &Vm,
-    module: u32,
-    shape: u32,
-    tail: &[u8],
-    pair: bool,
-) -> Option<Operation> {
-    let m = vm.modules.get(module as usize)?;
-    let body = decode_all(tail).ok()?;
-    let width = if pair { 4 } else { 3 };
-    for j in 0..3 {
-        let Op::GetById { atom, obj: 0, .. } = body.get(j * width)?.op else {
-            return None;
-        };
-        let key = *m.mod_str_atoms.get(atom as usize)?;
-        let prop = vm.shapes.lookup(shape, key)?;
-        if key == u32::MAX || prop.slot != j as u32 || prop.attrs != ibex_vm::shape::PROP_DEFAULT {
-            return None;
-        }
-    }
-    if pair && !matches!(body.get(1)?.op, Op::GetById { obj: 1, .. }) {
-        return None;
-    }
-    Some(match body.get(width - 2)?.op {
-        Op::Add { b, .. } if pair || b == 1 => Operation::Add,
-        Op::Sub { b, .. } if pair || b == 1 => Operation::Sub,
-        Op::Mul { b, .. } if pair || b == 1 => Operation::Mul,
-        _ => return None,
     })
 }
 

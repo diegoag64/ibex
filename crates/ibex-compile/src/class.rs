@@ -514,8 +514,11 @@ impl<'a> Lower<'_, '_, 'a> {
             self.release(elem_mark);
         }
 
-        // 6. Bind class identifier before static initializers run.
-        if let Some(binding) = &class.id {
+        // 6. Named expressions have only an inner binding. Class declarations already
+        // expose the inner name to their methods and initializers through ClassCtor.
+        if class.r#type == ClassType::ClassExpression
+            && let Some(binding) = &class.id
+        {
             self.init_binding(binding.symbol_id.get(), binding.name.as_str(), dst)?;
         }
 
@@ -581,6 +584,14 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
                 _ => {}
             }
+        }
+
+        // @ref LLP 0001#35-typescript-frontend-and-aot-compiler-ibex-compile — callbacks
+        // outside the class still see the TDZ if a static initializer throws.
+        if class.r#type == ClassType::ClassDeclaration
+            && let Some(binding) = &class.id
+        {
+            self.init_binding(binding.symbol_id.get(), binding.name.as_str(), dst)?;
         }
 
         let _ = has_heritage;

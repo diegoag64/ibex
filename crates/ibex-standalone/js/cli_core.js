@@ -15,6 +15,7 @@ export function init(host, standalone, buffers, createEvents) {
     else byteWaterMark = value;
   }
   function waterMark(stream, options, side, objectMode) {
+    if (options === defaults) return getDefaultHighWaterMark(objectMode);
     const key = stream instanceof Duplex && options.highWaterMark == null ? side + "HighWaterMark" : "highWaterMark";
     const n = options[key] ?? getDefaultHighWaterMark(objectMode);
     if (!Number.isInteger(n) || n < 0)
@@ -63,8 +64,8 @@ export function init(host, standalone, buffers, createEvents) {
   }
   // @ref LLP 0019.003#47-node-and-web-streams — use the bytes of a view, including its offset.
   function streamBytes(chunk, enc) {
-    if (Buffer.isBuffer(chunk)) return chunk;
     if (typeof chunk === "string") return Buffer.from(chunk, enc);
+    if (Buffer.isBuffer(chunk)) return chunk;
     if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     throw handle._ctx.argumentTypeError("chunk","string or an instance of Buffer, TypedArray, or DataView",chunk);
   }
@@ -109,8 +110,16 @@ export function init(host, standalone, buffers, createEvents) {
       try { s._construct(done); } catch (error) { done(error); }
     });
   }
+  // @ref LLP 0019.003#47-node-and-web-streams — the public constructors
+  // initialize their actual receiver, including legacy .call subclasses.
+  // Missing options have no inherited hooks. Never pass this object to user code.
+  const defaults = Object.create(null);
   const readBuffer = Symbol("readableBuffer");
-  function initReadable(s, options = {}) {
+  function setupReadable(s, options) {
+    Stream.call(s,options);
+    initReadable(s,options ?? defaults);
+  }
+  function initReadable(s, options) {
     s._readEncoding = options.defaultEncoding == null ? "utf8" : writeEncoding(options.defaultEncoding);
     s._syncRead = !(s instanceof Transform);
     s._encoding = null;
@@ -133,7 +142,6 @@ export function init(host, standalone, buffers, createEvents) {
       modules["node:stream"].addAbortSignal(options.signal,s);
   }
   class ReadableImpl extends Stream {
-    constructor(options) { super(options); initReadable(this, options); }
     get readableEnded() { return !!this._readableEnded; }
     set readableEnded(value) { this._readableEnded = value; }
     get destroyed() { return !!this._destroyed; }
@@ -246,7 +254,7 @@ export function init(host, standalone, buffers, createEvents) {
       this.readableFlowing = !this._readableListening;
       if (!this._resumeScheduled) {
         this._resumeScheduled = true;
-        proc.nextTick(() => {
+        streamTick(() => {
           if (!this._reading) this.read(0);
           this._resumeScheduled = false;
           this.emit("resume");
@@ -264,7 +272,7 @@ export function init(host, standalone, buffers, createEvents) {
       if (!immediate && this._emittedReadable) return;
       this._emittedReadable = true;
       if (immediate) this._emitReadable();
-      else proc.nextTick(() => this._emitReadable());
+      else streamTick(() => this._emitReadable());
     }
     _emitReadable() {
       if (this.destroyed || this.errored) return;
@@ -279,7 +287,7 @@ export function init(host, standalone, buffers, createEvents) {
     _scheduleEnd() {
       if (this.readableEnded || this._endScheduled) return;
       this._endScheduled = true;
-      proc.nextTick(() => {
+      streamTick(() => {
         this._endScheduled = false;
         if (this.errored || this._closeEmitted || this.readableEnded || this.readableLength) return;
         this.readable = false;
@@ -515,8 +523,9 @@ export function init(host, standalone, buffers, createEvents) {
     }
   }
   function Readable(options) {
-    if (!new.target && this instanceof Readable) { Stream.call(this,options); initReadable(this, options); return this; }
-    return Reflect.construct(ReadableImpl, [options], new.target || Readable);
+    if (!new.target && !(this instanceof Readable)) return new Readable(options);
+    setupReadable(this,options);
+    return this;
   }
   Object.setPrototypeOf(Readable, Stream);
   Readable.prototype = ReadableImpl.prototype;
@@ -548,7 +557,11 @@ export function init(host, standalone, buffers, createEvents) {
       cb(err) { for (const entry of entries) if (entry.callback) entry.callback(err); },
     };
   }
-  function initWritable(s, opts = {}) {
+  function setupWritable(s, options) {
+    Stream.call(s,options);
+    initWritable(s,options ?? defaults);
+  }
+  function initWritable(s, opts) {
     s._writes = [];
     s.writableLength = s.writableCorked = 0;
     s._writeObjectMode = !!opts.objectMode || (s instanceof Duplex && !!opts.writableObjectMode);
@@ -580,7 +593,7 @@ export function init(host, standalone, buffers, createEvents) {
         s._onDestroyed = null;
         cb(error);
       }
-      proc.nextTick(() => {
+      streamTick(() => {
         if (error && !s._writeErrorEmitted) {
           s._writeErrorEmitted = true;
           s.emit("error", error);
@@ -588,7 +601,7 @@ export function init(host, standalone, buffers, createEvents) {
         if (s._emitClose) {
           s._closeEmitted = true;
           s.emit("close");
-        }
+        } else handle._ctx.silentClose?.(s);
       });
     };
     if (!s._destroy) return finish(err ?? null);
@@ -718,7 +731,6 @@ export function init(host, standalone, buffers, createEvents) {
     get writableBuffer() { return this._writes.map(writeEntry); }
     get writableFinished() { return !!this._writableFinished; }
     set writableFinished(value) { this._writableFinished = value; }
-    constructor(opts) { super(opts); initWritable(this, opts); }
     get writable() { return !this.destroyed && !this.writableEnded && !this.errored; }
     get writableAborted() { return !!(this.destroyed || this.errored) && !this.writableFinished; }
     _destroy(err, done) { done(err); }
@@ -743,28 +755,35 @@ export function init(host, standalone, buffers, createEvents) {
       }
       if (chunk === null)
         throw Object.assign(new TypeError("May not write null values to stream"), {code:"ERR_STREAM_NULL_VALUES"});
-      if (!this.writableObjectMode) enc ||= this._defaultEncoding;
-      if (enc && (enc !== "buffer" || typeof chunk === "string") && !Buffer.isEncoding(enc)) writeEncoding(enc);
-      if (!this.writableObjectMode && (this._decodeStrings || typeof chunk !== "string")) {
+      const objects = this.writableObjectMode;
+      if (!objects) enc ||= this._defaultEncoding;
+      if (enc && enc !== "utf8" && (enc !== "buffer" || typeof chunk === "string") && !Buffer.isEncoding(enc)) writeEncoding(enc);
+      if (!objects && (this._decodeStrings || typeof chunk !== "string")) {
         chunk = streamBytes(chunk, enc);
         enc = "buffer";
       }
-      const len = this.writableObjectMode ? 1 : chunk.length;
-      this._writes.push({chunk, enc, cb, len});
+      const len = objects ? 1 : chunk.length;
       this.writableLength += len;
-      this._pumpWrites();
+      this._pumpWrites(false,{chunk, enc, cb, len});
       // A synchronous write may already have returned all capacity.
       const ready = !this.writableLength || this.writableLength < this.writableHighWaterMark;
       if (!ready) this.writableNeedDrain = true;
       return ready && !this.destroyed && !this.errored;
     }
-    _pumpWrites(batchOnly = false) {
+    _pumpWrites(batchOnly = false, item) {
       if (this._writing || this._flushingWrites || this._constructing || this._opening ||
-          this.destroyed || this.errored || this.writableCorked || this.writableFinished) return;
+          this.destroyed || this.errored || this.writableCorked || this.writableFinished) {
+        if (item) this._writes.push(item);
+        return;
+      }
       this._flushingWrites = true;
       try {
-        // A synchronous writer releases its slot immediately. Drain in
-        // this turn without growing the JS stack for each pending write.
+        if (item && (this._writes.length || this._writev && !this._write)) this._writes.push(item);
+        else if (item) {
+          dispatchWrite(this,item);
+          if (this._writing) return;
+        }
+        // Drain synchronous completions iteratively, including reentrant writes.
         while (this._writes.length && !this.writableCorked && !this.destroyed && !this.errored) {
           dispatchWrite(this,nextWrite(this));
           if (this._writing) return;
@@ -806,10 +825,10 @@ export function init(host, standalone, buffers, createEvents) {
       return this;
     }
   }
-  // Older stream subclasses initialize the emitter with Writable.call(this).
   function Writable(options) {
-    if (!new.target && this instanceof Writable) { Stream.call(this,options); initWritable(this, options); return this; }
-    return Reflect.construct(WritableImpl, [options], new.target || Writable);
+    if (!new.target && !(this instanceof Writable)) return new Writable(options);
+    setupWritable(this,options);
+    return this;
   }
   Object.setPrototypeOf(Writable, Stream);
   Writable.prototype = WritableImpl.prototype;
@@ -826,10 +845,12 @@ export function init(host, standalone, buffers, createEvents) {
         || (this === Writable && value instanceof Duplex);
     },
   });
-  // @ref LLP 0019.003#47-node-and-web-streams — initialize each half exactly once,
-  // including for legacy subclasses that call Duplex.call(this, options).
+  // @ref LLP 0019.003#47-node-and-web-streams — initialize each half exactly once.
   function initDuplex(s, opts) {
-    initWritable(s, opts);
+    Stream.call(s,opts);
+    opts ??= defaults;
+    initReadable(s,opts);
+    initWritable(s,opts);
     s.allowHalfOpen = opts.allowHalfOpen !== false;
     s._canWrite = opts.writable !== false;
     if (!s._canWrite) s.writableEnded = s.writableFinished = true;
@@ -840,15 +861,11 @@ export function init(host, standalone, buffers, createEvents) {
     if (opts.signal !== undefined) modules["node:stream"].addAbortSignal(opts.signal,s);
   }
   function Duplex(opts) {
-    if (!new.target && this instanceof Duplex) {
-      Readable.call(this, opts);
-      initDuplex(this, opts ?? {});
-      return this;
-    }
-    return Reflect.construct(DuplexImpl, [opts], new.target || Duplex);
+    if (!new.target && !(this instanceof Duplex)) return new Duplex(opts);
+    initDuplex(this,opts);
+    return this;
   }
   class DuplexImpl extends Readable {
-    constructor(opts = {}) { super(opts); initDuplex(this, opts); }
     destroy(err, cb) {
       this.readable = false;
       this[readBuffer].length = this.readableLength = 0;
@@ -868,11 +885,6 @@ export function init(host, standalone, buffers, createEvents) {
     Object.defineProperty(Duplex.prototype, method, Object.getOwnPropertyDescriptor(Writable.prototype, method));
 
   class TransformImpl extends Duplex {
-    constructor(opts = {}) {
-      super(opts);
-      if (opts.transform) this._transform = opts.transform;
-      if (opts.flush) this._flush = opts.flush;
-    }
     _transform(chunk, enc, done) {
       throw Object.assign(new Error("The _transform() method is not implemented"), {code:"ERR_METHOD_NOT_IMPLEMENTED"});
     }
@@ -907,21 +919,22 @@ export function init(host, standalone, buffers, createEvents) {
       else flush();
     }
   }
+  function initTransform(s,opts) {
+    initDuplex(s,opts);
+    if (opts?.transform) s._transform = opts.transform;
+    if (opts?.flush) s._flush = opts.flush;
+    return s;
+  }
   function Transform(opts) {
-    if (!new.target && this instanceof Transform) {
-      opts ??= {};
-      Duplex.call(this, opts);
-      if (opts.transform) this._transform = opts.transform;
-      if (opts.flush) this._flush = opts.flush;
-      return this;
-    }
-    return Reflect.construct(TransformImpl, [opts], new.target || Transform);
+    if (!new.target && !(this instanceof Transform)) return new Transform(opts);
+    return initTransform(this,opts);
   }
   Object.setPrototypeOf(Transform, Duplex);
   Transform.prototype = TransformImpl.prototype;
   Object.defineProperty(Transform.prototype, "constructor", {value:Transform});
   function PassThrough(opts) {
-    return Reflect.construct(TransformImpl, [opts], new.target || PassThrough);
+    if (!new.target && !(this instanceof PassThrough)) return new PassThrough(opts);
+    return initTransform(this,opts);
   }
   Object.setPrototypeOf(PassThrough, Transform);
   PassThrough.prototype = Object.create(Transform.prototype, {
@@ -1232,15 +1245,44 @@ export function init(host, standalone, buffers, createEvents) {
     if (exiting) return;
     // @ref LLP 0019.003#46-test-runner — report a thrown assertion while
     // the originating async context is still active, as for timers.
-    ticks.push({ fn:handle._ctx.captureTick?.(fn,args) || turn(fn), args });
+    // @ref LLP 0019.003#4-scheduling — untracked ticks share the drain's
+    // error boundary. Captured tasks report throws inside their own context.
+    const captured = handle._ctx.captureTick?.(fn,args);
+    if (captured) ticks.push(captured);
+    else if (standalone && !args.length) ticks.push(fn);
+    else ticks.push({fn,args});
   };
+  const applyTick = Reflect.apply;
+  const builtinTick = proc.nextTick;
+  // @ref LLP 0019.003#4-scheduling — internal stream callbacks have no
+  // arguments. Keep every tick in the same FIFO, including when the app
+  // replaces nextTick or enables context tracking in a stream listener.
+  function streamTick(fn) {
+    const enqueue = proc.nextTick;
+    if (enqueue === builtinTick && standalone && !exiting) {
+      ticks.push(handle._ctx.captureTick?.(fn,[]) || fn);
+    } else Reflect.apply(enqueue,proc,[fn]);
+  }
   function drainTicks(afterJobs = false) {
     // Destroy hooks can themselves schedule ticks and microtasks.
     if (!ticks.length && !(afterJobs && handle._ctx.flushAsyncDestroy?.())) return false;
     while (ticks.length !== 0) {
       const batch = ticks;
       ticks = [];
-      for (const { fn, args } of batch) fn(...args);
+      for (let i = 0; i < batch.length; i++) {
+        const tick = batch[i];
+        if (typeof tick === "function") {
+          try { tick(); } catch (err) { uncaught(err); }
+        } else {
+          const fn = tick.fn;
+          if (!tick.args) fn();
+          else if (!standalone) fn(...tick.args);
+          else {
+            try { applyTick(fn,undefined,tick.args); }
+            catch (err) { uncaught(err); }
+          }
+        }
+      }
     }
     return true;
   }
@@ -1425,8 +1467,12 @@ export function init(host, standalone, buffers, createEvents) {
       ticks.push({fn:uncaught,args:[err,"unhandledRejection"]});
     }]);
   }
-  function turn(fn) {
+  function turn(fn, noArgs = false) {
     if (!standalone) return fn;
+    if (noArgs) return () => {
+      try { return fn(); }
+      catch (err) { uncaught(err); }
+    };
     return function (...args) {
       try { return Reflect.apply(fn,this,args); }
       catch (err) { uncaught(err); }
@@ -1440,7 +1486,7 @@ export function init(host, standalone, buffers, createEvents) {
     _ctx: {
       Buffer, EventEmitter, iterateEvents, Stream, Readable, Writable, proc, normEnc, turn, uncaught,
       getOsInfo: () => osInfo, activeChildren, modules, closeStream, standalone, envHandler, expandDrivePath,
-      bindBuiltin, syncBuiltinESMExports,
+      bindBuiltin, syncBuiltinESMExports, setupReadable, setupWritable, initTransform, encodeString:buffers.encodeString,
       untransferable: buffers.attach(host, proc, modules, () => handle._ctx.pendingDeprecation),
       // @ref LLP 0019.003#32-binary-data — ask the view itself without reading a user tag or constructor.
       viewType: Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get,

@@ -1,12 +1,14 @@
 //! ES2025 `Set.prototype` set-algebra methods (`union`, `intersection`, `difference`,
 //! `symmetricDifference`, `isSubsetOf`, `isSupersetOf`, `isDisjointFrom`) with full
-//! ECMA-262 `GetSetRecord` Set-like protocol and a rooted `(clear_epoch, idx)` entry cursor.
+//! ECMA-262 `GetSetRecord` Set-like protocol and a GC-visible `ActiveCollCursor` entry cursor.
 //!
 //! @ref LLP 0034#21-link-by-use-placement-subsystemhooks----aot-size-trimming--exact-vm-wiring — Set.prototype ES2025 methods
 
 use crate::collections::collections_builtins::iter_close_abrupt;
 use crate::coerce::to_number;
-use crate::collections::{alloc_collection, collection_size, set_add, set_delete, set_has};
+use crate::collections::{
+    ActiveCollCursor, alloc_collection, collection_size, set_add, set_delete, set_has,
+};
 use crate::object::get_prop_result;
 use crate::string::value_to_bool;
 use crate::proxy::is_callable;
@@ -186,49 +188,28 @@ fn clone_set(vm: &mut Vm, src_set_root: usize) -> Result<HeapPtr32, Value> {
     Ok(out)
 }
 
-/// Entry cursor over a rooted `Set`, matching `Set.prototype.forEach`: the collection is re-read
-/// from its root on every step (user callbacks may move it), and `clear()` restarts the walk.
-struct SetCursor {
-    root: usize,
-    idx: usize,
-    epoch: u32,
-}
-
-impl SetCursor {
-    fn new(vm: &Vm, root: usize) -> Self {
-        let col = vm.root_at(root).as_ptr().unwrap();
-        let epoch =
-            unsafe { (*(vm.heap.ptr_to_raw(col) as *const ibex_heap::CollectionCell)).clear_epoch };
-        Self { root, idx: 0, epoch }
-    }
-}
-
+/// Next live element under a GC-visible native cursor, matching `Set.prototype.forEach`: user
+/// callbacks may grow, compact or clear the set between steps.
+///
+/// @ref LLP 0036#22-native-cursors — Set-method cursors are registered with the collector
 #[inline]
-fn next_set_cursor_elem(vm: &mut Vm, cursor: &mut SetCursor) -> Result<Option<Value>, Value> {
+fn next_set_cursor_elem(vm: &mut Vm, cursor: &ActiveCollCursor) -> Result<Option<Value>, Value> {
     let mut skips = 0u32;
     loop {
-        let col = vm.root_at(cursor.root).as_ptr().unwrap();
-        let (entries, cur_epoch) = unsafe {
-            let c = &*(vm.heap.ptr_to_raw(col) as *const ibex_heap::CollectionCell);
-            (c.entries, c.clear_epoch)
-        };
-        if cur_epoch != cursor.epoch {
-            cursor.idx = 0;
-            cursor.epoch = cur_epoch;
-        }
+        let (entries, entry_idx) = cursor.resolve(vm);
         if entries.is_null() {
             return Ok(None);
         }
         let raw = vm.heap.ptr_to_raw(entries);
         let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
-        if cursor.idx >= len {
+        let i = entry_idx as usize;
+        if i >= len {
             return Ok(None);
         }
         let sv = unsafe {
-            *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
-                .add(cursor.idx)
+            *(raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue).add(i)
         };
-        cursor.idx += 1;
+        cursor.set_idx(vm, entry_idx + 1);
         if sv != SmallValue::EMPTY {
             return Ok(Some(vm.unpack_small_value(sv)));
         }
@@ -315,9 +296,9 @@ pub fn builtin_set_es2025(
             let r_res = vm.push_root(Value::from_object(res_set));
             let this_size = collection_size(vm, vm.root_at(saved).as_ptr().unwrap()) as f64;
             if this_size <= other_size {
-                let mut cursor = SetCursor::new(vm, saved);
+                let cursor = ActiveCollCursor::push(vm, vm.root_at(saved).as_ptr().unwrap());
                 let r: Result<Value, Value> = loop {
-                    let elem = match next_set_cursor_elem(vm, &mut cursor) {
+                    let elem = match next_set_cursor_elem(vm, &cursor) {
                         Ok(Some(v)) => v,
                         Ok(None) => break Ok(vm.root_at(r_res)),
                         Err(e) => break Err(e),
@@ -343,6 +324,7 @@ pub fn builtin_set_es2025(
                     }
                     vm.pop_roots(r_el);
                 };
+                cursor.pop(vm);
                 r
             } else {
                 let (it, nxt) =
@@ -395,9 +377,9 @@ pub fn builtin_set_es2025(
             let r_res = vm.push_root(Value::from_object(res_set));
             let this_size = collection_size(vm, vm.root_at(saved).as_ptr().unwrap()) as f64;
             if this_size <= other_size {
-                let mut cursor = SetCursor::new(vm, r_res);
+                let cursor = ActiveCollCursor::push(vm, vm.root_at(r_res).as_ptr().unwrap());
                 let r: Result<Value, Value> = loop {
-                    let elem = match next_set_cursor_elem(vm, &mut cursor) {
+                    let elem = match next_set_cursor_elem(vm, &cursor) {
                         Ok(Some(v)) => v,
                         Ok(None) => break Ok(vm.root_at(r_res)),
                         Err(e) => break Err(e),
@@ -420,6 +402,7 @@ pub fn builtin_set_es2025(
                     }
                     vm.pop_roots(r_el);
                 };
+                cursor.pop(vm);
                 r
             } else {
                 let (it, nxt) =
@@ -508,9 +491,9 @@ pub fn builtin_set_es2025(
             if this_size > other_size {
                 Ok(Value::FALSE)
             } else {
-                let mut cursor = SetCursor::new(vm, saved);
+                let cursor = ActiveCollCursor::push(vm, vm.root_at(saved).as_ptr().unwrap());
                 let r: Result<Value, Value> = loop {
-                    let elem = match next_set_cursor_elem(vm, &mut cursor) {
+                    let elem = match next_set_cursor_elem(vm, &cursor) {
                         Ok(Some(v)) => v,
                         Ok(None) => break Ok(Value::TRUE),
                         Err(e) => break Err(e),
@@ -524,6 +507,7 @@ pub fn builtin_set_es2025(
                         break Ok(Value::FALSE);
                     }
                 };
+                cursor.pop(vm);
                 r
             }
         }
@@ -574,9 +558,9 @@ pub fn builtin_set_es2025(
         SET_OP_IS_DISJOINT_FROM => {
             let this_size = collection_size(vm, vm.root_at(saved).as_ptr().unwrap()) as f64;
             if this_size <= other_size {
-                let mut cursor = SetCursor::new(vm, saved);
+                let cursor = ActiveCollCursor::push(vm, vm.root_at(saved).as_ptr().unwrap());
                 let r: Result<Value, Value> = loop {
-                    let elem = match next_set_cursor_elem(vm, &mut cursor) {
+                    let elem = match next_set_cursor_elem(vm, &cursor) {
                         Ok(Some(v)) => v,
                         Ok(None) => break Ok(Value::TRUE),
                         Err(e) => break Err(e),
@@ -590,6 +574,7 @@ pub fn builtin_set_es2025(
                         break Ok(Value::FALSE);
                     }
                 };
+                cursor.pop(vm);
                 r
             } else {
                 let (it, nxt) =

@@ -9,6 +9,7 @@ pub(super) enum Right {
     Import,
     Read,
     Write,
+    LockDir,
 }
 pub(super) struct Grant {
     name: PathBuf,
@@ -18,11 +19,20 @@ pub(super) struct Grant {
     dir: File,
     #[cfg(unix)]
     identity: Arc<std::sync::Mutex<Option<File>>>,
+    #[cfg(target_os = "macos")]
+    parents: unix::Parents,
 }
 
 pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
-    let mut result = PathBuf::new();
-    for component in std::env::current_dir()?.join(path).components() {
+    let joined;
+    let path = if path.is_absolute() {
+        path
+    } else {
+        joined = std::env::current_dir()?.join(path);
+        &joined
+    };
+    let mut result = PathBuf::with_capacity(path.as_os_str().len());
+    for component in path.components() {
         match component {
             Component::ParentDir => {
                 result.pop();
@@ -114,6 +124,20 @@ impl Policy {
             })
             .max_by_key(|g| g.name.as_os_str().len())
     }
+    // @ref LLP 0019.004#where-module-loading-stops — Oxc checks the directory
+    // above node_modules before looking for the package. Infer search prefixes
+    // from the grant names alone. Never stat a parent or infer a sibling.
+    #[cfg(feature = "builder")]
+    pub(super) fn module_search_prefix(&self, path: &Path) -> bool {
+        self.paths.iter().any(|grant| {
+            grant.tree
+                && grant.right == Right::Import
+                && grant.name.strip_prefix(path).is_ok_and(|tail| {
+                    !tail.as_os_str().is_empty()
+                        && (tail.starts_with("node_modules") || path.ends_with("node_modules"))
+                })
+        })
+    }
     #[cfg(feature = "builder")]
     pub(crate) fn can_load(&self, path: &Path) -> bool {
         absolute(path).is_ok_and(|name| {
@@ -152,6 +176,21 @@ impl Policy {
             }
         })
     }
+    // @ref LLP 0019.004#5-where-to-enforce — a metadata-only operation ends
+    // at the descriptor-relative lookup. Never reopen its name to use the data.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metadata(&self, path: &str) -> io::Result<libc::stat> {
+        let name = absolute(Path::new(path))?;
+        let grant = self
+            .find(&name, Right::Read)
+            .ok_or_else(|| self.deny("fs.read", path))?;
+        match grant.resolve(&name, unix::Request::Metadata) {
+            Ok(unix::Resolved::Metadata(st)) => Ok(st),
+            Err(e) if e.kind() != DENIED => Err(e),
+            _ => Err(self.deny("fs.read", path)),
+        }
+    }
+
     #[cfg(not(unix))]
     pub(crate) fn open(&self, path: &str, _: i32, _: u32) -> io::Result<File> {
         Err(self.deny("fs.access", path))
@@ -243,7 +282,7 @@ mod unix {
     fn c(name: &OsStr) -> io::Result<CString> {
         CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
     }
-    fn stat(dir: &File, name: &CString) -> io::Result<libc::stat> {
+    fn stat(dir: &File, name: &std::ffi::CStr) -> io::Result<libc::stat> {
         let mut st = std::mem::MaybeUninit::uninit();
         // SAFETY: initialized only on success. Do not follow a final symlink.
         if unsafe {
@@ -309,6 +348,102 @@ mod unix {
         let meta = file.metadata()?;
         Ok((meta.dev(), meta.ino()))
     }
+    // @ref LLP 0019.004#5-where-to-enforce — retain only intermediate
+    // directories of a read tree. Every traversal still starts at its root.
+    #[cfg(target_os = "macos")]
+    #[derive(Default)]
+    pub(super) struct Parents(std::sync::Mutex<Vec<(Directory, Arc<File>)>>);
+
+    #[cfg(target_os = "macos")]
+    #[derive(PartialEq)]
+    struct Directory {
+        inode: u64,
+        changed: (i64, i64),
+        mode: libc::mode_t,
+        user: libc::uid_t,
+        group: libc::gid_t,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Parents {
+        fn get(&self, dir: &File, leaf: &CString, st: &libc::stat) -> io::Result<Arc<File>> {
+            // A fresh no-follow lookup established type and device. Reject
+            // stale handles on replacement or metadata (including ACL) changes.
+            // The next lookup checks search permission on this directory.
+            let key = Directory {
+                inode: st.st_ino,
+                changed: (st.st_ctime, st.st_ctime_nsec),
+                mode: st.st_mode,
+                // SAFETY: these calls take no arguments and cannot fail.
+                user: unsafe { libc::geteuid() },
+                group: unsafe { libc::getegid() },
+            };
+            {
+                let parents = self.0.lock().map_err(|_| DENIED)?;
+                if let Some((_, file)) = parents.iter().find(|p| p.0 == key) {
+                    return Ok(file.clone());
+                }
+            }
+            let file = Arc::new(at(dir, leaf, libc::O_DIRECTORY, 0)?);
+            if id(&file)? != (st.st_dev as u64, key.inode) {
+                return Err(DENIED.into());
+            }
+            let mut parents = self.0.lock().map_err(|_| DENIED)?;
+            if parents.len() == 8 {
+                parents.remove(0);
+            }
+            parents.push((key, file.clone()));
+            Ok(file)
+        }
+    }
+
+    pub(super) enum Request {
+        Open(i32, u32),
+        #[cfg(target_os = "macos")]
+        Metadata,
+    }
+    pub(super) enum Resolved {
+        Open(File, PathBuf),
+        #[cfg(target_os = "macos")]
+        Metadata(libc::stat),
+    }
+
+    // @ref LLP 0019.004#4-what-a-grant-buys — a lock names one slot in
+    // a pinned parent. Never re-resolve that parent or follow the leaf.
+    impl Policy {
+        fn lock_slot(&self, path: &str) -> io::Result<(&File, CString)> {
+            let name = absolute(Path::new(path))?;
+            let grant = self
+                .find(&name, Right::LockDir)
+                .ok_or_else(|| self.deny("fs.lockDir", path))?;
+            Ok((&grant.dir, c(grant.name.file_name().ok_or(DENIED)?)?))
+        }
+        pub(crate) fn create_lock_dir(&self, path: &str, mode: u32) -> io::Result<()> {
+            let (dir, leaf) = self.lock_slot(path)?;
+            // SAFETY: the parent and single NUL-terminated component stay live.
+            if unsafe { libc::mkdirat(dir.as_raw_fd(), leaf.as_ptr(), (mode & 0o700) as _) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        pub(crate) fn remove_lock_dir(&self, path: &str) -> io::Result<()> {
+            let (dir, leaf) = self.lock_slot(path)?;
+            // SAFETY: AT_REMOVEDIR can only remove the named empty directory.
+            if unsafe { libc::unlinkat(dir.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        pub(crate) fn open_lock_dir(&self, path: &str) -> io::Result<File> {
+            let (dir, leaf) = self.lock_slot(path)?;
+            let file = at(dir, &leaf, libc::O_DIRECTORY, 0)?;
+            if id(&file)?.0 != id(dir)?.0 {
+                return Err(DENIED.into());
+            }
+            Ok(file)
+        }
+    }
+
     impl Grant {
         #[cfg(feature = "builder")]
         pub(super) fn share_binding(&mut self, old: &Self) -> io::Result<()> {
@@ -359,6 +494,8 @@ mod unix {
                     tree,
                     right: self.right,
                     dir: self.dir.try_clone()?,
+                    #[cfg(target_os = "macos")]
+                    parents: Default::default(),
                     identity: self.identity.clone(),
                 });
             }
@@ -382,6 +519,7 @@ mod unix {
             } else {
                 let leaf = c(name.file_name().ok_or(DENIED)?)?;
                 match stat(&dir, &leaf) {
+                    Ok(_) if right == Right::LockDir => return Err(DENIED.into()),
                     Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFREG => {
                         let file = at(
                             &dir,
@@ -409,6 +547,8 @@ mod unix {
                 tree,
                 right,
                 dir,
+                #[cfg(target_os = "macos")]
+                parents: Default::default(),
                 identity: Arc::new(std::sync::Mutex::new(identity)),
             })
         }
@@ -418,11 +558,31 @@ mod unix {
             flags: i32,
             mode: u32,
         ) -> io::Result<(File, PathBuf)> {
+            match self.resolve(name, Request::Open(flags, mode))? {
+                Resolved::Open(file, path) => Ok((file, path)),
+                #[cfg(target_os = "macos")]
+                Resolved::Metadata(_) => Err(DENIED.into()),
+            }
+        }
+
+        pub(super) fn resolve(&self, name: &Path, request: Request) -> io::Result<Resolved> {
+            let (flags, mode) = match request {
+                Request::Open(flags, mode) => (flags, mode),
+                #[cfg(target_os = "macos")]
+                Request::Metadata => (libc::O_RDONLY, 0),
+            };
             let dev = id(&self.dir)?.0;
             let mut resolved = name.to_owned();
-            let mut pinned = self.identity.lock().map_err(|_| DENIED)?;
+            // @ref LLP 0019.004#5-where-to-enforce — only exact grants bind
+            // a leaf across opens. Keep that lock through exclusive creation.
+            let mut pinned = (!self.tree)
+                .then(|| self.identity.lock().map_err(|_| DENIED))
+                .transpose()?;
             'resolve: for _ in 0..32 {
-                let mut dir = self.dir.try_clone()?;
+                let mut child;
+                #[cfg(target_os = "macos")]
+                let mut parent;
+                let mut dir = &self.dir;
                 let mut here = if self.tree {
                     self.name.clone()
                 } else {
@@ -438,15 +598,19 @@ mod unix {
                     {
                         return Err(DENIED.into());
                     }
-                    return Ok((
-                        at(&dir, &c(OsStr::new("."))?, libc::O_DIRECTORY, 0)?,
+                    #[cfg(target_os = "macos")]
+                    if matches!(request, Request::Metadata) {
+                        return stat(dir, c".").map(Resolved::Metadata);
+                    }
+                    return Ok(Resolved::Open(
+                        at(dir, &c(OsStr::new("."))?, libc::O_DIRECTORY, 0)?,
                         resolved,
                     ));
                 }
                 while let Some(Component::Normal(part)) = todo.next() {
                     let leaf = c(part)?;
                     let last = todo.peek().is_none();
-                    let expected = match stat(&dir, &leaf) {
+                    let observed = match stat(dir, &leaf) {
                         Ok(st) => {
                             let kind = st.st_mode & libc::S_IFMT;
                             if kind == libc::S_IFLNK && self.right == Right::Import {
@@ -494,7 +658,18 @@ mod unix {
                             {
                                 return Err(DENIED.into());
                             }
-                            Some((dev, st.st_ino as u64))
+                            #[cfg(target_os = "macos")]
+                            if !last
+                                && kind == libc::S_IFDIR
+                                && self.tree
+                                && self.right == Right::Read
+                            {
+                                parent = self.parents.get(dir, &leaf, &st)?;
+                                dir = &parent;
+                                here.push(part);
+                                continue;
+                            }
+                            Some(st)
                         }
                         Err(e)
                             if last
@@ -505,21 +680,30 @@ mod unix {
                         }
                         Err(e) => return Err(e),
                     };
+                    let expected = observed.as_ref().map(|st| (dev, st.st_ino as u64));
                     if !last {
-                        dir = at(&dir, &leaf, libc::O_DIRECTORY, 0)?;
-                        if Some(id(&dir)?) != expected {
+                        child = at(dir, &leaf, libc::O_DIRECTORY, 0)?;
+                        dir = &child;
+                        if Some(id(dir)?) != expected {
                             return Err(DENIED.into());
                         }
                         here.push(part);
                         continue;
                     }
-                    if !self.tree
-                        && (match pinned.as_ref() {
+                    if let Some(bound) = pinned.as_deref()
+                        && (match bound.as_ref() {
                             Some(file) => Some(id(file)?) != expected,
                             None => expected.is_some(),
                         })
                     {
                         return Err(DENIED.into());
+                    }
+                    // @ref LLP 0019.004#5-where-to-enforce — only return the
+                    // checked observation after the exact-grant identity check.
+                    // Linux retains openat2 for its NO_XDEV mount guarantee.
+                    #[cfg(target_os = "macos")]
+                    if matches!(request, Request::Metadata) {
+                        return Ok(Resolved::Metadata(observed.ok_or(DENIED)?));
                     }
                     let actual = if expected.is_none() {
                         flags | libc::O_EXCL
@@ -528,7 +712,7 @@ mod unix {
                     } else {
                         flags
                     };
-                    let file = at(&dir, &leaf, actual & !libc::O_TRUNC, mode)?;
+                    let file = at(dir, &leaf, actual & !libc::O_TRUNC, mode)?;
                     let meta = file.metadata()?;
                     let identity = (meta.dev(), meta.ino());
                     if meta.dev() != dev
@@ -537,13 +721,15 @@ mod unix {
                     {
                         return Err(DENIED.into());
                     }
-                    if !self.tree && pinned.is_none() {
-                        *pinned = Some(file.try_clone()?)
+                    if let Some(bound) = pinned.as_deref_mut()
+                        && bound.is_none()
+                    {
+                        *bound = Some(file.try_clone()?);
                     }
                     if flags & libc::O_TRUNC != 0 {
                         file.set_len(0)?;
                     }
-                    return Ok((file, resolved));
+                    return Ok(Resolved::Open(file, resolved));
                 }
             }
             Err(DENIED.into())
@@ -584,4 +770,67 @@ pub(crate) fn directory_entries(file: File) -> io::Result<Vec<(String, u8)>> {
         entries.push((name.to_owned(), e.d_type));
     }
     Ok(entries)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn read_tree_rechecks_parents_after_rename_and_mode_changes() {
+    use std::io::Read;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let grant = Grant::pin(root.clone(), true, Right::Read).unwrap();
+    let dir = root.join("parent");
+    let leaf = dir.join("file");
+    let read = || -> io::Result<String> {
+        let (mut file, _) = grant.open(&leaf, libc::O_RDONLY, 0)?;
+        let mut out = String::new();
+        file.read_to_string(&mut out)?;
+        Ok(out)
+    };
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&leaf, "original").unwrap();
+    assert_eq!(read().unwrap(), "original");
+    assert_eq!(read().unwrap(), "original");
+    // Search is still allowed. Dropping read permission must force a reopen.
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o111)).unwrap();
+        assert!(read().is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(read().unwrap(), "original");
+    }
+    let old = root.join("moved");
+    std::fs::rename(&dir, &old).unwrap();
+    assert!(read().is_err());
+    symlink(&old, &dir).unwrap();
+    assert!(read().is_err());
+    std::fs::remove_file(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(&leaf, "replacement").unwrap();
+    assert_eq!(read().unwrap(), "replacement");
+}
+
+// @ref LLP 0019.004#5-where-to-enforce — replacement must not turn
+// a pinned grant into a grant for whatever next occupies its name.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn metadata_checks_pinned_objects_even_when_a_tree_grant_overlaps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("exact");
+    std::fs::write(&file, b"first").unwrap();
+    let policy = Policy {
+        paths: vec![
+            Grant::pin(root.clone(), true, Right::Read).unwrap(),
+            Grant::pin(file.clone(), false, Right::Read).unwrap(),
+        ],
+        ..Default::default()
+    };
+    let name = file.to_str().unwrap();
+    assert_eq!(policy.metadata(name).unwrap().st_size, 5);
+    std::fs::rename(&file, root.join("moved")).unwrap();
+    assert!(matches!(policy.metadata(name), Err(e) if e.kind() == io::ErrorKind::NotFound));
+    std::fs::write(&file, b"new").unwrap();
+    assert!(matches!(policy.metadata(name), Err(e) if e.kind() == DENIED));
 }

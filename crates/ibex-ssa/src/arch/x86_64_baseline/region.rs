@@ -2,6 +2,7 @@
 //! @ref LLP 0032.003#23-selective-same-frame-loop-header-osr-cratesibex-ssasrcosrrs-dispatch_fast_w26c-dispatchc — resume before the first unsupported opcode
 
 use super::*;
+use crate::arch::array_scan::{Scan, select};
 use crate::arch::x86_64_enc::Xmm;
 use ibex_aot::analyze::{RegSet, op_use_def};
 use ibex_heap::ElementsKind;
@@ -35,138 +36,6 @@ pub(crate) use append::prefer_method_scan;
 const INDEX: Gpr = Gpr::R8;
 const LIMIT: Gpr = Gpr::R9;
 const BASES: [Gpr; 2] = [Gpr::R10, Gpr::Rcx];
-
-/// The last two instructions form the sole native backedge. All other
-/// jumps are forward and either remain in the region or leave it.
-struct Scan<'a> {
-    body: &'a [DecodedInst],
-    index: u8,
-    length: u8,
-    array: u8,
-    bases: Vec<u8>,
-    live: Vec<bool>,
-    constant_read: Option<(u8, u16)>,
-}
-
-fn select(body: &[DecodedInst], nregs: u16) -> Option<Scan<'_>> {
-    let n = body.len();
-    if !(6..=64).contains(&n) {
-        return None;
-    }
-    let Op::GetLength {
-        dst: length,
-        obj: array,
-    } = body[0].op
-    else {
-        return None;
-    };
-    let (Op::JLess { a: index, b, .. } | Op::JLessN { a: index, b, .. }) = body[1].op else {
-        return None;
-    };
-    let Op::AddI8N { dst, src, imm: 1 } = body[n - 2].op else {
-        return None;
-    };
-    if b != length || index == length || dst != index || src != index {
-        return None;
-    }
-
-    // Reject paths that cannot reach the backedge without a call or
-    // mutation. They continue in the interpreter at their first instruction.
-    let mut live = vec![false; n];
-    live[n - 2..].fill(true);
-    for i in (0..n - 2).rev() {
-        let op = body[i].op;
-        let target_live = op
-            .jump_target()
-            .filter(|&t| t > body[i].pc)
-            .and_then(|t| body.binary_search_by_key(&t, |d| d.pc).ok())
-            .is_some_and(|j| live[j]);
-        live[i] = match op {
-            Op::Jmp { .. } | Op::Jmp32 { .. } => target_live,
-            Op::JStrictEq { .. }
-            | Op::JStrictNeq { .. }
-            | Op::JNullish { .. }
-            | Op::JNotNullish { .. } => target_live || live[i + 1],
-            Op::JLess { .. } | Op::JLessN { .. } if i == 1 => target_live || live[i + 1],
-            Op::GetLength { .. } if i == 0 => live[i + 1],
-            Op::GetByVal { key, .. } if key == index => live[i + 1],
-            Op::LoadFalse(_)
-            | Op::LoadTrue(_)
-            | Op::LoadNull(_)
-            | Op::LoadUndef(_)
-            | Op::LoadZero(_)
-            | Op::Mov { .. }
-            | Op::GetByIdx { .. } => live[i + 1],
-            _ => false,
-        };
-        if live[i]
-            && op
-                .jump_target()
-                .is_some_and(|pc| pc <= body[i].pc || pc == body[n - 1].pc)
-        {
-            return None;
-        }
-    }
-    if !live[0] {
-        return None;
-    }
-
-    // Only inspect input registers reachable from this header. In particular,
-    // a register initialized by an interpreted arm is not a loop invariant.
-    let mut reachable = vec![false; n];
-    reachable[0] = true;
-    let mut defs = RegSet::EMPTY;
-    for (i, di) in body[..n - 2].iter().enumerate() {
-        live[i] &= reachable[i];
-        if !live[i] {
-            continue;
-        }
-        let (_, written) = op_use_def(di.op, nregs);
-        defs.union_with(written);
-        if !matches!(di.op, Op::Jmp { .. } | Op::Jmp32 { .. }) {
-            reachable[i + 1] = true;
-        }
-        if let Some(pc) = di.op.jump_target()
-            && let Ok(j) = body.binary_search_by_key(&pc, |d| d.pc)
-        {
-            reachable[j] = true;
-        }
-    }
-    if defs.contains(index) || defs.contains(array) || index == array {
-        return None;
-    }
-    defs.insert(index);
-    let mut constant_read = None;
-    let mut bases = Vec::new();
-    for (di, &keep) in body.iter().zip(&live) {
-        if keep
-            && let Op::GetByIdx { obj, idx, .. } = di.op
-            && !defs.contains(obj)
-        {
-            constant_read = Some((obj, idx));
-        }
-        if keep && let Op::GetByVal { obj, .. } = di.op {
-            if defs.contains(obj) {
-                return None;
-            }
-            if !bases.contains(&obj) {
-                bases.push(obj);
-            }
-        }
-    }
-    if bases.is_empty() || bases.len() > BASES.len() {
-        return None;
-    }
-    Some(Scan {
-        body,
-        index,
-        length,
-        array,
-        bases,
-        live,
-        constant_read,
-    })
-}
 
 // Only the shared, non-allocating equality and unpack stubs may run here.
 // The storage pointers remain valid until the fragment returns to dispatch.
@@ -463,7 +332,7 @@ fn emit(mut baseline: Baseline<'_>, id: u32, scan: Scan<'_>) -> Option<CompiledC
 
 type Region = (u32, CompiledCode);
 
-fn compile_regexp(
+fn compile_scan(
     vm: &Vm,
     module: u32,
     id: u32,
@@ -471,7 +340,8 @@ fn compile_regexp(
     sampled_pc: Option<u32>,
     view: ModuleView<'_>,
 ) -> Option<Vec<Option<Region>>> {
-    crate::arch::regexp_scan::select(code, sampled_pc, view, |scan| {
+    let allow_regexp = view.function_meta(id)?.exc_count == 0;
+    crate::arch::regexp_scan::select(code, sampled_pc, view, allow_regexp, |scan| {
         let mut baseline = Baseline::new(vm, module, view);
         baseline.prologue(false, false);
         let mut a = X64Asm::new(&mut baseline.buf);
@@ -479,11 +349,11 @@ fn compile_regexp(
         a.mov_rr(Gpr::Rdi, R_VM);
         a.mov_rr(Gpr::Rsi, R_FP);
         a.mov_ri64(Gpr::Rdx, scan.layout);
-        a.mov_ri32(Gpr::Rcx, scan.call as i32);
+        a.mov_ri32(Gpr::Rcx, scan.operand as i32);
         a.mov_ri32(Gpr::R8, scan.names as i32);
         a.mov_ri32(Gpr::R9, scan.outputs as i32);
         a.mov_rm64(SCR0, R_VM, VM_OFF_JIT_HELPERS as i32);
-        a.mov_rm64(SCR0, SCR0, JitHelperId::RegExpScan as i32 * 8);
+        a.mov_rm64(SCR0, SCR0, scan.helper as i32 * 8);
         a.call_r(SCR0);
         a.test32_rr(SCR0, SCR0);
         a.jcc(Cc::E, miss);
@@ -512,9 +382,7 @@ pub(crate) fn compile(
     {
         return Some(reductions.into());
     }
-    if meta.exc_count == 0
-        && let Some(scans) = compile_regexp(vm, module, id, code, sampled_pc, view)
-    {
+    if let Some(scans) = compile_scan(vm, module, id, code, sampled_pc, view) {
         return Some(scans);
     }
     let scan = compile_loop(vm, module, id, code, sampled_pc, view, &meta);

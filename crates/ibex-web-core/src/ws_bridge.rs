@@ -29,7 +29,8 @@ const OP_WS_HOST_SEND_TEXT: u16 = 205;
 const OP_WS_HOST_SEND_BINARY: u16 = 206;
 const OP_WS_HOST_CLOSE: u16 = 207;
 
-static WEBSOCKET_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/websocket.ibc"));
+static WEBSOCKET_IBC: crate::EmbeddedModule =
+    crate::EmbeddedModule::new(include_bytes!(concat!(env!("OUT_DIR"), "/websocket.ibc")));
 
 /// Structured capability-denial error returned by [`WsHostActions`] capability hooks.
 ///
@@ -425,11 +426,7 @@ pub fn install_websocket_with_options(
     ] {
         def_method(vm, vm.root_at(r_b).as_ptr().unwrap(), name, mod_id, op)?;
     }
-    let ws_bytes = crate::decode_embedded_ibc(WEBSOCKET_IBC)
-        .inspect_err(|_| vm.pop_roots(r_b))?;
-    let ns = vm
-        .run_module(ws_bytes)
-        .inspect_err(|_| vm.pop_roots(r_b))?;
+    let ns = WEBSOCKET_IBC.run(vm).inspect_err(|_| vm.pop_roots(r_b))?;
     let r_ns = vm.push_root(ns);
     let a_init = vm.roots.atoms.intern("init");
     let init_fn = get_prop_by_atom(vm, vm.root_at(r_ns), a_init);

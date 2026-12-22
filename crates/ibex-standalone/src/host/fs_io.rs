@@ -1,5 +1,5 @@
-//! @ref LLP 0019.003#41-file-io — all blocking work runs on owned Rust data.
-//! Synchronous and queued calls share the same operations. No VM pointers cross threads.
+//! @ref LLP 0019.003#41-file-io — shared synchronous and queued file operations.
+//! Only inline calls can borrow a destination. Queued requests own all buffers.
 
 use crate::vfs::EmbeddedVfs;
 use std::fs::{self, File, OpenOptions};
@@ -79,13 +79,17 @@ pub(super) enum Output {
     Path(String),
     File(Descriptor),
     Stat(fs::Metadata, bool),
+    #[cfg(target_os = "macos")]
+    ScopedStat(libc::stat, bool),
     StatFs([u64; 8], bool),
     AssetStat(u64, bool),
+    Names(Vec<String>),
     Entries(Vec<Entry>, bool),
 }
 
-pub(super) enum FileOp {
+pub(super) enum FileOp<'a> {
     Read(usize, Option<u64>),
+    ReadInto(&'a mut [u8], Option<u64>),
     EmptyReadVector,
     ReadAll(bool),
     Write(Vec<u8>, Option<u64>),
@@ -121,8 +125,41 @@ fn timespecs(times: [f64; 2]) -> [libc::timespec; 2] {
     })
 }
 
+fn read_disk(mut file: &File, dest: &mut [u8], pos: Option<u64>) -> io::Result<usize> {
+    match pos {
+        None => file.read(dest),
+        #[cfg(unix)]
+        Some(pos) => std::os::unix::fs::FileExt::read_at(file, dest, pos),
+        #[cfg(windows)]
+        Some(pos) => std::os::windows::fs::FileExt::seek_read(file, dest, pos),
+        #[cfg(not(any(unix, windows)))]
+        Some(_) => Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+
+fn read_all(file: &File, text: bool, fresh: bool) -> io::Result<Output> {
+    const MAX: u64 = i32::MAX as u64;
+    let meta = file.metadata()?;
+    if meta.is_file() && meta.len() > MAX {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    // @ref LLP 0019.003#41-file-io — a caller-owned descriptor may already be at EOF.
+    // File length is only a bounded allocation hint. Keep reading through growth.
+    let hint = if fresh && meta.is_file() {
+        meta.len().min(1024 * 1024) as usize
+    } else {
+        0
+    };
+    let mut bytes = Vec::with_capacity(hint);
+    file.take(MAX + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(Output::Bytes(bytes, text))
+}
+
 impl Descriptor {
-    fn run(&self, op: FileOp) -> io::Result<Output> {
+    fn run(&self, op: FileOp<'_>) -> io::Result<Output> {
         if let Self::Asset { vfs, path, cursor } = self {
             let bytes = vfs.read_file(path).ok_or_else(bad_fd)?;
             let (len, pos, text) = match op {
@@ -147,35 +184,16 @@ impl Descriptor {
         let mut file = file;
         match op {
             FileOp::Stat(big) => return file.metadata().map(|meta| Output::Stat(meta, big)),
-            FileOp::ReadAll(text) => {
-                const MAX: u64 = i32::MAX as u64;
-                let meta = file.metadata()?;
-                if meta.is_file() && meta.len() > MAX {
-                    return Err(io::ErrorKind::FileTooLarge.into());
-                }
-                let mut bytes = Vec::new();
-                file.take(MAX + 1).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > MAX {
-                    return Err(io::ErrorKind::FileTooLarge.into());
-                }
-                return Ok(Output::Bytes(bytes, text));
-            }
+            FileOp::ReadAll(text) => return read_all(file, text, false),
             FileOp::EmptyReadVector => {
                 // Kernels differ on zero iovecs. Preserve the platform error.
                 let _ = file.read_vectored(&mut [])?;
                 return Ok(Output::Bytes(Vec::new(), false));
             }
+            FileOp::ReadInto(bytes, pos) => return read_disk(file, bytes, pos).map(Output::Count),
             FileOp::Read(size, pos) => {
                 let mut bytes = vec![0; size];
-                let count = match pos {
-                    None => file.read(&mut bytes)?,
-                    #[cfg(unix)]
-                    Some(pos) => std::os::unix::fs::FileExt::read_at(file, &mut bytes, pos)?,
-                    #[cfg(windows)]
-                    Some(pos) => std::os::windows::fs::FileExt::seek_read(file, &mut bytes, pos)?,
-                    #[cfg(not(any(unix, windows)))]
-                    Some(_) => return Err(io::ErrorKind::Unsupported.into()),
-                };
+                let count = read_disk(file, &mut bytes, pos)?;
                 bytes.truncate(count);
                 return Ok(Output::Bytes(bytes, false));
             }
@@ -223,8 +241,8 @@ impl Descriptor {
     }
 }
 
-pub(super) enum Operation {
-    Descriptor(Option<Arc<Descriptor>>, FileOp),
+pub(super) enum Operation<'a> {
+    Descriptor(Option<Arc<Descriptor>>, FileOp<'a>),
     Open(i32, u32),
     ReadFile(bool, i32),
     ReadStdin(bool),
@@ -250,9 +268,9 @@ pub(super) enum Operation {
     Readlink,
 }
 
-pub(super) struct Request {
+pub(super) struct Request<'a> {
     pub policy: Option<Arc<crate::capabilities::Policy>>,
-    pub op: Operation,
+    pub op: Operation<'a>,
     pub path: Option<String>,
     pub dest: Option<String>,
     pub syscall: &'static str,
@@ -268,7 +286,7 @@ pub(super) struct Failure {
 
 pub(super) type Completion = Result<Output, Failure>;
 
-impl Request {
+impl Request<'_> {
     pub fn run(self) -> Completion {
         let path = self.path.as_deref().unwrap_or("");
         let dest = self.dest.as_deref().unwrap_or("");
@@ -372,7 +390,7 @@ fn checked_entries(
     Ok(())
 }
 
-impl Operation {
+impl Operation<'_> {
     // @ref LLP 0019.004#5-where-to-enforce — both sync and scheduled operations own the same authority.
     fn checked(
         self,
@@ -396,9 +414,10 @@ impl Operation {
                     let flags = unsafe { libc::fcntl(disk.as_raw_fd(), libc::F_GETFL) };
                     let access = flags & libc::O_ACCMODE;
                     let allowed = match op {
-                        FileOp::Read(..) | FileOp::ReadAll(_) | FileOp::EmptyReadVector => {
-                            access != libc::O_WRONLY
-                        }
+                        FileOp::Read(..)
+                        | FileOp::ReadInto(..)
+                        | FileOp::ReadAll(_)
+                        | FileOp::EmptyReadVector => access != libc::O_WRONLY,
                         FileOp::Write(..)
                         | FileOp::WriteAll(_)
                         | FileOp::Sync(_)
@@ -429,19 +448,49 @@ impl Operation {
             Open(flags, mode) => p
                 .open(path, flags, mode)
                 .map(|f| Output::File(self::Descriptor::Disk(f))),
-            ReadFile(text, flags) => {
-                self::Descriptor::Disk(p.open(path, flags, 0o666)?).run(FileOp::ReadAll(text))
-            }
+            ReadFile(text, flags) => read_all(&p.open(path, flags, 0o666)?, text, true),
             WriteFile(bytes, flags, mode) => {
                 self::Descriptor::Disk(p.open(path, flags, mode)?).run(FileOp::WriteAll(bytes))
             }
+            #[cfg(target_os = "macos")]
+            Exists | Stat { .. } => match p.metadata(path) {
+                Ok(st) => Ok(match self {
+                    Stat { big, .. } => Output::ScopedStat(st, big),
+                    _ => Output::Exists(true),
+                }),
+                Err(e) if matches!(self, Exists) && e.kind() == io::ErrorKind::NotFound => {
+                    Ok(Output::Exists(false))
+                }
+                Err(e) => Err(e),
+            },
+            #[cfg(not(target_os = "macos"))]
             Exists => match read() {
                 Ok(_) => Ok(Output::Exists(true)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Output::Exists(false)),
                 Err(e) => Err(e),
             },
+            #[cfg(not(target_os = "macos"))]
             Stat { big, .. } => Ok(Output::Stat(read()?.metadata()?, big)),
+            // @ref LLP 0019.004#4-what-a-grant-buys — recursive mkdir on an
+            // existing readable directory is a no-op. Never create a component.
+            #[cfg(unix)]
+            Mkdir(true, _) => match p.open(path, libc::O_DIRECTORY, 0) {
+                Ok(_) => Ok(Output::Done),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(p.deny("fs.operation", path)),
+                Err(e) => Err(e),
+            },
+            #[cfg(unix)]
+            Mkdir(false, mode) => p.create_lock_dir(path, mode).map(|_| Output::Done),
+            #[cfg(unix)]
+            Rmdir => p.remove_lock_dir(path).map(|_| Output::Done),
+            #[cfg(unix)]
+            Times(times, true) => self::Descriptor::Disk(p.open_lock_dir(path)?)
+                .run(FileOp::Times(times)),
             Access(0 | 4) => read().map(|_| Output::Done),
+            // @ref LLP 0019.004#4-what-a-grant-buys — check W_OK and R_OK | W_OK
+            // through the same pinned descriptors as a write. No create or truncate.
+            Access(2) => p.open(path, libc::O_WRONLY, 0).map(|_| Output::Done),
+            Access(6) => p.open(path, libc::O_RDWR, 0).map(|_| Output::Done),
             Realpath => {
                 read()?;
                 Ok(Output::Path(
@@ -449,6 +498,16 @@ impl Operation {
                         .to_string_lossy()
                         .into_owned(),
                 ))
+            }
+            #[cfg(unix)]
+            ReadDir(false, false) => {
+                let dir = p.open(path, libc::O_DIRECTORY, 0)?;
+                let mut names: Vec<String> = crate::capabilities::directory_entries(dir)?
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect();
+                names.sort_unstable();
+                Ok(Output::Names(names))
             }
             #[cfg(unix)]
             ReadDir(types, recursive) => {
@@ -499,7 +558,7 @@ impl Operation {
                 }
                 let file = open(path, flags, 0o666)?;
                 *syscall = "read";
-                return Descriptor::Disk(file).run(FileOp::ReadAll(text));
+                return read_all(&file, text, true);
             }
             Self::WriteFile(bytes, flags, mode) => {
                 let file = open(path, flags, mode)?;
@@ -534,6 +593,18 @@ impl Operation {
                 } else if vfs.read_file(path).is_some() {
                     return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
                 } else {
+                    if !types && !recursive {
+                        let mut names = Vec::new();
+                        for item in fs::read_dir(path)? {
+                            let entry = item?;
+                            names.push(
+                                entry.file_name().into_string()
+                                    .unwrap_or_else(|s| s.to_string_lossy().into_owned()),
+                            );
+                        }
+                        names.sort_unstable();
+                        return Ok(Output::Names(names));
+                    }
                     let root = Path::new(path);
                     collect_readdir(root, root, recursive, &mut entries)?;
                 }

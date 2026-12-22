@@ -211,6 +211,9 @@ impl EmbeddedVfs {
     // @ref LLP 0019.004#5-where-to-enforce — a missing asset cannot fall
     // through a virtual directory to a host file having the same name.
     pub(crate) fn shadows(&self, path: &str) -> bool {
+        if self.is_empty() {
+            return false;
+        }
         self.lookup_path(path).is_some_and(|key| {
             Path::new(&key).ancestors().filter_map(Path::to_str)
                 .any(|part| self.files.contains_key(part) || self.dirs.contains(part))

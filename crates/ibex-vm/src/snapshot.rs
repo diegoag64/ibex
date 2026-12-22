@@ -12,7 +12,7 @@ use crate::cap_table::{CapCallback, CapSlot, CapTable};
 use crate::collections::SymbolTable;
 use crate::shape::{PropDesc, SHAPE_FLAG_DICT, Shape, ShapeTable};
 use crate::string::{AtomTable, heap_string_to_rust};
-use crate::vm::{BoundCallback, Intrinsics, IterKind, Vm, VmConfig, VmError};
+use crate::vm::{BoundCallback, Intrinsics, Vm, VmConfig, VmError};
 use ibex_bc::{UpvalDemands, VerifyCache, verify_function_demands_cached, verify_module_header};
 use ibex_heap::{
     ArrayBufferCell, ArrayCell, BigIntCell, BoxedDoubleCell, CellHeader, CellKind, ClosureCell,
@@ -33,7 +33,8 @@ use std::collections::{HashMap, HashSet};
 
 pub const SNAPSHOT_MAGIC: &[u8; 4] = b"IBS0";
 /// @ref LLP 0003#5-relocatable-offset32-snapshots-cratesibex-vmsrcsnapshotrs — include the two Float16Array roots.
-pub const SNAPSHOT_VERSION: u32 = 13;
+/// @ref LLP 0036#23-snapshot-format — v14: Map/Set iterator slot 3 holds the entries cell, and callback tag 6 is gone.
+pub const SNAPSHOT_VERSION: u32 = 14;
 const HEADER_LEN: usize = 16; // 4-byte magic + 4-byte version + 8-byte checksum
 
 /// Fast deterministic 64-bit 4-way word-parallel integrity checksum for IBS0 snapshots.
@@ -246,35 +247,6 @@ fn val_is_host_cap(v: Value) -> bool {
     v.as_host_cap().is_some()
 }
 
-fn iter_kind_to_u8(k: IterKind) -> u8 {
-    match k {
-        IterKind::ArrayValues => 0,
-        IterKind::ArrayKeys => 1,
-        IterKind::ArrayEntries => 2,
-        IterKind::StringChars => 3,
-        IterKind::MapKeys => 4,
-        IterKind::MapValues => 5,
-        IterKind::MapEntries => 6,
-        IterKind::SetValues => 7,
-        IterKind::SetEntries => 8,
-    }
-}
-
-fn iter_kind_from_u8(b: u8) -> Result<IterKind, VmError> {
-    match b {
-        0 => Ok(IterKind::ArrayValues),
-        1 => Ok(IterKind::ArrayKeys),
-        2 => Ok(IterKind::ArrayEntries),
-        3 => Ok(IterKind::StringChars),
-        4 => Ok(IterKind::MapKeys),
-        5 => Ok(IterKind::MapValues),
-        6 => Ok(IterKind::MapEntries),
-        7 => Ok(IterKind::SetValues),
-        8 => Ok(IterKind::SetEntries),
-        _ => Err(VmError::Verify(format!("invalid IBS0 IterKind {b}"))),
-    }
-}
-
 /// Exhaustive layout walk over every persisted value-bearing slot of a live cell.
 /// Rejects snapshots if any cell holds a `HostCap` (including objects, arrays/collections,
 /// closures, upvalue cells, promises, regexps, and host-cap native functions), and collects
@@ -432,7 +404,6 @@ fn scan_live_cells_for_snapshot(
                     || val_is_host_cap(*this_arg)
                     || preset_args.iter().copied().any(val_is_host_cap)
             }
-            BoundCallback::IteratorNext { target, .. } => val_is_host_cap(*target),
         };
         if has_cap {
             return Err(VmError::Verify(
@@ -748,20 +719,6 @@ pub fn save_snapshot_with_prelude_caps(
             BoundCallback::ProxyRevoke { proxy } => {
                 w.u8(5);
                 w.u32(proxy.raw());
-            }
-            BoundCallback::IteratorNext {
-                kind,
-                target,
-                index,
-                clear_epoch,
-                exhausted,
-            } => {
-                w.u8(6);
-                w.u8(iter_kind_to_u8(*kind));
-                w.u64(target.raw());
-                w.u32(*index);
-                w.u32(*clear_epoch);
-                w.u8(u8::from(*exhausted));
             }
         }
     }

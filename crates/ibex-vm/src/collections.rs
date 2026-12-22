@@ -8,10 +8,11 @@ use crate::object::{
     alloc_array, array_get, array_len, array_push, get_prop_result, typed_array_get,
 };
 use crate::string::{heap_string_to_rust, heap_strings_equal, value_to_bool};
-use crate::vm::{BoundCallback, IterKind, Vm};
+use crate::vm::Vm;
 use ibex_heap::{
-    CellHeader, CellKind, CollectionCell, ElementsKind, FLAG_WEAK_ENTRIES, OutOfMemory,
-    SmallValueArrayCell, TypedArrayCell, sv_array_size,
+    CellHeader, CellKind, CollectionCell, ElementsKind, FLAG_COLL_HAS_ITER, FLAG_ENTRIES_TOMBSTONE,
+    FLAG_WEAK_ENTRIES, OutOfMemory, SmallValueArrayCell, TOMBSTONE_KIND_CLEAR,
+    TOMBSTONE_KIND_COMPACT, TOMBSTONE_KIND_GROW, TypedArrayCell, sv_array_size,
 };
 use ibex_value::{HeapPtr32, SmallValue, Value};
 
@@ -108,12 +109,199 @@ pub fn alloc_collection(
         (*c).proto = proto_live;
         (*c).entries = entries_live;
         (*c).props = HeapPtr32::NULL;
-        (*c).clear_epoch = 0;
+        (*c).reserved = 0;
         (*c).hash_table = HeapPtr32::NULL;
         (*c).pad = 0;
         (*c).pad = 0;
     }
     Ok(ptr)
+}
+
+/// RAII guard registering a native collection iteration cursor `(col, cur_entries, entry_idx)`
+/// on `VmRoots::active_coll_cursors` so major GC traces & collapses it and never clears
+/// `FLAG_COLL_HAS_ITER` while a `forEach` or ES2025 `Set` method is active on the Rust stack.
+///
+/// @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — GC-visible native cursor guard
+pub(crate) struct ActiveCollCursor {
+    slot_idx: usize,
+}
+
+impl ActiveCollCursor {
+    pub(crate) fn push(vm: &mut Vm, col_ptr: HeapPtr32) -> Self {
+        mark_collection_iterated(vm, col_ptr);
+        let entries = unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
+        let slot_idx = vm.roots.active_coll_cursors.len();
+        vm.roots.active_coll_cursors.push((col_ptr, entries, 0));
+        Self { slot_idx }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn col(&self, vm: &Vm) -> HeapPtr32 {
+        vm.roots.active_coll_cursors[self.slot_idx].0
+    }
+
+    /// Resolve the cursor against `col.entries` (following any tombstone chain), updating both
+    /// `cur_entries` and `entry_idx` in place, and returning `(col_entries, entry_idx)`.
+    #[inline]
+    pub(crate) fn resolve(&self, vm: &mut Vm) -> (HeapPtr32, u32) {
+        let (col, cur_ent, idx) = vm.roots.active_coll_cursors[self.slot_idx];
+        let (final_ent, new_idx) = resolve_entries_cursor(vm, col, cur_ent, idx);
+        vm.roots.active_coll_cursors[self.slot_idx].1 = final_ent;
+        vm.roots.active_coll_cursors[self.slot_idx].2 = new_idx;
+        (final_ent, new_idx)
+    }
+
+    #[inline]
+    pub(crate) fn set_idx(&self, vm: &mut Vm, next_idx: u32) {
+        vm.roots.active_coll_cursors[self.slot_idx].2 = next_idx;
+    }
+
+    #[inline]
+    pub(crate) fn pop(self, vm: &mut Vm) {
+        debug_assert_eq!(vm.roots.active_coll_cursors.len(), self.slot_idx + 1);
+        vm.roots.active_coll_cursors.truncate(self.slot_idx);
+    }
+}
+
+/// Mark a strong `Map` / `Set` `CollectionCell` as having an active iterator or native cursor.
+#[inline]
+pub(crate) fn mark_collection_iterated(vm: &mut Vm, col_ptr: HeapPtr32) {
+    unsafe {
+        let ch = vm.heap.ptr_to_raw(col_ptr) as *mut CellHeader;
+        if matches!((*ch).kind(), Some(CellKind::Map | CellKind::Set)) {
+            (*ch).meta |= FLAG_COLL_HAS_ITER;
+        }
+    }
+}
+
+/// Resolve a `(cur_entries, entry_idx)` cursor for `col_ptr`, walking any tombstone chain and
+/// shortening a long one for the cursors still behind it. Never allocates on the heap.
+#[inline]
+pub(crate) fn resolve_entries_cursor(
+    vm: &mut Vm,
+    col_ptr: HeapPtr32,
+    cur_entries: HeapPtr32,
+    entry_idx: u32,
+) -> (HeapPtr32, u32) {
+    let col_entries =
+        unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell)).entries };
+    if cur_entries == col_entries {
+        return (col_entries, entry_idx);
+    }
+    if cur_entries.is_null() {
+        // A cursor opened before the entries cell existed held no cell, so a major collection
+        // could not see it and may have cleared the flag. It holds one from here on.
+        if !col_entries.is_null() {
+            unsafe { (*(vm.heap.ptr_to_raw(col_ptr) as *mut CellHeader)).meta |= FLAG_COLL_HAS_ITER };
+        }
+        return (col_entries, 0);
+    }
+    let heap = &mut vm.heap;
+    let base = heap.cage_base();
+    let (resolved, new_idx) = unsafe {
+        ibex_heap::resolve_tombstone_chain_compressing(base, cur_entries, entry_idx, &mut |t, fwd| {
+            heap.write_barrier_sv(t, fwd)
+        })
+    };
+    // Every array a cursor has held was retired into a chain that ends at the live one.
+    debug_assert!(resolved == col_entries, "cursor chain does not reach the collection's entries");
+    if resolved == col_entries { (col_entries, new_idx) } else { (col_entries, 0) }
+}
+
+/// Re-point a built-in Map/Set iterator object's `(slots[3], slots[1])` cursor at its
+/// collection's live entries cell. Never allocates.
+pub(crate) fn resync_iterator_cursor(vm: &mut Vm, iter_ptr: HeapPtr32) {
+    let (target_sv, idx_sv, slot3_sv) = unsafe {
+        let slots = crate::object::object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
+        (slots[0], slots[1], slots[3])
+    };
+    let target = vm.unpack_small_value(target_sv);
+    let Some(col) = target.as_ptr().filter(|_| target.is_object()) else {
+        return;
+    };
+    let kind = unsafe { (*(vm.heap.ptr_to_raw(col) as *const CellHeader)).kind() };
+    if !matches!(kind, Some(CellKind::Map | CellKind::Set)) {
+        return;
+    }
+    let cur_ent = if slot3_sv.tag() == ibex_value::STAG_CELL {
+        slot3_sv.as_ptr().unwrap_or(HeapPtr32::NULL)
+    } else {
+        HeapPtr32::NULL
+    };
+    let idx = idx_sv.as_smi().unwrap_or(0).max(0) as u32;
+    let (entries, new_idx) = resolve_entries_cursor(vm, col, cur_ent, idx);
+    let new_sv = if entries.is_null() {
+        SmallValue::UNDEFINED
+    } else {
+        SmallValue::from_cell(entries)
+    };
+    unsafe {
+        let slots = crate::object::object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
+        slots[1] = SmallValue::from_smi(new_idx as i32).unwrap_or(idx_sv);
+        slots[3] = new_sv;
+    }
+    if !entries.is_null() && new_sv != slot3_sv {
+        vm.heap.write_barrier_sv(iter_ptr, new_sv);
+    }
+}
+
+/// Retire `old_entries` in place as a self-contained traced tombstone `SmallValueArrayCell` pointing
+/// to `new_entries` in `slots[0]`.
+fn retire_entries_as_tombstone(
+    vm: &mut Vm,
+    old_entries: HeapPtr32,
+    new_entries: HeapPtr32,
+    kind: u32,
+    stride: usize,
+) {
+    let fwd_sv = SmallValue::from_cell(new_entries);
+    unsafe {
+        let raw = vm.heap.ptr_to_raw(old_entries);
+        let ea = raw as *mut SmallValueArrayCell;
+        let cap = (*ea).header.extra as usize;
+        let old_len = ((*ea).len as usize).min(cap);
+        let slots = core::slice::from_raw_parts_mut(
+            raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+            cap,
+        );
+        let new_len = if kind == TOMBSTONE_KIND_COMPACT {
+            let entry_count = old_len / stride;
+            let num_words = entry_count.div_ceil(28);
+            if num_words <= 32 {
+                let mut words = [0u32; 32];
+                for e in 0..entry_count {
+                    if slots[e * stride] != SmallValue::EMPTY {
+                        words[e / 28] |= 1u32 << (e % 28);
+                    }
+                }
+                slots[0] = fwd_sv;
+                for (w, &bits) in words.iter().enumerate().take(num_words) {
+                    slots[1 + w] = SmallValue::from_smi(bits as i32).unwrap();
+                }
+            } else {
+                let mut words = vec![0u32; num_words];
+                for e in 0..entry_count {
+                    if slots[e * stride] != SmallValue::EMPTY {
+                        words[e / 28] |= 1u32 << (e % 28);
+                    }
+                }
+                slots[0] = fwd_sv;
+                for (w, &bits) in words.iter().enumerate() {
+                    slots[1 + w] = SmallValue::from_smi(bits as i32).unwrap();
+                }
+            }
+            1 + num_words
+        } else {
+            slots[0] = fwd_sv;
+            1
+        };
+        slots[new_len..cap].fill(SmallValue::EMPTY);
+        (*ea).header.meta |= FLAG_ENTRIES_TOMBSTONE;
+        (*ea).len = new_len as u32;
+        (*ea).pad = kind;
+    }
+    vm.heap.write_barrier_sv(old_entries, fwd_sv);
 }
 
 pub(super) fn ensure_entries_cap(
@@ -123,10 +311,17 @@ pub(super) fn ensure_entries_cap(
 ) -> Result<HeapPtr32, OutOfMemory> {
     let mut scope = vm.root_scope();
     let h_col = scope.root(Value::from_object(col_ptr));
-    let (entries, is_weak) = unsafe {
+    let (entries, is_weak, stride, has_iter, live_count) = unsafe {
         let c = &*(scope.vm_ref().heap.ptr_to_raw(col_ptr) as *const CollectionCell);
-        let w = matches!(c.header.kind(), Some(CellKind::WeakMap | CellKind::WeakSet));
-        (c.entries, w)
+        let kind = c.header.kind();
+        let w = matches!(kind, Some(CellKind::WeakMap | CellKind::WeakSet));
+        let st: u32 = if matches!(kind, Some(CellKind::Map | CellKind::WeakMap)) {
+            2
+        } else {
+            1
+        };
+        let hi = !w && (c.header.flags() & FLAG_COLL_HAS_ITER) != 0;
+        (c.entries, w, st, hi, c.header.extra)
     };
     let (len, cap) = if entries.is_null() {
         (0u32, 0u32)
@@ -140,14 +335,40 @@ pub(super) fn ensure_entries_cap(
         return Ok(entries);
     }
     if is_weak && !entries.is_null() {
-        // Compact before growing; grow only when live entries still fill half the table.
         let col_live = scope.get_ptr(h_col);
         let live = compact_weak_entries(scope.vm(), col_live, entries);
         if live + (need - len) <= cap && live <= cap / 2 {
             return Ok(entries);
         }
     }
-    let new_cap = (cap * 2).max(8).max(need);
+    let add_slots = need.saturating_sub(len).max(stride);
+    let live_slots = live_count.saturating_mul(stride);
+    let should_compact = !is_weak && !entries.is_null() && live_slots.saturating_mul(2) <= cap;
+
+    // Fast path: strong uniterated Map/Set with >= 50% tombstones -> compact IN PLACE (zero alloc)!
+    if should_compact
+        && !has_iter
+        && live_slots.saturating_mul(4) > cap.max(16)
+        && live_slots + add_slots <= cap
+    {
+        let col_live = scope.get_ptr(h_col);
+        let vm = scope.vm();
+        compact_strong_entries_in_place(vm, col_live, entries, stride as usize);
+        return Ok(entries);
+    }
+
+    let new_cap = if should_compact {
+        if live_slots.saturating_mul(4) <= cap && cap > 16 {
+            (live_slots.saturating_mul(2))
+                .max(live_slots + add_slots)
+                .next_power_of_two()
+                .max(8)
+        } else {
+            cap.max(live_slots + add_slots).next_power_of_two().max(8)
+        }
+    } else {
+        (cap * 2).max(8).max(need)
+    };
     let new_entries = scope.vm().alloc_gc(sv_array_size(new_cap))?;
     let col_live = scope.get_ptr(h_col);
     let vm = scope.vm();
@@ -158,31 +379,110 @@ pub(super) fn ensure_entries_cap(
     } else {
         unsafe { (*(vm.heap.ptr_to_raw(old_entries) as *const SmallValueArrayCell)).len }
     };
+    let has_iter_now = !is_weak
+        && unsafe {
+            (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell))
+                .header
+                .flags()
+                & FLAG_COLL_HAS_ITER
+                != 0
+        };
     let flags = if is_weak { FLAG_WEAK_ENTRIES } else { 0 };
     unsafe {
         let dst_raw = vm.heap.ptr_to_raw(new_entries);
         let dst = dst_raw as *mut SmallValueArrayCell;
         (*dst).header = CellHeader::new(CellKind::SmallValueArray, flags, 0, new_cap);
-        (*dst).len = len;
         (*dst).pad = 0;
         let dst_slots = core::slice::from_raw_parts_mut(
             dst_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
             new_cap as usize,
         );
-        if !old_entries.is_null() && len > 0 {
-            let src = vm.heap.ptr_to_raw(old_entries);
-            core::ptr::copy_nonoverlapping(
-                src.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
-                dst_slots.as_mut_ptr(),
+        let kept = if !old_entries.is_null() && len > 0 {
+            let src_raw = vm.heap.ptr_to_raw(old_entries);
+            let src_slots = core::slice::from_raw_parts(
+                src_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
                 len as usize,
             );
-        }
-        dst_slots[len as usize..].fill(SmallValue::EMPTY);
+            if should_compact {
+                let st = stride as usize;
+                let mut w = 0usize;
+                let mut i = 0usize;
+                while i + st <= len as usize {
+                    if src_slots[i] != SmallValue::EMPTY {
+                        dst_slots[w] = src_slots[i];
+                        if st == 2 {
+                            dst_slots[w + 1] = src_slots[i + 1];
+                        }
+                        w += st;
+                    }
+                    i += st;
+                }
+                w
+            } else {
+                core::ptr::copy_nonoverlapping(
+                    src_slots.as_ptr(),
+                    dst_slots.as_mut_ptr(),
+                    len as usize,
+                );
+                len as usize
+            }
+        } else {
+            0
+        };
+        (*dst).len = kept as u32;
+        dst_slots[kept..].fill(SmallValue::EMPTY);
         let c = vm.heap.ptr_to_raw(col_live) as *mut CollectionCell;
         (*c).entries = new_entries;
+        if should_compact {
+            (*c).header.extra = (kept / stride as usize) as u32;
+            (*c).hash_table = HeapPtr32::NULL;
+            (*c).pad = 0;
+        }
     }
     vm.heap.write_barrier_ptr(col_live, new_entries);
+    if has_iter_now && !old_entries.is_null() {
+        let kind = if should_compact {
+            TOMBSTONE_KIND_COMPACT
+        } else {
+            TOMBSTONE_KIND_GROW
+        };
+        retire_entries_as_tombstone(vm, old_entries, new_entries, kind, stride as usize);
+    }
     Ok(new_entries)
+}
+
+fn compact_strong_entries_in_place(
+    vm: &mut Vm,
+    col: HeapPtr32,
+    entries: HeapPtr32,
+    stride: usize,
+) {
+    unsafe {
+        let raw = vm.heap.ptr_to_raw(entries);
+        let ea = raw as *mut SmallValueArrayCell;
+        let len = (*ea).len as usize;
+        let slots = core::slice::from_raw_parts_mut(
+            raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+            len,
+        );
+        let mut kept = 0usize;
+        let mut i = 0usize;
+        while i + stride <= len {
+            if slots[i] != SmallValue::EMPTY {
+                if kept != i {
+                    slots.copy_within(i..i + stride, kept);
+                }
+                kept += stride;
+            }
+            i += stride;
+        }
+        slots[kept..].fill(SmallValue::EMPTY);
+        (*ea).len = kept as u32;
+        let c = vm.heap.ptr_to_raw(col) as *mut CollectionCell;
+        (*c).header.extra = (kept / stride) as u32;
+        (*c).hash_table = HeapPtr32::NULL;
+        (*c).pad = 0;
+    }
 }
 
 pub(super) fn compact_weak_entries(vm: &mut Vm, col: HeapPtr32, entries: HeapPtr32) -> u32 {
@@ -568,13 +868,57 @@ pub fn set_delete(vm: &mut Vm, col_ptr: HeapPtr32, key: Value) -> bool {
     false
 }
 
-pub fn collection_clear(vm: &mut Vm, col_ptr: HeapPtr32) {
+pub fn collection_clear(vm: &mut Vm, col_ptr: HeapPtr32) -> Result<(), OutOfMemory> {
+    let (has_iter, old_cap) = unsafe {
+        let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const CollectionCell);
+        let iterated = matches!(c.header.kind(), Some(CellKind::Map | CellKind::Set))
+            && (c.header.flags() & FLAG_COLL_HAS_ITER) != 0
+            && !c.entries.is_null();
+        let cap = if iterated { (*(vm.heap.ptr_to_raw(c.entries) as *const CellHeader)).extra } else { 0 };
+        (iterated, cap)
+    };
+    if has_iter {
+        let mut scope = vm.root_scope();
+        let h_col = scope.root(Value::from_object(col_ptr));
+        // A small collection that is cleared and refilled keeps its capacity, as the in-place
+        // clear below does; a large one starts over small so the clear releases memory.
+        let cap = old_cap.clamp(8, 64);
+        let new_entries = scope.vm().alloc_gc(sv_array_size(cap))?;
+        let col_live = scope.get_ptr(h_col);
+        let vm = scope.vm();
+        let (old_entries, still_has_iter, stride) = unsafe {
+            let c = vm.heap.ptr_to_raw(col_live) as *mut CollectionCell;
+            let kind = (*c).header.kind().unwrap();
+            let flags = (*c).header.flags();
+            let old = (*c).entries;
+            let dst_raw = vm.heap.ptr_to_raw(new_entries);
+            let dst = dst_raw as *mut SmallValueArrayCell;
+            (*dst).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, cap);
+            (*dst).len = 0;
+            (*dst).pad = 0;
+            core::slice::from_raw_parts_mut(
+                dst_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue,
+                cap as usize,
+            )
+            .fill(SmallValue::EMPTY);
+            (*c).header = CellHeader::new(kind, flags, 0, 0);
+            (*c).entries = new_entries;
+            (*c).hash_table = HeapPtr32::NULL;
+            (*c).pad = 0;
+            let st = if kind == CellKind::Map { 2usize } else { 1usize };
+            (old, (flags & FLAG_COLL_HAS_ITER) != 0, st)
+        };
+        vm.heap.write_barrier_ptr(col_live, new_entries);
+        if still_has_iter && !old_entries.is_null() {
+            retire_entries_as_tombstone(vm, old_entries, new_entries, TOMBSTONE_KIND_CLEAR, stride);
+        }
+        return Ok(());
+    }
     unsafe {
         let c = vm.heap.ptr_to_raw(col_ptr) as *mut CollectionCell;
         let kind = (*c).header.kind().unwrap();
         let flags = (*c).header.flags();
         (*c).header = CellHeader::new(kind, flags, 0, 0);
-        (*c).clear_epoch = (*c).clear_epoch.wrapping_add(1);
         (*c).hash_table = HeapPtr32::NULL;
         (*c).pad = 0;
         let entries = (*c).entries;
@@ -592,278 +936,10 @@ pub fn collection_clear(vm: &mut Vm, col_ptr: HeapPtr32) {
             (*ea).len = 0;
         }
     }
+    Ok(())
 }
 
 pub use crate::iter_ops::{make_iter_result_obj, make_iterator_obj};
-
-/// Legacy step for snapshot-restored `BoundCallback::IteratorNext` iterators.
-pub fn step_iterator(vm: &mut Vm, cb_id: u32) -> Result<Value, Value> {
-    let (kind, target, mut idx, mut iter_epoch, exhausted) =
-        match vm.roots.bound_callbacks[cb_id as usize] {
-            BoundCallback::IteratorNext {
-                kind,
-                target,
-                index,
-                clear_epoch,
-                exhausted,
-            } => (kind, target, index, clear_epoch, exhausted),
-            _ => return Err(vm.make_type_error("Invalid iterator")),
-        };
-    if exhausted {
-        return make_iter_result_obj(vm, Value::UNDEFINED, true);
-    }
-    let saved = vm.push_root(target);
-    let (val, done, next_idx, next_epoch) = match kind {
-        IterKind::ArrayValues | IterKind::ArrayKeys | IterKind::ArrayEntries => {
-            let ta_check = target
-                .as_ptr()
-                .filter(|_| target.is_object())
-                .and_then(|p| {
-                    let hdr = unsafe { *(vm.heap.ptr_to_raw(p) as *const CellHeader) };
-                    (hdr.kind() == Some(CellKind::TypedArray)).then_some(p)
-                });
-            let len = if let Some(ta_ptr) = ta_check {
-                let ta = unsafe { &*(vm.heap.ptr_to_raw(ta_ptr) as *const ibex_heap::TypedArrayCell) };
-                if vm.subsystems.typed_array.is_some_and(|h| (h.is_detached)(vm, ta)) {
-                    vm.pop_roots(saved);
-                    return Err(vm.make_type_error(
-                        "Cannot iterate over a detached or out-of-bounds TypedArray",
-                    ));
-                }
-                vm.subsystems
-                    .typed_array
-                    .map(|h| (h.effective_len)(vm, ta) as u64)
-                    .unwrap_or(0)
-            } else {
-                match crate::array_generic::to_length(vm, target) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        vm.pop_roots(saved);
-                        return Err(e);
-                    }
-                }
-            };
-            if (idx as u64) >= len {
-                (Value::UNDEFINED, true, idx, iter_epoch)
-            } else {
-                // Advance cursor BEFORE any pair/result allocation (safe across major-GC compaction!).
-                if let BoundCallback::IteratorNext { index, .. } =
-                    &mut vm.roots.bound_callbacks[cb_id as usize]
-                {
-                    *index = idx + 1;
-                }
-                let v = match kind {
-                    IterKind::ArrayValues => {
-                        let t = vm.root_at(saved);
-                        match crate::array_generic::elem_get(vm, t, idx as u64) {
-                            Ok(el) => el,
-                            Err(e) => {
-                                vm.pop_roots(saved);
-                                return Err(e);
-                            }
-                        }
-                    }
-                    IterKind::ArrayKeys => Value::from_f64(idx as f64),
-                    IterKind::ArrayEntries => {
-                        let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
-                            .map_err(|_| vm.make_range_error("Out of memory"))?;
-                        let pr = vm.push_root(Value::from_object(pair));
-                        let t = vm.root_at(saved);
-                        let elem = match crate::array_generic::elem_get(vm, t, idx as u64) {
-                            Ok(el) => el,
-                            Err(e) => {
-                                vm.pop_roots(saved);
-                                return Err(e);
-                            }
-                        };
-                        array_push(
-                            vm,
-                            vm.root_at(pr).as_ptr().unwrap(),
-                            Value::from_f64(idx as f64),
-                        )
-                        .map_err(|_| vm.make_range_error("Out of memory"))?;
-                        array_push(vm, vm.root_at(pr).as_ptr().unwrap(), elem)
-                            .map_err(|_| vm.make_range_error("Out of memory"))?;
-                        let res = vm.root_at(pr);
-                        vm.pop_roots(pr);
-                        res
-                    }
-                    _ => Value::UNDEFINED,
-                };
-                let out = make_iter_result_obj(vm, v, false);
-                vm.pop_roots(saved);
-                return out;
-            }
-        }
-        IterKind::StringChars => {
-            let s = unsafe { heap_string_to_rust(&vm.heap, target.as_ptr().unwrap()) };
-            if let Some(ch) = s.chars().nth(idx as usize) {
-                if let BoundCallback::IteratorNext { index, .. } =
-                    &mut vm.roots.bound_callbacks[cb_id as usize]
-                {
-                    *index = idx + 1;
-                }
-                let mut buf = [0u8; 4];
-                let p = vm
-                    .alloc_str(ch.encode_utf8(&mut buf))
-                    .map_err(|_| vm.make_range_error("Out of memory"))?;
-                let out = make_iter_result_obj(vm, Value::from_string(p), false);
-                vm.pop_roots(saved);
-                return out;
-            } else {
-                (Value::UNDEFINED, true, idx, iter_epoch)
-            }
-        }
-        IterKind::MapKeys | IterKind::MapValues | IterKind::MapEntries => {
-            let col = target.as_ptr().unwrap();
-            let (entries, cur_epoch) = unsafe {
-                let c = &*(vm.heap.ptr_to_raw(col) as *const CollectionCell);
-                (c.entries, c.clear_epoch)
-            };
-            if cur_epoch != iter_epoch {
-                idx = 0;
-                iter_epoch = cur_epoch;
-            }
-            let mut i = (idx as usize) * 2;
-            let mut found = None;
-            if !entries.is_null() {
-                let raw = vm.heap.ptr_to_raw(entries);
-                let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
-                let slots = unsafe {
-                    core::slice::from_raw_parts(
-                        raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
-                        len,
-                    )
-                };
-                while i + 2 <= len {
-                    if slots[i] != SmallValue::EMPTY {
-                        found = Some((
-                            vm.unpack_small_value(slots[i]),
-                            vm.unpack_small_value(slots[i + 1]),
-                            (i / 2 + 1) as u32,
-                        ));
-                        break;
-                    }
-                    i += 2;
-                }
-            }
-            match found {
-                None => (Value::UNDEFINED, true, idx, iter_epoch),
-                Some((k, v, ni)) => {
-                    if let BoundCallback::IteratorNext {
-                        index, clear_epoch, ..
-                    } = &mut vm.roots.bound_callbacks[cb_id as usize]
-                    {
-                        *index = ni;
-                        *clear_epoch = iter_epoch;
-                    }
-                    let out_v = match kind {
-                        IterKind::MapKeys => k,
-                        IterKind::MapValues => v,
-                        IterKind::MapEntries => {
-                            let kr = vm.push_root(k);
-                            let vr = vm.push_root(v);
-                            let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
-                                .map_err(|_| vm.make_range_error("Out of memory"))?;
-                            let pr = vm.push_root(Value::from_object(pair));
-                            array_push(vm, vm.root_at(pr).as_ptr().unwrap(), vm.root_at(kr))
-                                .map_err(|_| vm.make_range_error("Out of memory"))?;
-                            array_push(vm, vm.root_at(pr).as_ptr().unwrap(), vm.root_at(vr))
-                                .map_err(|_| vm.make_range_error("Out of memory"))?;
-                            let res = vm.root_at(pr);
-                            vm.pop_roots(kr);
-                            res
-                        }
-                        _ => Value::UNDEFINED,
-                    };
-                    let out = make_iter_result_obj(vm, out_v, false);
-                    vm.pop_roots(saved);
-                    return out;
-                }
-            }
-        }
-        IterKind::SetValues | IterKind::SetEntries => {
-            let col = target.as_ptr().unwrap();
-            let (entries, cur_epoch) = unsafe {
-                let c = &*(vm.heap.ptr_to_raw(col) as *const CollectionCell);
-                (c.entries, c.clear_epoch)
-            };
-            if cur_epoch != iter_epoch {
-                idx = 0;
-                iter_epoch = cur_epoch;
-            }
-            let mut i = idx as usize;
-            let mut found = None;
-            if !entries.is_null() {
-                let raw = vm.heap.ptr_to_raw(entries);
-                let len = unsafe { (*(raw as *const SmallValueArrayCell)).len as usize };
-                let slots = unsafe {
-                    core::slice::from_raw_parts(
-                        raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue,
-                        len,
-                    )
-                };
-                while i < len {
-                    if slots[i] != SmallValue::EMPTY {
-                        found = Some((vm.unpack_small_value(slots[i]), (i + 1) as u32));
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            match found {
-                None => (Value::UNDEFINED, true, idx, iter_epoch),
-                Some((v, ni)) => {
-                    if let BoundCallback::IteratorNext {
-                        index, clear_epoch, ..
-                    } = &mut vm.roots.bound_callbacks[cb_id as usize]
-                    {
-                        *index = ni;
-                        *clear_epoch = iter_epoch;
-                    }
-                    let out_v = if kind == IterKind::SetEntries {
-                        let vr = vm.push_root(v);
-                        let pair = alloc_array(vm, 2, ElementsKind::PackedValues)
-                            .map_err(|_| vm.make_range_error("Out of memory"))?;
-                        let pr = vm.push_root(Value::from_object(pair));
-                        array_push(vm, vm.root_at(pr).as_ptr().unwrap(), vm.root_at(vr))
-                            .map_err(|_| vm.make_range_error("Out of memory"))?;
-                        array_push(vm, vm.root_at(pr).as_ptr().unwrap(), vm.root_at(vr))
-                            .map_err(|_| vm.make_range_error("Out of memory"))?;
-                        let res = vm.root_at(pr);
-                        vm.pop_roots(vr);
-                        res
-                    } else {
-                        v
-                    };
-                    let out = make_iter_result_obj(vm, out_v, false);
-                    vm.pop_roots(saved);
-                    return out;
-                }
-            }
-        }
-    };
-
-    if let BoundCallback::IteratorNext {
-        target: slot_target,
-        index,
-        clear_epoch,
-        exhausted: slot_done,
-        ..
-    } = &mut vm.roots.bound_callbacks[cb_id as usize]
-    {
-        *index = next_idx;
-        *clear_epoch = next_epoch;
-        if done {
-            *slot_done = true;
-            *slot_target = Value::UNDEFINED;
-        }
-    }
-    let out = make_iter_result_obj(vm, val, done);
-    vm.pop_roots(saved);
-    out
-}
-
 
 #[path = "collections_builtins.rs"]
 pub(crate) mod collections_builtins;

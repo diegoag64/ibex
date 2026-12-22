@@ -189,8 +189,8 @@ pub(in super::super) fn compile(
     a.jcc(Cc::A, grow);
     a.jmp(fail);
     a.buf.set_section(Section::Hot);
-    // Successful push is the only visible effect. The inlined guest
-    // conversion owes one entry tick. The native builtins owe none.
+    // Only a successful push commits the conversion and its scan.
+    no_match::charge_miss(&mut a, 2);
     a.dec_m32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
     a.mov_ri64(SCR0, VAL_ETAG_UNDEFINED);
     b.finish(id)
@@ -459,6 +459,7 @@ impl Visitor {
         emit(a, &self.plan, self.args, Some(frame), miss, miss)?;
         a.test32_rr(SCR0, SCR0);
         a.jcc(Cc::E, miss);
+        no_match::charge_miss(a, self.args[2]);
         a.mov_rm32(SCR0, R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32);
         a.sub_ri32(SCR0, 3);
         a.mov_mr32(R_VM, VM_OFF_FUEL_BUDGET_LEFT as i32, SCR0);

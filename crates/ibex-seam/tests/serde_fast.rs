@@ -512,16 +512,15 @@ fn nursery_swar_str_alloc_rollback_and_inline_slot_gc_stress() {
 
     let mut vm = Vm::new(VmConfig::default()).unwrap();
     // Test ASCII & non-ASCII rollback (non-ASCII at start, middle, and last byte) across SWAR chunk boundaries.
-    for len in [
-        0usize, 1, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 255, 512, 1024, 2048,
-    ] {
+    for len in (0usize..=17).chain([31, 32, 33, 63, 64, 65, 255, 512, 1024, 2048]) {
         let ascii: String = (0..len).map(|i| (b'a' + (i % 26) as u8) as char).collect();
         let v_a = to_js(&mut vm, &ascii).unwrap();
         let back_a: String = from_js(&vm, v_a).unwrap();
         assert_eq!(back_a, ascii);
+        assert_eq!(from_js::<&str>(&vm, v_a).unwrap(), ascii);
 
         if len > 0 {
-            for pos in [0, len / 2, len - 1] {
+            for pos in (0..len).filter(|&i| len <= 17 || [0, len / 2, len - 1].contains(&i)) {
                 let mut s = String::with_capacity(len + 4);
                 for i in 0..len {
                     if i == pos {
@@ -533,6 +532,7 @@ fn nursery_swar_str_alloc_rollback_and_inline_slot_gc_stress() {
                 let v_u = to_js(&mut vm, &s).unwrap();
                 let back_u: String = from_js(&vm, v_u).unwrap();
                 assert_eq!(back_u, s);
+                assert!(from_js::<&str>(&vm, v_u).is_err());
             }
         }
     }

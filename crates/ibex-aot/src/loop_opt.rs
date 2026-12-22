@@ -154,8 +154,17 @@ pub fn detect_counted_loops(
                 continue;
             }
         }
-        // Require no internal jump/handler target inside (target ..= inst.pc].
-        if label_pcs.range((target + 1)..=inst.pc).next().is_some() {
+        // Only a guarded call may have a single interior destination, immediately
+        // after its throw. Keep the label in the ordinary bytecode path.
+        let mut interior = label_pcs.range((target + 1)..=inst.pc);
+        if let Some(&ready) = interior.next() {
+            if inc_at_backedge && interior.next().is_none()
+                && let Some(cll) = crate::loop_opt_call::analyze_call_leaf_loop(
+                    body, target, inc_idx, ra, rb, Some(ready),
+                )
+            {
+                out.insert(target, cll);
+            }
             continue;
         }
 
@@ -213,7 +222,7 @@ pub fn detect_counted_loops(
             // Pattern 3b: Single-block counted loop calling an invariant pure-numeric leaf
             // (`Call0..3` or `CallProp0`, e.g. `m-call0`, `m-call1`, `m-call3`, `m-call-method`).
             if let Some(cll) =
-                crate::loop_opt_call::analyze_call_leaf_loop(body, target, inc_idx, ra, rb)
+                crate::loop_opt_call::analyze_call_leaf_loop(body, target, inc_idx, ra, rb, None)
             {
                 out.insert(target, cll);
                 continue;

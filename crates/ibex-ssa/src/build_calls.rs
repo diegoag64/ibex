@@ -4,10 +4,24 @@ use crate::hir::{BlockId, HirFunction, HirOp, IntBinOp, NumBinOp, Repr, ValId, V
 use crate::snapshot::{FeedbackSnapshot, IcHint};
 use ibex_bc::format::ModuleView;
 
+// @ref LLP 0032.003#2.1 — the predicted method can live on a function's
+// property object. Keep the original read, which checks both layouts.
+pub(crate) fn saved_predicate(snap: &FeedbackSnapshot, tail: &[ibex_bc::decode::DecodedInst]) -> bool {
+    use ibex_bc::decode::DecodedOp::{CallThis2, GetById};
+    if snap.mono_callees.is_empty() {
+        return false;
+    }
+    let GetById { dst, obj, .. } = tail[0].op else { return false };
+    tail[1..].iter().take(8).any(|d| {
+        matches!(d.op, CallThis2 { callee, this_r, .. } if callee == dst && this_r == obj)
+            && snap.mono_callees.contains_key(&((d.pc + d.len) as u32))
+    })
+}
+
 // @ref LLP 0032.002#2.4 — a branchy method can repeatedly read and update its own fields.
 pub(crate) fn field_branches(code: &[ibex_bc::decode::DecodedInst]) -> bool {
     use ibex_bc::decode::DecodedOp::*;
-    cfg!(all(feature = "jit", unix, target_arch = "x86_64")) && code.len() <= 72
+    cfg!(all(feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64"))) && code.len() <= 72
         && matches!(code.first().map(|d| d.op), Some(LoadThis(_)))
         && code.iter().filter(|d| matches!(d.op, PutById { .. })).nth(1).is_some()
         && code.iter().filter(|d| matches!(d.op, Gt { .. } | Lt { .. } | Ge { .. } | Le { .. }
@@ -26,11 +40,24 @@ pub(crate) fn conditional_record(insts: &[ibex_bc::decode::DecodedInst]) -> bool
 
 // @ref LLP 0032.002#2.4 — a caller can compute an argument using an inlined
 // numeric method and pass the result through another call to a constructor.
-pub(crate) fn derived_record(hir: &HirFunction, size: u32, helpers: usize, compute: usize) -> bool {
+pub(crate) fn derived_record(
+    hir: &HirFunction, size: u32, helpers: usize, calls: usize, compute: usize,
+) -> bool {
+    let fits = if cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) {
+        // Two property probes can stay in native code on a retry.
+        (2..=3).contains(&calls) && helpers <= calls + 2 && compute >= 2 * calls
+            && helpers == calls + hir.insts.iter()
+                .filter(|i| !i.dead && matches!(i.op, HirOp::GetById { .. })).count()
+    } else {
+        cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+            && (2..=3).contains(&helpers) && compute >= 2 * helpers
+    };
+    fits && size <= 160 && returns_derived_record(hir)
+}
+
+pub(crate) fn returns_derived_record(hir: &HirFunction) -> bool {
     use crate::hir::Terminator;
-    cfg!(all(feature = "jit", unix, target_arch = "x86_64")) && size <= 160
-        && hir.blocks.len() == 1 && !hir.has_exc_handlers && !hir.has_cold_deopt
-        && (2..=3).contains(&helpers) && compute >= 2 * helpers
+    hir.blocks.len() == 1 && !hir.has_exc_handlers && !hir.has_cold_deopt
         && matches!(hir.blocks[0].term, Terminator::Return(v)
             if matches!(&hir.inst(v).op, HirOp::Construct { args, .. }
                 if args.iter().any(|&a| matches!(hir.inst(a).op, HirOp::Call { .. }))))
@@ -38,10 +65,13 @@ pub(crate) fn derived_record(hir: &HirFunction, size: u32, helpers: usize, compu
         && std::env::var_os("IBEX_JIT_NO_DERIVED_RECORD").is_none()
 }
 
-// @ref LLP 0032.002#2.4 — chained two-argument calls in a loop.
+// @ref LLP 0032.002#2.4 — targets with support for chained calls in loops.
+const METHOD_LOOPS: bool = cfg!(all(feature = "jit", unix,
+    any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))));
+
 pub(crate) fn factory_loop(code: &[ibex_bc::decode::DecodedInst]) -> bool {
     use ibex_bc::decode::DecodedOp::CallThis2;
-    cfg!(all(feature = "jit", unix, target_arch = "x86_64")) && code.len() <= 256
+    METHOD_LOOPS && code.len() <= 256
         && code.windows(2).filter(|p| matches!((p[0].op, p[1].op),
             (CallThis2 { dst, .. }, CallThis2 { a0, a1, .. }) if dst == a0 || dst == a1)).nth(1).is_some()
         && code.iter().any(|d| d.op.jump_target().is_some_and(|t| t <= d.pc))
@@ -49,7 +79,9 @@ pub(crate) fn factory_loop(code: &[ibex_bc::decode::DecodedInst]) -> bool {
 }
 
 pub(crate) fn factory_chain(hir: &HirFunction, size: u32) -> bool {
-    cfg!(all(feature = "jit", unix, target_arch = "x86_64")) && size <= 1280
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    if !hir.factory_loop { return false; }
+    METHOD_LOOPS && size <= 1280
         && !hir.has_exc_handlers && nested_calls(hir)
         && std::env::var_os("IBEX_JIT_NO_FACTORY_LOOP").is_none()
 }
@@ -118,8 +150,7 @@ pub(crate) fn load_own_global(
 // justify collecting feedback. The HIR check requires actual direct reads.
 pub(crate) fn repeated_bounds(code: &[ibex_bc::decode::DecodedInst]) -> bool {
     use ibex_bc::decode::DecodedOp::*;
-    cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
-        && code.len() <= 96
+    METHOD_LOOPS && code.len() <= 96
         && code.windows(2).filter(|p| matches!((p[0].op, p[1].op),
             (CallProp0 { dst, .. }, JLess { b, .. }) if b == dst)).nth(1).is_some()
         && code.iter().filter(|d| matches!(d.op, CallProp1 { .. })).nth(1).is_some()
@@ -149,7 +180,9 @@ pub(crate) struct IndexedReceiver {
 
 pub(crate) fn indexed_receiver(code: &[ibex_bc::decode::DecodedInst]) -> Option<IndexedReceiver> {
     use ibex_bc::decode::DecodedOp::*;
-    if !cfg!(all(feature = "jit", unix, target_arch = "x86_64")) || code.len() > 64 {
+    if !cfg!(all(feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))
+        || code.len() > 64
+    {
         return None;
     }
     let (_, p) = code.windows(4).enumerate().find(|&(i, p)| {
@@ -159,7 +192,8 @@ pub(crate) fn indexed_receiver(code: &[ibex_bc::decode::DecodedInst]) -> Option<
             && matches!(p[2].op, JTrue { cond, .. } | JFalse { cond, .. } if cond == dst)
             && (matches!(p[3].op, CallProp0 { obj, .. } | CallProp1 { obj, .. }
                 | CallProp2 { obj, .. } if obj == value)
-                || i > 0 && matches!((code[i - 1].op, p[3].op, code.get(i + 4).map(|d| d.op)),
+                || cfg!(any(target_arch = "x86_64", target_os = "macos")) && i > 0
+                && matches!((code[i - 1].op, p[3].op, code.get(i + 4).map(|d| d.op)),
                     (GetById { dst: s, atom, obj: base, .. }, GetById { dst: d, atom: key, obj: owner, .. },
                      Some(PutByVal { obj, val, .. })) if (s, atom, base, d, val) == (source, key, owner, obj, value))
                 && std::env::var_os("IBEX_JIT_NO_FILTER_ARRAY").is_none())
@@ -442,6 +476,42 @@ pub(crate) fn lower_get_by_val(
     hir.emit(bb, pc, ValueType::ANY_TAGGED, op)
 }
 
+// @ref LLP 0032.003#2.3 — the target can change between lookup and call.
+// Keep the original argument and receiver in the recovery map for coercion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_unary_math(
+    hir: &mut HirFunction,
+    bb: BlockId,
+    pc: u32,
+    callee: ValId,
+    bid: u32,
+    arg: ValId,
+    dst: u8,
+    deopt: u32,
+) -> Option<ValId> {
+    use crate::abi::{BID_MATH_ABS, BID_MATH_FLOOR, BID_MATH_SQRT};
+    let log = cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+        && bid == ibex_vm::builtin_ids::BuiltinId::MathLog as u32
+        && std::env::var_os("IBEX_JIT_NO_ARM_LOG").is_none();
+    if !log && !matches!(bid, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT) {
+        return None;
+    }
+    hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: callee, builtin_id: bid, deopt });
+    let op = if log {
+        let arg = ensure_tagged(hir, bb, pc, arg);
+        HirOp::CallBuiltinOp { bid: bid as u16, args: vec![arg], dst_bc_reg: dst, bc_pc: pc, deopt }
+    } else {
+        let x = unbox_f64(hir, bb, pc, arg, deopt);
+        let op = match bid {
+            BID_MATH_ABS => HirOp::F64Abs(x),
+            BID_MATH_FLOOR => HirOp::F64Floor(x),
+            _ => HirOp::F64Sqrt(x),
+        };
+        HirOp::BoxF64(hir.emit(bb, pc, ValueType::UNBOXED_F64, op))
+    };
+    Some(hir.emit(bb, pc, ValueType::TAGGED_NUMBER, op))
+}
+
 /// Specialize calls to known scalar math builtins.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_lower_known_math_call(
@@ -505,7 +575,12 @@ pub(crate) fn try_lower_known_math_call(
         BID_MATH_POW if raw_args.len() == 2 => {
             if !matches!(hir.inst(raw_args[1]).op, HirOp::ConstF64(b) if f64::from_bits(b) == 2.0) {
                 #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-                if hir.power_calls.len() < 4 {
+                let track = true;
+                #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+                let track = hir.factory_loop;
+                #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64",
+                    all(target_os = "macos", target_arch = "aarch64"))))]
+                if track && hir.power_calls.len() < 4 {
                     hir.power_calls.push(pc);
                 }
                 return None;

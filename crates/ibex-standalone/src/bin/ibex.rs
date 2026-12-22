@@ -18,14 +18,14 @@ unsafe extern "C" {}
 use ibex_aot::{CompileAotOptions, EmitOptions, emit_c_module_with_options, fnv1a64};
 use ibex_compile::{CompileDiagnostic, ModuleFormat};
 use ibex_standalone::bundler::{
-    BundlerMode, CompiledEntry, StubProfile, compile_entry_detailed_with_opts, compile_for_run,
+    BundlerMode, CompiledEntry, StubProfile, compile_for_build, compile_for_run,
     detect_stub_format,
 };
 use ibex_standalone::cli_host::{
     CliHostHandle, install_cli_host_with_profile, proc_ops::restore_tty_on_exit, set_embedded_vfs,
 };
 use ibex_standalone::native_resolver::{
-    CommandOptions, CompiledIbxLeaf, IbxLinkMode, compile_command, compile_inline_source,
+    CommandOptions, IbxLinkMode, compile_command, compile_inline_source,
 };
 use ibex_standalone::stubs_fetch::{host_target_name, run_stubs_command};
 use ibex_standalone::{capabilities as caps, trailer};
@@ -67,12 +67,16 @@ Authority (put these first or immediately after run or build):
   --allow-import=DIR         Load code and package metadata under DIR
   --allow-env=NAME           Copy a named environment value
   --allow-stdin              Read stdin as data
+  --allow-signal-watch       Handle incoming process signals
+  --allow-lock-dir=PATH      Create, timestamp and remove one directory lock
+  --allow-os=NAME            Read release or hostname on macOS and Linux
   --allow-worker             Start workers with the same grants
   --allow-listen=IP:PORT     Bind a TCP listener
   --allow-connect=IP:PORT    Connect to a TCP peer
   --allow-fetch=https://HOST Fetch from an HTTPS origin
   --grants=FILE              Load a version 1 policy instead of individual flags
   --grant-report-fd=N        Write denial events to a private launcher descriptor
+  --grant-report-distinct-fd=N  Group repeated denials on a private descriptor
   --package FILE             Run embedded bytecode without executing the stub
 
 Run Options:
@@ -126,6 +130,7 @@ Build Options:
   --no-emit                  Validate, resolve, and compile without packaging or writing output
   --json                     Emit structured JSON build/check report to stdout
   --aot[=speed|size]         Compile via GNU C11 AOT (auto-selects hot loops on large bundles)
+  --keep-function-source     Include function text for Function.prototype.toString (native bundler)
   --aot-all                  Force full-module AOT even on large bundles (> 256 functions)
   --aot-size                 Implies --aot with -Os and strip
   --aot-leaves-only          Link native `.ibx.ts` C11 leaves with 0 JS functions AOT-compiled
@@ -212,6 +217,7 @@ struct BuildOpts {
     aot_cc: Option<String>,
     emit_c: Option<PathBuf>,
     no_cache: bool,
+    keep_source: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -223,46 +229,6 @@ enum CliCommand {
     Run(Box<RunOpts>),
     Build(Box<BuildOpts>),
     Stubs(Vec<String>),
-}
-
-fn derive_default_build_output(entry: &Path) -> Result<PathBuf, String> {
-    let raw_stem = entry
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("cannot derive output name from {}", entry.display()))?;
-    let name = if matches!(raw_stem, "index" | "main") {
-        entry
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-            .unwrap_or(raw_stem)
-    } else {
-        raw_stem
-    };
-    let derived = PathBuf::from(name);
-    if derived == entry {
-        return Err(format!(
-            "refusing to overwrite input file {}; specify -o <out-bin>",
-            entry.display()
-        ));
-    }
-    if let (Ok(e_canon), Ok(d_canon)) = (fs::canonicalize(entry), fs::canonicalize(&derived))
-        && e_canon == d_canon
-    {
-        return Err(format!(
-            "refusing to overwrite input file {}; specify -o <out-bin>",
-            entry.display()
-        ));
-    }
-    if derived.is_dir() {
-        return Err(format!(
-            "default output path {} is an existing directory; specify -o <out-bin>",
-            derived.display()
-        ));
-    }
-    Ok(derived)
 }
 
 fn parse_run_args(args: &[String]) -> Result<CliCommand, String> {
@@ -471,6 +437,7 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
     let mut aot_cc: Option<String> = None;
     let mut emit_c: Option<PathBuf> = None;
     let mut no_cache = false;
+    let mut keep_source = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -619,6 +586,7 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
             "--no-lockdown" => no_lockdown = true,
             "--no-web" => web_fetch = false,
             "--no-cache" => no_cache = true,
+            "--keep-function-source" => keep_source = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag {flag:?} for `ibex build`"));
             }
@@ -670,6 +638,7 @@ fn parse_build_args(args: &[String]) -> Result<CliCommand, String> {
         aot_cc,
         emit_c,
         no_cache,
+        keep_source,
     })))
 }
 
@@ -764,8 +733,16 @@ fn execute_run(opts: RunOpts, package: bool) -> i32 {
                 } else {
                     StubProfile::Cli
                 };
+                let (bytes, files) = match ibex_standalone::function_text::unpack(data.ibc_bytes) {
+                    Ok(parts) => parts,
+                    Err(e) => {
+                        eprintln!("ibex: {e}");
+                        return EXIT_USAGE_OR_IO;
+                    }
+                };
+                source_files = files;
                 set_embedded_vfs(data.vfs);
-                break 'file (data.ibc_bytes, profile, label);
+                break 'file (bytes, profile, label);
             }
             let metadata = if caps::restricted() {
                 caps::entry_file(requested).and_then(|f| f.metadata())
@@ -1066,13 +1043,14 @@ fn execute_build(opts: BuildOpts, restricted: bool) -> i32 {
     } else {
         IbxLinkMode::Js
     };
-    let compiled = match compile_entry_detailed_with_opts(
+    let compiled = match compile_for_build(
         &opts.entry,
         opts.minify,
         opts.bundler,
         opts.snapshot,
         ibx_mode,
         opts.no_cache,
+        opts.keep_source,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -1217,8 +1195,7 @@ fn execute_build(opts: BuildOpts, restricted: bool) -> i32 {
         };
         let t_aot = Instant::now();
         let final_bytes = match build_aot_cli_binary(
-            &compiled.ibc_bytes,
-            &compiled.ibx_leaves,
+            &compiled,
             &output_path,
             &rt_lib,
             &aot_opts,
@@ -1306,7 +1283,10 @@ fn execute_build(opts: BuildOpts, restricted: bool) -> i32 {
             }
         }
     } else {
-        compiled.ibc_bytes.clone()
+        match ibex_standalone::function_text::pack(&compiled.ibc_bytes, &compiled.source_files) {
+            Ok(payload) => payload.into_owned(),
+            Err(e) => return emit_build_error(json, EXIT_COMPILE_ERROR, &e, &[]),
+        }
     };
 
     let t_pkg = Instant::now();

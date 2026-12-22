@@ -137,7 +137,10 @@ pub(crate) fn is_plain_fast_regexp_replace(vm: &mut Vm, rx: Value) -> bool {
     if frozen
         || proto != vm.roots.intrinsics.regexp_proto
         || !props.is_null()
-        || ((flags & crate::regexp::FLAG_Y) != 0 && last_index.as_smi().is_none())
+        // @ref LLP 0003#2 — even a non-global miss can run guest code
+        // while coercing lastIndex. Only a global replacement resets it first.
+        || ((flags & crate::regexp::FLAG_Y != 0 || flags & crate::regexp::FLAG_G == 0)
+            && last_index.as_smi().is_none())
     {
         return false;
     }
@@ -147,30 +150,18 @@ pub(crate) fn is_plain_fast_regexp_replace(vm: &mut Vm, rx: Value) -> bool {
     refresh_regexp_proto_clean_epoch(vm)
 }
 
-/// Fast-path check: true when `rx` is a native `RegExpCell` with unmodified `prototype`, `flags`,
-/// `exec`, and no auxiliary own properties overriding them.
+// @ref LLP 0003#2 — check descriptors before any observable access to
+// Symbol.match, flags or exec. Getters belong to the ordinary algorithm.
 #[inline]
 fn is_plain_fast_regexp(vm: &mut Vm, rx: Value) -> bool {
     if !crate::regexp_js::is_regexp(vm, rx) {
         return false;
     }
-    let ptr = rx.as_ptr().unwrap();
-    let (proto, props, frozen) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(ptr) as *const RegExpCell);
-        (c.proto, c.props, c.header.is_frozen_cell())
-    };
-    if frozen || proto != vm.roots.intrinsics.regexp_proto || !props.is_null() {
-        return false;
-    }
-    let rp = Value::from_object(proto);
-    let a_exec = vm.roots.atoms.intern("exec");
-    let exec_fn = get_prop_by_atom(vm, rp, a_exec);
-    if !exec_fn.is_object() {
-        return false;
-    }
-    let ep = exec_fn.as_ptr().unwrap();
-    let eh = unsafe { *(vm.heap.ptr_to_raw(ep) as *const CellHeader) };
-    eh.kind() == Some(CellKind::NativeFn) && eh.extra == BuiltinId::RegExpExec as u32
+    let cell = unsafe { &*(vm.heap.ptr_to_raw(rx.as_ptr().unwrap()) as *const RegExpCell) };
+    !cell.header.is_frozen_cell()
+        && cell.proto == vm.roots.intrinsics.regexp_proto
+        && cell.props.is_null()
+        && refresh_regexp_proto_clean_epoch(vm)
 }
 
 /// ES2024 §22.2.6.8 `RegExp.prototype[Symbol.match](string)`.
@@ -961,7 +952,6 @@ pub fn builtin_regexp_string_iter_next(vm: &mut Vm, this_val: Value) -> Result<V
 pub fn builtin_string_match(vm: &mut Vm, this_val: Value, arg: Value) -> Result<Value, Value> {
     require_coercible_str(vm, this_val, "match")?;
     if this_val.is_string() && is_plain_fast_regexp(vm, arg) {
-        let _ = refresh_regexp_proto_clean_epoch(vm);
         return crate::regexp_js::string_match_regexp(vm, this_val, arg);
     }
     let mut scope = vm.root_scope();
@@ -1129,19 +1119,27 @@ pub fn builtin_string_split(
         }
     }
     let t = scope.get(h_this);
-    let su = value_to_utf16_units(scope.vm(), t)?;
-    let lim_v = scope.get(h_lim);
-    let limit: usize = if lim_v.is_undefined() {
-        u32::MAX as usize
+    let (su, limit, separator) = if scope.get(h_lim).as_f64() == Some(1.0)
+        && let Some(first) =
+            crate::string_es2024::first_split_field(scope.vm_ref(), t, scope.get(h_sep))
+    {
+        (first, 1, None)
     } else {
-        (to_int32(to_number(scope.vm(), lim_v)?) as u32) as usize
-    };
-    let sep_v = scope.get(h_sep);
-    let sep_is_undef = sep_v.is_undefined();
-    let sep_u = if sep_is_undef {
-        Vec::new()
-    } else {
-        value_to_utf16_units(scope.vm(), sep_v)?
+        // Coercions may call guest code. Preserve receiver, limit, separator order.
+        let su = value_to_utf16_units(scope.vm(), t)?;
+        let lim_v = scope.get(h_lim);
+        let limit = if lim_v.is_undefined() {
+            u32::MAX as usize
+        } else {
+            to_int32(to_number(scope.vm(), lim_v)?) as u32 as usize
+        };
+        let sep_v = scope.get(h_sep);
+        let separator = if sep_v.is_undefined() {
+            None
+        } else {
+            Some(value_to_utf16_units(scope.vm(), sep_v)?)
+        };
+        (su, limit, separator)
     };
     let out = alloc_array(scope.vm(), 4, ElementsKind::PackedValues)
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -1149,13 +1147,13 @@ pub fn builtin_string_split(
     if limit == 0 {
         return Ok(scope.get(h_out));
     }
-    if sep_is_undef {
+    let Some(sep_u) = separator else {
         let sp = alloc_utf16_units(scope.vm(), &su)?;
         let o = scope.get_ptr(h_out);
         array_push(scope.vm(), o, Value::from_string(sp))
             .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
         return Ok(scope.get(h_out));
-    }
+    };
     if sep_u.is_empty() {
         for &u in su.iter().take(limit) {
             let sp = alloc_utf16_units(scope.vm(), &[u])?;
@@ -1263,6 +1261,8 @@ pub fn builtin_regexp_ctor_slow(
 // Keep an unsuccessful trial small, including when a pathological match
 // must raise a RangeError on the rooted path.
 pub(crate) const TRIAL_STEPS: usize = 4096;
+// A flat scan can examine 32 units per matcher step.
+pub(crate) const TRIAL_BYTES: usize = 32 * TRIAL_STEPS;
 
 // @ref LLP 0003#2 — no safepoints or visible writes until the result fits.
 pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) -> Option<Value> {
@@ -1272,6 +1272,8 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     if *SKIP.get_or_init(|| std::env::var_os("IBEX_JIT_NO_LEAF_EXEC").is_some())
         || !input.is_string()
         || !crate::regexp_js::is_regexp(vm, this)
+        || vm.preempt_check.is_some()
+        || vm.state.fuel_remaining_u64 != u64::MAX
         || vm.available_fuel() != u64::MAX
         || !vm.can_nursery_bump()
         || vm.deadline.is_some()
@@ -1287,7 +1289,9 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     }
     let last = re.last_index.as_smi()?;
     let start = if update { last.max(0) as usize } else { 0 };
-    #[cfg(feature = "jit")]
+    if discard {
+        crate::regexp_trial::match_room(vm, re.header.extra, input)?;
+    }
     // @ref LLP 0003#2 — an exact-start hit proves the immutable input
     // and program passed the leaf checks. The program ID includes the flags.
     if discard
@@ -1313,12 +1317,11 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     }
     let ptr = input.as_ptr()?;
     let (bytes, wide, _, _) = unsafe { crate::string::string_parts(&vm.heap, ptr) };
-    if wide || bytes.len() > TRIAL_STEPS {
+    if bytes.len() > TRIAL_BYTES || (discard && (wide || bytes.len() > TRIAL_STEPS)) {
         return None;
     }
-    let input = RegExpInput::Latin1(bytes);
+    let input = if wide { RegExpInput::Utf16(bytes) } else { RegExpInput::Latin1(bytes) };
     let scratch = vm.regexp_scratch.get_or_insert_default();
-    #[cfg(feature = "jit")]
     let unread = if discard {
         if !update {
             let cost = scratch.discarded_exec_cost(&vm.heap, re.header.extra, compiled, ptr, input)?;
@@ -1329,18 +1332,16 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     } else {
         None
     };
-    #[cfg(not(feature = "jit"))]
-    let unread = { let _ = discard; None };
     let (value, end, cost) = if let Some((end, cost)) = unread {
         (Value::UNDEFINED, end, cost)
     } else {
-        let (res, cost) = compiled.exec_at_budgeted_with_scratch(input, start, TRIAL_STEPS, scratch);
+        let (res, cost) = compiled.short_exec(input, start, TRIAL_STEPS, scratch);
         match res.ok()? {
             Some(m) => (try_build_match_array_nursery(vm, ptr, &m)?, m.end, cost),
             None => (Value::NULL, 0, cost),
         }
     };
-    // The match end is bounded by the 4096-byte trial input.
+    // The match end is bounded by the trial input.
     let end = SmallValue::from_smi(i32::try_from(end).ok()?)?;
     if vm.charge_runtime_fuel(cost as u64).is_err() {
         return Some(Value::UNDEFINED);
@@ -1354,129 +1355,15 @@ pub(crate) fn try_exec(vm: &mut Vm, this: Value, input: Value, discard: bool) ->
     Some(value)
 }
 
-/// Single-bump nursery fast path for Latin-1 non-`d`, non-named-group RegExp match arrays.
+#[path = "regexp_arrays.rs"]
+pub(crate) mod arrays;
+
 pub(crate) fn try_build_match_array_nursery(
     vm: &mut Vm,
     str_ptr: ibex_value::HeapPtr32,
     m: &crate::regexp::RegExpMatch,
 ) -> Option<Value> {
-    use ibex_heap::{ArrayCell, CellHeader, CellKind, ElementsKind, ObjectCell, SmallValueArrayCell, StringInlineCell};
-    use ibex_value::{HeapPtr32, SmallValue};
-    if vm.heap.gc_stress || vm.heap.is_poisoned() || vm.match_props_shape == 0 || vm.roots.empty_str.is_null() {
-        return None;
-    }
-    let idx_sv = SmallValue::from_smi(i32::try_from(m.start).ok()?)?;
-    let (src_ptr_raw, is_two_byte, str_len) = unsafe {
-        let (raw, tb, l, _) = crate::string::string_parts(&vm.heap, str_ptr);
-        (raw.as_ptr(), tb, l as usize)
-    };
-    if is_two_byte {
-        return None;
-    }
-    let n = m.captures.len();
-    let cap = n.max(4);
-    let sva_sz = ibex_heap::sv_array_size(cap as u32);
-    let arr_sz = ibex_heap::align8(core::mem::size_of::<ArrayCell>());
-    let props_sz = ibex_heap::align8(ibex_heap::object_size(4));
-    let mut str_bytes = 0usize;
-    for cap_opt in m.captures.iter() {
-        if let Some((s0, e0)) = *cap_opt {
-            let s = s0.min(str_len);
-            let e = e0.min(str_len).max(s);
-            let ulen = e - s;
-            if ulen == 0 || (s == 0 && e == str_len) {
-                continue;
-            }
-            if ulen == 1 {
-                let ch = unsafe { *src_ptr_raw.add(s) };
-                if ch < 128 && !vm.roots.ascii_chars[ch as usize].is_null() {
-                    continue;
-                }
-            }
-            if ulen > 4096 {
-                return None;
-            }
-            str_bytes += ibex_heap::string_inline_size(ulen);
-        }
-    }
-    let total = sva_sz + arr_sz + props_sz + str_bytes;
-    let base_off = vm.state.nursery_ptr;
-    let next = base_off.checked_add(u32::try_from(total).ok()?)?;
-    if !vm.can_nursery_bump() || next > vm.state.nursery_end {
-        return None;
-    }
-    vm.heap.nursery_ptr = next;
-    vm.state.nursery_ptr = next;
-    let sva_off = base_off;
-    let arr_off = sva_off + sva_sz as u32;
-    let props_off = arr_off + arr_sz as u32;
-    let mut cur_str_off = props_off + props_sz as u32;
-    let cage = vm.heap.cage_base();
-    unsafe {
-        let sva_raw = cage.add(sva_off as usize);
-        let sv_cell = sva_raw as *mut SmallValueArrayCell;
-        (*sv_cell).header = CellHeader::new(CellKind::SmallValueArray, 0, 0, cap as u32);
-        (*sv_cell).len = n as u32;
-        (*sv_cell).pad = 0;
-        let dst = sva_raw.add(core::mem::size_of::<SmallValueArrayCell>()) as *mut SmallValue;
-        for (i, cap_opt) in m.captures.iter().enumerate() {
-            let sv = match *cap_opt {
-                None => SmallValue::UNDEFINED,
-                Some((s0, e0)) => {
-                    let s = s0.min(str_len);
-                    let e = e0.min(str_len).max(s);
-                    let ulen = e - s;
-                    if ulen == 0 {
-                        SmallValue::from_string(vm.roots.empty_str)
-                    } else if s == 0 && e == str_len {
-                        SmallValue::from_string(str_ptr)
-                    } else if ulen == 1 && {
-                        let ch = *src_ptr_raw.add(s);
-                        ch < 128 && !vm.roots.ascii_chars[ch as usize].is_null()
-                    } {
-                        let ch = *src_ptr_raw.add(s);
-                        SmallValue::from_string(vm.roots.ascii_chars[ch as usize])
-                    } else {
-                        let sp = HeapPtr32::new_unchecked(cur_str_off);
-                        let sraw = cage.add(cur_str_off as usize);
-                        let sc = sraw as *mut StringInlineCell;
-                        (*sc).header = CellHeader::new(CellKind::StringInline, 0, 0, ulen as u32);
-                        (*sc).hash = 0;
-                        (*sc).byte_len = ulen as u32;
-                        core::ptr::copy_nonoverlapping(
-                            src_ptr_raw.add(s),
-                            sraw.add(core::mem::size_of::<StringInlineCell>()),
-                            ulen,
-                        );
-                        cur_str_off += ibex_heap::string_inline_size(ulen) as u32;
-                        SmallValue::from_string(sp)
-                    }
-                }
-            };
-            *dst.add(i) = sv;
-        }
-        for i in n..cap {
-            *dst.add(i) = SmallValue::EMPTY;
-        }
-        let props_ptr = HeapPtr32::new_unchecked(props_off);
-        let props_raw = cage.add(props_off as usize) as *mut ObjectCell;
-        (*props_raw).header = CellHeader::new(CellKind::Object, 0, 4, vm.match_props_shape);
-        (*props_raw).overflow = HeapPtr32::NULL;
-        (*props_raw).proto = HeapPtr32::NULL;
-        let slots = crate::object::object_inline_slots_mut(cage, props_ptr);
-        slots[0] = idx_sv;
-        slots[1] = SmallValue::from_string(str_ptr);
-        slots[2] = SmallValue::UNDEFINED;
-        slots[3] = SmallValue::EMPTY;
-        let arr_ptr = HeapPtr32::new_unchecked(arr_off);
-        let ac = cage.add(arr_off as usize) as *mut ArrayCell;
-        (*ac).header = CellHeader::new(CellKind::Array, 0, ElementsKind::PackedValues as u16, n as u32);
-        (*ac).proto = vm.roots.intrinsics.array_proto;
-        (*ac).storage = HeapPtr32::new_unchecked(sva_off);
-        (*ac).props = props_ptr;
-        (*ac).shape_id = vm.state.empty_shape_id;
-        Some(Value::from_object(arr_ptr))
-    }
+    arrays::materialize(vm, str_ptr, arrays::Fields::Captures(m))
 }
 
 #[allow(dead_code)]

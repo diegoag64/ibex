@@ -830,8 +830,10 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
                         if !analysis.resumable.contains_key(&id)
                             && !matches!(unit, Unit::ResumableDriver(_))
                             && analysis.is_cell(symbol)
-                            && !analysis.needs_tdz(symbol)
-                            && let Some(&forwarded_to_child) = analysis.immutable_upvalues.get(&(id, symbol))
+                            && (!analysis.needs_tdz(symbol)
+                                || analysis.uses_initialization_marker(symbol))
+                            && let Some(&forwarded_to_child) =
+                                analysis.immutable_upvalues.get(&(id, symbol))
                         {
                             pending_hoists.push((symbol, reg, forwarded_to_child));
                         }
@@ -879,13 +881,21 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
         }
         for (symbol, reg, forwarded_to_child) in pending_hoists {
             let boxed = self.is_array_boxed(symbol);
-            if !forwarded_to_child {
-                self.emit_cell_load(reg, reg, boxed)?;
-                self.bindings.insert(symbol, reg);
+            let value = if !forwarded_to_child {
+                reg
             } else if self.next_reg < 160 {
-                let vreg = self.alloc()?;
-                self.emit_cell_load(vreg, reg, boxed)?;
-                self.bindings.insert(symbol, vreg);
+                self.alloc()?
+            } else {
+                continue;
+            };
+            self.emit_cell_load(value, reg, boxed)?;
+            if analysis.uses_initialization_marker(symbol) {
+                // Only the owning script can initialize this constant, and its
+                // execution is suspended until the ordinary reader returns. Load
+                // once but keep any error at the first actual read on each path.
+                self.marked_values.insert(symbol, value);
+            } else {
+                self.bindings.insert(symbol, value);
             }
         }
         Ok(())
@@ -955,7 +965,21 @@ impl<'m, 's, 'a> Lower<'m, 's, 'a> {
             .collect::<Vec<_>>();
         let mut shared_undef: Option<u8> = None;
         let mut shared_false: Option<u8> = None;
+        let mut shared_marker = None;
         for (symbol, reg) in locals {
+            if self.analysis.uses_initialization_marker(symbol) {
+                let marker = if let Some(marker) = shared_marker {
+                    self.tdz_regs.insert(symbol, marker);
+                    marker
+                } else {
+                    let marker = self.tdz_regs[&symbol];
+                    self.emit_u16(Opcode::NewArray, marker, 0);
+                    shared_marker = Some(marker);
+                    marker
+                };
+                self.emit_cell_new(reg, marker, false)?;
+                continue;
+            }
             let boxed = self.is_array_boxed(symbol);
             if self.analysis.resumable_boxed_lets.contains(&symbol) {
                 let box_reg = self.alloc()?;

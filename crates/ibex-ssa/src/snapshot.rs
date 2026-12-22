@@ -268,7 +268,9 @@ impl FeedbackSnapshot {
             if slot_idx < 256 && pic.entries.iter().all(|e| e.shape_id == 0) {
                 snap.empty_ics.insert(slot_idx as u8);
             }
-            if cfg!(all(unix, feature = "jit", target_arch = "x86_64"))
+            if cfg!(all(unix, feature = "jit", any(
+                target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64")
+            )))
                 && slot_idx < 256 && pic.entries[1].shape_id != 0
                 && let Some(pair) = inline_pair(vm, pic)
             {
@@ -1279,7 +1281,7 @@ pub(crate) fn static_leaves(
     {
         return Some(hints);
     }
-    if !cfg!(all(feature = "jit", unix, target_arch = "x86_64"))
+    if !cfg!(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))
         || !(18..=128).contains(&body.len())
         || body
             .iter()
@@ -1335,7 +1337,7 @@ pub(crate) fn static_receiver(
 }
 
 #[cfg(feature = "jit")]
-fn static_target(vm: &Vm, module: u32, global: u32, member: Option<u32>) -> Option<(ibex_value::Value, u32)> {
+pub(crate) fn static_target(vm: &Vm, module: u32, global: u32, member: Option<u32>) -> Option<(ibex_value::Value, u32)> {
     use ibex_heap::{CellHeader, CellKind, ClosureCell};
     use ibex_value::HeapPtr32;
     let m = vm.modules.get(module as usize)?;

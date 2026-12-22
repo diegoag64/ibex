@@ -143,6 +143,67 @@ fn compile_with_layout(
         build_and_opt_lir(view, fn_id, snap, &trial)
     } else { lowered };
     let (hir, lir) = lowered?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let lir = {
+        let mut lir = lir;
+        if let Some((vm, module)) = _live
+            && cfg.optimize && snap.live_realm && cfg.build.specialize_pic_shapes && !hir.has_exc_handlers
+            && std::env::var_os("IBEX_JIT_NO_ARM_CALL").is_none()
+        {
+            lir.readers = arch::aarch64::call::readers::plans(vm, module, &hir);
+            lir.choice_call = arch::aarch64::call::composition::choice::site(vm, module, &hir);
+            if std::env::var_os("IBEX_JIT_NO_COMPOSITE").is_none() {
+                // @ref LLP 0032.002#2.4 — recheck the evaluated callee even after
+                // unrelated properties have lost their shape specialization.
+                lir.pairs = arch::aarch64::call::composition::linked::plans(vm, module, &hir);
+                lir.compositions = arch::aarch64::call::composition::plans(vm, module, &hir);
+            }
+        }
+        if let Some((vm, _)) = _live
+            && cfg.optimize && cfg.build.specialize_pic_shapes
+            && hir.insts.iter().any(|i| !i.dead && matches!(i.op, hir::HirOp::TaggedInstanceOf { .. }))
+            && std::env::var_os("IBEX_JIT_NO_ARM_INSTANCE").is_none()
+        {
+            // @ref LLP 0032.002#2.4 — retain only an index. A collision,
+            // replacement or collection still needs all live cache guards.
+            lir.instance_row = vm.caches.instanceof_cache.iter()
+                .position(|e| e.rhs_props_shape != 0 && e.proto_epoch == vm.state.proto_epoch)
+                .and_then(|row| u8::try_from(row).ok());
+        }
+        if let Some((vm, module)) = _live
+            && cfg.optimize && cfg.build.specialize_pic_shapes && cfg.build.despec_pcs.is_empty()
+            && !hir.has_exc_handlers && !snap.callee_ic_hints.is_empty()
+            && std::env::var_os("IBEX_JIT_NO_ARM_BIT_UPDATE").is_none()
+        {
+            lir.bit_update = arch::aarch64::fields::BitUpdate::select(vm, module, view, &hir, snap);
+        }
+        if let Some((vm, module)) = _live
+            && cfg.optimize && snap.live_realm && cfg.build.specialize_pic_shapes && cfg.build.despec_pcs.is_empty()
+            && !hir.has_exc_handlers && !snap.ic_hints.is_empty()
+            && std::env::var_os("IBEX_JIT_NO_FORWARD_CALL").is_none()
+        {
+            if std::env::var_os("IBEX_JIT_NO_ARM_LINKS").is_none() {
+                lir.links = arch::aarch64::forward::Append::select(vm, module, &hir, snap);
+            }
+            if std::env::var_os("IBEX_JIT_NO_CONDITIONAL_UPDATE").is_none() {
+                if std::env::var_os("IBEX_JIT_NO_INDEXED_UPDATE").is_none() {
+                    lir.indexed_updates = arch::aarch64::forward::indexed::plans(vm, module, &hir, snap, &cfg);
+                }
+                lir.selection = arch::aarch64::forward::Selection::select(vm, module, &hir, snap).map(Box::new);
+            }
+            if std::env::var_os("IBEX_JIT_NO_ARM_RELAY").is_none() && std::env::var_os("IBEX_JIT_NO_ARM_BIT_UPDATE").is_none() {
+                lir.relay = arch::aarch64::forward::Relay::select(vm, module, &hir, snap).map(Box::new);
+            }
+            if std::env::var_os("IBEX_JIT_NO_ARM_MISMATCH").is_none() {
+                lir.mismatch = arch::aarch64::call::mismatch::Mismatch::select(vm, module, &hir, snap).map(Box::new);
+            }
+            lir.delegate = arch::aarch64::forward::Forward::select(vm, module, &hir, snap, &cfg).map(Box::new);
+            arch::aarch64::forward::roots::select(vm, module, &hir, snap, &mut lir);
+            lir.repeated = arch::aarch64::forward::repeat::select(vm, module, &hir, &lir, &cfg);
+            lir.transfers = arch::aarch64::forward::transfer::Transfer::select(vm, module, &hir);
+        }
+        lir
+    };
     #[cfg(all(unix, target_arch = "x86_64"))]
     let lir = {
         let mut lir = lir;
@@ -298,6 +359,27 @@ pub(crate) fn optimize_and_lower_lir(
             #[cfg(all(feature = "jit", unix, target_arch = "aarch64"))]
             slots::specialize_integer_updates(hir, &cfg.build.despec_pcs);
             slots::narrow_double_indices(hir);
+            if cfg.verify_always {
+                check_hir(hir).map_err(CompileError::Verify)?;
+            }
+        }
+        // @ref LLP 0032.001#2.1 — reuse the same replay proof after all other field rewrites.
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        if cfg.target == TargetArch::Aarch64
+            && std::env::var_os("IBEX_JIT_NO_NUMERIC_FIELDS").is_none()
+        {
+            // Select integer fields before general numeric fusion consumes their guards.
+            slots::integer_fields(hir);
+            // @ref LLP 0032.003#2.2 — join only before the original charge.
+            #[cfg(target_os = "macos")]
+            {
+                prove_loops::fold_predicate_joins(hir);
+                prove_loops::forward_join_stores(hir);
+            }
+            if arch::aarch64::fields::numeric_layouts() {
+                slots::fuse_poly_slots(hir);
+            }
+            rules::fuse_numeric_slot_loads(hir);
             if cfg.verify_always {
                 check_hir(hir).map_err(CompileError::Verify)?;
             }

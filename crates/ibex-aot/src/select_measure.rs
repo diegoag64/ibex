@@ -138,8 +138,13 @@ fn try_nm_sizes(cmd: &str, args: &[&str], obj_path: &Path) -> Result<String, Str
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The function a text symbol belongs to: its runtime entry, register entry or body.
+fn symbol_fn_id(name: &str, symbol_prefix: &str) -> Option<u32> {
+    let id = name.strip_prefix(symbol_prefix)?.strip_prefix("_fn_")?;
+    id.strip_suffix("_reg").or_else(|| id.strip_suffix("_run")).unwrap_or(id).parse().ok()
+}
+
 fn parse_nm_text_symbols(stdout: &str, symbol_prefix: &str) -> MeasuredObjectText {
-    let fn_prefix = format!("{symbol_prefix}_fn_");
     let mut fn_sizes = BTreeMap::new();
     let mut other_text_bytes = 0u64;
     let mut total_text_bytes = 0u64;
@@ -160,11 +165,7 @@ fn parse_nm_text_symbols(stdout: &str, symbol_prefix: &str) -> MeasuredObjectTex
         let raw_name = parts[3];
         let name = raw_name.strip_prefix('_').unwrap_or(raw_name);
         total_text_bytes = total_text_bytes.saturating_add(size);
-        if let Some(rest) = raw_name
-            .strip_prefix(&fn_prefix)
-            .or_else(|| name.strip_prefix(&fn_prefix))
-            && let Ok(id) = rest.parse::<u32>()
-        {
+        if let Some(id) = symbol_fn_id(raw_name, symbol_prefix).or_else(|| symbol_fn_id(name, symbol_prefix)) {
             *fn_sizes.entry(id).or_insert(0) += size;
         } else {
             other_text_bytes = other_text_bytes.saturating_add(size);
@@ -179,7 +180,6 @@ fn parse_nm_text_symbols(stdout: &str, symbol_prefix: &str) -> MeasuredObjectTex
 }
 
 fn parse_objdump_text_symbols(stdout: &str, symbol_prefix: &str) -> MeasuredObjectText {
-    let fn_prefix = format!("{symbol_prefix}_fn_");
     let mut fn_sizes = BTreeMap::new();
     let mut other_text_bytes = 0u64;
     let mut total_text_bytes = 0u64;
@@ -203,11 +203,7 @@ fn parse_objdump_text_symbols(stdout: &str, symbol_prefix: &str) -> MeasuredObje
         }
         let name = raw_name.strip_prefix('_').unwrap_or(raw_name);
         total_text_bytes = total_text_bytes.saturating_add(size);
-        if let Some(rest) = raw_name
-            .strip_prefix(&fn_prefix)
-            .or_else(|| name.strip_prefix(&fn_prefix))
-            && let Ok(id) = rest.parse::<u32>()
-        {
+        if let Some(id) = symbol_fn_id(raw_name, symbol_prefix).or_else(|| symbol_fn_id(name, symbol_prefix)) {
             *fn_sizes.entry(id).or_insert(0) += size;
         } else {
             other_text_bytes = other_text_bytes.saturating_add(size);
@@ -239,7 +235,6 @@ fn parse_nm_macho_deltas(
     text_section_bytes: u64,
     symbol_prefix: &str,
 ) -> MeasuredObjectText {
-    let fn_prefix = format!("{symbol_prefix}_fn_");
     let mut syms: Vec<(u64, &str)> = Vec::new();
     for line in nm_stdout.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
@@ -277,11 +272,7 @@ fn parse_nm_macho_deltas(
         }
         let name = raw_name.strip_prefix('_').unwrap_or(raw_name);
         total_text_bytes = total_text_bytes.saturating_add(size);
-        if let Some(rest) = raw_name
-            .strip_prefix(&fn_prefix)
-            .or_else(|| name.strip_prefix(&fn_prefix))
-            && let Ok(id) = rest.parse::<u32>()
-        {
+        if let Some(id) = symbol_fn_id(raw_name, symbol_prefix).or_else(|| symbol_fn_id(name, symbol_prefix)) {
             *fn_sizes.entry(id).or_insert(0) += size;
         } else {
             other_text_bytes = other_text_bytes.saturating_add(size);

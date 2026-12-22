@@ -585,8 +585,20 @@ pub(super) fn walk(
         let mut check = after_step
             .iter()
             .skip_while(|x| matches!(x.op, Op::Mov { .. }));
-        if !matches!(check.next()?.op, Op::GetLength { .. })
-            || !matches!(check.next()?.op, Op::StrictEq { .. })
+        if !matches!(check.next()?.op, Op::GetLength { .. }) {
+            continue;
+        }
+        // @ref LLP 0032.003#2.3 — the length test may branch directly.
+        // Keep that forward edge separate from the charged loop backedge.
+        let cmp = check.next()?;
+        let compares = match cmp.op {
+            Op::StrictEq { .. } => true,
+            Op::JStrictEq { target, .. } | Op::JStrictNeq { target, .. } => {
+                cmp.pc < target && target <= d.pc
+            }
+            _ => false,
+        };
+        if !compares
             || !body.iter().take(32).any(|x| {
                 matches!(x.op, Op::CallProp0 { atom, .. }
                     if v.string_to_rust(atom.into()).as_deref() == Some("pop"))

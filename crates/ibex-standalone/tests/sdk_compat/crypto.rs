@@ -327,6 +327,26 @@ sync = false;"#,
     check_node_entry(&entry, "scrypt ok\n");
 }
 
+// @ref LLP 0019.003#32-binary-data — consume only the shared view during update.
+#[cfg(feature = "workers")]
+#[test]
+fn hash_consumes_a_shared_slice_before_the_caller_reuses_it() {
+    super::check_source(
+        "digest.cjs",
+        r#"const assert = require('node:assert/strict');
+const {hash,createHash} = require('node:crypto');
+const input = new SharedArrayBuffer(5);
+new Uint8Array(input).set([0,97,98,99,255]);
+const expected = hash('sha256','abc');
+assert.equal(hash('sha256',new DataView(input,1,3)),expected);
+const h = createHash('sha256').update(Buffer.from(input,1,3));
+new Uint8Array(input).fill(0);
+assert.equal(h.digest('hex'),expected);
+console.log('shared');"#,
+        "shared\n",
+    );
+}
+
 // @ref LLP 0019.003#45-worker-threads — only the source worker profile
 // provides shared memory. Copy it before returning from scrypt().
 #[cfg(feature = "workers")]
@@ -572,6 +592,12 @@ assert.ok(buf.subarray(-8).equals(Buffer.alloc(8, 77)));
 assert.ok(!buf.subarray(-72,-8).equals(Buffer.alloc(64, 77)));
 assert.throws(() => timingSafeEqual(buf, view), {code:"ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH"});
 assert.throws(() => timingSafeEqual("", buf), {code:"ERR_INVALID_ARG_TYPE"});
+// Compare complete words and the short tail at different nonzero offsets.
+for (let n=0;n<18;n++) {
+  const a=Buffer.alloc(n+4,9).subarray(1,n+1), b=Buffer.alloc(n+6,9).subarray(3,n+3);
+  assert(timingSafeEqual(a,b));
+  for (let i=0;i<n;i++) { b[i]^=1; assert(!timingSafeEqual(a,b)); b[i]^=1; }
+}
 const mac = generateKeySync("hmac", {length:123});
 assert.equal(mac.symmetricKeySize, 15);
 const h = key => createHmac("sha256", key).update("sample").digest("hex");

@@ -344,6 +344,30 @@ fn iterator_done_edge_preserves_the_previous_destination() {
 
 #[cfg(feature = "jit")]
 #[test]
+fn arm_retries_depend_on_the_failed_instruction_and_iterator_support() {
+    let code = [
+        Opcode::GetById8 as u8, 2, 1, 0, 0,
+        Opcode::Add as u8, 3, 1, 2,
+        Opcode::Call2 as u8, 3, 0, 1, 2,
+        Opcode::Call as u8, 3, 0, 6,
+        Opcode::CallThis1 as u8, 3, 0, 1, 2,
+        Opcode::AddN as u8, 3, 1, 2,
+        Opcode::IterNext8 as u8, 2, 0, 1, 5,
+        Opcode::Ret as u8, 3,
+    ];
+    let insts = ibex_bc::decode::decode_all(&code).unwrap();
+    let ordinary = &insts[..6];
+    assert!(!skip_arm_retry(ordinary, &[]));
+    assert!(!skip_arm_retry(ordinary, &[0, 18, 23]));
+    for pc in [5, 9, 14] {
+        assert!(skip_arm_retry(ordinary, &[0, pc]));
+        assert!(!skip_arm_retry(ordinary, &[pc + 1]));
+        assert!(!skip_arm_retry(&insts, &[pc]));
+    }
+}
+
+#[cfg(feature = "jit")]
+#[test]
 fn protected_calls_distinguish_state_updates_from_numeric_work() {
     use ibex_compile::{CompileOptions, compile_source};
     use ibex_vm::{Vm, VmConfig};

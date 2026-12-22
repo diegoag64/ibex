@@ -132,7 +132,7 @@ impl LoadedModule {
     #[inline]
     pub(crate) fn unread_native_call(&mut self, fid: u32, ip: *const u8, argc: u8) -> bool {
         if let Some(result) = self
-            .jit_reads
+            .native_reads
             .as_ref()
             .and_then(|table| table.proven(fid, ip, argc))
         {
@@ -159,7 +159,7 @@ impl LoadedModule {
         // Bound both the space and the amount of analysis for this module.
         // On a collision keep the original entry and decline the new caller.
         let mask = match self
-            .jit_reads
+            .native_reads
             .as_ref()
             .and_then(|table| table.functions[slot].as_ref())
         {
@@ -181,7 +181,7 @@ impl LoadedModule {
                         Sites::build(code, m)
                     }
                 });
-                let table = self.jit_reads.get_or_insert_default();
+                let table = self.native_reads.get_or_insert_default();
                 if let Some(sites) = sites {
                     table.sites[slot] = sites;
                 }
@@ -372,8 +372,7 @@ fn primitive_split_does_not_claim_a_native_result_cache_slot() {
         ..Default::default()
     })
     .unwrap();
-    vm.jit_compile_hook = Some(Box::new(|_, _, _| None));
     vm.run_module(bytes).unwrap();
     assert_eq!(vm.get_global("result").as_f64(), Some(22.0));
-    assert!(vm.modules.last().unwrap().jit_reads.is_none());
+    assert!(vm.modules.last().unwrap().native_reads.is_none());
 }

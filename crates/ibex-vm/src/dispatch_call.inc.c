@@ -5,6 +5,33 @@
  * @ref LLP 0005.002#step-0--pure-include-split-of-dispatchc-independent-zero-behavioral-change — call/closure/exception slice
  */
 
+#ifdef IBEX_DIRECT_DISPATCH
+#include "dispatch_actions.inc.c"
+
+    /* @ref LLP 0001#8 — reaching a refill is independent of the
+     * callee. Only count misses with enough fuel for frame entry. */
+#define FRAME_TEMPLATE(name_, label_, kind_) \
+    L_record_##name_: { \
+        RESOLVE_##kind_(name_) \
+        Arm64Entry call = arm64_call_template(OP_##name_, vm, ip, regs, fp, cage, \
+                                               ics, budget, jt, method, receiver); \
+        if (call.ready) { \
+            ip = call.ip; fp = call.frame; \
+            regs = call.regs; ics = call.ics; \
+            --budget; \
+            goto *call.target; \
+        } \
+        uintptr_t *site = dispatch_words(jt, ip); \
+        if (budget > 1u && (OP_LENGTHS[OP_##name_] <= 3u || ++site[3] >= 4u)) \
+            *site = (uintptr_t)&&L_##label_; \
+        goto L_##label_; \
+    }
+    FOREACH_FRAME_TEMPLATE(FRAME_TEMPLATE)
+#undef FRAME_TEMPLATE
+#undef RESOLVE_METHOD
+#undef RESOLVE_DIRECT
+#endif
+
 /* @ref LLP 0032.002#2.2 — do not publish the pending frame until the
  * unused part of its register window has been filled with undefined. */
 #define ENTER_CLOSURE_FRAME(meta_, id_, next_, code_, regs_) do { \
@@ -145,7 +172,7 @@
         fp--;
         regs = pregs;
         ics = pics;
-#if defined(IBEX_JIT) && defined(__x86_64__)
+#ifdef IBEX_APPEND_WRAPPER_KIND
         /* @ref LLP 0032.002#2.4 — reload every operand after the preceding
          * call. The continuation must still pass its original receiver. */
         const FuncExecMeta *caller = vm->funcs + fp->fn_id;
@@ -177,12 +204,87 @@
     }
 
     OP_LABEL(OP_GET_UPVAL, get_upval) {
+#ifdef IBEX_DIRECT_DISPATCH
+        /* @ref LLP 0001#3.4 — learn a class mask, never a closure or a
+         * captured value. The same site may run on another closure. */
+        const uint8_t *src = cage + (uint32_t)fp->closure + 24 + (size_t)ip[2] * 4u;
+        uint64_t mask = capture_mask(rd_u32(src));
+        if (!mask) goto L_untyped_capture;
+        uintptr_t *row = dispatch_words(jt, ip);
+        row[1] = mask;
+        *row = (uintptr_t)&&L_typed_capture;
+    }
+    L_typed_capture: {
+        const uint8_t *src = cage + (uint32_t)fp->closure + 24 + (size_t)ip[2] * 4u;
+        uint64_t value = rd_u32(src) ^ dispatch_words(jt, ip)[1];
+        if (value & STAG_MASK) goto L_untyped_capture;
+        regs[ip[1]] = value;
+        NEXT_AT(ip + OP_LEN_GET_UPVAL);
+    }
+    L_untyped_capture:
+        *dispatch_words(jt, ip) = (uintptr_t)&&L_general_capture;
+    L_general_capture: {
+#endif
+#ifdef IBEX_ARM64_DISPATCH
+        Arm64Step step = arm64_capture(OP_GET_UPVAL, ip, fp, cage, regs, jt);
+        if (step.ready) { ip = step.ip; goto *step.target; }
+#endif
         uint32_t cl_off = (uint32_t)fp->closure;
         uint32_t sv; memcpy(&sv, cage + cl_off + 24 + (size_t)ip[2] * 4u, 4);
         regs[ip[1]] = unpack_sv(cage, sv);
         NEXT_AT(ip + OP_LEN_GET_UPVAL);
     }
     OP_LABEL(OP_GET_UPVALS, get_upvals) {
+#ifdef IBEX_DIRECT_DISPATCH
+        /* @ref LLP 0001#3.4 — guard every lane before publishing the
+         * group. Each mask occupies one verified operand word. */
+        _Static_assert(OP_LEN_GET_UPVALS == 4, "capture group operands");
+        if (ip[3] != 2u && ip[3] != 3u) goto L_untyped_range;
+        const uint8_t *src = cage + (uint32_t)fp->closure + 24 + (size_t)ip[2] * 4u;
+        uintptr_t *row = dispatch_words(jt, ip);
+        for (unsigned j = 0; j < ip[3]; ++j) {
+            uint64_t mask = capture_mask(rd_u32(src + 4u * j));
+            if (!mask) goto L_untyped_range;
+            row[j + 1] = mask;
+        }
+        if (ip[3] == 2u) {
+            *row = (uintptr_t)&&L_two_captures;
+            goto L_two_captures;
+        }
+        *row = (uintptr_t)&&L_three_captures;
+    }
+    L_three_captures: {
+        const uintptr_t *row = dispatch_words(jt, ip);
+        const uint8_t *src = cage + (uint32_t)fp->closure + 24 + (size_t)ip[2] * 4u;
+        uint64_t a = rd_u32(src) ^ row[1];
+        uint64_t b = rd_u32(src + 4) ^ row[2];
+        uint64_t c = rd_u32(src + 8) ^ row[3];
+        if ((a | b | c) & STAG_MASK) goto L_untyped_range;
+        uint64_t *dst = regs + ip[1];
+        dst[0] = a;
+        dst[1] = b;
+        dst[2] = c;
+        NEXT_AT(ip + OP_LEN_GET_UPVALS);
+    }
+    L_two_captures: {
+        const uintptr_t *row = dispatch_words(jt, ip);
+        const uint8_t *src = cage + (uint32_t)fp->closure + 24 + (size_t)ip[2] * 4u;
+        uint64_t a = rd_u32(src) ^ row[1];
+        uint64_t b = rd_u32(src + 4) ^ row[2];
+        if ((a | b) & STAG_MASK) goto L_untyped_range;
+        uint64_t *dst = regs + ip[1];
+        dst[0] = a;
+        dst[1] = b;
+        NEXT_AT(ip + OP_LEN_GET_UPVALS);
+    }
+    L_untyped_range:
+        *dispatch_words(jt, ip) = (uintptr_t)&&L_general_captures;
+    L_general_captures: {
+#endif
+#ifdef IBEX_ARM64_DISPATCH
+        Arm64Step step = arm64_capture_range(ip, fp, cage, regs, jt);
+        if (step.ready) { ip = step.ip; goto *step.target; }
+#endif
         /* @ref LLP 0001#31-value-representation-64-bit-register-value-32-bit-heap-smallvalue — closure captures mix cells and ordinary pointers */
         static const uint64_t capture_tags[STAG_MASK + 1u] = {
             [STAG_OBJECT] = PTAG_OBJECT, [STAG_STRING] = PTAG_STRING,
@@ -198,6 +300,29 @@
         _Static_assert(STAG_OBJECT == 0u && STAG_CELL == 5u && STAG_SMI == 4u &&
                        (PTAG_OBJECT | ((uint64_t)STAG_CELL << 48)) == PTAG_CELL,
                        "vector capture tags must match unpack_sv");
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        /* @ref LLP 0001#3.4 — the pair is the entire group. A symbol
+         * or host capability has a 28-bit ID, never a cage offset. */
+        if (count == 2u) {
+            uint32_t x = rd_u32(src), y = rd_u32(src + 4);
+            uint64_t xt = capture_tags[x & STAG_MASK], yt = capture_tags[y & STAG_MASK];
+            if ((xt & yt) != 0) {
+                dst[0] = xt | (uint64_t)(x & ~STAG_MASK);
+                dst[1] = yt | (uint64_t)(y & ~STAG_MASK);
+                NEXT_AT(ip + OP_LEN_GET_UPVALS);
+            }
+            if ((x & STAG_MASK) == STAG_SYM_OR_CAP && yt) {
+                dst[0] = unpack_sv(cage, x);
+                dst[1] = yt | (uint64_t)(y & ~STAG_MASK);
+                NEXT_AT(ip + OP_LEN_GET_UPVALS);
+            }
+            if ((y & STAG_MASK) == STAG_SYM_OR_CAP && xt) {
+                dst[0] = xt | (uint64_t)(x & ~STAG_MASK);
+                dst[1] = unpack_sv(cage, y);
+                NEXT_AT(ip + OP_LEN_GET_UPVALS);
+            }
+        }
+#endif
         for (; i + 4u <= count; i += 4u) {
             uint32x4_t values;
             memcpy(&values, src + (size_t)i * 4u, sizeof(values));
@@ -210,7 +335,26 @@
             uint64x2_t right = vreinterpretq_u64_u32(vzip2q_u32(low, high));
             if (vminvq_u32(pointers) == 0u) {
                 uint32x4_t smi = vceqq_u32(tags, vdupq_n_u32(STAG_SMI));
-                if (vminvq_u32(vorrq_u32(pointers, smi)) == 0u) break;
+                if (vminvq_u32(vorrq_u32(pointers, smi)) == 0u) {
+                    /* @ref LLP 0001#3.1 — the symbol/capability payload is a 28-bit ID.
+                     * Bit three distinguishes the two register tags. */
+                    _Static_assert((ETAG_SYMBOL | (UINT64_C(1) << 47)) == ETAG_HOST_CAP,
+                                   "symbol and capability tags");
+                    uint32x4_t ids = vceqq_u32(tags, vdupq_n_u32(STAG_SYM_OR_CAP));
+                    if (vminvq_u32(vorrq_u32(pointers, ids)) == 0u) {
+                        ibex_expand_four(cage, src + (size_t)i * 4u, dst + i);
+                        continue;
+                    }
+                    uint32x4_t cap = vshlq_n_u32(vandq_u32(values, vdupq_n_u32(8u)), 12);
+                    uint32x4_t tag = vorrq_u32(vdupq_n_u32((uint32_t)(ETAG_SYMBOL >> 32)), cap);
+                    high = vbslq_u32(ids, tag, high);
+                    low = vbslq_u32(ids, vshrq_n_u32(values, 4), low);
+                    left = vreinterpretq_u64_u32(vzip1q_u32(low, high));
+                    right = vreinterpretq_u64_u32(vzip2q_u32(low, high));
+                    memcpy(dst + i, &left, sizeof(left));
+                    memcpy(dst + i + 2u, &right, sizeof(right));
+                    continue;
+                }
                 int32x4_t integers = vshrq_n_s32(vreinterpretq_s32_u32(values), 3);
                 uint64x2_t first_numbers = vreinterpretq_u64_f64(vcvtq_f64_s64(vmovl_s32(vget_low_s32(integers))));
                 uint64x2_t last_numbers = vreinterpretq_u64_f64(vcvtq_f64_s64(vmovl_high_s32(integers)));
@@ -373,7 +517,11 @@
     /* Pass-4 verifier (`verify_types.rs` / Verus-verified `verify_core.rs`) and IBS0
      * snapshot closure upvalue-demand validation guarantee that `LoadCell`/`StoreCell`
      * cell operands always hold a non-null `PTAG_CELL` pointing to a live `CELL_UPVAL_CELL`. */
-    OP_LABEL(OP_LOAD_CELL, load_cell) {
+    OP_LABEL(OP_LOAD_CELL, load_cell) PRODUCER_SITE(LOAD_CELL) {
+#ifdef IBEX_ARM64_DISPATCH
+        Arm64Step step = arm64_capture(OP_LOAD_CELL, ip, fp, cage, regs, jt);
+        if (step.ready) { ip = step.ip; goto *step.target; }
+#endif
         uint32_t cell_off = (uint32_t)regs[ip[2]];
         uint32_t sv; memcpy(&sv, cage + cell_off + OFF_UPVAL_VALUE, 4);
         /* @ref LLP 0001#3.4 — publish the exact numeric value before testing
@@ -403,6 +551,10 @@
     }
 
     OP_LABEL(OP_STORE_CELL, store_cell) {
+#ifdef IBEX_ARM64_DISPATCH
+        Arm64Step step = arm64_capture(OP_STORE_CELL, ip, fp, cage, regs, jt);
+        if (step.ready) { ip = step.ip; goto *step.target; }
+#endif
         uint32_t sv;
         if (__builtin_expect(pack_sv_noalloc(regs[ip[2]], &sv), 1)) {
             uint32_t cell_off = (uint32_t)regs[ip[1]];
@@ -414,6 +566,29 @@
     }
 
     OP_LABEL(OP_CALL, call) {
+#ifdef IBEX_ARM64_DISPATCH
+        Arm64Entry entry = arm64_call(OP_CALL, vm, ip, regs, fp, cage, ics, budget, jt);
+        if (entry.ready) {
+            ip = entry.ip;
+            fp = entry.frame;
+            regs = entry.regs;
+            ics = entry.ics;
+            --budget;
+            goto *entry.target;
+        }
+#endif
+#ifdef IBEX_FAST_NUMERIC_STEPS
+#define TRY_INDEXED_BOUND() do { \
+    if (__builtin_expect(_fm->init_kind == INDEXED_BOUND, 0) && \
+        budget > 1u && argc == _fm->num_params && !_fm->aot_fn) { \
+        uint32_t left = budget; \
+        const uint8_t *resume = indexed_bound(vm, cage, ics, _fm, ip, callee_v, regs, &left, &cache.searches); \
+        if (resume) { budget = left; NEXT_AT(resume); } \
+    } \
+} while (0)
+#else
+#define TRY_INDEXED_BOUND() ((void)0)
+#endif
         uint8_t dst = ip[1], base = ip[2], argc = ip[3];
         uint64_t callee_v = regs[base];
         TRY_CALL_CLOSURE(callee_v, regs[base + 1], ip + OP_LEN_CALL, dst, OP_LEN_CALL, argc, 1, {
@@ -422,6 +597,7 @@
                 if (argc >= 2u) new_regs[1] = regs[base + 3];
                 if (argc >= 3u) new_regs[2] = regs[base + 4];
             } else if (__builtin_expect(argc <= 8u, 1)) {
+                TRY_INDEXED_BOUND();
                 /* @ref LLP 0032.002#2.2 — disjoint frames, identical values in overlapping copies. */
                 memcpy(new_regs, regs + base + 2, 4 * sizeof(uint64_t));
                 memcpy(new_regs + argc - 4, regs + base + 2 + argc - 4, 4 * sizeof(uint64_t));
@@ -433,6 +609,7 @@
         slow_args = &regs[base + 2]; slow_argc = argc;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL;
         goto L_call_native_slow;
+#undef TRY_INDEXED_BOUND
     }
 
     OP_LABEL(OP_CONSTRUCT, construct) {
@@ -545,6 +722,7 @@
                  * must push a VM frame rather than recursively enter Rust. */
                 if (argc == 3u && (regs[base] & PTAG_MASK) == PTAG_OBJECT
                     && (regs[base + 2] & PTAG_MASK) == PTAG_OBJECT) {
+                    if (!verify_forward_target(vm, regs[base], fp, ip, budget)) return vm->status;
                     uint64_t result = ETAG_UNDEFINED;
                     forwarded = ibex_try_fn_call_fast(vm, cage, fp, regs, ics, ret_ip, dst,
                         regs[base], regs + base + 1, 2u, 1, &snxt, &scode, &result);
@@ -594,6 +772,14 @@
                 NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
             }
         } else if (bid == BID_FOR_IN_KEYS || bid == BID_TAG_ARGUMENTS_OBJ || bid == BID_REGEXP_LIT_TEST || bid == BID_REGEXP_CTOR || bid == BID_CREATE_DATA_PROPERTY || bid == BID_ARRAY_APPEND_ITERABLE || bid == BID_REFLECT_GET || bid == BID_COPY_DATA_PROPERTIES || bid == BID_OBJECT_ASSIGN || bid == BID_ITER_REST) {
+#ifdef IBEX_FAST_NUMERIC_STEPS
+            if (bid == BID_FOR_IN_KEYS && fp->fn_id < vm->num_funcs &&
+                vm->funcs[fp->fn_id].init_kind == FILTER_KEYS) {
+                const FuncExecMeta *fm = vm->funcs + fp->fn_id;
+                const uint8_t *end = copy_keys(vm, cage, ics, regs, ip, fm, regs[base], &budget);
+                if (end) NEXT_AT(end);
+            }
+#endif
             uint64_t br;
             if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
                 regs[dst] = br;
@@ -621,7 +807,52 @@
     OP_LABEL(OP_NEW_CLOSURE1, new_closure1) { sh_u32 = rd_u16(ip + 2); sh_u8 = ip[4]; sh_next = ip + OP_LEN_NEW_CLOSURE1; goto L_new_closure1_body; }
     OP_LABEL(OP_NEW_CLOSURE1_8, new_closure1_8) { sh_u32 = ip[2]; sh_u8 = ip[3]; sh_next = ip + OP_LEN_NEW_CLOSURE1_8; goto L_new_closure1_body; }
 
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
+/* @ref LLP 0001#8 — commit each result and entry tick before the next call.
+ * @ref LLP 0032.004#2.2 — the last selector supplies the position hint. */
+#define TRY_PROJECTION(argc_, obj_, key_, ret_) do { \
+    if (((uint32_t)(_fm->init_kind - ARG_LENGTH) <= FIRST_UNIT_TEST - ARG_LENGTH || \
+         _fm->init_kind == GUARDED_RETURN) && budget > 1u && \
+        try_projection(vm, cage, _fm, (argc_), (obj_), (key_), regs + dst)) { \
+        --budget; \
+        const uint8_t *_selector = ip, *_next = (ret_); \
+        if ((argc_) == 2u && _fm->init_kind == ARG_ELEMENT && *_next == OP_CALL2 && \
+            _next[3] == dst && budget > 1u && select_field(vm, cage, _next, regs, fp)) { \
+            --budget; \
+            _selector = _next; \
+            _next += OP_LENGTHS[OP_CALL2]; \
+        } \
+        if ((argc_) == 2u && *_next == OP_CALL_THIS1 && _next[4] == _selector[1] && \
+            map_get_at_index(vm, cage, _next, regs, regs[_selector[4]])) \
+            _next += OP_LENGTHS[OP_CALL_THIS1]; \
+        NEXT_AT(_next); \
+    } \
+} while (0)
+#else
+#define TRY_PROJECTION(argc_, obj_, key_, ret_) ((void)0)
+#endif
+
+/* @ref LLP 0001#8 — CALL1 and CALL2 on ARM64 already offered every
+ * verified projection to TRY_PROJECTION. Neither an AOT callee nor the
+ * last tick is eligible. A failed proof now enters the ordinary frame. */
+#ifdef IBEX_ARM64_DISPATCH
+#define TRY_PORTABLE_PROJECTION(...) ((void)0)
+#else
+#define TRY_PORTABLE_PROJECTION TRY_PROJECTION
+#endif
+
     OP_LABEL(OP_CALL0, call0) {
+#ifdef IBEX_ARM64_DISPATCH
+        Arm64Entry entry = arm64_call(OP_CALL0, vm, ip, regs, fp, cage, ics, budget, jt);
+        if (entry.ready) {
+            ip = entry.ip;
+            fp = entry.frame;
+            regs = entry.regs;
+            ics = entry.ics;
+            --budget;
+            goto *entry.target;
+        }
+#endif
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL0, dst, OP_LEN_CALL0, 0u, 1, {});
@@ -646,23 +877,38 @@
 #define TRY_UNARY_PREDICATE(ret_) ((void)0)
 #endif
     OP_LABEL(OP_CALL1, call1) {
+#ifdef IBEX_ARM64_DISPATCH
+        Arm64Entry entry = arm64_call(OP_CALL1, vm, ip, regs, fp, cage, ics, budget, jt);
+        if (entry.ready && !entry.target) {
+            uint8_t dst = ip[1];
+            const FuncExecMeta *_fm = entry.plan;
+            TRY_PROJECTION(1u, regs[ip[3]], ETAG_UNDEFINED, ip + OP_LEN_CALL1);
+        } else if (entry.ready) {
+            ip = entry.ip;
+            fp = entry.frame;
+            regs = entry.regs;
+            ics = entry.ics;
+            --budget;
+            goto *entry.target;
+        }
+#endif
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL1, dst, OP_LEN_CALL1, 1u, 1, {
+            TRY_PORTABLE_PROJECTION(1u, regs[ip[3]], ETAG_UNDEFINED, ip + OP_LEN_CALL1);
             TRY_UNARY_PREDICATE(ip + OP_LEN_CALL1);
             new_regs[0] = regs[ip[3]];
         });
-        /* @ref LLP 0007.018#2.3 — only the original numeric conversion on a string. */
         uint64_t arg = regs[ip[3]];
-        if ((callee_v & PTAG_MASK) == PTAG_OBJECT && (arg & PTAG_MASK) == PTAG_STRING) {
-            uint64_t header, result;
-            memcpy(&header, cage + (uint32_t)callee_v, 8);
-            if ((uint8_t)header == CELL_NATIVE_FN && (uint32_t)(header >> 32) == BID_NUMBER_CTOR &&
-                try_short_decimal(vm, arg, &result)) {
-                regs[dst] = result;
-                NEXT_AT(ip + OP_LEN_CALL1);
-            }
-        }
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        /* @ref LLP 0007.019#2.5 — a proxy needs the ordinary native path. */
+        if (plain_native(cage, callee_v, BID_ARRAY_IS_ARRAY) &&
+            inline_try_array_is_array(vm, cage, arg, regs + dst))
+            NEXT_AT(ip + OP_LEN_CALL1);
+#endif
+        /* @ref LLP 0007.018#2.3 — native String and Number calls on a string. */
+        if (string_conversion(vm, cage, callee_v, arg, regs + dst))
+            NEXT_AT(ip + OP_LEN_CALL1);
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
         slow_abuf[0] = arg; slow_args = slow_abuf; slow_argc = 1u;
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL1;
@@ -689,13 +935,35 @@
 #endif
 
     OP_LABEL(OP_CALL2, call2) {
+#ifdef IBEX_ARM64_DISPATCH
+        Arm64Entry entry = arm64_call(OP_CALL2, vm, ip, regs, fp, cage, ics, budget, jt);
+        if (entry.ready && !entry.target) {
+            uint8_t dst = ip[1];
+            const FuncExecMeta *_fm = entry.plan;
+            TRY_PROJECTION(2u, regs[ip[3]], regs[ip[4]], ip + OP_LEN_CALL2);
+        } else if (entry.ready) {
+            ip = entry.ip;
+            fp = entry.frame;
+            regs = entry.regs;
+            ics = entry.ics;
+            --budget;
+            goto *entry.target;
+        }
+#endif
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL2, dst, OP_LEN_CALL2, 2u, 1, {
+            TRY_PORTABLE_PROJECTION(2u, regs[ip[3]], regs[ip[4]], ip + OP_LEN_CALL2);
             new_regs[0] = regs[ip[3]];
             new_regs[1] = regs[ip[4]];
             TRY_RECORD_FACTORY(ip + OP_LEN_CALL2);
         });
+#if defined(IBEX_ARM64_INTERP_FAST_PATHS) && !defined(IBEX_JIT)
+        if ((callee_v & PTAG_MASK) == PTAG_OBJECT && regs[ip[4]] == f64_to_u64(2.0)) {
+            const uint8_t *next = numeric_run(vm, cage, regs, ip);
+            if (next != ip) NEXT_AT(next);
+        }
+#endif
         slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
         slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]];
         slow_args = slow_abuf; slow_argc = 2u;
@@ -703,7 +971,20 @@
         goto L_call_native_slow;
     }
 
+#undef TRY_PORTABLE_PROJECTION
+
     OP_LABEL(OP_CALL3, call3) {
+#ifdef IBEX_ARM64_DISPATCH
+        Arm64Entry entry = arm64_call(OP_CALL3, vm, ip, regs, fp, cage, ics, budget, jt);
+        if (entry.ready) {
+            ip = entry.ip;
+            fp = entry.frame;
+            regs = entry.regs;
+            ics = entry.ics;
+            --budget;
+            goto *entry.target;
+        }
+#endif
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]];
         TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL3, dst, OP_LEN_CALL3, 3u, 1, {
@@ -727,15 +1008,79 @@
     }
 
     OP_LABEL(OP_CALL_THIS1, call_this1) {
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0007.019#2.2 — keep the evaluated receiver, argument and callee on a miss. */
+#define TRY_SAVED_FIELD() do { \
+    if (_fm->init_kind == LIMIT_GUARD || (_fm->init_kind == FIELD_PUSH && _fm->init_data)) { \
+        uint32_t ticks = ibex_try_field_read(vm, cage, _fm, _fn_id, this_v, 1, a0, budget, \
+                                            _nxt, new_regs, regs + dst); \
+        if (ticks) { budget -= ticks; NEXT_AT(ip + OP_LEN_CALL_THIS1); } \
+    } \
+} while (0)
+#else
+#define TRY_SAVED_FIELD() ((void)0)
+#endif
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
         uint64_t a0 = regs[ip[4]];
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        uint32_t bid = interp_native_id(cage, callee_v);
+        /* @ref LLP 0007.019#2.5 — the callee and receiver are already
+         * evaluated. An argument may have replaced the original method. */
+        if (bid == BID_ARRAY_PUSH && !rd_u32(cage + (uint32_t)callee_v + OFF_NF_BOUND_CAP) &&
+            inline_array_push_one(vm, cage, this_v, a0, regs + dst))
+            NEXT_AT(ip + OP_LEN_CALL_THIS1);
+        if (inline_unary_math(bid, a0, regs + dst)) NEXT_AT(ip + OP_LEN_CALL_THIS1);
+        if ((bid == BID_STRING_CHAR_CODE_AT || bid == BID_STRING_CHAR_AT) &&
+            inline_string_unit(vm, cage, this_v, bid, a0, regs + dst))
+            NEXT_AT(ip + OP_LEN_CALL_THIS1);
+        /* @ref LLP 0032.004#2.2 — the saved native and receiver are live
+         * after argument evaluation. Reuse the property call lookup. */
+        if (bid == BID_MAP_GET || bid == BID_MAP_HAS || bid == BID_SET_HAS) {
+            uint64_t result;
+            if (ibex_try_coll_lookup_fast(vm, cage, this_v, &a0, (bid << 16) | 1u, &result)) {
+                regs[dst] = result;
+                NEXT_AT(ip + OP_LEN_CALL_THIS1);
+            }
+        }
+        if (bid >= BID_DATAVIEW_GET_INT8 && bid <= BID_DATAVIEW_GET_FLOAT64) {
+            const uint8_t *next = dataview_reads(vm, cage, regs, ics, this_v, bid,
+                a0, ETAG_UNDEFINED, dst, ip + OP_LEN_CALL_THIS1);
+            if (next) NEXT_AT(next);
+        }
+#endif
 #ifdef IBEX_JIT
         /* @ref LLP 0003#2 — use the fixed arity and the live native ID.
          * Keep all slow operands ready if the matcher declines. */
         if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {
             uint64_t header;
             memcpy(&header, cage + (uint32_t)callee_v, 8);
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+            // @ref LLP 0007.001#3.2 — probe the live native after evaluating the arguments.
+            uint32_t bid = (uint32_t)(header >> 32);
+            if ((uint8_t)header == CELL_NATIVE_FN && bid >= BID_DATAVIEW_GET_INT8 &&
+                bid <= BID_DATAVIEW_GET_FLOAT64 && vm->direct_view) {
+                uint64_t result;
+                if (ibex_try_call_dataview_fast(vm, cage, bid, this_v, &a0, 1u, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+            }
+            /* @ref LLP 0007.019#2.5 — use the evaluated method and argument.
+             * The helper may already have reserved a box on a miss, so go
+             * straight to the normal Rust call without a second attempt. */
+            if ((uint8_t)header == CELL_NATIVE_FN && bid == BID_ARRAY_PUSH) {
+                uint64_t result;
+                if (ibex_try_array_push_fast(vm, cage, this_v, &a0, 1, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+                slow_callee = callee_v; slow_this = this_v;
+                slow_abuf[0] = a0; slow_args = slow_abuf; slow_argc = 1u;
+                slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS1;
+                goto L_dispatch_native_miss;
+            }
+#endif
             if (__builtin_expect((uint8_t)header == CELL_NATIVE_FN
                     && (uint32_t)(header >> 32) == BID_REGEXP_EXEC, 0) && !vm->no_regexp_route) {
                 slow_callee = callee_v; slow_this = this_v;
@@ -746,12 +1091,41 @@
                     regs[dst] = result;
                     NEXT_AT(ip + OP_LEN_CALL_THIS1);
                 }
-                goto L_dispatch_regexp_miss;
+                goto L_dispatch_native_miss;
+            }
+        }
+#elif defined(IBEX_DIRECT_METHOD_CALLS)
+        /* @ref LLP 0007.019#2.5 — check the saved function after argument
+         * evaluation. A declined push may have reserved a number box. */
+        if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {
+            uint64_t header;
+            memcpy(&header, cage + (uint32_t)callee_v, 8);
+            uint32_t native = (uint32_t)(header >> 32);
+            int direct_keys = native == BID_OBJECT_KEYS;
+#ifdef IBEX_FAST_NUMERIC_STEPS
+            /* @ref LLP 0004#enumerable-record-comparisons — the shared call path
+             * checks the exact continuation before materializing the key array. */
+            if (direct_keys && vm->funcs[fp->fn_id].init_kind == RECORD_DIFF) direct_keys = 0;
+#endif
+            if ((uint8_t)header == CELL_NATIVE_FN && (direct_keys || native == BID_ARRAY_PUSH)) {
+                uint64_t result;
+                int hit = native == BID_OBJECT_KEYS ?
+                    ibex_try_call_builtin_extra(vm, cage, native, &a0, 1, &result) :
+                    ibex_try_array_push_fast(vm, cage, this_v, &a0, 1, &result);
+                if (hit) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS1);
+                }
+                slow_callee = callee_v; slow_this = this_v;
+                slow_abuf[0] = a0; slow_args = slow_abuf; slow_argc = 1u;
+                slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS1;
+                goto L_dispatch_native_miss;
             }
         }
 #endif
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS1, dst, OP_LEN_CALL_THIS1, 1u, 1, {
             new_regs[0] = a0;
+            TRY_SAVED_FIELD();
         });
         if (__builtin_expect((callee_v & PTAG_MASK) == PTAG_OBJECT, 1)) {
             uint64_t nch; memcpy(&nch, cage + (uint32_t)callee_v, 8);
@@ -769,14 +1143,63 @@
         goto L_call_native_slow;
     }
 
+#undef TRY_SAVED_FIELD
+
     OP_LABEL(OP_CALL_THIS2, call_this2) {
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+#define TRY_ARG_SELECT() do { \
+    if (_fm->init_kind == ARG_SELECT && budget > 2u && \
+        ibex_select_argument(vm, cage, _fm, _fn_id, this_v, _nxt, new_regs, new_regs, regs + dst)) { \
+        budget -= 2u; \
+        NEXT_AT(ip + OP_LEN_CALL_THIS2); \
+    } \
+} while (0)
+#define TRY_ARG_COMPARE() do { \
+    if ((_fm->init_kind == FIELD_LT || _fm->init_kind == FIELD_GT) && budget > 1u && \
+        !_fm->aot_fn && vm->jit_fns && vm->jit_fns[_fn_id] && vm->jit_depth < IBEX_AOT_MAX_DEPTH) { \
+        uint32_t take; \
+        if (compare_arguments(cage, _fm, new_regs[0], new_regs[1], &take)) { \
+            regs[dst] = ETAG_BOOL | take; \
+            --budget; \
+            NEXT_AT(ip + OP_LEN_CALL_THIS2); \
+        } \
+    } \
+} while (0)
+#else
+#define TRY_ARG_SELECT() ((void)0)
+#define TRY_ARG_COMPARE() ((void)0)
+#endif
         uint8_t dst = ip[1];
         uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
+#ifdef IBEX_FAST_NUMERIC_STEPS
+        uint32_t bid = interp_native_id(cage, callee_v);
+        if (inline_min_max(bid, regs[ip[4]], regs[ip[5]], regs + dst)) NEXT_AT(ip + OP_LEN_CALL_THIS2);
+        if (bid >= BID_DATAVIEW_GET_INT8 && bid <= BID_DATAVIEW_GET_FLOAT64) {
+            const uint8_t *next = dataview_reads(vm, cage, regs, ics, this_v, bid,
+                regs[ip[4]], regs[ip[5]], dst, ip + OP_LEN_CALL_THIS2);
+            if (next) NEXT_AT(next);
+        }
+#endif
 #ifdef IBEX_JIT
         /* @ref LLP 0003#2 — same contract for two-argument replace. */
         if ((callee_v & PTAG_MASK) == PTAG_OBJECT) {
             uint64_t header;
             memcpy(&header, cage + (uint32_t)callee_v, 8);
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+            // @ref LLP 0007.001#3.2 — probe the live native after evaluating the arguments.
+            uint32_t bid = (uint32_t)(header >> 32);
+            if ((uint8_t)header == CELL_NATIVE_FN && inline_min_max(bid, regs[ip[4]], regs[ip[5]], regs + dst))
+                NEXT_AT(ip + OP_LEN_CALL_THIS2);
+            if ((uint8_t)header == CELL_NATIVE_FN && bid >= BID_DATAVIEW_SET_INT8 &&
+                bid <= BID_DATAVIEW_SET_FLOAT64 && vm->direct_view) {
+                uint64_t args[2] = { regs[ip[4]], regs[ip[5]] };
+                uint64_t result;
+                if (ibex_try_call_dataview_fast(vm, cage, bid, this_v, args, 2u, &result)) {
+                    regs[dst] = result;
+                    NEXT_AT(ip + OP_LEN_CALL_THIS2);
+                }
+            }
+#endif
             if (__builtin_expect((uint8_t)header == CELL_NATIVE_FN
                     && (uint32_t)(header >> 32) == BID_STRING_REPLACE, 0) && !vm->no_regexp_route) {
                 slow_callee = callee_v; slow_this = this_v;
@@ -788,13 +1211,15 @@
                     regs[dst] = result;
                     NEXT_AT(ip + OP_LEN_CALL_THIS2);
                 }
-                goto L_dispatch_regexp_miss;
+                goto L_dispatch_native_miss;
             }
         }
 #endif
         TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS2, dst, OP_LEN_CALL_THIS2, 2u, 1, {
             new_regs[0] = regs[ip[4]];
             new_regs[1] = regs[ip[5]];
+            TRY_ARG_SELECT();
+            TRY_ARG_COMPARE();
             TRY_RECORD_FACTORY(ip + OP_LEN_CALL_THIS2);
         });
         slow_callee = callee_v; slow_this = this_v;
@@ -803,14 +1228,31 @@
         slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS2;
         goto L_call_native_slow;
     }
+#undef TRY_ARG_SELECT
+#undef TRY_ARG_COMPARE
 
-    OP_LABEL(OP_CALL_PROP0, call_prop0) { sh_u8 = ip[5]; goto L_call_prop0_body; }
-    OP_LABEL(OP_CALL_PROP0_8, call_prop0_8) { sh_u8 = ip[4]; goto L_call_prop0_body; }
-    OP_LABEL(OP_CALL_PROP1, call_prop1) { sh_u8 = ip[6]; goto L_call_prop1_body; }
-    OP_LABEL(OP_CALL_PROP1_8, call_prop1_8) { sh_u8 = ip[5]; goto L_call_prop1_body; }
-    OP_LABEL(OP_CALL_PROP2, call_prop2) { sh_u8 = ip[7]; goto L_call_prop2_body; }
-    OP_LABEL(OP_CALL_PROP2_8, call_prop2_8) { sh_u8 = ip[6]; goto L_call_prop2_body; }
+    OP_LABEL(OP_CALL_PROP0, call_prop0) { CALL_HEADER(OP_LEN_CALL_PROP0); goto L_call_prop0_body; }
+    OP_LABEL(OP_CALL_PROP0_8, call_prop0_8) { CALL_HEADER(OP_LEN_CALL_PROP0_8); goto L_call_prop0_body; }
+    OP_LABEL(OP_CALL_PROP1, call_prop1) { CALL_HEADER(OP_LEN_CALL_PROP1); goto L_call_prop1_body; }
+    OP_LABEL(OP_CALL_PROP1_8, call_prop1_8) { CALL_HEADER(OP_LEN_CALL_PROP1_8); goto L_call_prop1_body; }
+    OP_LABEL(OP_CALL_PROP2, call_prop2) { CALL_HEADER(OP_LEN_CALL_PROP2); goto L_call_prop2_body; }
+    OP_LABEL(OP_CALL_PROP2_8, call_prop2_8) { CALL_HEADER(OP_LEN_CALL_PROP2_8); goto L_call_prop2_body; }
     OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) {
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+        /* @ref LLP 0032.002#2.4 — two forwarded calls need two ticks
+         * and one spare. An entry miss has not allocated the rest array. */
+        const FuncExecMeta *entry = vm->funcs + fp->fn_id;
+        if (entry->init_kind == REST_WRAPPER && entry->code == ip && !entry->aot_fn) {
+            extern int ibex_rest_index(VmState *, CallFrame *, uint64_t *, uint8_t, uint32_t);
+            uint64_t value;
+            if (ibex_rest_index(vm, fp, &value, (uint8_t)entry->init_data, budget)) {
+                const uint8_t *ret = ip + (entry->init_data >> 8);
+                budget -= 2u;
+                regs[ret[1]] = value;
+                NEXT_AT(ret);
+            }
+        }
+#endif
 #ifdef IBEX_JIT
         if (vm->funcs[fp->fn_id].init_kind == INIT_ARGUMENT_FOLD) {
             const FuncExecMeta *fold = &vm->funcs[fp->fn_id];
@@ -926,3 +1368,6 @@ L_materialize_rest: ;
         regs[ip[1]] = ETAG_BOOL | r;
         NEXT_AT(ip + OP_LEN_IN);
     }
+
+#undef BRANCH_SITE
+#undef PRODUCER_SITE

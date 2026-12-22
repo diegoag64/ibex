@@ -1,5 +1,5 @@
 /*
- * Self-contained cell layout field offsets, C-referenced `BuiltinId` constants, and
+ * Self-contained value tags, cell layout field offsets, C-referenced `BuiltinId` constants, and
  * `__CPROVER__`-aware kernel-only `IBEX_ASSERT` macro shared between `ibex-vm` C units,
  * `dispatch_abi.h`, `dispatch_fast_inline.h`, and `ibex-aot`.
  *
@@ -16,6 +16,40 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+/* Value & SmallValue Constants (exact lockstep with crates/ibex-value) */
+#define CANONICAL_NAN_BITS  UINT64_C(0x7ff8000000000000)
+#define FIRST_TAG_BITS      UINT64_C(0xfff9000000000000)
+#define ETAG_EMPTY          UINT64_C(0xfff9000000000000)
+#define ETAG_UNDEFINED      UINT64_C(0xfff9800000000000)
+#define ETAG_NULL           UINT64_C(0xfffa000000000000)
+#define ETAG_BOOL           UINT64_C(0xfffa800000000000)
+#define ETAG_FALSE          (ETAG_BOOL)
+#define ETAG_TRUE           (ETAG_BOOL | UINT64_C(1))
+#define ETAG_SYMBOL         UINT64_C(0xfffb000000000000)
+#define ETAG_HOST_CAP       UINT64_C(0xfffb800000000000)
+#define ETAG_MASK           UINT64_C(0xffff800000000000)
+#define PTAG_STRING         UINT64_C(0xfffc000000000000)
+#define PTAG_BIGINT         UINT64_C(0xfffd000000000000)
+#define PTAG_OBJECT         UINT64_C(0xfffe000000000000)
+#define PTAG_CELL           UINT64_C(0xffff000000000000)
+#define PTAG_MASK           UINT64_C(0xffff000000000000)
+
+#define STAG_MASK           7u
+#define STAG_OBJECT         0u
+#define STAG_STRING         1u
+#define STAG_BIGINT         2u
+#define STAG_BOXED_DOUBLE   3u
+#define STAG_SMI            4u
+#define STAG_CELL           5u
+#define STAG_SYM_OR_CAP     6u
+#define STAG_IMMEDIATE      7u
+
+#define SV_EMPTY            7u
+#define SV_UNDEFINED        ((1u << 3) | 7u)
+#define SV_NULL             ((2u << 3) | 7u)
+#define SV_FALSE            ((3u << 3) | 7u)
+#define SV_TRUE             ((4u << 3) | 7u)
 
 /* PIC kinds (exact lockstep with crates/ibex-vm/src/abi.rs) */
 #define PIC_EMPTY           0u
@@ -72,10 +106,11 @@
 #  define IBEX_ASSERT(cond) ((void)0)
 #endif
 
-/* @ref LLP 0001#3.4 — measured ARM64 interpreter targets. */
-#if !defined(IBEX_JIT) && defined(__aarch64__) && \
-    (defined(__ANDROID__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) || \
-     defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+/* @ref LLP 0001#3.4 — on macOS, cold and uncompiled functions use
+ * the same interpreter even when the binary includes the JIT. */
+#if defined(__aarch64__) && \
+    (defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) || \
+     (!defined(IBEX_JIT) && (defined(__ANDROID__) || defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__))))
 #define IBEX_ARM64_INTERP_FAST_PATHS 1
 #endif
 
@@ -118,6 +153,8 @@
 #define FLAG_NON_EXTENSIBLE (1u << 13)
 #define FLAG_ARRAY_HAS_INDEX_PROPS (1u << 13)
 #define FLAG_AB_RESIZABLE   (1u << 13)
+#define FLAG_COLL_HAS_ITER  (1u << 13)
+#define FLAG_ENTRIES_TOMBSTONE (1u << 13)
 #define FLAG_AB_SHARED      (1u << 15)
 #define FLAG_TA_CUSTOM_PROTO (1u << 13)
 #define FLAG_TA_AUTO_LEN    (1u << 15)
@@ -224,7 +261,6 @@
 #define OFF_COLL_PROTO              8u
 #define OFF_COLL_ENTRIES            12u
 #define OFF_COLL_PROPS              16u
-#define OFF_COLL_CLEAR_EPOCH        20u
 #define OFF_COLL_HT                 24u
 #define OFF_COLL_PAD                28u
 #define SIZE_COLLECTION_CELL        32u
@@ -428,5 +464,18 @@
 static inline int ibex_is_array_hof(uint32_t bid) {
     return (bid >= BID_ARRAY_MAP && bid <= BID_ARRAY_FIND) || bid == BID_ARRAY_FIND_INDEX;
 }
+
+/* Register calling convention between compiled functions: value and DISPATCH_* status come back in
+ * registers. The caller writes the return half of the frame `fp + 1`, the callee writes the rest. */
+typedef struct { uint64_t value; int64_t status; } AotRes;
+/* First 8 bytes of a `PIC_OWN_INLINE` entry that matches an ordinary object with header `hdr`. */
+#define PIC_OWN_KEY(hdr) (((hdr) >> 32) | (((hdr) | 0xff00u) << 32))
+/* Helpers on hot paths of generated code keep most registers, so a rare call does not make its
+ * caller save and restore every live value. Only where Clang surely builds the runtime library too. */
+#if defined(__APPLE__) && defined(__aarch64__)
+#define IBEX_PRESERVE __attribute__((preserve_most))
+#else
+#define IBEX_PRESERVE
+#endif
 
 #endif /* IBEX_DISPATCH_CELL_LAYOUT_H */

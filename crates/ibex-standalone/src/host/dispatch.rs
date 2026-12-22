@@ -12,9 +12,24 @@ pub(super) fn dispatch_cli_host(
         return result;
     }
     match op {
+        strings::PATH_COMPONENTS => strings::path_components(vm, args),
+        bytes::FLOAT => Ok(bytes::float(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::SWAP => bytes::swap(vm, args),
+        bytes::REPEAT => bytes::repeat(vm, args),
+        bytes::VALID => bytes::valid(vm, args),
+        bytes::ENCODE => bytes::encode(vm, args),
+        bytes::DECODE => bytes::decode(vm, args),
+        bytes::COMPARE => Ok(bytes::compare(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::FIND => Ok(bytes::find(vm, args).unwrap_or(Value::UNDEFINED)),
+        bytes::UTF8_LENGTH => Ok(args
+            .first()
+            .and_then(|&v| bytes::utf8_length(vm, v))
+            .unwrap_or(Value::UNDEFINED)),
         strings::NORMALIZE => strings::normalize(vm, this_val, args),
         #[cfg(feature = "intl")]
         strings::COLLATE => strings::collate(vm, args),
+        #[cfg(feature = "intl")]
+        strings::SEGMENT => strings::segment(vm, args),
         constants::OP_CONSTANTS => constants::get(vm, args),
         ports::OP => ports::dispatch(vm, args),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -27,6 +42,7 @@ pub(super) fn dispatch_cli_host(
         | proc_ops::OP_INSPECT | proc_ops::OP_INSPECT_HOOK | proc_ops::OP_NATIVE_ERROR
         | proc_ops::OP_IS_PROXY | proc_ops::OP_COLLECTION
         | proc_ops::OP_VALUE_KIND | proc_ops::OP_IS_EXTERNAL | proc_ops::OP_TIME_ZONE
+        | proc_ops::OP_IDLE_TIME_NS | proc_ops::OP_LOOP_START_MS
         | proc_ops::OP_CALL_SITES | proc_ops::OP_ASYNC_CONTEXT
         | proc_ops::OP_HEAP_STATS | proc_ops::OP_VIEW_NAMES | proc_ops::OP_RSS => {
             proc_ops::dispatch_proc(vm, args, op)

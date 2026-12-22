@@ -771,6 +771,40 @@ pub(super) fn peer_end(vm: &mut Vm, root: Option<usize>, id: u64) -> Result<(), 
     result.map(|_| ()).map_err(|exc| VmError::Thrown(vm.format_value(exc)))
 }
 
+// @ref LLP 0019.003#5-http-server — IncomingMessage consumes an alternating
+// list of raw names and values. Keep the nested pairs for Web Request.
+pub(super) fn request_headers(
+    vm: &mut Vm,
+    headers: Vec<(String, String)>,
+    node: bool,
+) -> Result<Value, VmError> {
+    let mut scope = vm.root_scope();
+    let len = if node { 2 * headers.len() } else { headers.len() };
+    let array = alloc_array(scope.vm(), len, ElementsKind::PackedValues)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let all = scope.root(Value::from_object(array));
+    for (name, value) in headers {
+        let dest = if node {
+            all
+        } else {
+            let pair = alloc_array(scope.vm(), 2, ElementsKind::PackedValues)
+                .map_err(|_| VmError::OutOfMemory)?;
+            scope.root(Value::from_object(pair))
+        };
+        for text in [name, value] {
+            let string = scope.vm().alloc_str(&text).map_err(|_| VmError::OutOfMemory)?;
+            let ptr = scope.get_ptr(dest);
+            array_push(scope.vm(), ptr, Value::from_string(string)).map_err(|_| VmError::OutOfMemory)?;
+        }
+        if !node {
+            let pair = scope.get(dest);
+            let ptr = scope.get_ptr(all);
+            array_push(scope.vm(), ptr, pair).map_err(|_| VmError::OutOfMemory)?;
+        }
+    }
+    Ok(scope.get(all))
+}
+
 pub(super) fn closed(vm: &mut Vm, root: Option<usize>, id: u64) {
     let bytes = HTTP_CONNECTIONS.with_borrow_mut(|m| m.remove(&id))
         .map_or(0, |c| c.bytes_read.load(Ordering::Relaxed));

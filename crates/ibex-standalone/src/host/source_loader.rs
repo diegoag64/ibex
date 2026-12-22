@@ -129,8 +129,10 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
         VmError::OutOfMemory
     })?;
     let info_root = vm.push_root(Value::from_object(info));
-    #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
-    let addon = if command {
+    // @ref LLP 0019.004#4-what-a-grant-buys — restricted calls report
+    // native.load through dispatch even in a build without an addon loader.
+    let addons = cfg!(all(feature = "node-api", any(target_os = "macos", target_os = "linux")));
+    let addon = if command || (!addons && !crate::capabilities::restricted()) {
         Value::UNDEFINED
     } else {
         let ptr = alloc_external_native_fn(vm, "loadAddon", module, 1).map_err(|_| {
@@ -139,8 +141,6 @@ fn install_inner(vm: &mut Vm, entry: &Path, preloads: &[String], kind: Entry<'_>
         })?;
         Value::from_object(ptr)
     };
-    #[cfg(not(all(feature = "node-api", any(target_os = "macos", target_os = "linux"))))]
-    let addon = Value::UNDEFINED;
     let addon_root = vm.push_root(addon);
     let test = if let Entry::Tests { exec_argv, options } = kind {
         let mut save = |items| {

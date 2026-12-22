@@ -52,6 +52,7 @@ export function init(host, handle) {
     if (!enabled) {
       activate(current);
       enabled = true;
+      ctx.captureTick = captureTick;
     }
   }
   function invoke(frame, fn, receiver, args, hostEvent = false) {
@@ -59,6 +60,7 @@ export function init(host, handle) {
     if (saved !== frame) activate(frame);
     try {
       ctx.resumeDomain?.(saved);
+      if (receiver === undefined && !args.length) return fn();
       return Reflect.apply(fn, receiver, args);
     } catch (err) {
       // Network callbacks may have entered a new request domain. Deliver
@@ -157,6 +159,14 @@ export function init(host, handle) {
     };
   }
   const wrap = Symbol();
+  function runInScope(frame, fn, receiver, args) {
+    if (!hooks.size) return invoke(frame, fn, receiver, args);
+    return invoke(frame, () => {
+      notify("before",frame.id);
+      try { return Reflect.apply(fn,receiver,args); }
+      finally { notify("after",frame.id); }
+    }, undefined, []);
+  }
   class AsyncResource {
     constructor(type, options, token = undefined, owner) {
       if (typeof type !== "string")
@@ -175,13 +185,7 @@ export function init(host, handle) {
     triggerAsyncId() { return this._frame.trigger; }
     runInAsyncScope(fn, receiver, ...args) {
       validate(fn);
-      const frame = this._frame;
-      if (!hooks.size) return invoke(frame, fn, receiver, args);
-      return invoke(frame, () => {
-        notify("before",frame.id);
-        try { return Reflect.apply(fn,receiver,args); }
-        finally { notify("after",frame.id); }
-      }, undefined, []);
+      return runInScope(this._frame, fn, receiver, args);
     }
     emitDestroy() {
       if (!this._destroyed) {
@@ -276,24 +280,27 @@ export function init(host, handle) {
     },undefined,[]);
     return true;
   };
-  function captureTask(callback,resource) {
-    return (...args) => {
-      try { return resource.runInAsyncScope(callback,undefined,...args); }
+  // @ref LLP 0019.003#43-async-context — ticks already own a validated
+  // callback and its argument vector. Enter the frame without spreading
+  // the vector through the public variadic AsyncResource API.
+  function captureTask(callback,resource,args) {
+    return () => {
+      try { return runInScope(resource._frame,callback,undefined,args); }
       finally { deferDestroy(resource.asyncId()); }
     };
   }
-  ctx.captureTick = (fn,args) => {
-    if (!enabled) return ctx.turn(fn);
+  function captureTick(fn,args) {
     const owner = {callback:fn,args:args.length ? args : undefined};
-    return captureTask(ctx.turn(fn),new AsyncResource("TickObject",undefined,wrap,owner));
-  };
+    const resource = new AsyncResource("TickObject",undefined,wrap,owner);
+    return {fn:captureTask(ctx.turn(fn,!args.length),resource,args),args:null};
+  }
   // A host installed into an already locked VM keeps its frozen binding.
   if (Object.getOwnPropertyDescriptor(globalThis,"queueMicrotask")?.writable) {
     const enqueue = globalThis.queueMicrotask;
     globalThis.queueMicrotask = Object.freeze({
       queueMicrotask(callback) {
         validate(callback,"callback");
-        const run = enabled ? captureTask(callback,new AsyncResource("Microtask")) : callback;
+        const run = enabled ? captureTask(callback,new AsyncResource("Microtask"),[]) : callback;
         // Drop the VM reaction value. A microtask leaves its async scope
         // before reporting an uncaught exception, unlike a next tick.
         return enqueue(ctx.turn(() => run()));
@@ -312,6 +319,7 @@ export function init(host, handle) {
     syncJobs ??= new FinalizationRegistry(id => notify("destroy",id));
     syncJobs.register(owner,resource.asyncId());
   };
+  ctx.asyncTracking = () => enabled;
   ctx.captureCallback = (fn, type, repeat = false, owner) => {
     if (!enabled) return fn;
     const resource = owner ? new AsyncResource(type,undefined,wrap,owner) : new AsyncResource(type);

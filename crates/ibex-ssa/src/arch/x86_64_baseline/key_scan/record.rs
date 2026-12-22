@@ -40,7 +40,7 @@ pub(super) fn select<'a>(
     {
         return None;
     }
-    let test = project::zero_branch(code)?;
+    let test = crate::arch::record::zero_branch(code)?;
     if test.arg != 0 || test.zero < 2 || test.dst < 2 || test.jump_on_zero {
         return None;
     }
@@ -205,44 +205,6 @@ impl Base<'_> {
     }
 }
 
-// @ref LLP 0032.003#2.3 — two sibling calls must read the same own
-// global and pass identical pure arguments. No result or temporary may
-// overwrite an argument used by the next call or the first return value.
-fn sibling(code: &[DecodedInst], keep: Option<u8>) -> Option<(u16, i8, u8)> {
-    let [get, step, call, ..] = code else {
-        return None;
-    };
-    let Op::GetGlobalById { dst: fun, atom, .. } = get.op else {
-        return None;
-    };
-    let Op::AddI8N {
-        dst: count,
-        src: 0,
-        imm,
-    } = step.op
-    else {
-        return None;
-    };
-    let Op::Call2 {
-        dst,
-        callee,
-        a0,
-        a1: 1,
-    } = call.op
-    else {
-        return None;
-    };
-    if fun != callee
-        || count != a0
-        || count == fun
-        || imm == 0
-        || [fun, count, dst].iter().any(|&r| r < 2 || Some(r) == keep)
-    {
-        return None;
-    }
-    Some((atom, imm, dst))
-}
-
 pub(in super::super) fn expand(
     b: &mut Baseline<'_>,
     id: u32,
@@ -253,23 +215,10 @@ pub(in super::super) fn expand(
     let module = b.vm.modules.get(b.module as usize)?;
     let base = select(b.scan, b.vm, module, code)?;
     let calls = code.get(start..)?;
-    let (name, step, left) = sibling(calls, None)?;
-    let (other, delta, right) = sibling(&calls[3..], Some(left))?;
+    let (step, tid) = crate::arch::record::children(calls)?;
     let tail = &calls[6..];
-    let [alloc, one, two, ret] = tail else {
-        return None;
-    };
-    let Op::NewObjectWithBuffer { dst, tid } = alloc.op else {
-        return None;
-    };
-    if (other, delta) != (name, step)
-        || dst == left
-        || dst == right
-        || !ordinary_frame(&meta)
+    if !ordinary_frame(&meta)
         || meta.num_regs < 2
-        || !matches!(one.op, Op::PutOwnBySlot { obj, slot: 0, val } if obj == dst && val == left)
-        || !matches!(two.op, Op::PutOwnBySlot { obj, slot: 1, val } if obj == dst && val == right)
-        || !matches!(ret.op, Op::Ret(r) if r == dst)
         || b.view.obj_template(tid)?.len() != 2
         || std::env::var_os("IBEX_JIT_NO_RECORD_TREE").is_some()
     {

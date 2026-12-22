@@ -1,22 +1,27 @@
 #!/usr/bin/env node
 // Opt-in live npm SDK compatibility smoke runner for `ibex-standalone`.
 //
-// Installs real unmodified npm packages into a disposable temp directory and verifies
-// every SDK end-to-end against `Ibex.serve` under `ibex run --allow-all --bundler native` (plus
-// optional `--build` for standalone stub and `--aot-leaves-only` verification).
+// Run the unmodified Pi CLI against a local model under explicit grants.
+// The SDK and npm fixtures use --allow-all and synthetic data. --build
+// requires both a standalone stub and the native runtime archive.
 //
-// Usage:
 //   node tests/sdk-compat-live.mjs
-//   node tests/sdk-compat-live.mjs --build
+//   node tests/sdk-compat-live.mjs --build       (stub and --aot-leaves-only)
+//   node tests/sdk-compat-live.mjs --aot-all     (stub and full C11 AOT)
 
-import { execFileSync } from "node:child_process";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { promisify } from "node:util";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const REPO = path.resolve(import.meta.dirname, "..");
 const IBEX = process.env.IBEX_BIN || path.join(REPO, "target/release/ibex");
-const DO_BUILD = process.argv.includes("--build");
+const FULL_AOT = process.argv.includes("--aot-all");
+const DO_BUILD = FULL_AOT || process.argv.includes("--build");
 const STUB = process.env.IBEX_STUB || path.join(REPO, "target/release/ibex-stub");
 const AOT_RT = process.env.IBEX_AOT_RT || path.join(REPO, "target/release/libibex_standalone_aot_rt.a");
 
@@ -25,8 +30,102 @@ if (!fs.existsSync(IBEX)) {
   process.exit(2);
 }
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ibex-live-sdk-"));
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ibex-live-sdk-")));
 const cleanup = () => fs.rmSync(tmp, { recursive: true, force: true });
+
+function install(installer, cwd) {
+  execFileSync(installer, ["install", "--ignore-scripts"], { cwd, stdio: "inherit" });
+}
+
+// @ref LLP 0019.004#4-what-a-grant-buys — no inherited home, credentials or general writes.
+async function replayPi(installer) {
+  const root = path.join(tmp, "pi");
+  const cwd = path.join(root, "work");
+  const home = path.join(root, "home");
+  const agent = path.join(home, ".pi", "agent");
+  fs.mkdirSync(agent, { recursive: true });
+  fs.mkdirSync(cwd);
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({
+    private: true, dependencies: { "@earendil-works/pi-coding-agent": "1.10.0" },
+  }));
+  install(installer, root);
+  const deps = path.join(root, "node_modules");
+  const cli = path.join(deps, "@earendil-works/pi-coding-agent/dist/cli.js");
+  const state = ["auth.json", "models-store.json"];
+  for (const name of state) fs.writeFileSync(path.join(agent, name), "{}", { mode: 0o600 });
+  const locks = [...state, "trust.json"].map(name => path.join(agent, name + ".lock"));
+  const file = path.join(cwd, "math.js");
+  const sibling = path.join(cwd, "other.js");
+  const before = "export const twice = n => n + 2;\n";
+  const after = before.replace("+", "*");
+  for (const p of [file, sibling]) fs.writeFileSync(p, before);
+  const edits = [{ oldText: "n + 2", newText: "n * 2" }];
+  const steps = [
+    ["read", { path: "math.js" }], ["edit", { path: "math.js", edits }],
+    ["read", { path: "math.js" }], ["edit", { path: "other.js", edits }],
+  ];
+  const replies = [];
+  const server = createServer(async (req, res) => {
+    try {
+      let body = "";
+      for await (const part of req) body += part;
+      const { model, messages } = JSON.parse(body);
+      const tools = messages.filter(m => m.role === "tool");
+      const i = tools.length;
+      assert.equal(req.url, "/v1/chat/completions");
+      assert.equal(model, "local");
+      assert.equal(i, replies.length);
+      assert.ok(i <= steps.length);
+      replies.push(tools.at(-1)?.content);
+      const delta = i === steps.length ? { content: "Replay complete." } : {
+        tool_calls: [{ index: 0, id: "call_" + i, type: "function",
+          function: { name: steps[i][0], arguments: JSON.stringify(steps[i][1]) } }],
+      };
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      for (const d of [{ role: "assistant" }, delta, {}]) {
+        const finish_reason = d === delta || d.role ? null : delta.content ? "stop" : "tool_calls";
+        const chunk = { id: "turn" + i, object: "chat.completion.chunk", created: 1700000000, model,
+          choices: [{ index: 0, delta: d, finish_reason }] };
+        res.write("data: " + JSON.stringify(chunk) + "\n\n");
+      }
+      res.end("data: [DONE]\n\n");
+    } catch (err) {
+      res.writeHead(400).end(String(err));
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const peer = "127.0.0.1:" + server.address().port;
+    fs.writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: { replay: {
+      baseUrl: "http://" + peer + "/v1", api: "openai-completions", apiKey: "offline", models: [{ id: "local" }],
+    } } }));
+    const env = { HOME: home, PI_CODING_AGENT_DIR: agent, PI_SKIP_VERSION_CHECK: "1", NO_COLOR: "1" };
+    const run = promisify(execFile)(IBEX, [
+      "--allow-import=" + deps + "/", "--allow-read=" + deps + "/", "--allow-read=" + home + "/",
+      "--allow-read=" + cwd + "/", "--allow-write=" + file, "--allow-connect=" + peer,
+      ...locks.map(lock => "--allow-lock-dir=" + lock),
+      "--allow-os=release", "--allow-signal-watch", "--allow-stdin", ...Object.keys(env).map(k => "--allow-env=" + k),
+      cli, "--api-key", "offline", "--model", "replay/local", "--mode", "json", "--tools", "read,edit",
+      "--no-session", "--no-extensions", "--no-context-files", "--no-skills", "--no-prompt-templates",
+      "--no-themes", "-p", "Read math.js, fix twice, read it back, then try the same edit in other.js.",
+    ], { cwd, env, timeout: 120000, killSignal: "SIGKILL" });
+    run.child.stdin.end();
+    const { stdout, stderr } = await run;
+    assert.equal(stderr, "");
+    for (const lock of locks) assert.ok(!fs.existsSync(lock), "leaked " + lock);
+    assert.equal(replies.length, steps.length + 1);
+    assert.equal(replies[1], before);
+    assert.equal(replies[3], after);
+    assert.match(replies[4], /ERR_ACCESS_DENIED/);
+    assert.equal(fs.readFileSync(file, "utf8"), after);
+    assert.equal(fs.readFileSync(sibling, "utf8"), before);
+    assert.match(stdout, /Replay complete\./);
+  } finally {
+    server.close();
+    server.closeAllConnections();
+  }
+}
 
 try {
   fs.writeFileSync(
@@ -46,6 +145,13 @@ try {
           "@ai-sdk/openai": "4.0.133",
           "commander": "15.1.0",
           "picocolors": "1.1.1",
+          "csv-parse": "7.0.3",
+          "dotenv": "18.0.10",
+          "jose": "6.3.1",
+          "p-limit": "7.3.3",
+          "semver": "7.8.6",
+          "ws": "8.23.3",
+          "yaml": "2.9.1",
           "diff": "9.0.0",
           "minimatch": "11.0.12",
         },
@@ -56,9 +162,50 @@ try {
   );
 
   const installer = process.env.SDK_INSTALLER || "bun";
-  execFileSync(installer, ["install"], { cwd: tmp, stdio: "inherit" });
+  install(installer, tmp);
 
   const cases = {
+    "config.ts": String.raw`
+import {parse as yaml} from 'yaml';
+import {parse as dotenv} from 'dotenv';
+import semver from 'semver';
+import limit from 'p-limit';
+import {parse} from 'csv-parse';
+import {Readable} from 'node:stream';
+import {pipeline} from 'node:stream/promises';
+const range = yaml("engines: {node: '>=22'}").engines.node;
+const pool = limit(2);
+const env = dotenv("SKIP=21.1.0\nPIN='26.7.0'");
+const items = await Promise.all([env.SKIP,env.PIN].map(v=>pool(()=>semver.satisfies(v,range))));
+const rows = [];
+await pipeline(Readable.from(["name,count\r\n\"two,", " pieces\",42\r\n"]),parse({columns:true}),async records => {
+  for await (const record of records) rows.push(record);
+});
+console.log(JSON.stringify({ok: !items[0] && items[1] && rows.length === 1 && rows[0].name==="two, pieces" && rows[0].count==="42"}));
+`,
+    "token.ts": String.raw`
+import { SignJWT, jwtVerify } from "jose";
+const key = new Uint8Array(32).fill(9);
+const token = await new SignJWT({ count: 42 }).setProtectedHeader({ alg: "HS256" }).setIssuer("local").sign(key);
+const { payload } = await jwtVerify(token,key,{issuer:"local"});
+const invalid = await jwtVerify(token,key,{issuer:"other"}).then(()=>false,err=>err.code==="ERR_JWT_CLAIM_VALIDATION_FAILED");
+console.log(JSON.stringify({ok:payload.count === 42 && invalid}));
+`,
+    "socket.ts": String.raw`
+import WebSocket, { WebSocketServer } from 'ws';
+import { once } from 'node:events';
+const server = new WebSocketServer({host:'127.0.0.1',port:Number(process.argv[2] || 0),perMessageDeflate:false});
+server.on('connection',sock=>sock.on('message', msg=>sock.send(msg)));
+await once(server,'listening');
+const ws = new WebSocket('ws://127.0.0.1:'+server.address().port, {perMessageDeflate:false});
+await once(ws,'open');
+ws.send("ping");
+const [msg] = await once(ws,'message');
+ws.close();
+await once(ws,'close');
+await new Promise(resolve=>server.close(resolve));
+console.log(JSON.stringify({ok:msg.toString()==='ping'}));
+`,
     "zod.ts": `
 import { z } from "zod";
 const S = z.object({ id: z.string().min(1), count: z.number().int().default(1) });
@@ -69,7 +216,7 @@ console.log(JSON.stringify({ ok: ok.count === 1 && !bad.success }));
     "anthropic.ts": `
 import Anthropic from "@anthropic-ai/sdk";
 const srv = Ibex.serve({
-  port: 0, hostname: "127.0.0.1",
+  port: Number(process.argv[2] || 0), hostname: "127.0.0.1",
   async fetch(req) {
     const body = await req.json();
     if (body.stream) {
@@ -99,7 +246,7 @@ try {
     "openai.ts": `
 import OpenAI from "openai";
 const srv = Ibex.serve({
-  port: 0, hostname: "127.0.0.1",
+  port: Number(process.argv[2] || 0), hostname: "127.0.0.1",
   async fetch(req) {
     const body = await req.json();
     if (body.stream) {
@@ -130,7 +277,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { z } from "zod";
 const srv = Ibex.serve({
-  port: 0, hostname: "127.0.0.1",
+  port: Number(process.argv[2] || 0), hostname: "127.0.0.1",
   async fetch(req) {
     const m = new McpServer({ name: "s", version: "1.0.0" });
     m.registerTool("add", { inputSchema: { a: z.number(), b: z.number() } }, async ({ a, b }) => ({ content: [{ type: "text", text: String(a + b) }] }));
@@ -156,7 +303,7 @@ import { createTwoFilesPatch } from "diff";
 import { minimatch } from "minimatch";
 const app = new Hono();
 app.get("/sse", (c) => streamSSE(c, async (s) => { await s.writeSSE({ data: "ping" }); }));
-const srv = Ibex.serve({ port: 0, hostname: "127.0.0.1", fetch: app.fetch });
+const srv = Ibex.serve({ port: Number(process.argv[2] || 0), hostname: "127.0.0.1", fetch: app.fetch });
 try {
   const txt = await (await fetch(srv.url + "sse")).text();
   const cmd = new Command().option("-n <v>").parse(["node", "x", "-n", "7"]);
@@ -168,7 +315,7 @@ try {
 import { generateText, streamText } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 const srv = Ibex.serve({
-  port: 0, hostname: "127.0.0.1",
+  port: Number(process.argv[2] || 0), hostname: "127.0.0.1",
   async fetch(req) {
     const body = await req.json();
     if (body.stream) {
@@ -195,29 +342,58 @@ try {
 `,
   };
 
+  const failures = [];
+  async function check(label, run) {
+    try {
+      await run();
+      console.log("PASS " + label);
+    } catch (err) {
+      failures.push(label);
+      console.error("FAIL " + label, err.message);
+    }
+  }
+  const modes = [["source"]];
+  if (DO_BUILD) {
+    modes.push(["stub", "--stub", STUB]);
+    modes.push([FULL_AOT ? "aot-all" : "aot-leaves-only",
+      FULL_AOT ? "--aot-all" : "--aot-leaves-only", "--aot-rt", AOT_RT]);
+  }
+  const flags = ["--allow-all", "--bundler", "native"];
+  const runOpts = { encoding: "utf8", timeout: 25000, killSignal: "SIGKILL", cwd: tmp };
   for (const [name, src] of Object.entries(cases)) {
     const file = path.join(tmp, name);
     fs.writeFileSync(file, src);
-    const out = execFileSync(IBEX, ["run", "--allow-all", "--bundler", "native", file], { encoding: "utf8", timeout: 25000 }).trim();
-    const parsed = JSON.parse(out);
-    if (!parsed.ok) throw new Error(`${name} failed: ${out}`);
-    console.log(`PASS [run native]  ${name}: ${out}`);
-
-    if (DO_BUILD && fs.existsSync(STUB)) {
-      const bin = path.join(tmp, name.replace(".ts", "_stub"));
-      execFileSync(IBEX, ["build", "--allow-all", "--bundler", "native", "--stub", STUB, file, "-o", bin], { stdio: "pipe" });
-      const bout = execFileSync(bin, [], { encoding: "utf8", timeout: 25000 }).trim();
-      if (!JSON.parse(bout).ok) throw new Error(`${name} stub failed: ${bout}`);
-      console.log(`PASS [build stub]  ${name}: ${bout}`);
+    for (const [mode, ...args] of modes) {
+      await check("[" + mode + "] " + name, () => {
+        const bin = file + "." + mode;
+        if (args.length) {
+          execFileSync(IBEX, ["build", ...flags, ...args, file, "-o", bin], { stdio: "pipe" });
+        }
+        const out = args.length ? execFileSync(bin, [], runOpts)
+          : execFileSync(IBEX, ["run", ...flags, file], runOpts);
+        assert.equal(JSON.parse(out).ok, true, out);
+      });
     }
-    if (DO_BUILD && fs.existsSync(AOT_RT)) {
-      const bin = path.join(tmp, name.replace(".ts", "_aot"));
-      execFileSync(IBEX, ["build", "--allow-all", "--bundler", "native", "--aot-leaves-only", "--aot-rt", AOT_RT, file, "-o", bin], { stdio: "pipe" });
-      const aout = execFileSync(bin, [], { encoding: "utf8", timeout: 25000 }).trim();
-      if (!JSON.parse(aout).ok) throw new Error(`${name} aot failed: ${aout}`);
-      console.log(`PASS [build aot]   ${name}: ${aout}`);
-    }
+    if (DO_BUILD) await check("[restricted package] " + name, async () => {
+      const grants = [], argv = [];
+      if (!["config.ts", "token.ts", "zod.ts"].includes(name)) {
+        // Choose a peer before launch. A grant to listen never implies a grant to dial.
+        const server = createServer();
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const port = String(server.address().port);
+        await new Promise(resolve => server.close(resolve));
+        grants.push("--allow-listen=127.0.0.1:" + port, "--allow-connect=127.0.0.1:" + port);
+        argv.push(port);
+      }
+      // @vercel/oidc includes the hostname in its user agent.
+      if (name === "vercel_ai.ts") grants.push("--allow-os=hostname");
+      const out = execFileSync(IBEX, ["run", ...grants, "--package", file + ".stub", ...argv], runOpts);
+      assert.equal(JSON.parse(out).ok, true, out);
+    });
   }
+  await check("[restricted] Pi CLI read, edit, read back and deny sibling edit", () => replayPi(installer));
+  if (failures.length) throw new Error("Failed checks include " + failures.join(", "));
   console.log("All live npm SDK compatibility checks passed.");
 } finally {
   cleanup();

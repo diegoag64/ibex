@@ -1,5 +1,7 @@
 Interface icons: BookmarkIcon, Settings01Icon, GithubIcon from @expo/styleguide-icons 5.1.2. https://styleguide.expo.dev/icons
 See EXPO-ICONS-LICENSE.txt. Used for the Expo Ibex product page.
 Runtime logos: Bun, Node.js, Hermes, and JavaScript (used for QuickJS) from https://devicons.io/ (MIT). Logos remain the trademarks of their respective owners. Original SVG files are unmodified.
-Ibex mascot: supplied logo-ibex.svg; optimized static and path-reveal hero variants. Footer illustration: supplied footerr.svg; paired into 33 animated columns. Originals preserved in source-assets/.
+The Ibex logo was custom designed for Ibex. The static mascot, animated hero and head icon are variants of that original artwork.
+The footer illustration was supplied for the Ibex site and adapted into 33 animated columns.
 Benchmark data: expo/ibex v8-v7 (bench-v8) Apple M5 Ultra PGO run & LLP 0007.001/0007.002 Rust-JS seam boundary suite.
+Theme icons: Expo styleguide-icons SunIcon and Moon01Icon.

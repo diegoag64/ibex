@@ -3,7 +3,7 @@
 //!
 //! @ref LLP 0007.007#1-aot-known-number-propagation--loop-invariant-getglobalbyid-hoisting — AOT known-number & global LICM
 
-use crate::analyze::{DecodedOp, FuncAnalysis, RegSet, op_normal_succs, op_use_def};
+use crate::analyze::{DecodedOp, FuncAnalysis, Inst, RegSet, op_normal_succs, op_use_def};
 use crate::emit::EmitCtx;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -21,6 +21,32 @@ impl KnownNumPlan {
     }
 }
 
+/// @ref LLP 0031.015#scalar-leaf-entries — an arithmetic leaf may return a value
+/// directly or compare it before returning. Emit the comparison normally.
+fn scalar_return_tail(tail: &[Inst]) -> bool {
+    use DecodedOp::*;
+    let Some((ret, rest)) = tail.split_last() else {
+        return false;
+    };
+    if !matches!(ret.op, Ret(_)) {
+        return false;
+    }
+    let compare = match rest {
+        [] => return true,
+        [compare] => compare,
+        [literal, compare]
+            if matches!(
+                literal.op,
+                LoadZero(_) | LoadI8 { .. } | LoadI32 { .. } | LoadConstF64 { .. }
+            ) =>
+        {
+            compare
+        }
+        _ => return false,
+    };
+    matches!(compare.op, Lt { .. } | Le { .. } | Gt { .. } | Ge { .. })
+}
+
 /// Open a guarded block and leave its fallback to the ordinary instruction emitter.
 /// @ref LLP 0031.015#guard — only primitive Number pairs can skip boxing between operations.
 pub(crate) fn emit_numeric_run(out: &mut String, ctx: &EmitCtx<'_>, start: usize) -> Option<usize> {
@@ -33,14 +59,16 @@ pub(crate) fn emit_numeric_run(out: &mut String, ctx: &EmitCtx<'_>, start: usize
     }
     let len = fa.insts[start..]
         .iter()
-        .take(17)
+        .take(33)
         .take_while(|inst| arithmetic(inst.op))
         .count();
     let end = start + len;
-    if !(5..=16).contains(&len)
-        || !((start > 0 && call(fa.insts[start - 1].op))
-            || fa.insts.get(end).is_some_and(|inst| call(inst.op)))
-    {
+    let near_call = (5..=16).contains(&len)
+        && ((start > 0 && call(fa.insts[start - 1].op))
+            || fa.insts.get(end).is_some_and(|inst| call(inst.op)));
+    let scalar_entry =
+        start == 0 && (7..=32).contains(&len) && scalar_return_tail(&fa.insts[end..]);
+    if !near_call && !scalar_entry {
         return None;
     }
     let body = &fa.insts[start..end];
@@ -749,6 +777,9 @@ pub(crate) fn emit_jstrict(
     let _ = writeln!(out, " }}");
     let _ = writeln!(out, "      else _eq = 0u;");
     let _ = writeln!(out, "      if ({cond}) {{");
+    if negate {
+        crate::map_filter::emit_after_rejection(out, ctx, inst_idx);
+    }
     if target <= pc {
         out.push_str("          ");
         ctx.backedge(out, target);

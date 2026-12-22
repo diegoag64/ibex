@@ -1477,3 +1477,14 @@ print(rewrite(new Float64Array(4),new Float64Array([1,2,-3,4]),4,-1));
     assert_eq!(code.matches("uint32_t idx = _pos").count(), 5);
     check_stepped(&ibc, "indexed-cursor", true);
 }
+
+#[path = "aot_fastpaths/in_op.rs"]
+mod in_op;
+#[path = "aot_fastpaths/lazy_captures.rs"]
+mod lazy_captures;
+#[path = "aot_fastpaths/deep_calls.rs"]
+mod deep_calls;
+#[path = "aot_fastpaths/prop_access.rs"]
+mod prop_access;
+#[path = "aot_fastpaths/rest_window.rs"]
+mod rest_window;

@@ -77,6 +77,176 @@ mod wave17_tests {
     }
 
     #[test]
+    fn slice_and_apply_read_live_strict_arguments() {
+        let src = r#"
+            "use strict";
+            const slice = Array.prototype.slice;
+            let ok = true, calls = 0;
+            function collect(){ return slice.call(arguments); }
+            function probe(x, y, z) {
+                const a = arguments, same = {k:x};
+                a[1] = same;
+                const tail = slice.call(a, -2.7), end = slice.call(a, 1), pair = slice.apply(a, [1, 3]);
+                ok = ok && tail.length === 2 && tail[0] === same && tail[1] === z;
+                tail[0] = 3;
+                ok = ok && end[0] === same && pair[0] === same && a[1] === same && y !== same;
+                const copy = Reflect.apply(collect, null, a);
+                ok = ok && copy[0] === x && copy[1] === same && copy[2] === z;
+                a.length = 1;
+                ok = ok && slice.call(a, 1).length === 0 && collect.apply(0, a).length === 1;
+                a.length = 3;
+                delete a[1];
+                const sparse = slice.call(a);
+                ok = ok && sparse.length === 3 && !(1 in sparse);
+                Object.defineProperty(a, "1", { get(){ ++calls; return same; } });
+                ok = ok && slice.call(a, 1)[0] === same;
+            }
+            function mutate() {
+                const a = arguments;
+                const start = {valueOf(){ ++calls; a[0] = 17; return -Infinity; }};
+                return slice.call(a, start, Infinity);
+            }
+            for(let i=0; i<12; i++) probe(i,0,9);
+            const result = mutate(3);
+            ok = ok && result[0] === 17 && calls === 13 && collect().length === 0;
+            ok = ok && collect(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)[15] === 15;
+            ok = ok && collect(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16)[16] === 16;
+            globalThis.__out = ok ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            let out = run_vm(src, stress);
+            assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
+    fn two_bound_slices_preserve_holes_species_and_evaluation_order() {
+        let src = r#"
+            function take(a, lo, hi) { return a.slice(lo, hi); }
+            const data = [{id: 0}, {id: 1}, {id: 2}];
+            let ok = true;
+            for (let i = 0; i < 80; ++i) {
+                const j = i & 1;
+                const pair = take(data, j, j + 2);
+                ok = ok && pair.length === 2 && pair[0] === data[j] && pair[1] === data[j + 1];
+                pair[1] = null;
+            }
+            const sparse = [, 1, , 2];
+            const a = take(sparse, 0, 2), b = take(sparse, 1, 3);
+            ok = ok && !(0 in a) && a[1] === 1 && b[0] === 1 && !(1 in b);
+            let trace = "";
+            const lo = {valueOf(){ trace += "l"; return -3; }};
+            const hi = {valueOf(){ trace += "h"; return -1; }};
+            const chosen = take(data, lo, hi);
+            ok = ok && chosen[0] === data[0] && chosen[1] === data[1] && trace === "lh";
+            try { take(data, {valueOf(){trace += "t"; throw 7}}, hi); ok = false; }
+            catch (e) { ok = ok && e === 7 && trace === "lht"; }
+            const holder = [1,2,3];
+            holder.constructor = {get [Symbol.species](){ trace += "s"; return Array; }};
+            ok = ok && take(holder, 1, 3).join() === "2,3" && trace === "lhts";
+            const saved = Array.prototype.slice;
+            Array.prototype.slice = function(i, j) { return this.length + i + j; };
+            ok = ok && take(data, 0, 2) === 5;
+            Array.prototype.slice = saved;
+            globalThis.__out = ok && take(data, 1, 3)[1].id === 2 ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            let out = run_vm(src, stress);
+            assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
+    fn decimal_inputs_survive_interleaved_conversions_and_heap_sync() {
+        let src = r#"
+            function show(n, digits) { return n.toFixed(digits); }
+            let ok = true;
+            for (let i = 0; i < 80; ++i) {
+                const s = i + ".09", first = Number(s), second = Number("999999.99");
+                ok = ok && show(first, 2) === s && show(second, 2) === "999999.99";
+            }
+            const n = Number("00.03");
+            ok = ok && show(n, 2) === "0.03" && show(n, 3) === "0.030";
+            const x = Number("0.00");
+            ok = ok && show(x, 2) === "0.00" && show(-0.001, 2) === "-0.00";
+            const y = Number("11.21");
+            let calls = 0;
+            const digits = { valueOf(){ calls++; return 2; } };
+            ok = ok && show(y, digits) === "11.21" && calls === 1;
+            const saved = Number.prototype.toFixed;
+            Number.prototype.toFixed = function(d){ calls++; return d; };
+            ok = ok && show(Number("12.34"), 2) === 2 && calls === 2;
+            Number.prototype.toFixed = saved;
+            globalThis.__out = ok && show(y, 2) === "11.21" ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            assert_eq!(run_vm(src, stress).as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
+    fn arithmetic_after_a_square_preserves_effects_and_numeric_edges() {
+        let src = r#"
+            function sum(pow, x, y, a, i) {
+                return pow(x, 2) + pow(y - a[2 * i + 1], 2);
+            }
+            const a = new Float64Array([1, 2, 3, 5]);
+            const pow = Math.pow;
+            let ok = true;
+            for (let i = 0; i < 80; ++i) ok = ok && sum(pow, 3, 9, a, 1) === 25;
+            ok = ok && sum(pow, 0, 0, a, 0.5) === 9 && Number.isNaN(sum(pow, 2, 0, a, 0.25));
+            ok = ok && sum(pow, Infinity, 4, a, 0) === Infinity && Number.isNaN(sum(pow, NaN, 0, a, 1));
+            ok = ok && 1 / sum(pow, -0, 5, a, 1) === Infinity && Number.isNaN(sum(pow, 3, 4, a, 9));
+            let calls = 0;
+            const r = sum(pow, 2, 7, {get 1(){ ++calls; return 4; }}, 0);
+            const s = sum(pow, 3, {valueOf(){ ++calls; return 8; }}, a, 1);
+            const t = sum((x,y) => { ++calls; return x+y; }, 2, 4, a, 0);
+            ok = ok && r === 13 && s === 18 && t === 8 && calls === 4;
+            const index = {valueOf(){ ++calls; a[1] = 3; return 0; }};
+            ok = ok && sum(pow, 4, 8, a, index) === 41 && calls === 5;
+            try { sum(pow, 1, 3, {get 1(){ ++calls; throw 17; }}, 0); ok = false; }
+            catch (e) { ok = ok && e === 17; }
+            globalThis.__out = ok && calls === 6 ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            assert_eq!(run_vm(src, stress).as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
+    fn two_decimal_places_preserve_width_rounding_and_dispatch() {
+        let src = r#"
+            function format(x, digits) { return x.toFixed(digits); }
+            let ok = true;
+            for (const [value, expected] of [
+                [-0, '0.00'], [-0.001, '-0.00'], [0.07, '0.07'], [0.125, '0.13'],
+                [0.01, '0.01'], [-0.01, '-0.01'], [0.99, '0.99'], [1, '1.00'],
+                [-9.999, '-10.00'], [10, '10.00'], [100, '100.00'],
+                [1.005, '1.00'], [9.994, '9.99'], [9.999, '10.00'], [10.01, '10.01'],
+                [99.99, '99.99'], [99.999, '100.00'], [-99.99, '-99.99'],
+                [99999.01, '99999.01'], [-99999.01, '-99999.01']
+            ]) {
+                const text = format(value, 2);
+                ok = ok && text === expected && text.length === expected.length;
+            }
+            let calls = 0;
+            const digits = { valueOf() { calls++; return 2; } };
+            ok = ok && format(4.5, digits) === '4.50' && calls === 1
+                && format(4.5, undefined) === '5'
+                && format(7.5, 2.9) === '7.50' && format(2.5, 3) === '2.500';
+            const saved = Number.prototype.toFixed;
+            Number.prototype.toFixed = function(n) { return 'custom' + n; };
+            ok = ok && format(8.42, 2) === 'custom2' && saved.call(8.42, 2) === '8.42';
+            Number.prototype.toFixed = saved;
+            globalThis.__out = ok && format(8.42, 2) === '8.42' ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            let out = run_vm(src, stress);
+            assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[test]
     fn wave17_to_fixed_search_locale_compare_trim_start_and_add_str_i32() {
         let src = r#"
             const tfOk = (12.3456).toFixed(2) === '12.35'
@@ -137,6 +307,95 @@ mod wave17_tests {
         for stress in [false, true] {
             let out = run_vm(src, stress);
             assert_eq!(out.as_f64(), Some(1.0), "gc_stress={stress}");
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", any(not(feature = "jit"), target_os = "macos")))]
+    #[test]
+    fn literal_suffix_reserves_only_the_final_string_and_declines_before_writing() {
+        unsafe extern "C" {
+            fn ibex_add_literal_tail(
+                state: *mut crate::abi::VmState,
+                cage: *mut u8,
+                a: u64,
+                b: u64,
+                suffix: u32,
+                out: *mut u64,
+            ) -> i32;
+        }
+
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        vm.heap.gc_stress = false;
+        vm.state.gc_stress = 0;
+        let left = Value::from_string(vm.alloc_str("abc").unwrap());
+        let root = vm.push_root(left);
+        let right = Value::from_string(vm.alloc_str("def").unwrap());
+        let other = vm.push_root(right);
+        let suffix = vm.alloc_str("ghi").unwrap();
+        let a = vm.root_at(root).raw();
+        let b = vm.root_at(other).raw();
+        let attempt = |vm: &mut Vm, tail: u32| {
+            let mut out = Value::UNDEFINED.raw();
+            // SAFETY: all three strings are live in this cage. The helper cannot collect.
+            let hit = unsafe {
+                ibex_add_literal_tail(vm.state.as_ptr(), vm.state.cage_base, a, b, tail, &mut out)
+            };
+            (hit, Value(out))
+        };
+        let start = vm.state.nursery_ptr;
+        let end = vm.state.nursery_end;
+        assert!(end - start >= 56);
+        assert_eq!(attempt(&mut vm, 0), (0, Value::UNDEFINED));
+        vm.state.gc_stress = 1;
+        assert_eq!(attempt(&mut vm, suffix.raw()), (0, Value::UNDEFINED));
+        vm.state.gc_stress = 0;
+        vm.state.nursery_end = start + 48;
+        assert_eq!(attempt(&mut vm, suffix.raw()), (0, Value::UNDEFINED));
+        assert_eq!(vm.state.nursery_ptr, start);
+        vm.state.nursery_end = end;
+        let (hit, result) = attempt(&mut vm, suffix.raw());
+        assert_eq!(hit, 1);
+        assert_eq!(vm.state.nursery_ptr, start + 32);
+        let saved = vm.push_root(result);
+        vm.collect_minor().unwrap();
+        assert_eq!(vm.format_value(vm.root_at(saved)), "abcdefghi");
+        vm.pop_roots(root);
+    }
+
+    #[test]
+    fn string_suffix_preserves_the_intermediate_if_live_and_converts_once() {
+        let src = r#"
+            function suffix(a, b) { return a + b + "!"; }
+            function wide(a, b) { return a + b + "雪"; }
+            function keep(a, b) {
+                const before = a + b;
+                const after = before + "!";
+                return [before, after];
+            }
+            let ok = true;
+            for (const n of [1, 7, 8, 15, 16, 31, 32, 61, 62, 63]) {
+                const a = "a".repeat(n);
+                ok = ok && suffix(a, "b") === a.concat("b!")
+                    && suffix("b", a) === "b".concat(a, "!")
+                    && suffix(a, "b") === a.concat("b!");
+            }
+            const both = keep("x", "y");
+            ok = ok && both[0] === "xy" && both[1] === "xy!"
+                && suffix("a", "") === "a!" && suffix("", "b") === "b!"
+                && suffix("a", "雪") === "a雪!" && wide("a", "b") === "ab雪"
+                && suffix(1, 2) === "3!" && suffix("x", 2) === "x2!";
+            let order = "";
+            const left = { valueOf() { order += "l"; return "x"; } };
+            const right = { valueOf() { order += "r"; return "y"; } };
+            ok = ok && suffix(left, right) === "xy!" && order === "lr";
+            try {
+                suffix({ valueOf() { throw 42; } }, right);
+                ok = false;
+            } catch (e) { ok = ok && e === 42 && order === "lr"; }
+            globalThis.__out = ok ? 1 : 0;
+        "#;
+        for stress in [false, true] {
+            assert_eq!(run_vm(src, stress).as_f64(), Some(1.0), "gc_stress={stress}");
         }
     }
 

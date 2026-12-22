@@ -1,3 +1,4 @@
+#include "dispatch_storage.inc.c"
 /*
  * Dispatch handler slice: objects, shapes, arrays, PICs, properties.
  * Included inside `ibex_dispatch_enter` in `dispatch.c` (single computed-goto TU).
@@ -34,13 +35,137 @@
     }
 
     OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER, new_object_buf) { sh_u32 = rd_u16(ip + 2); goto L_new_object_buf_body; }
-    OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER8, new_object_buf8) { sh_u32 = ip[2]; goto L_new_object_buf_body; }
+    OP_LABEL(OP_NEW_OBJECT_WITH_BUFFER8, new_object_buf8) {
+#ifdef IBEX_DIRECT_DISPATCH
+        const ObjTmplEntry *t = &vm->obj_tmpls[ip[2]];
+        if (t->ready) {
+            uintptr_t *row = dispatch_words(jt, ip);
+            row[0] = (uintptr_t)(select_pack(ip, row, t) ? &&L_fill_record : &&L_literal_general);
+        }
+    }
+    L_literal_general: {
+#endif
+        sh_u32 = ip[2]; goto L_new_object_buf_body;
+    }
 
-    OP_LABEL(OP_GET_BY_ID, get_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_GET_BY_ID; goto L_get_by_id_body; }
+    OP_LABEL(OP_GET_BY_ID, get_by_id) {
+#ifdef IBEX_DIRECT_DISPATCH
+        dispatch_words(jt, ip)[2] = 0;
+#endif
+        FIELD_HEADER(OP_LEN_GET_BY_ID);
+        goto L_get_by_id_body;
+    }
+#ifdef IBEX_DIRECT_DISPATCH
+#include "dispatch_field_condition.inc.c"
+    L_wide_read: {
+        uintptr_t *words = dispatch_words(jt, ip);
+        uint32_t sv;
+        if (edge_field(cage, regs[ip[2]], words, &sv)) {
+            regs[ip[1]] = unpack_sv(cage, sv);
+            NEXT_AT(ip + OP_LEN_GET_BY_ID);
+        }
+        if ((words[2] >> 32) >= 3u) *words = (uintptr_t)&&L_general_wide;
+        else words[2] += UINT64_C(1) << 32;
+        goto L_general_wide;
+    }
+    L_general_wide: {
+        FIELD_HEADER(OP_LEN_GET_BY_ID);
+        goto L_get_by_id_body;
+    }
+
+#endif
     OP_LABEL(OP_GET_BY_ID8, get_by_id8) {
+#ifdef IBEX_DIRECT_DISPATCH
+        uintptr_t *words = dispatch_words(jt, ip);
+        words[2] = 0;
+        words[0] = (uintptr_t)&&L_training_read;
+    }
+    L_training_read: {
+        uintptr_t *words = dispatch_words(jt, ip);
+        if ((words[2] >> 32) >= 4u) {
+            words[0] = (uintptr_t)&&L_canonical_read;
+            goto L_canonical_read;
+        }
+        words[2] += UINT64_C(1) << 32;
+        FIELD_HEADER(OP_LEN_GET_BY_ID8);
+        goto L_get_by_id_body;
+    }
+    /* @ref LLP 0001#3.4 — a typed miss preserves the shape proof. The
+     * ordinary promoted arm handles changed flags and result classes. */
+#define READ_TYPED(tag_) \
+    L_typed_##tag_: { \
+        Arm64Step step = arm64_typed_field(cage, ip, regs, jt, STAG_##tag_); \
+        if (step.ready) { ip = step.ip; goto *step.target; } \
+        goto L_typed_miss; \
+    }
+    READ_TYPED(OBJECT)
+    READ_TYPED(STRING)
+    READ_TYPED(SMI)
+    READ_TYPED(BOXED_DOUBLE)
+    READ_TYPED(IMMEDIATE)
+#undef READ_TYPED
+    L_typed_miss:
+        *dispatch_words(jt, ip) = (uintptr_t)&&L_promoted_read;
+        goto L_promoted_read;
+
+    L_string_read: {
+        uint64_t receiver = regs[ip[2]], v;
+        if ((receiver & PTAG_MASK) != PTAG_STRING ||
+            !inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_STRING, ics + ip[4], &v))
+            goto L_training_read;
+        regs[ip[1]] = v;
+        NEXT_AT(ip + OP_LEN_GET_BY_ID8);
+    }
+    L_overflow_read: {
+        uint64_t receiver = regs[ip[2]], v;
+        if ((receiver & PTAG_MASK) != PTAG_OBJECT) goto L_training_read;
+        const uint8_t *obj = cage + (uint32_t)receiver;
+        const uintptr_t *words = dispatch_words(jt, ip);
+        uint64_t h;
+        memcpy(&h, obj, 8);
+        /* The shape fixes a logical slot. The live capacity determines
+         * whether to follow an overflow array or read inline. */
+        if ((uint8_t)h != CELL_OBJECT || h >> 32 != words[4] >> 32 ||
+            !inline_read_own_slot(cage, obj, (uint16_t)(h >> 16), (uint32_t)words[4], &v))
+            goto L_training_read;
+        regs[ip[1]] = v;
+        NEXT_AT(ip + OP_LEN_GET_BY_ID8);
+    }
+#define READ_WAY(kind_) \
+    L_read_##kind_: { \
+        uint64_t v; \
+        if (!read_known_way(vm, cage, ics + ip[4], regs[ip[2]], dispatch_words(jt, ip)[4], kind_, &v)) \
+            goto L_training_read; \
+        regs[ip[1]] = v; \
+        NEXT_AT(ip + OP_LEN_GET_BY_ID8); \
+    }
+    READ_WAY(PIC_ABSENT)
+    READ_WAY(PIC_PROTO_INLINE)
+    READ_WAY(PIC_PROTO_OVERFLOW)
+#undef READ_WAY
+    L_promoted_read: {
+        Arm64Step step = arm64_get_promoted(cage, ip, regs, jt);
+        if (step.ready) { ip = step.ip; goto *step.target; }
+        goto L_training_read;
+    }
+    /* @ref LLP 0001#3.4 — non-ordinary receivers often supply a
+     * function as a value. Read the live object without invoking it. */
+    L_method_value: {
+        Arm64Method live = arm64_method(vm, cage, regs[ip[2]], ics + ip[4]);
+        if (live.callee) {
+            regs[ip[1]] = live.callee;
+            NEXT_AT(ip + OP_LEN_GET_BY_ID8);
+        }
+        goto L_training_read;
+    }
+    L_canonical_read: {
+#endif
         /* @ref LLP 0030.002#4 — the x86-64 JIT build and both macOS arm64
          * builds enter the shared four-way probe directly. */
-#if !(defined(IBEX_JIT) && defined(__x86_64__)) && \
+#if defined(IBEX_ARM64_DISPATCH)
+        Arm64Step step = arm64_get_field(vm, cage, ip, ics, regs, jt);
+        if (step.ready) { ip = step.ip; goto *step.target; }
+#elif !(defined(IBEX_JIT) && defined(__x86_64__)) && \
     !(defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
         uint8_t dst = ip[1], obj_r = ip[2];
         uint64_t ov = regs[obj_r];
@@ -55,7 +180,7 @@
                     if (e[1].shape_id == sh) e += 1;
                     else if (e[2].shape_id == sh) e += 2;
                     else if (e[3].shape_id == sh) e += 3;
-                    else { sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body; }
+                    else { FIELD_HEADER(OP_LEN_GET_BY_ID8); goto L_get_by_id_body; }
                 }
                 if (__builtin_expect((e->kind_epoch & 0xffu) == PIC_OWN_INLINE, 1)) {
                     uint32_t sl = e->slot;
@@ -67,14 +192,58 @@
                         }
                     }
                 }
+#ifdef IBEX_FAST_NUMERIC_STEPS
+                /* @ref LLP 0030.002#4 — a shape alone cannot prove absence.
+                 * Publish the copy before following a forward default. */
+                else if ((uint8_t)e->kind_epoch == PIC_ABSENT &&
+                         (e->kind_epoch >> 8) == (vm->proto_epoch & 0x00ffffffu)) {
+                    NEXT_AT(finish_missing_field(ip, regs));
+                }
+            } else {
+                /* @ref LLP 0030.002#4 — resolve a prototype hit only for
+                 * receivers without shadows and with the original prototype. */
+                uint32_t shape = 0;
+                if ((uint8_t)meta == CELL_MAP && !rd_u32(obj + OFF_COLL_PROPS) &&
+                    vm->map_proto && rd_u32(obj + OFF_COLL_PROTO) == vm->map_proto)
+                    shape = SYNTH_SHAPE_MAP;
+                else if ((uint8_t)meta == CELL_SET && !rd_u32(obj + OFF_COLL_PROPS) &&
+                    vm->set_proto && rd_u32(obj + OFF_COLL_PROTO) == vm->set_proto)
+                    shape = SYNTH_SHAPE_SET;
+                else if ((uint8_t)meta == CELL_ARRAY && !rd_u32(obj + OFF_ARR_PROPS) &&
+                    vm->array_proto && rd_u32(obj + OFF_ARR_PROTO) == vm->array_proto &&
+                    !ibex_may_defer_fill_lookup(vm, ov))
+                    shape = SYNTH_SHAPE_ARRAY;
+                else if ((uint8_t)meta == CELL_REGEXP && !rd_u32(obj + OFF_RE_PROPS) &&
+                    vm->regexp_proto && rd_u32(obj + OFF_RE_PROTO) == vm->regexp_proto)
+                    shape = SYNTH_SHAPE_REGEXP;
+                if (shape && inline_pic_get_proto_synth(vm, cage, shape, ics + ip[4], regs + dst))
+                    NEXT_AT(ip + OP_LEN_GET_BY_ID8);
+#endif
             }
         }
 #endif
-        sh_u8 = ip[4]; sh_next = ip + OP_LEN_GET_BY_ID8; goto L_get_by_id_body;
+        FIELD_HEADER(OP_LEN_GET_BY_ID8); goto L_get_by_id_body;
     }
 
-    OP_LABEL(OP_PUT_BY_ID, put_by_id) { sh_u8 = ip[5]; sh_next = ip + OP_LEN_PUT_BY_ID; goto L_put_by_id_body; }
+    OP_LABEL(OP_PUT_BY_ID, put_by_id) { FIELD_HEADER(OP_LEN_PUT_BY_ID); goto L_put_by_id_body; }
     OP_LABEL(OP_PUT_BY_ID8, put_by_id8) {
+#ifdef IBEX_DIRECT_DISPATCH
+        dispatch_words(jt, ip)[4] = 0;
+    }
+    L_store_train: {
+#define STORE_TARGET(role_) [STORE_##role_] = &&L_store_##role_
+        static void *const store_targets[] = {
+            [STORE_RETRY] = &&L_store_retry,
+            STORE_TARGET(VALUE), STORE_TARGET(INT), STORE_TARGET(NUMBER),
+            STORE_TARGET(BOOL), STORE_TARGET(OBJECT), STORE_TARGET(STRING), STORE_TARGET(ADD),
+        };
+#undef STORE_TARGET
+        uintptr_t *row = dispatch_words(jt, ip);
+        *row = (uintptr_t)store_targets[select_store(cage, ip, regs, ics, row)];
+        goto L_store_plain;
+    }
+    L_store_plain: {
+#endif
         uint8_t obj_r = ip[1], val_r = ip[2];
         uint64_t ov = regs[obj_r], vv = regs[val_r];
         if (__builtin_expect((ov & PTAG_MASK) == PTAG_OBJECT, 1)) {
@@ -89,7 +258,7 @@
                     if (e[1].shape_id == sh) e += 1;
                     else if (e[2].shape_id == sh) e += 2;
                     else if (e[3].shape_id == sh) e += 3;
-                    else { sh_u8 = ip[4]; sh_next = ip + OP_LEN_PUT_BY_ID8; goto L_put_by_id_body; }
+                    else { FIELD_HEADER(OP_LEN_PUT_BY_ID8); goto L_put_by_id_body; }
                 }
                 if (__builtin_expect((e->kind_epoch & 0xffu) == PIC_OWN_INLINE, 1)) {
                     uint32_t sl = e->slot;
@@ -104,7 +273,7 @@
                 }
             }
         }
-        sh_u8 = ip[4]; sh_next = ip + OP_LEN_PUT_BY_ID8; goto L_put_by_id_body;
+        FIELD_HEADER(OP_LEN_PUT_BY_ID8); goto L_put_by_id_body;
     }
 
     OP_LABEL(OP_GET_BY_IDX, get_by_idx) { sh_u32 = ip[3]; sh_next = ip + OP_LEN_GET_BY_IDX; goto L_get_by_idx_body; }
@@ -113,6 +282,25 @@
     OP_LABEL(OP_PUT_BY_IDX16, put_by_idx16) { sh_u32 = rd_u16(ip + 3); sh_next = ip + OP_LEN_PUT_BY_IDX16; goto L_put_by_idx_body; }
 
     OP_LABEL(OP_GET_BY_VAL, get_by_val) {
+#ifdef IBEX_DIRECT_DISPATCH
+        dispatch_words(jt, ip)[1] = 0;
+    }
+    L_storage_get_train: {
+        uintptr_t *row = dispatch_words(jt, ip);
+        void *chosen = &&L_storage_get_cold;
+        switch (range_role(regs[ip[2]], regs[ip[3]], cage)) {
+        case RANGE_VALUE + STAG_OBJECT: chosen = &&L_storage_get_OBJECT; break;
+        case RANGE_VALUE + STAG_STRING: chosen = &&L_storage_get_STRING; break;
+        case RANGE_TYPED + 0: chosen = &&L_storage_get_T0; break;
+        case RANGE_TYPED + 4: chosen = &&L_storage_get_T4; break;
+        case RANGE_TYPED + 5: chosen = &&L_storage_get_T5; break;
+        case RANGE_TYPED + 6: chosen = &&L_storage_get_T6; break;
+        case RANGE_TYPED + 8: chosen = &&L_storage_get_T8; break;
+        }
+        *row = (uintptr_t)chosen;
+    }
+    L_storage_get_cold: {
+#endif
         uint8_t dst = ip[1], obj_r = ip[2], key_r = ip[3];
         uint64_t ov = regs[obj_r], kv = regs[key_r];
         /* IEEE-754 bits < 0x41e0000000000000 <=> finite +0.0 <= kd < 2^31 (excludes NaN, -0, neg, >=2^31, all tags).
@@ -127,7 +315,7 @@
             /* Detached TypedArrays have len == 0, so idx < len checks both bounds and detached in one branch. */
             if (__builtin_expect(idx < len, 1)) {
                 uint32_t kind = meta & 0xffu;
-                if (kind == CELL_ARRAY) {
+                if (IBEX_EXPECT_ARRAY(kind == CELL_ARRAY)) {
                     uint32_t st_off; memcpy(&st_off, obj + 12, 4);
                     if (__builtin_expect(st_off != 0u, 1)) {
                         uint8_t *st = cage + st_off;
@@ -136,6 +324,18 @@
                             if ((meta >> 16) == 0u) {
                                 double dv; memcpy(&dv, st + 16 + (size_t)idx * 8u, 8);
                                 regs[dst] = f64_to_u64(dv);
+#ifdef IBEX_FAST_NUMERIC_STEPS
+                                /* @ref LLP 0001#3.4 — publish the read before loading
+                                 * the left operand, even if the registers alias. */
+                                const uint8_t *add = ip + OP_LEN_GET_BY_VAL;
+                                if (*add == OP_ADD && add[3] == dst) {
+                                    uint64_t lhs = regs[add[2]];
+                                    if (lhs < FIRST_TAG_BITS) {
+                                        regs[add[1]] = f64_to_u64(u64_to_f64(lhs) + dv);
+                                        NEXT_AT(add + OP_LENGTHS[OP_ADD]);
+                                    }
+                                }
+#endif
                                 NEXT_AT(ip + OP_LEN_GET_BY_VAL);
                             } else {
                                 uint32_t sv; memcpy(&sv, st + 16 + (size_t)idx * 4u, 4);
@@ -145,7 +345,7 @@
                             }
                         }
                     }
-                } else if (kind == CELL_TYPED_ARRAY) {
+                } else if (IBEX_EXPECT_ARRAY(kind == CELL_TYPED_ARRAY)) {
                     uint64_t tv;
                     if (__builtin_expect(inline_ta_get(vm, cage, obj, meta, idx, &tv), 1)) {
                         regs[dst] = tv;
@@ -273,6 +473,23 @@
     }
 
     OP_LABEL(OP_PUT_BY_VAL, put_by_val) {
+#ifdef IBEX_DIRECT_DISPATCH
+        dispatch_words(jt, ip)[1] = 0;
+    }
+    L_storage_set_train: {
+        uintptr_t *row = dispatch_words(jt, ip);
+        void *chosen = &&L_storage_set_cold;
+        switch (range_role(regs[ip[1]], regs[ip[2]], cage)) {
+        case RANGE_TYPED + 0: chosen = &&L_storage_set_T0; break;
+        case RANGE_TYPED + 4: chosen = &&L_storage_set_T4; break;
+        case RANGE_TYPED + 5: chosen = &&L_storage_set_T5; break;
+        case RANGE_TYPED + 6: chosen = &&L_storage_set_T6; break;
+        case RANGE_TYPED + 8: chosen = &&L_storage_set_T8; break;
+        }
+        *row = (uintptr_t)chosen;
+    }
+    L_storage_set_cold: {
+#endif
         uint8_t obj_r = ip[1], key_r = ip[2], val_r = ip[3];
         uint64_t ov = regs[obj_r], kv = regs[key_r], vv = regs[val_r];
         if (__builtin_expect(((ov & PTAG_MASK) == PTAG_OBJECT) & (kv < UINT64_C(0x41e0000000000000)), 1)) {
@@ -440,16 +657,26 @@
         NEXT_AT(ip + OP_LEN_ARRAY_PUSH);
     }
 
-    OP_LABEL(OP_GET_LENGTH, get_length) {
+    OP_LABEL(OP_GET_LENGTH, get_length) PRODUCER_SITE(GET_LENGTH) {
         uint64_t ov = regs[ip[2]];
         if ((ov & PTAG_MASK) == PTAG_OBJECT) {
             uint8_t *obj = cage + (uint32_t)ov;
             uint32_t meta; memcpy(&meta, obj, 4);
             uint32_t kind = meta & 0xffu;
-            if (kind == CELL_ARRAY) {
+            if (IBEX_EXPECT_ARRAY(kind == CELL_ARRAY)) {
                 uint32_t len; memcpy(&len, obj + 4, 4);
                 double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
                 regs[ip[1]] = u;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+                if (ip[OP_LEN_GET_LENGTH] == OP_JLESS8 && vm->forward_index) {
+                    const uint8_t *next = forward_index(cage, regs, ip, len);
+                    NEXT_AT(next);
+                }
+                if (ip[OP_LEN_GET_LENGTH] == OP_JLE_N) {
+                    const uint8_t *next = next_array_object(vm, cage, ics, regs, ip, obj, meta, len);
+                    NEXT_AT(next);
+                }
+#endif
                 NEXT_AT(ip + OP_LEN_GET_LENGTH);
             }
             if (kind == CELL_OBJECT) {
@@ -473,6 +700,12 @@
                     const uint8_t *_ep; uint32_t _el;
                     if ((ab_meta & 0xffu) == CELL_ARRAY_BUFFER && (ab_meta & FLAG_AB_RESIZABLE) == 0u
                         && ept_resolve_buffer_ro(vm, ab_h, &_ep, &_el)) {
+#ifdef IBEX_FAST_NUMERIC_STEPS
+                        /* @ref LLP 0001#8 — after whole iterations, publish
+                         * the same fixed length for the next scalar test. */
+                        if ((meta >> 16) >= 7u && ip[OP_LEN_GET_LENGTH] == OP_JLESS8)
+                            budget -= numeric_range(vm, cage, ics, regs, ip, budget);
+#endif
                         uint32_t len; memcpy(&len, obj + 4, 4);
                         double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
                         regs[ip[1]] = u;
@@ -483,6 +716,11 @@
         } else if ((ov & PTAG_MASK) == PTAG_STRING) {
             uint32_t len; memcpy(&len, cage + (uint32_t)ov + 4, 4);
             double d = (double)len; uint64_t u; memcpy(&u, &d, 8);
+#ifdef IBEX_FAST_NUMERIC_STEPS
+            uint8_t op = ip[OP_LEN_GET_LENGTH];
+            if ((op == OP_JLESS8 || op == OP_JLESS_N8) && budget > 1u && !vm->gc_stress)
+                budget -= scan_string_switch(vm, cage, ics, regs, ip, budget);
+#endif
             regs[ip[1]] = u;
             NEXT_AT(ip + OP_LEN_GET_LENGTH);
         }
@@ -547,6 +785,10 @@
         if (__builtin_expect(v != ETAG_UNDEFINED && v != ETAG_NULL, 1)) {
             const uint8_t *next = ip + OP_LEN_REQUIRE_OBJECT;
             if (*next == OP_GET_BY_ID8 && next[2] == ip[1]) {
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+                const uint8_t *ret = numeric_return(vm, fp, ip, regs, &numeric);
+                if (ret) NEXT_AT(ret);
+#endif
                 next = unpack_fields(cage, ics, regs, next, ip[1]);
             }
             NEXT_AT(next);

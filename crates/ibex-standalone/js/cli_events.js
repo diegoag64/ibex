@@ -2,6 +2,7 @@
 // across process, streams, legacy subclasses and both module loaders.
 export function init() {
   return function createEvents(context) {
+    const apply = Reflect.apply;
     const capture = Symbol("kCapture");
     const rejection = Symbol.for("nodejs.rejection");
     const monitor = Symbol("events.errorMonitor");
@@ -71,7 +72,7 @@ export function init() {
         if (fired) return;
         fired = true;
         target.removeListener(type,onceWrapper);
-        return fn.apply(target,args);
+        return apply(fn,target,args);
       }
       onceWrapper.listener = fn;
       return onceWrapper;
@@ -98,8 +99,10 @@ export function init() {
       } finally { target[capture] = enabled; }
     }
     function invoke(target,fn,type,args) {
-      const result = fn.apply(target,args);
-      if (result == null || !target[capture]) return;
+      const result = apply(fn,target,args);
+      if (result != null && target[capture]) observe(target,result,type,args);
+    }
+    function observe(target,result,type,args) {
       try {
         const then = result.then;
         if (typeof then === "function")
@@ -175,8 +178,22 @@ export function init() {
           if (type === "error") unhandled(args[0]);
           return false;
         }
-        if (typeof list === "function") invoke(this,list,type,args);
-        else for (const fn of list.slice()) invoke(this,fn,type,args);
+        if (typeof list === "function") {
+          const result = apply(list,this,args);
+          if (result != null && this[capture]) observe(this,result,type,args);
+        } else if (list.length === 2) {
+          // @ref LLP 0019.003#3-built-in-identity-and-discovery — snapshot
+          // both listeners before either can remove, append or emit again.
+          const first = list[0], second = list[1];
+          invoke(this,first,type,args);
+          invoke(this,second,type,args);
+        } else {
+          const listeners = list.slice();
+          for (let i = 0; i < listeners.length; i++) {
+            const result = apply(listeners[i],this,args);
+            if (result != null && this[capture]) observe(this,result,type,args);
+          }
+        }
         return true;
       },
     });

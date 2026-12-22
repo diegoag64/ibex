@@ -293,6 +293,24 @@ fn fused_conditions_preserve_nan_and_short_circuit_order() {
 }
 
 #[test]
+fn loose_typeof_string_tests_use_the_same_branches_as_strict_tests() {
+    let source = "function f(x){if(typeof x=='string')return 1;if('function'!=(typeof x))return 2;return 3}";
+    let loose = compile(source);
+    let strict = compile(&source.replace("==", "===").replace("!=", "!=="));
+    assert_eq!(code(&loose, "f"), code(&strict, "f"));
+    assert_eq!(count(&code(&loose, "f"), Opcode::JTypeOf), 2);
+    let dynamic = compile("function f(x,obj){if(typeof x==obj)return 1;return 0;}");
+    assert_eq!(count(&code(&dynamic, "f"), Opcode::Eq), 1);
+    for (body, expected) in [
+        ("let n=0;if(typeof (++n)=='number' && 'number'!=(typeof false))n++;return n;", 2.0),
+        ("if(typeof missing=='undefined')return 1;return 0;", 1.0),
+        ("try{if(typeof a=='undefined')return 0;let a;}catch(e){return 1;}return 0;", 1.0),
+    ] {
+        assert_number(body, expected);
+    }
+}
+
+#[test]
 fn discarded_logical_expressions_use_conditional_branches() {
     let bytes =
         compile("function f(a,b){typeof a !== 'symbol' && typeof b !== 'function' && b();}");
@@ -365,6 +383,24 @@ fn length_hoisting_requires_a_stable_unescaped_array() {
     );
     assert_eq!(count(&code(&bytes, "benchMain"), Opcode::IncAndJLessN), 0);
     assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 1.0);
+}
+
+#[test]
+fn escaped_catch_parameters_are_per_invocation() {
+    for body in [
+        "function run(a){ for(let i=1;i<=3;i++) try{throw i} catch(e){a.push(()=>++e)} }",
+        "function* run(a){ for(let i=1;i<=3;i++) try{throw i} catch(e){a.push(()=>++e);yield 0} }",
+    ] {
+        let invoke = if body.starts_with("function*") {
+            "const g=run(a);g.next();g.next();g.next();g.next();"
+        } else {
+            "run(a);"
+        };
+        let bytes = compile(&format!(
+            "{body} function benchMain(){{const a=[];{invoke}return a[0]()*1000+a[1]()*100+a[2]()*10+a[0]();}}"
+        ));
+        assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 2343.0, "{body}");
+    }
 }
 
 #[test]
@@ -1147,5 +1183,147 @@ fn array_proofs_check_each_direct_return_and_ignore_nested_functions() {
         ));
         assert_eq!(count(&code(&bytes, "benchMain"), Opcode::IncAndJLessN) != 0, fused, "{branch}");
         assert_eq!(crate::oracle::evaluate(&bytes, "benchMain"), 6.0);
+    }
+}
+
+#[test]
+fn branch_dependent_captures_preserve_cells_and_exception_paths() {
+    let params = (0..16).map(|i| format!("p{i}")).collect::<Vec<_>>();
+    let values = (1..=16).map(|i| i.to_string()).collect::<Vec<_>>();
+    let source = format!(
+        "function factory({}) {{
+            return function visit(x) {{
+                if (x == null) return ++p0;
+                if (typeof x === 'string') return p15;
+                try {{ if (x.fail) throw x; return {}; }}
+                catch (e) {{ return p7 + p13; }}
+            }};
+        }}
+        function benchMain() {{
+            let visit = factory({});
+            return visit(null) + visit('s') + visit({{}}) + visit({{fail:true}}) + visit(null);
+        }}",
+        params.join(","), params.join("+"), values.join(",")
+    );
+    let module = compile(&source);
+    let visit = code(&module, "visit");
+    assert_ne!(Opcode::from_u8(visit[0]), Some(Opcode::GetUpvals));
+    assert!(count(&visit, Opcode::GetUpvals) >= 1);
+    assert_eq!(crate::oracle::evaluate(&module, "benchMain"), 180.0);
+}
+
+#[test]
+fn expression_consumers_avoid_unused_results() {
+    for (statements, expressions) in [
+        ("if(a){if(b){c(1);c(2)}}", "a&&b&&(c(1),c(2))"),
+        ("if(a)b(true);else c(false)", "a?b(!0):c(!1)"),
+        ("a();if(b)c()", "if(a(),b)c()"),
+        ("if(a==null)c()", "if(a==void 0)c()"),
+        ("return a.m(true)", "return a.m(!0)"),
+        ("return {b:true,c:false}", "return {b:!0,c:!1}"),
+    ] {
+        let lower = |body| code(&compile(&format!("function f(a,b,c){{{body}}}")), "f");
+        assert_eq!(lower(expressions), lower(statements), "{expressions}");
+    }
+}
+
+#[test]
+fn expression_consumers_preserve_classic_script_lookup_and_completion() {
+    let source = r#"
+        function read() {
+            let x = 2, a = 1, b = 2, log = "";
+            const obj = {
+                x: 4, undefined: 9,
+                a: { valueOf() { log += "a"; return 1; } },
+                b: { valueOf() { log += "b"; return 2; } }
+            };
+            with (obj) {
+                if (x++, undefined == 9) x += 2;
+                if (0, a > b) x++;
+            }
+            return log + (x * 10 + obj.x);
+        }
+        let before = 1;
+        (before++, before ? read() : 0);
+        var after;
+    "#;
+    let bytes = crate::compile_source(source, &crate::CompileOptions::classic_script()).unwrap();
+    let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig::default()).unwrap();
+    let answer = vm.run_module(bytes).unwrap();
+    assert_eq!(vm.format_value(answer), "ab27");
+}
+
+#[test]
+fn script_declarations_do_not_call_user_code_before_lexical_initialization() {
+    let setup = r#"
+        globalThis.calls = 0;
+        Object.defineProperty(globalThis, "install", {
+            configurable: true, set(value) { globalThis.calls++; }
+        });
+        Object.hasOwn = function (obj, key) {
+            globalThis.calls++;
+            if (key === "install") read();
+            return false;
+        };
+    "#;
+    let source = r#"
+        const n = 42;
+        function read() { return n; }
+        function install() { return read(); }
+        var created;
+        [calls, install(), Object.getOwnPropertyDescriptor(globalThis, "created").configurable,
+         Object.getOwnPropertyDescriptor(globalThis, "install").configurable].join(",");
+    "#;
+    for shared_script_realm in [false, true] {
+        let opts = crate::CompileOptions {
+            is_script: true,
+            shared_script_realm,
+            ..Default::default()
+        };
+        let mut vm = ibex_vm::Vm::new(ibex_vm::VmConfig {
+            lockdown: false,
+            ..Default::default()
+        })
+        .unwrap();
+        vm.run_module(crate::compile_source(setup, &opts).unwrap())
+            .unwrap();
+        let value = vm
+            .run_module(crate::compile_source(source, &opts).unwrap())
+            .unwrap();
+        assert_eq!(vm.format_value(value), "0,42,false,false");
+    }
+}
+
+#[test]
+fn register_loop_tests_can_branch_directly() {
+    let bytes = compile("function spin(i,n){for(;i<n;){if(++i===2)continue;if(i===4)break;}return i}");
+    let body = code(&bytes, "spin");
+    let ops = ibex_bc::decode_all(&body).unwrap();
+    assert!(ops.iter().any(|i| canonical_op(i.opcode) == Opcode::JLess
+        && i.op.jump_target().is_some_and(|target| target < i.pc)));
+    assert_number(
+        "let n=6,i=0,r=0; outer:for(;i<n;){++i; if(i===2)continue outer;
+         if(i===4)break; r+=i;} return r*10+i;",
+        44.0,
+    );
+}
+
+#[test]
+fn for_initializer_helpers_must_dominate_their_calls() {
+    for init in ["x => x + 2", "function (x) { return x + 2; }"] {
+        let src = format!(
+            "function work(n) {{ let sum = 0; if (n) for (var i = 0, f = {init}; i < n; ++i) sum += f(i); return sum; }}"
+        );
+        assert_eq!(call_count(&code(&compile(&src), "work")), 0);
+        assert_number(&format!("{src} return work(3) + work(0);"), 9.0);
+    }
+    for body in [
+        "if (n) for (var f = x => x; false;) {} return f(2);",
+        "let s = f(1); for (var f = x => x; false;) {} return s;",
+        "for (var f = x => x; n; n--) { f = x => x + 1; return f(1); }",
+        "var f; for (var f = x => x; n; n--) return f(1);",
+    ] {
+        let bytes = compile(&format!("function work(n) {{ {body} }}"));
+        assert_eq!(call_count(&code(&bytes, "work")), 1, "{body}");
     }
 }

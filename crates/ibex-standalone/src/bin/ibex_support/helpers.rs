@@ -2,6 +2,46 @@
 
 use super::*;
 
+pub(super) fn derive_default_build_output(entry: &Path) -> Result<PathBuf, String> {
+    let raw_stem = entry
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("cannot derive output name from {}", entry.display()))?;
+    let name = if matches!(raw_stem, "index" | "main") {
+        entry
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .unwrap_or(raw_stem)
+    } else {
+        raw_stem
+    };
+    let derived = PathBuf::from(name);
+    if derived == entry {
+        return Err(format!(
+            "refusing to overwrite input file {}; specify -o <out-bin>",
+            entry.display()
+        ));
+    }
+    if let (Ok(e_canon), Ok(d_canon)) = (fs::canonicalize(entry), fs::canonicalize(&derived))
+        && e_canon == d_canon
+    {
+        return Err(format!(
+            "refusing to overwrite input file {}; specify -o <out-bin>",
+            entry.display()
+        ));
+    }
+    if derived.is_dir() {
+        return Err(format!(
+            "default output path {} is an existing directory; specify -o <out-bin>",
+            derived.display()
+        ));
+    }
+    Ok(derived)
+}
+
 pub(super) fn parse_embed_spec(raw: &str) -> (PathBuf, Option<String>) {
     if let Some((src, mount)) = raw.split_once('=') {
         (PathBuf::from(src), Some(mount.to_string()))
@@ -470,14 +510,15 @@ pub(super) struct StandaloneAotSelectOpts<'a> {
 ///
 /// @ref LLP 0025#6-phase-0-concrete-ibex-standalone-plumbing — standalone `--aot-leaves-only` & selective AOT
 pub(super) fn build_aot_cli_binary(
-    ibc_bytes: &[u8],
-    ibx_leaves: &[CompiledIbxLeaf],
+    compiled: &CompiledEntry,
     output_path: &Path,
     rt_lib: &Path,
     aot_opts: &CompileAotOptions,
     sel_opts: &StandaloneAotSelectOpts<'_>,
     flags: u32,
 ) -> Result<u64, String> {
+    let ibc_bytes = compiled.ibc_bytes.as_slice();
+    let ibx_leaves = compiled.ibx_leaves.as_slice();
     let ibc_hash = fnv1a64(ibc_bytes);
     let mut driver_o0 = false;
     let mut extra_aot_obj: Option<Vec<u8>> = None;
@@ -586,7 +627,8 @@ pub(super) fn build_aot_cli_binary(
         }
     };
     c_src.push_str("\nstatic const uint8_t ibex_standalone_ibc_bytes[] = {\n");
-    for chunk in ibc_bytes.chunks(16) {
+    let payload = ibex_standalone::function_text::pack(ibc_bytes, &compiled.source_files)?;
+    for chunk in payload.chunks(16) {
         c_src.push_str("    ");
         for b in chunk {
             let _ = write!(c_src, "0x{b:02x}, ");

@@ -10,6 +10,53 @@ use ibex_vm::{Vm, VmError, alloc_external_native_method};
 use unicode_normalization::UnicodeNormalization;
 
 pub(super) const NORMALIZE: u16 = 119;
+pub(super) const PATH_COMPONENTS: u16 = 189;
+
+// @ref LLP 0019.003#31-paths — reduce ASCII components lexically, without
+// filesystem access. The shim owns the root, trailing separator and empty
+// result conventions, and handles UTF-16 without lossy conversions.
+pub(super) fn path_components(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let &[path, absolute] = args else {
+        return Ok(Value::UNDEFINED);
+    };
+    if !path.is_string() {
+        return Ok(Value::UNDEFINED);
+    }
+    // SAFETY: read a live string argument only until the owned result is complete.
+    let (raw, wide, _, _) =
+        unsafe { ibex_vm::string::string_parts(&vm.heap, path.as_ptr().unwrap()) };
+    if wide || !raw.is_ascii() {
+        return Ok(Value::UNDEFINED);
+    }
+    let units = raw.len() as u64 / 2048 * 8;
+    let mut out = Vec::with_capacity(raw.len().min(4096));
+    // A leading run of unresolved parents cannot be popped by a later "..".
+    let mut parents = 0;
+    for part in raw.split(|&b| b == b'/') {
+        match part {
+            b"" | b"." => continue,
+            b".." if out.len() > parents => {
+                out.truncate(memchr::memrchr(b'/', &out).unwrap_or(0));
+                continue;
+            }
+            b".." if absolute.as_bool() == Some(true) => continue,
+            _ => {}
+        }
+        if !out.is_empty() {
+            out.push(b'/');
+        }
+        out.extend_from_slice(part);
+        if part == b".." {
+            parents = out.len();
+        }
+    }
+    if units != 0 && vm.charge_runtime_fuel(units).is_err() {
+        return Err(Value::UNDEFINED);
+    }
+    vm.alloc_ascii_owned(out)
+        .map(Value::from_string)
+        .map_err(|_| super::throw_io(vm, "Out of memory allocating path"))
+}
 
 pub(super) fn install(vm: &mut Vm, mod_id: u16) -> Result<(), VmError> {
     let method = alloc_external_native_method(vm, "normalize", mod_id, NORMALIZE)
@@ -123,4 +170,50 @@ pub(super) fn collate(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let a = value_to_utf16_units(vm, *left)?;
     let b = value_to_utf16_units(vm, *right)?;
     Ok(Value::from_f64(comp.compare_utf16(&a, &b) as i8 as f64))
+}
+
+// @ref LLP 0019.003#31-paths — preserve UTF-16 indices, including lone surrogates.
+#[cfg(feature = "intl")]
+pub(super) const SEGMENT: u16 = 179;
+
+#[cfg(feature = "intl")]
+pub(super) fn segment(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    use icu_segmenter::{GraphemeClusterSegmenter, SentenceSegmenter, WordSegmenter};
+    let [kind, input] = args else {
+        return Err(vm.make_type_error("Expected granularity and input"));
+    };
+    if !kind.is_string() || !input.is_string() {
+        return Err(vm.make_type_error("Expected strings"));
+    }
+    let kind = to_string_val(vm, *kind)?;
+    let input = value_to_utf16_units(vm, *input)?;
+    if input.len() > i32::MAX as usize {
+        return Err(vm.make_range_error("Segmentation input too long"));
+    }
+    // A native-endian Uint32Array keeps one boundary per segment. The low
+    // bit describes the preceding word. JS materializes records on demand.
+    let mut bytes = Vec::new();
+    let mut push = |end: usize, word: bool| {
+        bytes.extend_from_slice(&(2 * end as u32 + u32::from(word)).to_ne_bytes());
+    };
+    match kind.as_str() {
+        "grapheme" => {
+            for end in GraphemeClusterSegmenter::new().segment_utf16(&input) {
+                push(end, false);
+            }
+        }
+        "word" => {
+            let words = WordSegmenter::new_auto(Default::default()).segment_utf16(&input);
+            for (end, kind) in words.iter_with_word_type() {
+                push(end, kind.is_word_like());
+            }
+        }
+        "sentence" => {
+            for end in SentenceSegmenter::new(Default::default()).segment_utf16(&input) {
+                push(end, false);
+            }
+        }
+        _ => return Err(vm.make_range_error("Invalid granularity")),
+    }
+    super::alloc_u8_array(vm, bytes)
 }

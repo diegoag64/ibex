@@ -45,6 +45,34 @@ pub const NUM_ALLOC_FP: u8 = NUM_ALLOC_FP_X64;
 /// Complete register-allocated LIR metadata accompanying an `HirFunction`.
 #[derive(Clone, Debug)]
 pub struct LirFunction {
+    #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
+    pub(crate) instance_row: Option<u8>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) transfers: Vec<crate::arch::aarch64::forward::transfer::Transfer>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) relay: Option<Box<crate::arch::aarch64::forward::Relay>>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) pairs: Vec<crate::arch::aarch64::call::composition::linked::Pair>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) compositions: Vec<crate::arch::aarch64::call::composition::Plan>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) mismatch: Option<Box<crate::arch::aarch64::call::mismatch::Mismatch>>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) indexed_updates: Vec<crate::arch::aarch64::forward::indexed::Call>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) selection: Option<Box<crate::arch::aarch64::forward::Selection>>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) links: Vec<crate::arch::aarch64::forward::Append>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) method_cache: Option<crate::arch::aarch64::forward::roots::Method>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) choice_call: Option<crate::arch::aarch64::call::composition::choice::Site>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) readers: Vec<crate::arch::aarch64::call::readers::Read>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) bit_update: Option<crate::arch::aarch64::fields::BitUpdate>,
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    pub(crate) delegate: Option<Box<crate::arch::aarch64::forward::Forward>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) direct_step: Option<Box<crate::arch::x86_64_baseline::access::pairs::direct::Plan>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -87,8 +115,8 @@ pub struct LirFunction {
     pub(crate) indexed_select: Option<Box<crate::arch::x86_64_update::conditional::branch::Plan>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) conditional: Option<Box<crate::arch::x86_64_update::conditional::Plan>>,
-    #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
-    pub(crate) repeated: Option<Box<crate::arch::x86_64_update::batch::Repeat>>,
+    #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
+    pub(crate) repeated: Option<Box<crate::arch::copy_walk::Repeat>>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub(crate) update: Option<crate::arch::x86_64_update::Update>,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -574,6 +602,11 @@ pub fn allocate_registers_for_target(
                 && inst_pos[vi] > 0
         })
         .collect();
+    // @ref LLP 0032.003#2.2 — reserve registers for arithmetic chains
+    // before long-lived inputs. Live intervals and overlap rules still apply.
+    let arithmetic_first = max_fp_regs == NUM_ALLOC_FP_X64
+        || (max_fp_regs == NUM_ALLOC_FP_ARM64
+            && std::env::var_os("IBEX_JIT_NO_ARM_FP_ORDER").is_none());
     // The value ID breaks ties, so caching the key preserves the allocation order.
     order.sort_by_cached_key(|&vi| {
         let op = &hir.inst(ValId(vi as u32)).op;
@@ -583,9 +616,7 @@ pub fn allocate_registers_for_target(
         let span = interval_end[vi].saturating_sub(interval_start[vi]);
         // Give long-lived values with at most one use lower priority.
         let long_cold = span > 60 && total_use_count[vi] <= 3;
-        // @ref LLP 0032.003#2.2 — keep intermediate results of arithmetic
-        // chains in XMM registers before assigning their longer-lived inputs.
-        let arithmetic = max_fp_regs == NUM_ALLOC_FP_X64 && matches!(op, HirOp::F64Bin { .. });
+        let arithmetic = arithmetic_first && matches!(op, HirOp::F64Bin { .. });
         (
             !arithmetic,
             !(loop_edge[vi] || loop_use_count[vi] != 0),
@@ -743,6 +774,34 @@ pub fn allocate_registers_for_target(
         selected_stores: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         choice: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", unix))]
+        instance_row: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        transfers: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        relay: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        pairs: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        compositions: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        mismatch: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        indexed_updates: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        selection: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        links: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        method_cache: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        choice_call: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        readers: Vec::new(),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        bit_update: None,
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        delegate: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         direct_step: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -779,7 +838,7 @@ pub fn allocate_registers_for_target(
         indexed_select: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         conditional: None,
-        #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+        #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
         repeated: None,
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         update: None,

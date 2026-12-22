@@ -504,3 +504,49 @@ fn cleanup_waits_for_host_checkpoint_and_respects_unregister() {
     assert!(!vm.has_pending_microtasks());
     check(&mut vm, "log.join(',') === 'dead,live'");
 }
+
+// @ref LLP 0003#2 — set operations compare whole strings, including prefixes and the empty word.
+#[test]
+fn unicode_sets_match_strings_longest_first_in_both_directions() {
+    let mut vm = realm();
+    check(
+        &mut vm,
+        r#"
+        let bad = 0;
+        for (const pattern of ['[^\\q{ab}]', '[^\\q{}]', '[\\q{\\w}]', '[\\q{ab}-z]']) {
+          try { new RegExp(pattern, 'v') } catch (e) { if (e instanceof SyntaxError) bad++; }
+        }
+        bad === 4 &&
+        /[\q{a|abcd|ab|abc}]/v.exec('abcd')[0] === 'abcd' &&
+        /^([\q{ab|abc|a}])c$/v.exec('abc')[1] === 'ab' &&
+        /^[\q{ab|}]*$/v.test('abab') && /^[\q{a|ß|ss}]$/iv.test('Ss') &&
+        /[\q{ab|cd}&&\q{ab|ef}]/v.exec('efab')[0] === 'ab' &&
+        /^[\q{aa|a}--\q{a}]$/v.test('aa') &&
+        /^[\q{ok|ok\|no}]$/v.test('ok|no') &&
+        /(?<=([\q{ab|abc|bc}]))d/v.exec('abcd')[1] === 'abc'
+        "#,
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn unicode_emoji_strings_and_script_extensions() {
+    let mut vm = realm();
+    check(
+        &mut vm,
+        r#"
+        const emoji = /^\p{RGI_Emoji}$/v;
+        emoji.test('👩‍💻') && !emoji.test('👩💻') && !emoji.test('🐱🐱') &&
+        /^\p{Basic_Emoji}$/v.test('❤️') && /^\p{Emoji_Keycap_Sequence}$/v.test('1️⃣') &&
+        /^\p{RGI_Emoji_Flag_Sequence}$/v.test('🇫🇷') &&
+        /^\p{RGI_Emoji_Modifier_Sequence}$/v.test('👋🏽') &&
+        /^\p{RGI_Emoji_ZWJ_Sequence}$/v.test('👩‍💻') &&
+        /^\p{RGI_Emoji_Tag_Sequence}$/v.test('🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}') &&
+        /^[\p{RGI_Emoji}--\p{Basic_Emoji}]$/v.test("👨‍💻") &&
+        !/^[\p{RGI_Emoji}&&\p{Basic_Emoji}]$/v.test("👨‍💻") &&
+        /\p{Script_Extensions=Han}/u.test('漢') &&
+        /\p{scx=Kana}/v.test('ー') && !/\p{sc=Kana}/u.test('ー') &&
+        /\p{Script_Extensions=Bopomofo}/u.test('ㄅ')
+        "#,
+    );
+}

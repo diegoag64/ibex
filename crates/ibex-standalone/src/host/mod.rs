@@ -6,6 +6,7 @@
 //! - `#[cfg(feature = "crypto")]`: `crypto_ops` (`node:crypto` + `ibex-web-core/subtle-crypto`)
 //! - `#[cfg(feature = "net")]`: `net_ops` (`fetch()` via `B1-tokio/hyper` + `rustls` + OS CA store)
 
+mod bytes;
 mod child_io;
 mod ports;
 #[cfg(any(feature = "builder", feature = "wasm"))]
@@ -211,6 +212,9 @@ impl CliHostHandle {
     /// Drive the unified single-threaded EventLoop until all `ref`'d timers, streaming `stdin`,
     /// async child processes, sockets, servers and in-flight `fetch()` requests complete.
     pub fn run_until_idle(&self, vm: &mut Vm) -> Result<(), VmError> {
+        EVENT_LOOP.with_borrow_mut(|el| {
+            el.loop_start_ms.get_or_insert_with(|| vm.perf_now_ms());
+        });
         const IDLE_RECLAIM_DELAY: Duration = Duration::from_millis(250);
         const IDLE_RECLAIM_THRESHOLD_BYTES: usize = 256 * 1024;
 
@@ -241,8 +245,7 @@ impl CliHostHandle {
                     break;
                 };
                 progressed = true;
-                self.dispatch_event(vm, ev)?;
-                self.drain_jobs(vm)?;
+                self.dispatch_turn(vm, ev)?;
             }
 
             #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
@@ -306,8 +309,7 @@ impl CliHostHandle {
                 };
                 if let Some(ev) = ev {
                     self.idle_since.set(None);
-                    self.dispatch_event(vm, ev)?;
-                    self.drain_jobs(vm)?;
+                    self.dispatch_turn(vm, ev)?;
                 }
             }
         }
@@ -337,7 +339,7 @@ impl CliHostHandle {
         Ok(true)
     }
 
-    fn dispatch_event(&self, vm: &mut Vm, ev: HostEvent) -> Result<(), VmError> {
+    fn dispatch_turn(&self, vm: &mut Vm, ev: HostEvent) -> Result<(), VmError> {
         match ev {
             HostEvent::StdinChunk(bytes) => {
                 let v = alloc_u8_array(vm, bytes).map_err(|_| VmError::OutOfMemory)?;
@@ -399,8 +401,18 @@ impl CliHostHandle {
             }
             #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
             HostEvent::NativeWork(id) => node_api::complete(vm, id),
+            // @ref LLP 0019.003#4-scheduling — the preceding turn already
+            // drained jobs. A flush only releases the loop's liveness count.
+            #[cfg(feature = "net")]
+            HostEvent::HttpResponseFlushed => {
+                EVENT_LOOP.with_borrow_mut(|el| {
+                    el.in_flight_http_requests = el.in_flight_http_requests.saturating_sub(1);
+                });
+                return Ok(());
+            }
             HostEvent::Wake => Ok(()),
-        }
+        }?;
+        self.drain_jobs(vm)
     }
 
     /// Clone a sender for waking or posting events into this thread's `EventLoop`.
@@ -413,6 +425,9 @@ impl CliHostHandle {
     ///
     /// Returns `Ok(true)` if any timer, microtask, or event was processed.
     pub fn pump_once(&self, vm: &mut Vm, wait: Option<Duration>) -> Result<bool, VmError> {
+        EVENT_LOOP.with_borrow_mut(|el| {
+            el.loop_start_ms.get_or_insert_with(|| vm.perf_now_ms());
+        });
         self.drain_jobs(vm)?;
         let mut progressed = false;
         let due = EVENT_LOOP.with(|el| el.borrow_mut().pop_due_timers());
@@ -428,8 +443,7 @@ impl CliHostHandle {
         if !queued.is_empty() {
             progressed = true;
             for ev in queued {
-                self.dispatch_event(vm, ev)?;
-                self.drain_jobs(vm)?;
+                self.dispatch_turn(vm, ev)?;
             }
         }
         #[cfg(all(feature = "node-api", any(target_os = "macos", target_os = "linux")))]
@@ -439,8 +453,7 @@ impl CliHostHandle {
             && let Some(ev) = EVENT_LOOP.with(|el| el.borrow_mut().wait_next_bounded(max_wait))
         {
             progressed = true;
-            self.dispatch_event(vm, ev)?;
-            self.drain_jobs(vm)?;
+            self.dispatch_turn(vm, ev)?;
         }
 
         Ok(progressed)
@@ -551,7 +564,7 @@ fn attach_restored_cli_host_inner(
     if embedded.is_none() {
         vm.enable_rejection_events();
     }
-    let install_signals = !crate::capabilities::restricted()
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
         && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
         && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
@@ -839,7 +852,7 @@ fn install_cli_host_inner(
     } else {
         embedded
     };
-    let install_signals = !crate::capabilities::restricted()
+    let install_signals = crate::capabilities::current().is_none_or(|p| p.signal_watch)
         && embedded.as_ref().is_none_or(|c| c.install_signal_bridge)
         && !(cfg!(windows) && proc_ops::SNAPSHOT_WINDOWS.get().is_some());
     let output_sink = embedded.as_ref().and_then(|c| c.output_sink.clone());
@@ -917,8 +930,12 @@ fn install_cli_host_inner(
         {
             let collate = alloc_external_native_fn(vm, "collate", mod_id, strings::COLLATE)
                 .map_err(|_| VmError::OutOfMemory)?;
-            run_shim_init(vm, include_bytes!(concat!(env!("OUT_DIR"), "/cli_intl.ibc")),
-                &[Value::from_object(collate), Value::from_bool(lockdown)])?;
+            let mut scope = vm.root_scope();
+            let collate = scope.root(Value::from_object(collate));
+            let segment = alloc_external_native_fn(scope.vm(), "segment", mod_id, strings::SEGMENT)
+                .map_err(|_| VmError::OutOfMemory)?;
+            let args = [scope.get(collate), Value::from_bool(lockdown), Value::from_object(segment)];
+            run_shim_init(scope.vm(), include_bytes!(concat!(env!("OUT_DIR"), "/cli_intl.ibc")), &args)?;
         }
     }
     #[cfg(feature = "web-fetch")]
@@ -999,6 +1016,7 @@ fn install_cli_host_inner(
         ("osInfo", proc_ops::OP_OS_INFO),
         ("constants", constants::OP_CONSTANTS),
         ("inspect", proc_ops::OP_INSPECT),
+        ("pathComponents", strings::PATH_COMPONENTS),
         ("collectionKind", proc_ops::OP_COLLECTION),
         ("valueKind", proc_ops::OP_VALUE_KIND),
         ("isExternal", proc_ops::OP_IS_EXTERNAL),
@@ -1006,6 +1024,8 @@ fn install_cli_host_inner(
         ("isProxy", proc_ops::OP_IS_PROXY),
         ("callSites", proc_ops::OP_CALL_SITES),
         ("hrTimeNs", proc_ops::OP_HR_TIME_NS),
+        ("idleTimeNs", proc_ops::OP_IDLE_TIME_NS),
+        ("loopStartMs", proc_ops::OP_LOOP_START_MS),
         ("pid", proc_ops::OP_PID),
         ("timerSchedule", proc_ops::OP_TIMER_SCHEDULE),
         ("timerCancel", proc_ops::OP_TIMER_CANCEL),
@@ -1021,6 +1041,7 @@ fn install_cli_host_inner(
         ("childKill", child_ops::KILL),
         ("fsAsync", fs_ops::OP_FS_ASYNC),
     ];
+    ops.extend_from_slice(bytes::OPS);
     ops.extend_from_slice(fs_ops::OPS);
     if standalone {
         ops.push(("inspectHook", proc_ops::OP_INSPECT_HOOK));
@@ -1056,6 +1077,7 @@ fn install_cli_host_inner(
         ("zlibClose", zlib_ops::CLOSE),
         ("zlibParams", zlib_ops::PARAMS),
         ("zlibCrc32", zlib_ops::CRC32),
+        ("zlibSync", zlib_ops::SYNC),
     ]);
 
     #[cfg(feature = "crypto")]

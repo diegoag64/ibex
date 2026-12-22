@@ -187,9 +187,7 @@ impl<'a> Lower<'_, '_, 'a> {
         if let Some(init) = &statement.init {
             match init {
                 ForStatementInit::VariableDeclaration(d) => self.variable(d)?,
-                expression => {
-                    self.expr(expression.to_expression())?;
-                }
+                expression => self.discard_expression(expression.to_expression())?,
             }
             self.release(mark);
         }
@@ -494,8 +492,24 @@ impl<'a> Lower<'_, '_, 'a> {
         // drains by the comparison at the header, including numeric fallbacks.
         let condition = statement.test.as_ref();
         let bound = condition.filter(|test| {
-            matches!(test.without_parentheses(), Expression::BinaryExpression(e)
-                if e.operator.is_compare() || e.operator.is_equality())
+            let Expression::BinaryExpression(e) = test.without_parentheses() else {
+                return false;
+            };
+            // When the comparison itself can be the backedge, use the same
+            // lowering as while. Keep scans with a computed bound at the header.
+            let local = |operand: &Expression<'a>| {
+                matches!(operand.without_parentheses(), Expression::Identifier(id)
+                    if !self.analysis.with_refs.contains_key(&id.span.start)
+                        && self.analysis.symbol(id).is_some_and(|s|
+                            self.locals.contains_key(&s) && !self.analysis.is_cell(s)))
+            };
+            let direct = statement.update.is_none()
+                && !matches!(&statement.init, Some(ForStatementInit::VariableDeclaration(d))
+                    if d.kind != VariableDeclarationKind::Var)
+                && matches!(e.operator.as_str(), "<" | "===" | "!==")
+                && local(&e.left)
+                && local(&e.right);
+            !direct && (e.operator.is_compare() || e.operator.is_equality())
         });
         if let Some(condition) = bound {
             self.ir.bind(test);
@@ -530,6 +544,28 @@ impl<'a> Lower<'_, '_, 'a> {
         Ok(())
     }
 
+    // @ref LLP 0001#3.5 — pass the requested use into each arm instead of
+    // materializing a result at the join just to test or discard it.
+    pub(crate) fn lower_arms(
+        &mut self,
+        e: &ConditionalExpression<'a>,
+        consume: impl Fn(&mut Self, &Expression<'a>) -> Result<()>,
+    ) -> Result<()> {
+        let mark = self.mark();
+        let otherwise = self.ir.label();
+        let end = self.ir.label();
+        self.branch_condition(&e.test, otherwise, false)?;
+        self.release(mark);
+        consume(self, &e.consequent)?;
+        self.release(mark);
+        self.ir.jump(end);
+        self.ir.bind(otherwise);
+        consume(self, &e.alternate)?;
+        self.release(mark);
+        self.ir.bind(end);
+        Ok(())
+    }
+
     pub fn branch_condition(
         &mut self,
         condition: &Expression<'a>,
@@ -547,6 +583,17 @@ impl<'a> Lower<'_, '_, 'a> {
             && e.operator.as_str() == "!"
         {
             return self.branch_condition(&e.argument, target, !when_true);
+        }
+        if let Expression::SequenceExpression(e) = condition
+            && let Some((last, effects)) = e.expressions.split_last()
+        {
+            for effect in effects {
+                self.discard_expression(effect)?;
+            }
+            return self.branch_condition(last, target, when_true);
+        }
+        if let Expression::ConditionalExpression(e) = condition {
+            return self.lower_arms(e, |s, arm| s.branch_condition(arm, target, when_true));
         }
         if let Expression::LogicalExpression(e) = condition {
             let op = e.operator.as_str();
@@ -567,13 +614,31 @@ impl<'a> Lower<'_, '_, 'a> {
             }
         }
         if let Expression::BinaryExpression(test) = condition {
-            let op_str = test.operator.as_str();
+            // Both operands are primitive strings, so abstract equality needs no coercion.
+            // @ref LLP 0001#3.5 — use the existing typeof branch fusion for either spelling.
+            let typeof_and_literal = matches!(
+                (test.left.without_parentheses(), test.right.without_parentheses()),
+                (Expression::UnaryExpression(unary), Expression::StringLiteral(_))
+                    | (Expression::StringLiteral(_), Expression::UnaryExpression(unary))
+                    if unary.operator.as_str() == "typeof"
+            );
+            let op_str = match (test.operator.as_str(), typeof_and_literal) {
+                ("==", true) => "===",
+                ("!=", true) => "!==",
+                (op, _) => op,
+            };
             if matches!(op_str, "==" | "!=") {
                 let is_null_or_undef = |e: &Expression<'a>| -> bool {
                     match e.without_parentheses() {
                         Expression::NullLiteral(_) => true,
+                        Expression::UnaryExpression(u) => {
+                            matches!(self.unary_literal(u), Some(ibex_bc::LiteralConst::Undefined))
+                        }
                         Expression::Identifier(id)
-                            if id.name == "undefined" && self.analysis.symbol(id).is_none() =>
+                            if id.name == "undefined"
+                                && self.analysis.symbol(id).is_none()
+                                && !self.analysis.with_refs.contains_key(&id.span.start)
+                                && !self.analysis.injected_globals.contains_key("undefined") =>
                         {
                             true
                         }
@@ -603,7 +668,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 }
             }
             if matches!(op_str, "===" | "!==") {
-                let eq_branch = (test.operator.as_str() == "===") == when_true;
+                let eq_branch = (op_str == "===") == when_true;
                 let op_i8 = if eq_branch {
                     Opcode::JStrictEqI8
                 } else {
@@ -622,13 +687,16 @@ impl<'a> Lower<'_, '_, 'a> {
             }
             let numeric = opt::is_number(&test.left, self.analysis, &self.numbers)
                 && opt::is_number(&test.right, self.analysis, &self.numbers);
-            let opcode = match test.operator.as_str() {
+            let opcode = match op_str {
                 "<" => Some(if numeric {
                     Opcode::JLessN
                 } else {
                     Opcode::JLess
                 }),
                 "<=" if numeric => Some(Opcode::JLeN),
+                // A with-object can shadow both apparent numbers with objects.
+                // Preserve the original comparison's ToPrimitive order.
+                ">" | ">=" if !self.analysis.with_refs.is_empty() => None,
                 ">" if numeric => Some(Opcode::JLessN),
                 // Inputs are evaluated left to right below. Swapping their registers can
                 // only reorder observable ToPrimitive calls if both values are objects.
@@ -665,12 +733,12 @@ impl<'a> Lower<'_, '_, 'a> {
                         let b = self.expr(&test.right)?;
                         (a, b, None)
                     };
-                let regs = if matches!(test.operator.as_str(), ">" | ">=") {
+                let regs = if matches!(op_str, ">" | ">=") {
                     [b, a]
                 } else {
                     [a, b]
                 };
-                if when_true || matches!(test.operator.as_str(), "===" | "!==") {
+                if when_true || matches!(op_str, "===" | "!==") {
                     self.ir.branch(opcode, &regs, target);
                 } else {
                     // Reversing < to >= would change NaN behavior. Branch around the

@@ -57,6 +57,7 @@ Five foundational issues raised by the panel and resolved in this revision:
 ## Detailed Design
 
 ### 1. Build-Time AOT `.ibc` Compilation in `crates/ibex-web-core` (`build.rs`)
+- Each embedded shim owns a process-wide `OnceLock` for its immutable `VerifiedModule`. First use inflates compressed bytes if needed and verifies all functions. Every VM still checks admission, installs fresh execution metadata and inline caches, and executes its own factory with a rooted bridge. No JS value, host handle or mutable realm data enters the shared module.
 - Add `ibex-compile` as a **`[build-dependencies]`** of `crates/ibex-web-core` (zero runtime dependency on Oxc or `ibex-compile`; 100% compliant with `rules/RULES.md` *"Nothing is compiled, transpiled, or generated at runtime that could be built ahead of time"*).
 - `crates/ibex-web-core/build.rs` compiles `js/web_core_classes.js` (`Event`, `CustomEvent`, `EventTarget`, `AbortSignal`, `AbortController`, `Performance`/`performance`) and `js/fetch_headers.js` (`Headers`) into binary `.ibc` files in `OUT_DIR`, embedded via `include_bytes!`.
 - Each JS module wraps a factory function `(bridge) => { ... }` returning an internal bridge object (e.g. `{ isSignalAborted, getSignalId, makeImmutableHeaders, cloneHeadersPairs }`) kept strictly inside a per-VM `HostRoot` — **never** exposed on `globalThis`!

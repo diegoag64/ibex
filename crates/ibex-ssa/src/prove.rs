@@ -278,7 +278,16 @@ fn walk_dom(
         if inst.dead {
             continue;
         }
-        let eff = inst.op.effect();
+        // @ref LLP 0032.003#2.2 — ARM exits before any user hook. Keep the
+        // call barrier for register allocation. The x86-64 paired test
+        // matcher needs both constructor loads in the instruction stream.
+        let eff = if cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+            && matches!(inst.op, HirOp::TaggedInstanceOf { inline_regs: 0, .. })
+        {
+            Effect::READ_OBJ.union(Effect::MAY_DEOPT)
+        } else {
+            inst.op.effect()
+        };
         // @ref LLP 0032.003#2.2 — reuse a global receiver until invalidated.
         // Its data properties remain guarded separately.
         if eff.has(Effect::MAY_GC) || eff.has(Effect::WRITE_GLOBAL) {
@@ -1308,6 +1317,38 @@ fn captured_loop_limit_moves_only_across_stable_iterations() {
         for v in [value, n] {
             assert!(h.blocks[usize::from(effect != 0)].insts.contains(&h.val_to_inst[v.0 as usize]));
         }
+    }
+}
+
+#[test]
+fn reuse_instance_constructor_only_on_the_read_only_continuation() {
+    use crate::hir::{DeoptState, ValueType};
+    let arm = cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"));
+    for (inline_regs, getter) in [(0, false), (1, false), (0, true)] {
+        let mut h = HirFunction::new(0, 1, 0);
+        let b = h.new_block(0);
+        let lhs = h.emit(b, 0, ValueType::ANY_TAGGED, HirOp::EntryReg(0));
+        let deopt = h.add_deopt(DeoptState::default());
+        let read = |h: &mut HirFunction| {
+            let val = h.emit(b, 0, ValueType::TAGGED_OBJECT, HirOp::LoadGlobal);
+            let obj = h.emit(b, 0, ValueType::TAGGED_OBJECT, HirOp::GuardObjShape {
+                val, shape_id: 1, min_inline_cap: 0, deopt,
+            });
+            h.emit(b, 0, ValueType::ANY_TAGGED, HirOp::LoadObjOverflowSlot { obj, ov_slot: 0, deopt })
+        };
+        let rhs = read(&mut h);
+        let test = h.emit(b, 0, ValueType::UNBOXED_BOOL, HirOp::TaggedInstanceOf {
+            lhs, rhs, inline_regs, deopt,
+        });
+        if getter {
+            h.emit(b, 1, ValueType::ANY_TAGGED, HirOp::GetLength { obj: lhs, deopt });
+        }
+        let second = read(&mut h);
+        h.blocks[0].term = Terminator::Return(second);
+        run_gvn_and_bce_only(&mut h);
+        assert!(h.inst(test).op.effect().has(Effect::MAY_GC));
+        assert!(!h.inst(test).dead && !h.inst(rhs).dead);
+        assert_eq!(h.inst(second).dead, arm && inline_regs == 0 && !getter);
     }
 }
 

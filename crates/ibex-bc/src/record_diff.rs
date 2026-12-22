@@ -1,0 +1,370 @@
+//! @ref LLP 0004#enumerable-record-comparisons — shared liveness and control-flow proof.
+use crate::decode::DecodedOp::{self, *};
+use crate::liveness::{Inst, RegSet, op_use_def};
+
+pub struct Comparison {
+    pub calls: [Call; 2],
+    /// Continuation after the first key list, used by the interpreter.
+    pub second_pc: usize,
+    pub counter: u8,
+    pub skip: Option<u32>,
+    pub fused: u8,
+    pub exit: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Source {
+    pub base: u8,
+    pub field: Option<(u16, u8)>,
+}
+
+impl Source {
+    fn same(self, other: Self) -> bool {
+        self.base == other.base && self.field.map(|f| f.0) == other.field.map(|f| f.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Value {
+    Unknown,
+    Source(Source),
+    Global,
+    Method,
+    Keys(usize),
+    Index,
+    Length,
+    Key,
+    Excluded,
+    Field(usize),
+    Membership,
+}
+
+pub struct Call {
+    pub global: u16,
+    pub global_ic: u8,
+    pub method: u16,
+    pub method_ic: u8,
+    pub source: Source,
+}
+
+struct Scan {
+    bump: usize,
+    counter: u8,
+    skip: Option<u32>,
+    fused_backedge: bool,
+}
+
+struct Reader<'a> {
+    insts: &'a [Inst],
+    num_regs: u16,
+    live_in: &'a [RegSet],
+    i: usize,
+    values: [Value; 256],
+}
+
+impl Reader<'_> {
+    fn take(&mut self) -> Option<DecodedOp> {
+        let op = self.insts.get(self.i)?.op;
+        self.i += 1;
+        Some(op)
+    }
+
+    fn pc(&self) -> Option<usize> {
+        Some(self.insts.get(self.i)?.pc)
+    }
+
+    fn set(&mut self, reg: u8, value: Value) {
+        self.values[reg as usize] = value;
+    }
+
+    fn expect(&self, reg: u8, value: Value) -> Option<()> {
+        (self.values[reg as usize] == value).then_some(())
+    }
+
+    fn source(&self, reg: u8) -> Option<Source> {
+        match self.values[reg as usize] {
+            Value::Source(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    // Each scan must establish its own key, length and field values. Only the
+    // original source registers and the two key arrays can cross these boundaries.
+    fn forget_temporaries(&mut self) {
+        for (reg, value) in self.values.iter_mut().enumerate() {
+            match value {
+                Value::Source(s) if s.base as usize == reg && s.field.is_none() => {}
+                Value::Keys(_) => {}
+                _ => *value = Value::Unknown,
+            }
+        }
+    }
+
+    fn member(&mut self) -> Option<()> {
+        if let GetById { dst, obj, atom, ic } = self.insts.get(self.i)?.op {
+            let s = self.source(obj)?;
+            if s.field.is_some() {
+                return None;
+            }
+            self.i += 1;
+            self.set(
+                dst,
+                Value::Source(Source {
+                    base: s.base,
+                    field: Some((atom, ic)),
+                }),
+            );
+        }
+        Some(())
+    }
+
+    fn keys(&mut self, side: usize) -> Option<Call> {
+        let GetGlobalById {
+            dst,
+            atom: global,
+            ic: global_ic,
+        } = self.take()?
+        else {
+            return None;
+        };
+        self.set(dst, Value::Global);
+        while let Mov { dst, src } = self.insts.get(self.i)?.op {
+            self.i += 1;
+            self.set(dst, self.values[src as usize]);
+        }
+        let (dst, source, method, method_ic) = match self.take()? {
+            CallProp1 {
+                dst,
+                obj,
+                a0,
+                atom,
+                ic,
+            } => {
+                self.expect(obj, Value::Global)?;
+                (dst, self.source(a0)?, atom, ic)
+            }
+            GetById { dst, obj, atom, ic } => {
+                self.expect(obj, Value::Global)?;
+                self.set(dst, Value::Method);
+                self.member()?;
+                let CallThis1 {
+                    dst,
+                    callee,
+                    this_r,
+                    a0,
+                } = self.take()?
+                else {
+                    return None;
+                };
+                self.expect(this_r, Value::Global)?;
+                self.expect(callee, Value::Method)?;
+                (dst, self.source(a0)?, atom, ic)
+            }
+            _ => return None,
+        };
+        self.set(dst, Value::Keys(side));
+        Some(Call {
+            global,
+            global_ic,
+            method,
+            method_ic,
+            source,
+        })
+    }
+
+    fn field_value(&mut self, source: Source, side: usize) -> Option<()> {
+        self.member()?;
+        let GetByVal { dst, obj, key } = self.take()? else {
+            return None;
+        };
+        self.expect(key, Value::Key)?;
+        self.source(obj)?.same(source).then_some(())?;
+        self.set(dst, Value::Field(side));
+        Some(())
+    }
+
+    fn equality(&mut self, left: Value, right: Value) -> Option<usize> {
+        let JStrictEq { a, b, target } = self.take()? else {
+            return None;
+        };
+        let (a, b) = (self.values[a as usize], self.values[b as usize]);
+        ((a == left && b == right) || (a == right && b == left)).then_some(target)
+    }
+
+    fn scan(&mut self, side: usize, sources: &[Call; 2]) -> Option<Scan> {
+        let LoadZero(index) = self.take()? else {
+            return None;
+        };
+        self.set(index, Value::Index);
+        let header = self.i;
+        let GetLength { dst, obj } = self.take()? else {
+            return None;
+        };
+        self.expect(obj, Value::Keys(side))?;
+        self.set(dst, Value::Length);
+        let (JLess { a, b, target } | JLessN { a, b, target }) = self.take()? else {
+            return None;
+        };
+        (a == index && b == dst).then_some(())?;
+        self.expect(a, Value::Index)?;
+        self.expect(b, Value::Length)?;
+        let (Jmp { target: exit } | Jmp32 { target: exit }) = self.take()? else {
+            return None;
+        };
+        let body = self.i;
+        (self.pc()? == target).then_some(())?;
+        let GetByVal { dst, obj, key } = self.take()? else {
+            return None;
+        };
+        (key == index).then_some(())?;
+        self.expect(key, Value::Index)?;
+        self.expect(obj, Value::Keys(side))?;
+        self.set(dst, Value::Key);
+        let skip = if let LoadStr { dst, sid } = self.insts.get(self.i)?.op {
+            self.i += 1;
+            self.set(dst, Value::Excluded);
+            Some((sid, self.equality(Value::Key, Value::Excluded)?))
+        } else {
+            None
+        };
+        let latch = if side == 1 {
+            self.field_value(sources[0].source, 0)?;
+            self.field_value(sources[1].source, 1)?;
+            self.equality(Value::Field(0), Value::Field(1))?
+        } else {
+            self.member()?;
+            let In { dst, key, obj } = self.take()? else {
+                return None;
+            };
+            self.expect(key, Value::Key)?;
+            self.source(obj)?.same(sources[1].source).then_some(())?;
+            self.set(dst, Value::Membership);
+            let JTrue { cond, target } = self.take()? else {
+                return None;
+            };
+            self.expect(cond, Value::Membership)?;
+            target
+        };
+        let bump = self.i;
+        let counter = match self.take()? {
+            AddI8N { dst, src, imm: 1 }
+            | IncDec {
+                dst,
+                old: src,
+                delta: 1,
+            } if dst == src => dst,
+            _ => return None,
+        };
+        self.expect(
+            counter,
+            Value::Source(Source {
+                base: counter,
+                field: None,
+            }),
+        )?;
+        (self.pc()? == latch && skip.is_none_or(|s| s.1 == latch)).then_some(())?;
+        let advance = self.i;
+        let fused_backedge = match self.take()? {
+            IncAndJLessN { ra, rb, target } if ra == index && target == self.insts[body].pc => {
+                self.expect(rb, Value::Length)?;
+                true
+            }
+            AddI8N { dst, src, imm: 1 } if dst == index && src == index => {
+                let (Jmp { target } | Jmp32 { target }) = self.take()? else {
+                    return None;
+                };
+                (target == self.insts[header].pc).then_some(())?;
+                false
+            }
+            _ => return None,
+        };
+        self.expect(index, Value::Index)?;
+        (self.pc()? == exit).then_some(())?;
+        // Both the skipped-key edge and the matching-value edge can bypass
+        // temporaries. Neither can change a value needed at a later header or exit.
+        let live = self.live_in[header]
+            .union(self.live_in[body])
+            .union(self.live_in[self.i]);
+        for i in body..self.i {
+            let (_, mut defs) = op_use_def(self.insts[i].op, self.num_regs);
+            if i == bump {
+                defs.remove(counter);
+            }
+            if i == advance {
+                defs.remove(index);
+            }
+            if !defs.intersect(live).is_empty() {
+                return None;
+            }
+        }
+        Some(Scan {
+            bump,
+            counter,
+            skip: skip.map(|s| s.0),
+            fused_backedge,
+        })
+    }
+}
+
+/// The three inputs must describe the same verified function.
+pub fn recognize(
+    insts: &[Inst],
+    num_regs: u16,
+    live_in: &[RegSet],
+    start: usize,
+) -> Option<Comparison> {
+    if insts.len() != live_in.len() {
+        return None;
+    }
+    let values = std::array::from_fn(|i| {
+        Value::Source(Source {
+            base: i as u8,
+            field: None,
+        })
+    });
+    let mut r = Reader {
+        insts,
+        num_regs,
+        live_in,
+        i: start,
+        values,
+    };
+    let first = r.keys(0)?;
+    let second_pc = r.pc()?;
+    r.forget_temporaries();
+    let calls = [first, r.keys(1)?];
+    r.forget_temporaries();
+    if calls[0].global != calls[1].global || calls[0].method != calls[1].method {
+        return None;
+    }
+    let changed = r.scan(1, &calls)?;
+    r.forget_temporaries();
+    let missing = r.scan(0, &calls)?;
+    if changed.counter != missing.counter || changed.skip != missing.skip {
+        return None;
+    }
+    let mut written = RegSet::EMPTY;
+    for (i, inst) in insts.iter().enumerate().take(r.i).skip(start) {
+        let defs = op_use_def(inst.op, num_regs).1;
+        if defs.contains(changed.counter) && i != changed.bump && i != missing.bump {
+            return None;
+        }
+        written.union_with(defs);
+    }
+    if calls.iter().any(|c| written.contains(c.source.base)) {
+        return None;
+    }
+    written.remove(changed.counter);
+    if !written.intersect(live_in[r.i]).is_empty() {
+        return None;
+    }
+    let fused = u8::from(changed.fused_backedge) + u8::from(missing.fused_backedge);
+    Some(Comparison {
+        calls,
+        second_pc,
+        counter: changed.counter,
+        skip: changed.skip,
+        fused,
+        exit: r.pc()?,
+    })
+}

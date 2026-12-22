@@ -81,6 +81,16 @@ pub trait RootVisitor {
         (0, Vec::new())
     }
     fn begin_major_gc(&mut self) {}
+    /// Hand `f` the `(entries, entry index)` of every active native collection cursor (`forEach`,
+    /// ES2025 `Set` methods). Major GC re-points each past retired entries before evacuation.
+    ///
+    /// @ref LLP 0036#22-native-cursors — pre-evacuation cursor collapse
+    /// Required, with no default: a root set that forgot its cursors would leave them stale.
+    fn visit_native_cursors(&mut self, f: &mut dyn FnMut(&mut HeapPtr32, &mut u32));
+    /// Invoke `f` with the post-evacuation `HeapPtr32` of every collection currently referenced by
+    /// an active native cursor (`forEach` / ES2025 `Set` op) so major GC never clears its
+    /// `FLAG_COLL_HAS_ITER` bit.
+    fn for_each_active_cursor_col(&self, f: &mut dyn FnMut(HeapPtr32));
     fn on_live_native_fn(
         &mut self,
         _builtin_id: u32,

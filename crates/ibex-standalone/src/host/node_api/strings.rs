@@ -44,6 +44,43 @@ fn create<T: Copy + Default + PartialEq>(
     })
 }
 
+// Use the VM intrinsics so JS and native callers share the registry even if
+// application code has replaced the global Symbol constructor.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_create_symbol(env: *const Env, description: Raw, out: *mut Raw) -> Status {
+    with_frame(env, |f| {
+        if out.is_null() {
+            return INVALID;
+        }
+        let desc = if description.is_null() {
+            Value::UNDEFINED
+        } else {
+            let Some(value) = f.get(description) else {
+                return INVALID;
+            };
+            if !value.is_string() {
+                return STRING;
+            }
+            value
+        };
+        let result = ibex_vm::symbol::builtin_symbol_ctor(f.scope.vm(), &[desc]);
+        f.finish(result, out)
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn node_api_symbol_for(
+    env: *const Env,
+    name: *const c_char,
+    len: usize,
+    out: *mut Raw,
+) -> Status {
+    create(env, name.cast::<u8>(), len, out, |vm, bytes| {
+        let key = alloc_str_val(vm, &String::from_utf8_lossy(bytes))?;
+        ibex_vm::symbol::builtin_symbol_for(vm, &[key])
+    })
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn napi_create_string_latin1(
     env: *const Env,

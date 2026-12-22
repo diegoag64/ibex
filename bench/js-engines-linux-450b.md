@@ -1,5 +1,11 @@
 # JavaScript engines on the 450b
 
+On December 19, 2026, the latest [four-host comparison](./js-engines-m6.md#checking-the-prototype-method-cache-on-macos-arm64) gave Ibex **5 of 8 V8-v7 tests**, **2 of 13 in-app times** and **13 of 13 whole-process times** with precompiled bytecode. Bun led Richards by 81 points this time. The same binaries ran in the two previous comparisons, both of which favored Ibex on Richards.
+
+On December 19, 2026, the Linux JIT built from [`f70d0655`](https://github.com/expo/ibex/commit/f70d06559fd583717030490d21ebc3d9250d8e9d) beat Bun 1.5.0 and Node 26.15.1 on **6 of 8 V8-v7 tests**. RayTrace and EarleyBoyer still trail both engines. Ibex led on **2 of 13 applications** by execution time and **13 of 13** by whole-process time with precompiled bytecode. The macOS constructor change left the Linux binary byte-identical. The [four-host comparison](./js-engines-m6.md#packing-three-numbers-in-forwarded-constructors-on-macos-arm64) includes five unsuccessful EarleyBoyer experiments on 450b.
+
+On December 19 the default JIT at `adb853d0` beat both Bun 1.5.0 and Node 26.15.1 on **5 of 8 V8-v7 tests**, **2 of 13 applications** by execution time and **13 of 13** by process wall time with precompiled bytecode. We kept that build after two experiments slowed RegExp. [Measurements, scores and build hashes](#packed-link-predicates-on-linux)
+
 On December 17, the Ibex BOLT JIT beat both Bun and Node on **6 of 8 V8-v7 tests** by median score. RayTrace and EarleyBoyer remain behind. Ibex won **2 of 13 applications** on execution time and **10 of 13** on process wall time with precompiled bytecode. [Scores and timings at 33c2443c](#jit-dispatch-and-bolt-on-the-450b)
 
 The shipped JIT-less interpreter at `0f955a59` delivered **54.3% more throughput** than the original interpreter across 13 applications on the 450b. On the same applications, the default JIT delivered **46.6% more throughput** and the BOLT JIT **48.8% more** than the shipped interpreter. [Release measurements](#shipped-interpreter-and-jits-on-the-450b)
@@ -1191,3 +1197,122 @@ In 3 of the ten pre-round samples, all three assigned threads and all three SMT 
 The separate JIT-less M6 check used 18 rounds of the original 13 workloads. The RayTrace merge achieved 0.993× (0.985–1.002) relative to the M6 control and 1.330× (1.320–1.339) relative to the original `e4126815` baseline.
 
 V8 used Node 26.15.0 with and without `--jitless`. Linux JavaScriptCore used WebKitGTK 2.52.6 with `--useJIT=false` or `--useJIT=true`. Hermes used static_h `ff61baab`, HBC version 100 and one x86-64 JIT-capable release with `-Xjit=off` or `-Xjit=on`. QuickJS used `1cbb32a0`, Brimstone `3688945d` and Chamois v0.4.0. Ibex interpreter-only executables rejected `--jit`. The Ibex, Hermes and Chamois workloads were precompiled.
+
+## Packed link predicates on Linux
+
+The default JIT at `adb853d0` and the first candidate won the same five V8-v7 tests and the same two applications on execution time. Both won all 13 comparisons of process wall time with precompiled bytecode. We kept the existing compiler because both experiments increased RegExp CPU time.
+
+The [earlier run on this host](results-js-engines-m6-jit-followup.json) used byte-identical copies of the parent executable, bytecode compiler, Bun and Node, with the same suite and workload hashes. Its scores are under `shortLiteralBranches.linux.peers`. The two sets of peer runs took place separately. Use the paired measurements below to estimate the effect of the change.
+
+| Published V8-v7 scores | Ibex JIT | Bun | Node |
+|---|---:|---:|---:|
+| Richards | 46034 | **46380** | 36795 |
+| DeltaBlue | **97874** | 68247 | 93312 |
+| Crypto | **58277** | 53747 | 47904 |
+| RayTrace | 76293 | **109814** | 104634 |
+| EarleyBoyer | 56304 | 72494 | **73469** |
+| RegExp | **19982** | 18056 | 10354 |
+| Splay | **45228** | 25997 | 44062 |
+| NavierStokes | **69154** | 42950 | 48282 |
+| Score | **53602** | 47751 | 48006 |
+
+On December 19 the first candidate used **1.41% less CPU on Richards** than [`adb853d0`](https://github.com/expo/ibex/commit/adb853d05f1dd2c1e4e9a119b5daed2c9f2f9913) over 64 pairs on the Ryzen 5 3600. The 95% interval was 1.07% to 1.78% less. The improvement held in the full run. The other seven workloads showed no clear improvement in that run.
+
+A separate diagnostic build recorded 2,284 of 22,626 instruction samples in the loop that follows links after an inlined call returns. The first candidate keeps the checked object header in a register during that loop and saves each mask with its integer tag cleared. It keeps both original operands for the entry checks, including the tag required for an equality comparison.
+
+The two application wins on the default JIT were GraphQL and the access log. On the Exact shop page, Ibex took 0.451 ms inside the app, Bun 0.443 ms and Node 0.747 ms. Including startup and loading, Ibex took 9.555 ms, Bun 25.283 ms and Node 41.078 ms. In a separate diagnostic run on the parent, 44% of the samples on this workload fell in interpreter dispatch and the JIT compiled zero functions.
+
+### First candidate
+
+Each process ran the same bytecode with `--jit --print-fuel`, adding `--no-lockdown --max-heap-mb 512` for the fixed V8-v7 workloads. We warmed both binaries and reversed their order every second round. Output checks, fuel and separate JIT trace logs agreed for all 21 workloads. The table shows median changes in process CPU time across eight pairs per fixed workload. We also ran 40 pairs per application. Parentheses give the central 95% interval from 4,000 bootstrap resamples of rounds. Negative changes favor the candidate. The intervals cover each comparison separately.
+
+| Workload | CPU change | Repeat with two copies of each build |
+|---|---:|---:|
+| Richards | −1.704% (−2.360 to −1.097) | −1.588% (−2.113 to −0.986) |
+| DeltaBlue | +0.747% (+0.358 to +0.807) | +0.205% (−0.377 to +0.597) |
+| Crypto | −0.764% (−1.879 to +2.049) | — |
+| RayTrace | −0.583% (−0.972 to +2.029) | — |
+| EarleyBoyer | +0.765% (−0.215 to +2.155) | — |
+| RegExp | +1.559% (+0.740 to +1.855) | +1.223% (+1.096 to +1.739) |
+| Splay | +0.105% (−0.936 to +0.573) | — |
+| NavierStokes | −0.528% (−1.720 to +1.612) | — |
+| Eight fixed workloads combined | +0.284% (−0.086 to +1.163) | — |
+| Thirteen applications combined | +0.127% (−0.557 to +0.479) | — |
+
+The repeat included Richards and the two workloads with initial slowdowns. Each of 40 rounds rotated two identical copies of the parent and two of the candidate. We compared the sum of the two CPU times for each build. Across the three workloads, total CPU changed by +0.229% (−0.133 to +0.480). DeltaBlue’s initial slowdown did not repeat clearly. RegExp still used 1.22% more CPU while Richards used 1.59% less. We compared the function bodies saved by `IBEX_JIT_DUMP_BIN` in separate runs. Of 17 saved Richards bodies, only function 31 changed. The single saved RegExp body and all 32 saved DeltaBlue bodies were unchanged. The dumps cover only part of the generated code. They cannot establish why RegExp slowed down.
+
+We also tested a different integer tag check, moving the null check out of the loop, preloading the owner and reading the next child earlier. None improved on the selected combination. For EarleyBoyer, changing the minimum length for copying, prefetching writes, splitting a prototype and key comparison, and keeping a child in a register gave no consistent improvement. We left those changes out.
+
+### Preparing both comparison operands on entry
+
+The second candidate validates both global operands, clears the mask tags in place and reuses the result on the first comparison and all later comparisons. This removes the temporary copy and the repeated tag clear on ordinary advances. We ran 42 pairs of the three selected workloads followed by ten pairs of the eight fixed workloads and 36 pairs of the applications, each against the original parent.
+
+| Workload | Selected workloads | Full run |
+|---|---:|---:|
+| Richards | −0.159% (−0.404 to +0.357) | +0.458% (−3.881 to +1.336) |
+| DeltaBlue | +0.226% (−0.090 to +0.505) | −0.602% (−2.433 to +0.734) |
+| Crypto | — | +0.691% (−0.196 to +1.505) |
+| RayTrace | — | +1.054% (−0.388 to +4.433) |
+| EarleyBoyer | — | +0.268% (−0.446 to +3.601) |
+| RegExp | +3.200% (+2.831 to +3.295) | +3.466% (+2.478 to +4.664) |
+| Splay | — | +0.062% (−0.564 to +0.855) |
+| NavierStokes | — | +0.257% (−0.695 to +1.574) |
+| Eight fixed workloads combined | — | +0.545% (−0.292 to +2.551) |
+| Thirteen applications combined | — | +0.092% (−0.112 to +0.335) |
+
+The 42 pairs did not confirm a Richards win. The second version made the RegExp loss larger. The application total changed little. The individual intervals showed more CPU time for SSE and PostCSS and less for React server rendering. We kept the tests for a zero mask paired with a tagged equality comparison and for three consecutive links after an inlined call returns.
+
+### First candidate against Bun and Node
+
+These scores use the first candidate. Each engine ran the same V8-v7 workloads three times, once in each position. The table shows the median score for each line. Higher scores win. The overall row is the median of the three suite scores.
+
+| V8-v7 | Ibex JIT | Bun | Node |
+|---|---:|---:|---:|
+| Richards | 44064 | **47195** | 36693 |
+| DeltaBlue | **95256** | 68498 | 88790 |
+| Crypto | **57298** | 53445 | 47321 |
+| RayTrace | 76737 | **109518** | 99751 |
+| EarleyBoyer | 55889 | **72732** | 71457 |
+| RegExp | **19385** | 18129 | 10404 |
+| Splay | **45839** | 25643 | 17504 |
+| NavierStokes | **68937** | 43098 | 48230 |
+| Score | **53099** | 47593 | 42100 |
+
+For the first ten applications we used 48 samples per engine. The last three used 36 samples with two warmups and eight timed iterations per process. The table separates execution from process wall time in milliseconds. Lower times win. Ibex loaded precompiled bytecode. Bun and Node loaded JavaScript. The wall times include process startup and loading.
+
+| Application | Ibex | Bun | Node | Ibex wall | Bun wall | Node wall |
+|---|---:|---:|---:|---:|---:|---:|
+| react-tsx-native | 13 | 13 | 30 | **19.7769** | 36.2068 | 61.5627 |
+| react-dom-ssr | 43 | **30** | 40 | **54.3459** | 63.8282 | 82.3842 |
+| edge-api-hono | 11 | **9** | 14 | **17.5952** | 31.73 | 45.0945 |
+| graphql-engine | **46** | 46.5 | 50 | **60.5983** | 84.4963 | 102.626 |
+| search-etl-minisearch | 44 | **42** | 56 | **51.8191** | 67.2479 | 93.9875 |
+| css-linter-postcss | 30 | **22** | 31 | **38.4051** | 47.489 | 67.5179 |
+| prettier-format-js | 120 | 102 | **98** | **137.3675** | 149.247 | 158.0098 |
+| async-sse-pipeline | 8 | **6** | 10 | **15.1445** | 28.4774 | 45.0856 |
+| protocols-msgpack-xml-csv | 54 | **40** | 56.5 | **63.7071** | 68.3464 | 94.8608 |
+| spatial-delaunay-rbush | 27 | **22** | 34 | **33.3292** | 44.2445 | 67.4317 |
+| exact3-shop-page | 0.452 | **0.444** | 0.739 | **9.744** | 25.979 | 40.544 |
+| server-access-log | **1.032** | 1.185 | 1.982 | **18.19** | 34.452 | 59.801 |
+| server-position-feed | 1.405 | **0.992** | 1.731 | **22.525** | 32.848 | 55.024 |
+
+### Checking whole-millisecond timings for the first candidate
+
+For the first ten applications we replaced only the two timer reads around the workload with `__ibex_now_ms()` on Ibex and `performance.now()` on Bun and Node. Each application ran in 32 additional rounds rotating the parent, first candidate and both peers. Times are medians in milliseconds. The last column compares paired times within each round.
+
+| Application | Parent | First candidate | Bun | Node | Change vs parent |
+|---|---:|---:|---:|---:|---:|
+| react-tsx-native | 12.900 | 12.756 | 13.037 | 29.631 | −0.347% (−2.757 to +1.605) |
+| react-dom-ssr | 43.180 | 42.781 | 30.929 | 39.311 | −1.061% (−1.370 to −0.795) |
+| edge-api-hono | 11.167 | 11.189 | 9.462 | 13.563 | −0.572% (−1.222 to +0.646) |
+| graphql-engine | 46.092 | 46.460 | 47.198 | 50.572 | +0.710% (+0.518 to +1.136) |
+| search-etl-minisearch | 44.263 | 44.593 | 41.810 | 56.493 | +0.859% (+0.024 to +1.237) |
+| css-linter-postcss | 30.499 | 30.319 | 22.940 | 31.251 | −0.397% (−1.138 to +0.014) |
+| prettier-format-js | 119.300 | 119.766 | 102.829 | 99.559 | +0.301% (+0.152 to +0.583) |
+| async-sse-pipeline | 7.939 | 7.993 | 5.987 | 9.238 | +0.419% (−0.042 to +1.516) |
+| protocols-msgpack-xml-csv | 53.989 | 53.895 | 40.557 | 52.945 | −0.152% (−0.942 to +0.333) |
+| spatial-delaunay-rbush | 26.689 | 26.586 | 22.063 | 34.279 | −0.020% (−1.071 to +0.904) |
+
+We retested five applications in 64 rounds with two identical copies of each build. We rotated the four processes and swapped filenames halfway through. The initial changes in GraphQL, MiniSearch and Prettier did not repeat clearly. The apparent improvement in React server rendering reversed to a 0.29% increase. Two identical copies of the candidate differed by 0.59%. We cannot distinguish a small change in rendering time from run-to-run variation here.
+
+[Build and input hashes, scores, samples and checks](results-js-engines-linux-450b-followup.json) are under `packedLinkPredicates`. The saved CPU samples include process startup. The trials use `base` for the parent, `none` for the experimental build with its switches off and `finish` for the first candidate. In the repeat, `other` copies the parent and `twin` copies the candidate. The second version is under `compact`. The candidates use Rust 1.99.1 with `cargo build --locked --release -p ibex-cli --features jit --bin ibex3`.

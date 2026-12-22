@@ -9,7 +9,7 @@
 
 mod factory;
 use crate::abi::{
-    BID_MATH_ABS, BID_MATH_FLOOR, BID_MATH_SQRT, VAL_ETAG_FALSE, VAL_ETAG_NULL, VAL_ETAG_TRUE, VAL_ETAG_UNDEFINED,
+    VAL_ETAG_FALSE, VAL_ETAG_NULL, VAL_ETAG_TRUE, VAL_ETAG_UNDEFINED,
 };
 use crate::build_calls::{
     ensure_tagged, lower_call_prop0, lower_call_prop1, lower_call_prop2, try_lower_known_math_call, unbox_f64,
@@ -148,6 +148,8 @@ pub fn build_hir(
     let indexed = receiver.or_else(|| if factory_loop { factory::indexed(&insts) } else { None });
     let repeated = cfg.method_loop && snap.live_realm && handlers.is_empty()
         && crate::build_inline_helpers::repeated_methods(&insts);
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    { hir.factory_loop = factory_loop; hir.repeated_methods = repeated; }
     let packed = ibex_heap::ElementsKind::PackedValues as u8;
     // @ref LLP 0032.001#2.1 — keep OSR, handlers and recompilation on the complete graph.
     let cold_scanner = !cfg.skip_profitability && snap.live_realm && handlers.is_empty()
@@ -158,6 +160,7 @@ pub fn build_hir(
     let want_char = cfg.specialize_str_char_code
         && !snap.ic_hints.is_empty()
         && crate::build_cfg::character_cases(&insts);
+    let failed_reads = crate::build_cfg::rebuild::failed_reads(&insts, &cfg.despec_pcs, snap);
     let bb_insts = crate::build_cfg::group_blocks(insts, &leader_vec);
 
     // Only live incoming bytecode registers need block parameters and snapshots.
@@ -770,9 +773,11 @@ pub fn build_hir(
                             && ((di_idx > 0 && failed_peer(&bb_insts[bi][di_idx - 1]))
                                 || bb_insts[bi].get(di_idx + 1).is_some_and(failed_peer))
                             && std::env::var_os("IBEX_JIT_NO_PAIR_FIELDS").is_none());
-                    if cfg.specialize_pic_shapes
-                        && !despec
+                    if cfg.specialize_pic_shapes && !despec
+                        && !(cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))
+                            && crate::build_calls::saved_predicate(snap, &bb_insts[bi][di_idx..]))
                         && let Some(&hint) = snap.ic_hints.get(&ic)
+                        && !failed_reads.contains(&(atom, hint))
                     {
                         match hint {
                             IcHint::MonoOwnInline { shape_id, slot } if shape_id != 0 => {
@@ -943,8 +948,6 @@ pub fn build_hir(
                         Some(IcHint::MonoOwnInline { shape_id, slot }) if shape_id != 0 => {
                             let obj = hir.emit(bb, pc, ValueType { shape_id, ..ValueType::TAGGED_OBJECT },
                                 HirOp::GuardObjShape { val: to, shape_id, min_inline_cap: slot + 1, deopt });
-                            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
-                            hir.own_store_pcs.push(pc);
                             HirOp::StoreObjSlot { obj, slot, val: tv, deopt }
                         }
                         Some(IcHint::MonoOwnOverflow { shape_id, ov_slot }) if shape_id != 0 => {
@@ -954,6 +957,9 @@ pub fn build_hir(
                         }
                         _ => HirOp::PutById { obj: to, val: tv, atom, ic, deopt },
                     };
+                    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+                    // @ref LLP 0032.001#2.3 — include cached writes at original caller PCs.
+                    hir.own_store_pcs.push(pc);
                     hir.emit(bb, pc, ValueType::VOID, store);
                 }
                 DecodedOp::GetGlobalById { dst, atom, ic } => {
@@ -1314,16 +1320,11 @@ pub fn build_hir(
                         regs[dst as usize] = cu;
                     } else if cfg.specialize_math
                         && let Some(bid) = known_native_fn[callee as usize]
-                        && matches!(bid, BID_MATH_ABS | BID_MATH_FLOOR | BID_MATH_SQRT)
+                        && let Some(result) = crate::build_calls::lower_unary_math(
+                            &mut hir, bb, pc, tc, bid, regs[a0 as usize], dst, deopt,
+                        )
                     {
-                        hir.emit(bb, pc, ValueType::VOID, HirOp::GuardNativeFn { val: tc, builtin_id: bid, deopt });
-                        let fa = unbox_f64(&mut hir, bb, pc, regs[a0 as usize], deopt);
-                        let res = match bid {
-                            BID_MATH_ABS => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Abs(fa)),
-                            BID_MATH_FLOOR => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Floor(fa)),
-                            _ => hir.emit(bb, pc, ValueType::UNBOXED_F64, HirOp::F64Sqrt(fa)),
-                        };
-                        regs[dst as usize] = hir.emit(bb, pc, ValueType::TAGGED_NUMBER, HirOp::BoxF64(res));
+                        regs[dst as usize] = result;
                     } else {
                         let tt = ensure_tagged(&mut hir, bb, pc, regs[this_r as usize]);
                         let va0 = ensure_tagged(&mut hir, bb, pc, regs[a0 as usize]);
@@ -1493,7 +1494,6 @@ pub fn build_hir(
 
     // Store per-block parameter bytecode register mapping so backedge fuel pauses spill to exact `fp->regs[r]`.
     hir.block_param_bc_regs = bb_param_regs;
-
     hir.recompute_preds();
     Ok(hir)
 }

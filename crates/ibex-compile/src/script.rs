@@ -138,15 +138,59 @@ impl<'a> Lower<'_, '_, 'a> {
 
     pub(crate) fn classic_script(&mut self, program: &'a Program<'a>) -> Result<bool> {
         let scoping = &self.analysis.scoping;
-        // A single declaration list lets the realm reject all conflicts before
-        // creating even the first binding. NUL cannot occur in an identifier.
+        // @ref LLP 0005.003#classic-scripts — inspect descriptors inside
+        // the VM. Looking up Object.hasOwn here could run guest code before
+        // the first lexical declaration has initialized.
+        let bindings = scoping.get_bindings(scoping.root_scope_id());
+        let check_descriptors = self.analysis.realm_bindings
+            || self.analysis.has_delete
+            || bindings.keys().any(|name| name.as_str() == "__proto__")
+            || self.analysis.atoms.iter().any(|s| {
+                matches!(
+                    s.as_str(),
+                    "getOwnPropertyDescriptor"
+                        | "getOwnPropertyDescriptors"
+                        | "defineProperty"
+                        | "defineProperties"
+                )
+            });
         let mut declarations = Vec::new();
-        for (name, &symbol) in scoping.get_bindings(scoping.root_scope_id()) {
+        let mut functions = Vec::new();
+        for (name, &symbol) in bindings {
+            let flags = scoping.symbol_flags(symbol);
             if self.analysis.owners.contains_key(&symbol) {
+                if !self.analysis.realm_bindings
+                    && !flags.is_function_scoped_declaration()
+                    && !flags.is_function()
+                    && matches!(name.as_str(), "undefined" | "NaN" | "Infinity")
+                {
+                    self.throw_error(
+                        "SyntaxError",
+                        &format!("Identifier '{name}' has already been declared"),
+                    )?;
+                    return Ok(false);
+                }
                 continue;
             }
-            let flags = scoping.symbol_flags(symbol);
             if !flags.is_value() {
+                continue;
+            }
+            if !check_descriptors {
+                // A single-entry global function is installed by its closure store.
+                if flags.is_function_scoped_declaration() && !flags.is_function() {
+                    declarations.push(name.to_string());
+                }
+                continue;
+            }
+            if !self.analysis.realm_bindings && flags.is_function() {
+                // Preserve single-entry slot order. A var can share its symbol
+                // with a later function, so use the first actual closure store.
+                let start = scoping
+                    .symbol_redeclarations(symbol)
+                    .iter()
+                    .find(|d| d.flags.is_function())
+                    .map_or_else(|| scoping.symbol_span(symbol).start, |d| d.span.start);
+                functions.push((start, format!("f{name}")));
                 continue;
             }
             let kind = if flags.is_function() {
@@ -160,18 +204,57 @@ impl<'a> Lower<'_, '_, 'a> {
             };
             declarations.push(format!("{kind}{name}"));
         }
-        if !declarations.is_empty() {
-            declarations.sort();
+        declarations.sort();
+        functions.sort_unstable();
+        declarations.extend(functions.into_iter().map(|(_, entry)| entry));
+        if !declarations.is_empty() && check_descriptors {
+            // NUL cannot occur in an identifier. Validate the complete list
+            // before creating the first binding.
             let mark = self.mark();
             let list = self.alloc()?;
             self.string(list, &declarations.join("\0"));
             self.call_builtin(list, 586, &[list])?;
             self.release(mark);
+        } else if !declarations.is_empty() {
+            self.hoist_single_entry_vars(declarations)?;
         }
         self.lower_script_body(program)
     }
 
+    fn hoist_single_entry_vars(&mut self, names: Vec<String>) -> Result<()> {
+        let mark = self.mark();
+        let g = self.alloc()?;
+        let k = self.alloc()?;
+        let has = self.alloc()?;
+        let undef = self.alloc()?;
+        self.emit(Opcode::LoadGlobal, &[g]);
+        self.emit(Opcode::LoadUndef, &[undef]);
+        for name in names {
+            let skip = self.ir.label();
+            self.string(k, &name);
+            self.emit(Opcode::In, &[has, k, g]);
+            self.ir.branch(Opcode::JTrue, &[has], skip);
+            self.put_global(undef, &name)?;
+            self.ir.bind(skip);
+        }
+        self.release(mark);
+        Ok(())
+    }
+
+    // @ref LLP 0001#3.5 — class names in value positions, including JSX,
+    // denote the inner binding even when the outer declaration lives in the realm.
+    pub(crate) fn read_name_value(&mut self, id: &IdentifierReference<'_>, dst: u8) -> Result<()> {
+        if let Some(&cid) = self.analysis.class_inner_refs.get(&id.span.start) {
+            self.load_const_class_name(dst, cid, id.name.as_str())
+        } else {
+            self.read_identifier(id, dst, None, false)
+        }
+    }
+
     fn is_global_name(&self, id: &IdentifierReference<'_>) -> bool {
+        if self.analysis.class_inner_refs.contains_key(&id.span.start) {
+            return false;
+        }
         let name = id.name.as_str();
         self.analysis.symbol(id).is_none_or(|s| {
             !self.analysis.owners.contains_key(&s) && !self.analysis.module_imports.contains_key(&s)
