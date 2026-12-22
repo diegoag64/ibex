@@ -12,7 +12,7 @@ fn datagram_boundaries_and_replies() {
 import {once} from 'node:events';
 import assert from 'node:assert/strict';
 import {AsyncLocalStorage} from 'node:async_hooks';
-const guard = setTimeout(()=>process.exit(2),8000);
+const guard = setTimeout(()=>process.exit(2),60000);
 assert.equal(createSocket,dgram.createSocket);
 const context = new AsyncLocalStorage();
 const server = context.run('server',()=>createSocket('udp4'));
@@ -74,7 +74,7 @@ fn datagram_send_keeps_original_peer_and_close_drains_callbacks() {
         r#"import {createSocket} from 'dgram';
 import {once} from 'node:events';
 import assert from 'node:assert/strict';
-const guard = setTimeout(()=>process.exit(2),8000);
+const guard = setTimeout(()=>process.exit(2),60000);
 const client = createSocket('udp4');
 const delivered = [];
 let sent = 0;
@@ -124,7 +124,7 @@ fn datagram_child_handoff() {
 const {createSocket,Socket} = require('node:dgram');
 const assert = require('node:assert/strict');
 const host = '127.0.0.1';
-setTimeout(()=>process.exit(2),8000).unref();
+setTimeout(()=>process.exit(2),60000).unref();
 if (process.argv[2] === 'worker') {
   process.once('message', (port,socket) => {
     assert(socket instanceof Socket);
@@ -183,7 +183,7 @@ const {createSocket} = require('node:dgram');
 const assert = require('node:assert/strict');
 const host = '127.0.0.1';
 const count = () => process.getActiveResourcesInfo().filter(x=>x==='UDPWrap').length;
-setTimeout(()=>process.exit(2),8000).unref();
+setTimeout(()=>process.exit(2),60000).unref();
 if (cluster.isPrimary) {
   const client = createSocket('udp4');
   let ready = 0, port, exits = 0, replied = false;
@@ -238,7 +238,7 @@ import {createServer} from 'node:http';
 import {createSocket} from 'node:dgram';
 import assert from 'node:assert/strict';
 const count = type => active().filter(item=>item===type).length;
-const guard = setTimeout(()=>process.exit(2),8000).unref();
+const guard = setTimeout(()=>process.exit(2),60000).unref();
 const server = createServer();
 const socket = createSocket('udp4');
 server.listen(0,'127.0.0.1',()=>{

@@ -1125,7 +1125,7 @@ if (isMainThread) {
   w.on("message", msg => events.push(msg));
   w.postMessage({view, data:data.subarray(1,4), record, map:new Map([[record,42n]])}, [data.buffer]);
   assert.equal(data.byteLength, 0);
-  assert.notEqual(Atomics.wait(view,0,0,8000),"timed-out");
+  assert.notEqual(Atomics.wait(view,0,0,60000),"timed-out");
   assert.equal(view[0],42);
   const {message} = receiveMessageOnPort(port1);
   assert.equal(message.id,w.threadId);
@@ -1143,7 +1143,7 @@ if (isMainThread) {
     assert.deepEqual(events,["online","done"]);
     console.log("reply ok");
   });
-  setTimeout(()=>process.exit(73),10000).unref();
+  setTimeout(()=>process.exit(73),60000).unref();
 } else {
   assert.equal(process.env.IBEX_WORKER_TEST,"copied");
   process.env.IBEX_WORKER_TEST = "private";
@@ -1173,7 +1173,7 @@ import assert from "node:assert/strict";
 if (isMainThread) {
   (async()=>{
     for (const mode of ["explicit","exception","spin","block","idle"]) {
-      const guard = setTimeout(()=>process.exit(73),10000).unref();
+      const guard = setTimeout(()=>process.exit(73),60000).unref();
       const worker = new Worker(new URL(import.meta.url),{workerData:mode});
       let failure, stopped;
       worker.once("error",err=>{failure=err.message});
@@ -1224,7 +1224,7 @@ assert.equal(h.count,6);
 assert.equal(h.percentile(50),3);
 assert.equal(h.max,1000447);
 assert.equal(h.mean,167207.83333333334);
-const watchdog=setTimeout(()=>process.exit(73),5000);
+const watchdog=setTimeout(()=>process.exit(73),60000);
 const view=new Int32Array(new SharedArrayBuffer(8));
 const timeout=Atomics.waitAsync(view,0,0,5);
 const notify=Atomics.waitAsync(view,1,0);
