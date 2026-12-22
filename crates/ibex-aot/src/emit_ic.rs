@@ -83,6 +83,14 @@ pub(crate) fn emit_cold_ic_helpers(
     let _ = writeln!(out, "#define {prefix}_compact_get_by_val ibex_aot_compact_get_by_val");
     let _ = writeln!(out, "#define {prefix}_compact_put_by_val ibex_aot_compact_put_by_val");
     let _ = writeln!(out, "#define {prefix}_compact_get_id_slow ibex_aot_compact_get_id_slow");
+    // Each miss already spills the read's live inputs. A graph exit can
+    // share the same transfer without duplicating that spill in its loop copy.
+    out.push_str(concat!(
+        "#define AOT_PROXY_READ(v_, pc_, restore_) do { ",
+        "if (((v_) & PTAG_MASK) == PTAG_OBJECT && cage[(uint32_t)(v_)] == CELL_PROXY) { ",
+        "vm->fp = fp; vm->cur_ip = fm->code + (pc_); restore_ ",
+        "return ibex_aot_finish_interpreted(vm, out_ret); } } while (0)\n",
+    ));
     let _ = writeln!(
         out,
         "static __attribute__((always_inline)) inline void {prefix}_fill_undef(uint64_t *dst, uint32_t from, uint32_t to) {{"
@@ -382,9 +390,13 @@ pub(crate) fn emit_get_by_id(
     let site = call_site(pc, len, dst, atom as usize);
     let fb_kind = ctx.ic_kind(ic);
     let role = ctx.cse.roles[inst_idx];
-    let _ = writeln!(out, "    {{ int _hit = 0; uint64_t _gv = ETAG_UNDEFINED;");
+    let compact = format!("{prefix}_compact_get_by_id(vm, cage, r{obj}, {atom}u, &ics[{ic}u], &_gv)");
     // @ref LLP 0007.006#1-aot-inline-leaf-calls-monomorphic-getbyid-and-ctz-dead-register-clearing — inline monomorphic GetById entries[0] probe
-    if fb_kind != Some(IcFeedbackKind::Cold) {
+    if fb_kind == Some(IcFeedbackKind::Cold) {
+        // One probe, with no inline hit or branch prediction to carry over.
+        let _ = writeln!(out, "    {{ uint64_t _gv = ETAG_UNDEFINED; int _hit = {compact}; if (_hit != 1) {{");
+    } else {
+        let _ = writeln!(out, "    {{ int _hit = 0; uint64_t _gv = ETAG_UNDEFINED;");
         if let Some(CseRole::Consumer(slot)) = role {
             let _ = writeln!(out, "      if (__builtin_expect(_cse_hdr_{slot} != 0u, 1)) {{");
             let _ = writeln!(out, "          const uint8_t *_o = _cse_o_{slot}; uint64_t _hdr = _cse_hdr_{slot}; uint32_t _sh = (uint32_t)(_hdr >> 32), _ic = ((uint32_t)_hdr) >> 16; const Pic4 *_pic = &ics[{ic}u];");
@@ -409,11 +421,11 @@ pub(crate) fn emit_get_by_id(
             emit_pic_get_probe(out, ctx, inst_idx, fb_kind, &set_cse);
             let _ = writeln!(out, "      }} }}");
         }
-        let _ = write!(out, "      if (__builtin_expect(!_hit, 0)) ");
+        let _ = writeln!(out, "      if (__builtin_expect(!_hit, 0)) _hit = {compact};");
+        let _ = write!(out, "      if (__builtin_expect(_hit != 1, 0)) {{ ");
     }
-    let _ = writeln!(out, "      _hit = {prefix}_compact_get_by_id(vm, cage, r{obj}, {atom}u, &ics[{ic}u], &_gv);");
-    let _ = write!(out, "      if (__builtin_expect(_hit != 1, 0)) {{ ");
-    ctx.spill_regs(out, live_after);
+    ctx.spill_regs(out, ctx.fa.live_in[inst_idx]);
+    emit_proxy_read(out, ctx, pc, obj);
     let _ = write!(out, " int32_t _cst = {prefix}_compact_get_id_slow(vm, fp, r{obj}, &ics[{ic}u], _hit, {site}, &_gv); ");
     ctx.check_call(out, inst_idx, pc, live_after);
     if let Some(CseRole::Producer(slot)) = role {
@@ -640,7 +652,8 @@ fn emit_get_by_val_generic(
         miss = format!("!_gbv_hit && {miss}");
     }
     let _ = write!(out, "      if (__builtin_expect({miss}, 0)) {{ ");
-    ctx.spill_regs(out, live_after);
+    ctx.spill_regs(out, ctx.fa.live_in[inst_idx]);
+    emit_proxy_read(out, ctx, pc, obj);
     let site = call_site(pc, ctx.fa.insts[inst_idx].len, dst, 0);
     let _ = write!(out, " int32_t _cst = ibex_aot_get_by_val_slow(vm, fp, r{obj}, r{key}, {site}, &_cr); ");
     ctx.check_call(out, inst_idx, pc, live_after);
@@ -728,4 +741,34 @@ pub(crate) fn emit_array_push(
     let _ = write!(out, "    if (__builtin_expect(!ibex_aot_try_array_push(vm, cage, r{arr}, r{val}), 0)) {{ ");
     ctx.slow_assign(out, inst_idx, pc, live_after, &format!("(void)ibex_slow_array_push(vm, r{arr}, r{val});"), "");
     let _ = writeln!(out, " }}");
+}
+
+/// @ref LLP 0004#proxy-reads — publish live inputs and fuel before
+/// calling this. A transfer must materialize any deferred captures.
+pub(crate) fn emit_proxy_read(out: &mut String, ctx: &EmitCtx<'_>, pc: usize, obj: u8) {
+    let _ = write!(out, " AOT_PROXY_READ(r{obj}, {pc}u, ");
+    crate::lazy_captures::store_all(out, ctx.lazy);
+    out.push_str("); ");
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_get_by_idx(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    inst_idx: usize,
+    pc: usize,
+    dst: u8,
+    obj: u8,
+    idx: u16,
+    live_after: RegSet,
+) {
+    let _ = writeln!(out, "    {{ uint64_t _cr = ETAG_UNDEFINED; uint32_t _idx = {idx}u; int _gbv_hit = 0;");
+    let _ = writeln!(out, "      if (__builtin_expect((r{obj} & PTAG_MASK) == PTAG_OBJECT, 1)) {{ const uint8_t *_o = cage + (uint32_t)r{obj}; uint64_t _oh; memcpy(&_oh, _o, 8);");
+    emit_dense_array_load(out);
+    let _ = write!(out, "      }}\n      if (__builtin_expect(!_gbv_hit, 0)) {{ ");
+    ctx.spill(out, ctx.fa.live_in[inst_idx], pc);
+    emit_proxy_read(out, ctx, pc, obj);
+    let _ = write!(out, " _cr = ibex_slow_get_by_val(vm, r{obj}, f64_to_u64({idx}.0)); ");
+    ctx.check_slow(out, inst_idx, pc, live_after);
+    let _ = writeln!(out, " }} r{dst} = _cr; }}");
 }

@@ -40,6 +40,35 @@ impl Drop for TempDir {
     }
 }
 
+// @ref LLP 0014.000#2.4 — a detached console must never unwind through dispatch
+#[test]
+fn disconnected_guest_output_finishes_and_reports_io_failure() {
+    let dir = TempDir::new("console");
+    let main = dir.write(
+        "main.mjs",
+        b"console.log('out'); console.warn('warn'); print('raw'); console.error('end');",
+    );
+    let ibc = compile_file(&main, &CompileOptions::default()).unwrap();
+    let path = dir.write("console.ibc", &ibc);
+    for closed_stdout in [true, false] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ibex3"));
+        if closed_stdout {
+            cmd.stdout(writer);
+        } else {
+            cmd.stderr(writer);
+        }
+        let out = cmd.arg(&path).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        if closed_stdout {
+            assert_eq!(out.stderr, b"warn\nend\n");
+        } else {
+            assert_eq!(out.stdout, b"out\nraw\n");
+        }
+    }
+}
+
 #[test]
 fn cli_stats_prints_separate_minor_and_major_gc_telemetry_and_runs_tla() {
     let dir = TempDir::new("stats-tla");

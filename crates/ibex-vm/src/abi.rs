@@ -436,7 +436,7 @@ pub struct CallFrame {
     pub dst_reg: u8,
     pub call_len: u8,
     pub argc: u32,
-    /// Defining `LoadedModule` index in bits `0..31` plus `CALL_FRAME_CONSTRUCT_FLAG` in bit 31
+    /// Defining `LoadedModule` index in bits `0..30` plus a two-bit return kind
     /// (`0` bytes added; enables OOM-safe stack capture without heap derefs AND fast construct returns).
     ///
     /// @ref LLP 0014.000#21-zero-byte-callframemod_id--oom-safe-stack-capture — CallFrame.mod_id
@@ -445,7 +445,9 @@ pub struct CallFrame {
 
 /// Bit 31 of `CallFrame::mod_id` marks fast-path `new Ctor(...)` frames so `Ret`/`RetUndef`
 /// and `new.target` avoid an extra CallFrame field while preserving `module_id()` in bits `0..30`.
-/// Bit 30 marks fast-path `super(...)` frames so `GetNewTarget` walks to the enclosing `new` frame.
+/// With bit 31 set, bit 30 marks `super(...)` so `GetNewTarget` walks to the enclosing `new`.
+/// Alone, bit 30 marks an interpreter Proxy get continuation, an ordinary call for `new.target`.
+/// @ref LLP 0001#8 — preserve the module index and the 64-byte frame
 pub const CALL_FRAME_CONSTRUCT_FLAG: u32 = 0x8000_0000;
 pub const CALL_FRAME_SUPER_FLAG: u32 = 0x4000_0000;
 pub const CALL_FRAME_MOD_ID_MASK: u32 = 0x3fff_ffff;
@@ -463,7 +465,7 @@ impl CallFrame {
 
     #[inline(always)]
     pub const fn is_super_call(&self) -> bool {
-        (self.mod_id & CALL_FRAME_SUPER_FLAG) != 0
+        self.is_construct() && (self.mod_id & CALL_FRAME_SUPER_FLAG) != 0
     }
     /// All-zero inactive frame so `vec![CallFrame::zeroed(); N]` uses OS demand-zeroed pages!
     #[inline(always)]

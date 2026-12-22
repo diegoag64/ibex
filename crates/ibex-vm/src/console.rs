@@ -15,6 +15,7 @@ use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ObjectCell, OutOfMemory};
 use ibex_value::{HeapPtr32, Value};
 use std::collections::HashMap;
+use std::io::{self, Write};
 
 pub const CONSOLE_LOG_TAG: u32 = 0;
 pub const CONSOLE_INFO_TAG: u32 = 1;
@@ -41,12 +42,15 @@ const MAX_CONSOLE_COUNTERS: usize = 64;
 pub struct ConsoleState {
     pub timers: HashMap<String, f64>,
     pub counters: HashMap<String, u64>,
+    /// At least one default console write failed since the last realm reset.
+    pub write_failed: bool,
 }
 
 impl ConsoleState {
     pub fn clear(&mut self) {
         self.timers.clear();
         self.counters.clear();
+        self.write_failed = false;
     }
 }
 
@@ -85,10 +89,15 @@ fn emit_console_line(vm: &mut Vm, level: ConsoleLevel, line: &str, raw_print: bo
     } else if let Some(mut sink) = vm.print_sink.take() {
         sink(line);
         vm.print_sink = Some(sink);
-    } else if !raw_print && matches!(level, ConsoleLevel::Warn | ConsoleLevel::Error) {
-        eprintln!("{line}");
     } else {
-        println!("{line}");
+        // @ref LLP 0014.000#2.4 — a debugger can detach during a native call.
+        // Record the failure without panicking across the dispatch boundary.
+        let result = if !raw_print && matches!(level, ConsoleLevel::Warn | ConsoleLevel::Error) {
+            writeln!(io::stderr().lock(), "{line}")
+        } else {
+            writeln!(io::stdout().lock(), "{line}")
+        };
+        vm.console_state.write_failed |= result.is_err();
     }
 }
 

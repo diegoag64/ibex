@@ -741,6 +741,114 @@ mod active_tests {
     }
 
     #[test]
+    fn cursor_admission_preserves_aliases_on_both_forward_arms() {
+        use ibex_bc::{Emitter, FuncBuild, ModuleBuilder, Opcode};
+
+        // @ref LLP 0001#3.4 — verify the cursor was installed and where
+        // it stops. A fallback alone would also return the right answer.
+        for taken in [false, true] {
+            for (value, bump, copy, step, expected) in [
+                (4, 2, 5, true, 7.0),
+                (3, 2, 5, true, 7.0),  // value replaces length
+                (4, 2, 2, true, 7.0),  // move replaces index
+                (2, 2, 5, false, 8.0), // increment reads the element
+                (4, 4, 5, false, 1.0), // increment replaces the element
+            ] {
+                let mut e = Emitter::new();
+                e.emit_u8_i8(Opcode::LoadI8, 0, 7);
+                e.emit_u8_u8(Opcode::NewArray8, 1, 1);
+                e.emit_u8_u8(Opcode::ArrayPush, 1, 0);
+                e.emit_u8(Opcode::LoadZero, 2);
+                let start = e.pos();
+                e.emit_u8_u8(Opcode::GetLength, 3, 1);
+                let test = e.pos();
+                if taken {
+                    e.emit_u8_u8_i8(Opcode::JLess8, 2, 3, 0);
+                    e.emit0(Opcode::RetUndef);
+                } else {
+                    e.emit_u8_u8_i8(Opcode::JLeN8, 3, 2, 0);
+                }
+                let get = e.pos();
+                e.emit_u8_u8_u8(Opcode::GetByVal, value, 1, 2);
+                let add = e.pos();
+                e.emit_u8_u8_i8(Opcode::AddI8N, bump, 2, 1);
+                e.emit_u8_u8(Opcode::Mov, copy, value);
+                let ret = e.pos();
+                e.emit_u8(Opcode::Ret, copy);
+                let exit = e.pos();
+                e.emit0(Opcode::RetUndef);
+                let mut code = e.finish();
+                code[test + 3] = ((if taken { get } else { exit }) - test) as u8;
+                let mut m = ModuleBuilder::new();
+                let name_str = m.intern_string("entry");
+                let id = m.add_function(FuncBuild {
+                    name_str,
+                    num_regs: 6,
+                    num_params: 0,
+                    num_ics: 0,
+                    num_upvalues: 0,
+                    flags: 0,
+                    code,
+                    handlers: vec![],
+                });
+                m.set_entry(u32::from(id));
+                let mut vm = Vm::new(VmConfig::default()).unwrap();
+                assert_eq!(vm.run_module(m.finish()).unwrap().as_f64(), Some(expected));
+                let module = vm.modules.last().unwrap();
+                let DispatchMap::Live(words) = &module.dispatch_map else {
+                    panic!("missing map")
+                };
+                let site = 1 + module.func_metas[0].code_off as usize + start;
+                let info = words[site + 1];
+                let resume = if step { ret } else { add };
+                assert_eq!((info >> 16) & 0xffff, resume - start);
+                assert_eq!((info >> 32) & 0xffff, get - start);
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_rechecks_backing_and_bounds_before_the_induction_update() {
+        let bytes = compile(
+            r#"
+            function read(a, i) {
+                let sum = 0;
+                for (; i < a.length; ++i) {
+                    const x = a[i];
+                    sum = 10 * sum + x;
+                }
+                return sum;
+            }
+            function step(a) {
+                let sum = 0;
+                for (const x of a) {
+                    sum += typeof x === "object" ? x.n : x;
+                    if (sum === 3) a[1] = 6;
+                }
+                return sum;
+            }
+            if (read([1, 2, 3], 0) !== 123 || read([], 0) !== 0) throw 1;
+            let hits = 0;
+            const a = [2, 4, 6], proto = Object.create(Array.prototype);
+            delete a[1];
+            Object.defineProperty(proto, "1", { get() { ++hits; this[2] = 9; return 7; } });
+            Object.defineProperty(proto, "3", { get() { throw "past end"; } });
+            Object.setPrototypeOf(a, proto);
+            if (read(a, 0) !== 279 || hits !== 1 || read(a, 3) !== 0) throw 2;
+            const b = [1, 2, 3, 4];
+            Object.defineProperty(b, "1", { get() { ++hits; this.length = 2; return 8; } });
+            if (read(b, 0) !== 18 || hits !== 2) throw 3;
+            if (step([{n: 3}, {n: 4}, 5]) !== 14) throw 4;
+            const c = [1, 2];
+            c[1.5] = 9;
+            if (read(c, 1.5) !== 9 || read(c, -0) !== 12) throw 5;
+            globalThis.answer = hits;
+        "#,
+        );
+        assert_execution_in_realm(bytes, 2.0, false);
+    }
+
+    #[test]
     fn indexed_reads_and_literal_writes_recheck_live_storage() {
         let bytes = compile(
             r#"

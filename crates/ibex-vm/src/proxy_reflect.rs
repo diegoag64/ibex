@@ -204,6 +204,15 @@ pub fn proxy_get_own_prop_desc(
     proxy_ptr: HeapPtr32,
     atom: u32,
 ) -> Result<Value, Value> {
+    Ok(proxy_descriptor(vm, proxy_ptr, atom)?.0)
+}
+
+// Forwarding through a trapless proxy preserves the actual descriptor source.
+pub(super) fn proxy_descriptor(
+    vm: &mut Vm,
+    proxy_ptr: HeapPtr32,
+    atom: u32,
+) -> Result<(Value, DescriptorSource), Value> {
     let (target, handler) = proxy_parts(vm, proxy_ptr)?;
     let mut scope = vm.root_scope();
     let h_t = scope.root(Value::from_object(target));
@@ -214,7 +223,7 @@ pub fn proxy_get_own_prop_desc(
     let Some(trap) = get_trap(scope.vm(), hv, "getOwnPropertyDescriptor")? else {
         let tv = scope.get(h_t);
         let kv = scope.get(h_key);
-        return target_get_own_desc(scope.vm(), tv, kv);
+        return invariant_descriptor(scope.vm(), tv, atom, kv);
     };
     let h_trap = scope.root(trap);
     let tr = scope.get(h_trap);
@@ -248,7 +257,7 @@ pub fn proxy_get_own_prop_desc(
                 ));
             }
         }
-        return Ok(Value::UNDEFINED);
+        return Ok((Value::UNDEFINED, DescriptorSource::Trap));
     }
     // Check trap result invariants (ES2024 §10.5.5 steps 14-19)
     let res_config = desc_prop_bool(scope.vm(), res, "configurable");
@@ -291,7 +300,7 @@ pub fn proxy_get_own_prop_desc(
             }
         }
     }
-    Ok(scope.get(h_res))
+    Ok((scope.get(h_res), DescriptorSource::Trap))
 }
 
 pub fn builtin_proxy_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {

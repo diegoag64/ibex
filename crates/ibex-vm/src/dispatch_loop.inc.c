@@ -220,27 +220,46 @@ L_call_setter_slow: {
     NEXT_AT(slow_ret_ip);
 }
 L_call_proxy_get_slow: {
-    CallFrame *pnxt = NULL; const uint8_t *pcode = NULL;
-    if (__builtin_expect(ibex_try_push_proxy_get_frame(vm, cage, fp, regs, ics, slow_ret_ip, slow_dst, (uint8_t)slow_argc, slow_this, slow_callee, &pnxt, &pcode), 1)) {
-        FuncExecMeta *pfm = &vm->funcs[pnxt->fn_id];
-        if (__builtin_expect(pfm->aot_fn != NULL, 0)) {
-            slow_aot_fn = pfm->aot_fn; slow_aot_nxt = pnxt; slow_aot_code = pcode;
-            goto L_call_aot_slow;
-        }
-        IBEX_JIT_MAYBE_CALL(pnxt->fn_id, pnxt, pcode)
-        fp = pnxt; regs = pnxt->regs; ics = pfm->ics;
-        if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(pcode); }
-        NEXT_AT(pcode);
+    if (!ibex_try_push_proxy_get_frame(vm, cage, fp, ics, slow_ret_ip, slow_dst,
+            (uint8_t)slow_argc, slow_this, slow_callee)) {
+        /* Nonnegative identifiers are module string indices. */
+        int32_t name = *ip == OP_GET_BY_ID ? (int32_t)rd_u16(ip + 3)
+            : *ip == OP_GET_BY_ID8 ? (int32_t)ip[3] : *ip == OP_GET_LENGTH ? -2 : -1;
+        uint64_t call[5];
+        PREP_SLOW();
+        int ready = ibex_slow_begin_proxy_get(vm, slow_this, slow_callee, name, call);
+        CHECK_SLOW_STATUS();
+        if (!ready) { regs[slow_dst] = call[0]; NEXT_AT(slow_ret_ip); }
+        uint32_t fn_id;
+        memcpy(&fn_id, cage + (uint32_t)call[0] + 4, 4);
+        uint32_t count = vm->funcs[fn_id].num_regs;
+        push_proxy_get(fp, ics, slow_ret_ip, slow_dst, (uint8_t)slow_argc,
+            fn_id, vm->cur_module_id, (count < 3u ? 3u : count) + 2u,
+            call[0], call[1], call[2], call[3], call[4]);
     }
-    PREP_SLOW(); vm->fuel_budget_left = budget;
-    uint64_t pr = (*ip == OP_GET_BY_ID)
-        ? ibex_slow_get_by_id(vm, slow_this, rd_u16(ip + 3), &ics[ip[5]])
-        : (*ip == OP_GET_BY_ID8)
-            ? ibex_slow_get_by_id(vm, slow_this, (uint16_t)ip[3], &ics[ip[4]])
-            : ibex_slow_get_by_val(vm, slow_this, slow_callee);
-    budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
-    regs[slow_dst] = pr;
-    NEXT_AT(slow_ret_ip);
+    ++fp;
+    regs = fp->regs;
+    const FuncExecMeta *fm = vm->funcs + fp->fn_id;
+    ics = fm->ics;
+    const uint8_t *entry = fm->code;
+    if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(entry); }
+    NEXT_AT(entry);
+}
+L_finish_proxy_get: {
+    /* Pop before reporting an error. The caller catches at the original
+     * property instruction, even after a pause or a nested get. */
+    uint64_t target = regs[fp->num_regs - 2], key = regs[fp->num_regs - 1];
+    const uint8_t *next = fp->saved_ip;
+    ip = next - fp->call_len;
+    uint8_t dst = fp->dst_reg;
+    regs = fp->saved_regs; ics = fp->saved_ics; --fp;
+    if (__builtin_expect(!proxy_get_unrestricted(cage + (uint32_t)target), 0)) {
+        PREP_SLOW();
+        slow_this = ibex_slow_finish_proxy_get(vm, target, key, slow_this);
+        CHECK_SLOW_STATUS();
+    }
+    regs[dst] = slow_this;
+    NEXT_AT(next);
 }
 L_call_proxy_set_slow: {
     uint32_t _tb = budget;

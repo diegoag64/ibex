@@ -174,19 +174,43 @@ static __attribute__((noinline)) int ibex_try_get_non_obj_cell(
     return 0;
 }
 
+/* @ref LLP 0001#8 — 01 in the existing return bits is a Proxy get.
+ * 10 and 11 still denote construction and super. Neither argument
+ * registers nor the proxy itself retain the original pair after guest code. */
+#define PROXY_GET_FRAME 0x40000000u
+extern int32_t ibex_slow_begin_proxy_get(VmState *, uint64_t, uint64_t, int32_t, uint64_t *) IBEX_COLD;
+extern uint64_t ibex_slow_finish_proxy_get(VmState *, uint64_t, uint64_t, uint64_t) IBEX_COLD;
+
+static inline int proxy_get_unrestricted(const uint8_t *target) {
+    uint32_t meta;
+    memcpy(&meta, target, 4);
+    if ((uint8_t)meta == CELL_OBJECT) return !(meta & (FLAG_FROZEN | FLAG_OBJ_NON_CONFIG));
+    uint32_t props;
+    memcpy(&props, target + 16, 4);
+    return !props && !(meta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS));
+}
+
+static inline void push_proxy_get(
+    CallFrame *fp, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst, uint8_t call_len,
+    uint32_t fn_id, uint32_t mod, uint32_t count, uint64_t trap, uint64_t handler,
+    uint64_t target, uint64_t key, uint64_t receiver
+) {
+    CallFrame *nxt = fp + 1;
+    uint64_t *args = fp->regs + fp->num_regs;
+    if (count > 5u) fill_undef_regs(args, 3u, count - 2u);
+    args[0] = args[count - 2] = target;
+    args[1] = args[count - 1] = key;
+    args[2] = receiver;
+    nxt->saved_ip = ret_ip; nxt->saved_regs = fp->regs; nxt->saved_ics = ics;
+    nxt->regs = args; nxt->closure = trap; nxt->this_val = handler;
+    uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)count << 32) | ((uint64_t)dst << 48) | ((uint64_t)call_len << 56);
+    memcpy(&nxt->fn_id, &fmeta, 8);
+    nxt->argc = 3u; nxt->mod_id = mod | PROXY_GET_FRAME;
+}
+
 static __attribute__((noinline)) int ibex_try_push_proxy_get_frame(
-    VmState *vm,
-    uint8_t *cage,
-    CallFrame *fp,
-    uint64_t *regs,
-    Pic4 *ics,
-    const uint8_t *ret_ip,
-    uint8_t dst,
-    uint8_t call_len,
-    uint64_t proxy_v,
-    uint64_t key_v,
-    CallFrame **out_nxt,
-    const uint8_t **out_code
+    VmState *vm, uint8_t *cage, CallFrame *fp, Pic4 *ics, const uint8_t *ret_ip,
+    uint8_t dst, uint8_t call_len, uint64_t proxy_v, uint64_t key_v
 ) {
     const uint8_t *px = cage + (uint32_t)proxy_v;
     uint32_t revoked, target, handler;
@@ -194,17 +218,7 @@ static __attribute__((noinline)) int ibex_try_push_proxy_get_frame(
     memcpy(&target, px + 8, 4);
     memcpy(&handler, px + 12, 4);
     if (__builtin_expect(revoked != 0u || target == 0u || handler == 0u, 0)) return 0;
-    const uint8_t *to = cage + target;
-    uint32_t tmeta; memcpy(&tmeta, to, 4);
-    uint32_t tkind = tmeta & 0xffu;
-    if (tkind == CELL_OBJECT) {
-        if (__builtin_expect((tmeta & (FLAG_FROZEN | FLAG_OBJ_NON_CONFIG)) != 0u, 0)) return 0;
-    } else if (tkind == CELL_ARRAY) {
-        uint32_t tprops; memcpy(&tprops, to + 16, 4);
-        if (__builtin_expect(tprops != 0u || (tmeta & (FLAG_FROZEN | FLAG_ARRAY_HAS_INDEX_PROPS)) != 0u, 0)) return 0;
-    } else {
-        return 0;
-    }
+    if (cage[target] != CELL_OBJECT && cage[target] != CELL_ARRAY) return 0;
     const uint8_t *ho = cage + handler;
     uint64_t hhdr; memcpy(&hhdr, ho, 8);
     if (__builtin_expect(((uint32_t)hhdr & 0xffu) != CELL_OBJECT, 0)) return 0;
@@ -238,6 +252,9 @@ static __attribute__((noinline)) int ibex_try_push_proxy_get_frame(
     if (__builtin_expect(fn_id >= vm->num_funcs, 0)) return 0;
     FuncExecMeta *fm = &vm->funcs[fn_id];
     if (__builtin_expect((fm->flags & FUNC_FLAG_CLASS_CTOR) != 0u || fm->code == NULL, 0)) return 0;
+    uint32_t count = (fm->num_regs < 3u ? 3u : fm->num_regs) + 2u;
+    if (fp + 1 >= vm->frames_end || count > UINT16_MAX ||
+        (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < count) return 0;
     uint64_t norm_key = key_v;
     if ((key_v & PTAG_MASK) != PTAG_STRING && (key_v & ETAG_MASK) != ETAG_SYMBOL) {
         if (key_v < UINT64_C(0x41e0000000000000)) {
@@ -264,20 +281,8 @@ static __attribute__((noinline)) int ibex_try_push_proxy_get_frame(
             return 0;
         }
     }
-    CallFrame *nxt = fp + 1;
-    uint64_t *new_regs = regs + fp->num_regs;
-    uint16_t nregs = fm->num_regs < 3u ? 3u : fm->num_regs;
-    if (__builtin_expect(nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)nregs, 0)) return 0;
-    new_regs[0] = PTAG_OBJECT | (uint64_t)target;
-    new_regs[1] = norm_key;
-    new_regs[2] = proxy_v;
-    if (nregs > 3u) fill_undef_regs(new_regs, 3u, nregs);
-    nxt->saved_ip = ret_ip; nxt->saved_regs = regs; nxt->saved_ics = ics;
-    nxt->regs = new_regs; nxt->closure = trap_v; nxt->this_val = PTAG_OBJECT | (uint64_t)handler;
-    uint64_t fmeta = (uint64_t)fn_id | ((uint64_t)nregs << 32) | ((uint64_t)dst << 48) | ((uint64_t)call_len << 56);
-    memcpy(&nxt->fn_id, &fmeta, 8);
-    nxt->argc = 3u; nxt->mod_id = cl_mod;
-    *out_nxt = nxt; *out_code = fm->code;
+    push_proxy_get(fp, ics, ret_ip, dst, call_len, fn_id, cl_mod, count,
+        trap_v, PTAG_OBJECT | handler, PTAG_OBJECT | target, norm_key, proxy_v);
     return 1;
 }
 

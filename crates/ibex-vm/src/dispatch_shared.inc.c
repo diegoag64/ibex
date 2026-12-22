@@ -788,12 +788,10 @@ L_get_by_id_body: {
             }
         } else if ((meta & 0xffu) == CELL_PROXY) {
             uint16_t kid = (*ip == OP_GET_BY_ID8) ? (uint16_t)ip[3] : rd_u16(ip + 3);
-            if (kid < vm->num_mod_strings && vm->mod_strings[kid] != 0u) {
-                uint8_t op_len = OP_LENGTHS[*ip];
-                slow_this = ov; slow_callee = PTAG_STRING | (uint64_t)vm->mod_strings[kid];
-                slow_dst = dst; slow_ret_ip = ip + op_len; slow_argc = op_len;
-                goto L_call_proxy_get_slow;
-            }
+            slow_callee = kid < vm->num_mod_strings && vm->mod_strings[kid] != 0u
+                ? PTAG_STRING | (uint64_t)vm->mod_strings[kid] : ETAG_UNDEFINED;
+            slow_this = ov; slow_dst = dst; slow_ret_ip = ip + OP_LENGTHS[*ip]; slow_argc = OP_LENGTHS[*ip];
+            goto L_call_proxy_get_slow;
         } else {
             int is8 = (*ip == OP_GET_BY_ID8);
             uint16_t atom = is8 ? (uint16_t)ip[3] : rd_u16(ip + 3);
@@ -1023,6 +1021,11 @@ L_get_by_idx_body: {
                 regs[dst] = ETAG_UNDEFINED;
                 NEXT_AT(sh_next);
             }
+        }
+        if ((uint8_t)meta == CELL_PROXY) {
+            slow_this = ov; slow_callee = f64_to_u64((double)idx); slow_dst = dst;
+            slow_ret_ip = sh_next; slow_argc = (uint8_t)(sh_next - ip);
+            goto L_call_proxy_get_slow;
         }
     } else if ((ov & PTAG_MASK) == PTAG_STRING) {
         const uint8_t *sc = cage + (uint32_t)ov;
