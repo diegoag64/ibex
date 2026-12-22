@@ -162,7 +162,7 @@ pub const OP_COLLECTION: u16 = 168;
 pub const OP_VALUE_KIND: u16 = 175;
 pub const OP_IS_EXTERNAL: u16 = 176;
 pub const OP_TIME_ZONE: u16 = 178;
-pub const OP_ENV_NAMES_EQUAL: u16 = 179;
+pub const OP_ENV_NAMES_EQUAL: u16 = 192;
 #[cfg(unix)]
 pub const OP_UMASK: u16 = 106;
 #[cfg(unix)]
