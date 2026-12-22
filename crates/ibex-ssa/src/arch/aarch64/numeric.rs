@@ -16,32 +16,7 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Ne, miss);
         a.mov_w(9, 9);
         a.add_x(9, X_CAGE, 9);
-        a.ldr_w(10, 9, 0);
-        let flags = C_FLAG_ARRAY_HAS_INDEX_PROPS | if writable { C_FLAG_FROZEN } else { 0 };
-        a.mov_imm64(11, u64::from(0xff | flags));
-        a.and_w(11, 10, 11);
-        a.cmp_w_imm(11, u32::from(CELL_ARRAY));
-        a.b_cond(ArmCond::Ne, miss);
-        const {
-            assert!(ElementsKind::PackedDouble as u32 == 0);
-            assert!(ElementsKind::PackedValues as u32 == 1);
-            assert!(ElementsKind::HoleyValues as u32 == 2);
-            assert!(DA_OFF_LEN == SVA_OFF_LEN);
-        }
-        a.lsr_w_imm(10, 10, 16);
-        a.cmp_w_imm(10, ElementsKind::HoleyValues as u32);
-        a.b_cond(ArmCond::Hi, miss);
-        a.ldr_w(11, 9, ARR_OFF_STORAGE as u32);
-        a.cbz_w(11, miss);
-        a.add_x(11, X_CAGE, 11);
-        // Only initialized slots are accessible. The sign bit must be clear
-        // so an in-bounds index can advance without overflowing an i32.
-        a.ldr_w(12, 11, SVA_OFF_LEN as u32);
-        a.ldr_w(13, 9, 4);
-        a.cmp_w_imm(12, 0);
-        a.b_cond(ArmCond::Lt, miss);
-        a.cmp_w(12, 13);
-        a.b_cond(ArmCond::Hi, miss);
+        checked_backing(&mut a, writable, miss);
         a.cmp_w_imm(10, 0);
         a.cset_w(10, ArmCond::Ne);
         a.add_x(9, 11, 10);
@@ -155,5 +130,36 @@ fn checked_unsigned(a: &mut Arm64Asm<'_>, max: i32, truncate: bool, miss: Label)
     }
     a.mov_imm64(10, max as u64);
     a.cmp_x(9, 10);
+    a.b_cond(ArmCond::Hi, miss);
+}
+
+// x9 addresses the candidate array. Return the checked storage kind
+// in w10, the backing in x11 and the initialized length in w12.
+pub(super) fn checked_backing(a: &mut Arm64Asm<'_>, writable: bool, miss: Label) {
+    a.ldr_w(10, 9, 0);
+    let flags = C_FLAG_ARRAY_HAS_INDEX_PROPS | if writable { C_FLAG_FROZEN } else { 0 };
+    a.mov_imm64(11, u64::from(0xff | flags));
+    a.and_w(11, 10, 11);
+    a.cmp_w_imm(11, u32::from(CELL_ARRAY));
+    a.b_cond(ArmCond::Ne, miss);
+    const {
+        assert!(ElementsKind::PackedDouble as u32 == 0);
+        assert!(ElementsKind::PackedValues as u32 == 1);
+        assert!(ElementsKind::HoleyValues as u32 == 2);
+        assert!(DA_OFF_LEN == SVA_OFF_LEN);
+    }
+    a.lsr_w_imm(10, 10, 16);
+    a.cmp_w_imm(10, ElementsKind::HoleyValues as u32);
+    a.b_cond(ArmCond::Hi, miss);
+    a.ldr_w(11, 9, ARR_OFF_STORAGE as u32);
+    a.cbz_w(11, miss);
+    a.add_x(11, X_CAGE, 11);
+    // Only initialized slots are accessible. The sign bit must be clear
+    // so an in-bounds index can advance without overflowing an i32.
+    a.ldr_w(12, 11, SVA_OFF_LEN as u32);
+    a.ldr_w(13, 9, 4);
+    a.cmp_w_imm(12, 0);
+    a.b_cond(ArmCond::Lt, miss);
+    a.cmp_w(12, 13);
     a.b_cond(ArmCond::Hi, miss);
 }

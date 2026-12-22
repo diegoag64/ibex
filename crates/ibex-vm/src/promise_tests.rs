@@ -405,3 +405,87 @@ fn job_slice_renewal_matches_settlement_charge_and_fresh_grant() {
         }
     }
 }
+
+#[cfg(not(feature = "jit"))]
+#[test]
+fn finally_keeps_both_reactions_and_the_same_pause_boundaries() {
+    let source = r#"
+        let order = 0;
+        let release;
+        const wait = new Promise(r => { release = r; });
+        globalThis.pending = new Promise(() => {});
+        globalThis.pending.finally(() => 1);
+        const p = Promise.resolve(7).finally(() => { order = order*10+1; return wait; });
+        const q = Promise.reject(2).finally(() => { order = order*10+2; return Promise.reject(9); });
+        Promise.resolve().then(() => { order = order*10+3; release(5); });
+        Promise.all([p, q.catch(x => x)]).then(a => {
+            globalThis.answer = order * 100 + a[0] * 10 + a[1];
+        });
+    "#;
+    let code = ibex_compile::compile_source(source, &Default::default()).unwrap();
+    for step in [7, u64::MAX] {
+        let run = |stress: bool| {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            if stress {
+                vm.heap.gc_stress = true;
+                vm.state.gc_stress = 1;
+            }
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut stops = 0;
+            while matches!(result, crate::RunOutcome::OutOfFuel) {
+                stops += 1;
+                assert!(stops < 100);
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert_eq!(vm.get_global("answer").as_f64(), Some(12379.0));
+            let pending_callbacks = vm
+                .roots
+                .bound_callbacks
+                .iter()
+                .filter(|callback| matches!(callback, BoundCallback::PromiseFinally { .. }))
+                .count();
+            assert_eq!(
+                pending_callbacks >= 2,
+                step == u64::MAX && !vm.heap.gc_stress
+            );
+            (stops, vm.fuel_spent())
+        };
+        assert_eq!(run(false), run(true));
+    }
+}
+
+#[test]
+fn finally_requires_an_unobservable_chain_and_rechecks_it_after_cleanup() {
+    let source = r#"
+        const base = Promise.resolve(11);
+        let outer = 0;
+        base.then = function(f, r) {
+            outer = f.length * 10 + r.length;
+            return Promise.resolve(37);
+        };
+        const a = base.finally(() => { throw 42; });
+        const cleanup = Promise.resolve(4);
+        const b = Promise.resolve(2).finally(() => {
+            Object.defineProperty(cleanup, "then", { get() { throw 19; } });
+            return cleanup;
+        });
+        const c = Promise.resolve(7);
+        let read = 0;
+        Object.defineProperty(c, "constructor", { get() { ++read; return Promise; } });
+        Promise.all([a, b.catch(e => e), c.finally(() => undefined)]).then(xs => {
+            globalThis.answer = outer * 10000 + read * 1000 + xs[0] + xs[1] + xs[2];
+        });
+    "#;
+    let code = ibex_compile::compile_source(source, &Default::default()).unwrap();
+    let mut vm = Vm::new(VmConfig {
+        lockdown: false,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    vm.run_module_stepped(code).unwrap();
+    assert_eq!(vm.get_global("answer").as_f64(), Some(112063.0));
+}

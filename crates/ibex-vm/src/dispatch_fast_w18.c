@@ -366,7 +366,8 @@ int ibex_try_coll_grow_and_insert_fast(
     IBEX_ASSERT(vm != NULL && cage != NULL);
     IBEX_ASSERT((vm->nursery_ptr & 7u) == 0u && vm->nursery_ptr >= vm->nursery_start && vm->nursery_ptr <= vm->nursery_end);
     uint8_t *col = cage + col_off;
-    uint32_t clive, ent_off;
+    uint32_t cmeta, clive, ent_off;
+    memcpy(&cmeta, col, 4);
     memcpy(&clive, col + OFF_HDR_EXTRA, 4);
     memcpy(&ent_off, col + OFF_COLL_ENTRIES, 4);
     if (ent_off == 0u || clive >= 1023u) return 0;
@@ -375,6 +376,8 @@ int ibex_try_coll_grow_and_insert_fast(
     memcpy(&ecap, ent + OFF_HDR_EXTRA, 4); memcpy(&elen, ent + OFF_SVA_LEN, 4);
     uint32_t stride = is_map ? 2u : 1u;
     if (elen > ecap || elen > 2046u) return 0;
+    /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — an iterated grow or a half-dead table goes to Rust */
+    if (elen + stride > ecap && ((cmeta & FLAG_COLL_HAS_ITER) != 0u || clive * stride * 2u <= ecap)) return 0;
     const uint32_t *eslots = (const uint32_t *)(ent + OFF_SVA_SLOTS);
     uint32_t live_idx[1024], live_hash[1024], live_cnt = 0u;
     for (uint32_t i = 0u; i + stride <= elen; i += stride) {

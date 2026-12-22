@@ -852,7 +852,10 @@ int ibex_try_add_str_i32_fast(
 }
 
 /* @ref LLP 0007.019#25-high-frequency-c-builtins--op_add-str--i32-dispatch_fast_w16c-dispatch_nativec-dispatch_arithincc — C Number.prototype.toFixed(0..6) fast path */
-static int ibex_try_number_to_fixed_fast(
+#ifndef IBEX_DIRECT_METHOD_CALLS
+static
+#endif
+int ibex_try_number_to_fixed_fast(
     VmState *vm,
     uint8_t *cage,
     uint64_t slow_this,
@@ -886,15 +889,28 @@ static int ibex_try_number_to_fixed_fast(
      * after end makes the final 8- or 16-byte copy safe and initializes the cell padding. */
     uint8_t buf[32] = {0};
     uint8_t *end = buf + 16, *cursor = end;
-    for (int32_t i = 0; i < d; ++i) {
-        *--cursor = (uint8_t)('0' + iv % 10u);
-        iv /= 10u;
+#ifdef IBEX_DIRECT_METHOD_CALLS
+    if (d == 2 && iv < 10000u) {
+        uint32_t whole = iv / 100u, frac2 = iv % 100u;
+        end[-5] = (uint8_t)('0' + whole / 10u);
+        end[-4] = (uint8_t)('0' + whole % 10u);
+        end[-3] = '.';
+        end[-2] = (uint8_t)('0' + frac2 / 10u);
+        end[-1] = (uint8_t)('0' + frac2 % 10u);
+        cursor = end - 5 + (whole < 10u);
+    } else
+#endif
+    {
+        for (int32_t i = 0; i < d; ++i) {
+            *--cursor = (uint8_t)('0' + iv % 10u);
+            iv /= 10u;
+        }
+        if (d != 0) *--cursor = '.';
+        do {
+            *--cursor = (uint8_t)('0' + iv % 10u);
+            iv /= 10u;
+        } while (iv != 0u);
     }
-    if (d != 0) *--cursor = '.';
-    do {
-        *--cursor = (uint8_t)('0' + iv % 10u);
-        iv /= 10u;
-    } while (iv != 0u);
     if (x < 0.0) *--cursor = '-';
     uint32_t len = (uint32_t)(end - cursor);
     uint32_t sz = len <= 8u ? 24u : 32u;
@@ -1346,14 +1362,15 @@ int ibex_try_replace_ascii_suffix(VmState *vm, uint8_t *cage, const RegExpFastEn
 {
     uint8_t delimiter = (uint8_t)fe->aux;
     uint32_t min_len = fe->aux >> 8;
-    /* A match starts at the literal delimiter. Bound the backwards class
-     * scan at its first occurrence, as in the Rust DelimitedSuffix matcher. */
-    const uint8_t *first = len ? memchr(bytes, delimiter, len) : NULL;
-    if (first == NULL) {
-        *out = source;
-        return 1;
+    /* @ref LLP 0007.020#2.6 — if the class excludes the delimiter,
+     * the backward walk stops at the only possible match. */
+    uint32_t first_offset = 0;
+    uint64_t dm = delimiter < 64u ? fe->mask_lo : fe->mask_hi;
+    if ((dm >> (delimiter & 63u)) & 1u) {
+        const uint8_t *first = len ? memchr(bytes, delimiter, len) : NULL;
+        if (!first) { *out = source; return 1; }
+        first_offset = (uint32_t)(first - bytes);
     }
-    uint32_t first_offset = (uint32_t)(first - bytes);
     uint32_t start = len;
     for (uint32_t i = len; i > first_offset; i--) {
         uint8_t ch = bytes[i - 1];

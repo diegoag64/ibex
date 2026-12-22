@@ -63,22 +63,6 @@ pub(in crate::arch::x86_64_update) struct Prefix {
     method: Method,
 }
 
-#[derive(Clone, Copy)]
-enum Input {
-    Unknown,
-    Raw(Gpr),
-    Checked(Gpr),
-    Slot(Field),
-    Integer(Field),
-    Constant(i32),
-    Add(Field, i32),
-    Literal(u32),
-    Element(Field, Field),
-    Nullish,
-    Method(ValId, u8),
-    Result,
-}
-
 pub(in crate::arch) fn select(
     vm: &Vm,
     module: u32,
@@ -86,227 +70,63 @@ pub(in crate::arch) fn select(
     shape: u32,
     cfg: &CompileConfig,
 ) -> Option<Plan> {
-    let m = vm.modules.get(module as usize)?;
-    let v = m.view();
-    let meta = v.function_meta(id)?;
-    if meta.num_params != 1
-        || meta.flags != 0
-        || meta.exc_count != 0
-        || meta.num_upvalues != 0
-        || meta.code_len > 128
-        || !m.jit_despec_pcs[id as usize].is_empty()
-    {
-        return None;
-    }
-    let bytes = v.function_code(&meta)?;
-    let body = decode_all(bytes).ok()?;
-    if !body.iter().any(|d| matches!(d.op, Op::GetByVal { .. }))
-        || !body.iter().any(|d| matches!(d.op, Op::CallThis2 { .. }))
-        || !distinct_inline_caches(bytes, &body)
-        || std::env::var_os("IBEX_JIT_NO_INDEXED_UPDATE").is_some()
-    {
-        return None;
-    }
-    let feedback = FeedbackSnapshot::capture_with_body(vm, module, id, None, &body);
-    let mut options = cfg.clone();
-    options.build.skip_profitability = true;
-    let (h, _) = crate::build_and_opt_lir(&v, id, &feedback, &options).ok()?;
-    // Only the checked method lookup and indexed read may be effectful.
-    for predicate in [
-        (|op: &HirOp| matches!(op, HirOp::GetById { .. })) as fn(&HirOp) -> bool,
-        |op: &HirOp| matches!(op, HirOp::LoadArrayRef { .. }),
-    ] {
-        if h.insts
-            .iter()
-            .filter(|i| !i.dead && predicate(&i.op))
-            .count()
-            != 1
-        {
-            return None;
-        }
-    }
-    let mut inputs = vec![Input::Unknown; h.val_to_inst.len()];
-    let mut shapes = [shape, 0];
-    let mut cap = [0; 2];
-    let mut stores: Vec<(Field, Write)> = vec![];
-    let mut temps = TEMPS.iter();
-    let mut block = BlockId(0);
-    let mut plan = None;
-    for _ in 0..4 {
-        let b = h.blocks.get(block.0 as usize)?;
-        if !b.params.is_empty() {
-            return None;
-        }
-        for inst in b
-            .insts
-            .iter()
-            .map(|i| &h.insts[i.0 as usize])
-            .filter(|i| !i.dead)
-        {
-            use HirOp::*;
-            if plan.is_some() {
-                return None;
-            }
-            let get = |v: ValId| inputs[v.0 as usize];
-            let field = |obj, slot| {
-                let Input::Checked(r) = get(obj) else {
-                    return None;
-                };
-                let f = Field(r, slot);
-                (slot < cap[usize::from(r == ARG)] && !stores.iter().any(|s| s.0 == f)).then_some(f)
+    use crate::arch::forward::indexed::{self as shared, Base};
+    let prefix = shared::select(vm, module, id, shape, cfg, |h, value, target, receiver| {
+        let p = super::select(vm, module, h, value, target, receiver, cfg)?;
+        Some(shared::Choice {
+            shape: p.shape,
+            peer_shape: p.peer_shape,
+            input: p.input,
+            peer: p.peer,
+            epoch: p.update.epoch,
+            body: p,
+        })
+    })?;
+    let field = |shared::Field(base, n)| {
+        Field(
+            match base {
+                Base::Receiver => THIS,
+                Base::Argument => ARG,
+            },
+            n,
+        )
+    };
+    let mut p = prefix.body;
+    let stores: Vec<_> = prefix
+        .stores
+        .into_iter()
+        .map(|(dst, w)| {
+            let write = match w {
+                shared::Write::Number(src, add, i) => Write::Number(field(src), add, TEMPS[i]),
+                shared::Write::Literal(n) => Write::Literal(n),
             };
-            let value = match inst.op {
-                EntryReg(0) => Input::Raw(ARG),
-                LoadThis => Input::Raw(THIS),
-                GuardObjShape {
-                    val,
-                    shape_id,
-                    min_inline_cap,
-                    ..
-                } => {
-                    let Input::Raw(r) = get(val) else { return None };
-                    let i = usize::from(r == ARG);
-                    if shapes[i] != 0 && shapes[i] != shape_id {
-                        return None;
-                    }
-                    shapes[i] = shape_id;
-                    cap[i] = cap[i].max(min_inline_cap);
-                    Input::Checked(r)
-                }
-                LoadObjSlot { obj, slot } => Input::Slot(field(obj, slot)?),
-                LoadObjSlotI32 {
-                    obj,
-                    slot,
-                    overflow: false,
-                    ..
-                } => Input::Integer(field(obj, slot)?),
-                LoadArrayRef { arr, idx, .. } => {
-                    let (Input::Slot(array), Input::Integer(index)) = (get(arr), get(idx)) else {
-                        return None;
-                    };
-                    Input::Element(array, index)
-                }
-                TaggedIsNullish(v) if matches!(get(v), Input::Element(..)) => Input::Nullish,
-                ConstTagged(VAL_ETAG_NULL) => Input::Literal(SmallValue::NULL.0),
-                ConstTagged(VAL_ETAG_UNDEFINED) => Input::Literal(SV_UNDEFINED_BITS),
-                ConstI32(n) => Input::Constant(n),
-                I32Bin {
-                    op: IntBinOp::Add,
-                    a,
-                    b,
-                } => {
-                    let (Input::Integer(src), Input::Constant(by)) = (get(a), get(b)) else {
-                        return None;
-                    };
-                    Input::Add(src, by.checked_mul(8)?)
-                }
-                StoreObjSlotI32 { obj, slot, val, .. } | StoreObjSlot { obj, slot, val, .. } => {
-                    let dst = field(obj, slot)?;
-                    if stores.len() == 4 {
-                        return None;
-                    }
-                    let action = match get(val) {
-                        Input::Literal(n) => Write::Literal(n),
-                        Input::Slot(src) => Write::Number(src, 0, *temps.next()?),
-                        Input::Add(src, by) => Write::Number(src, by, *temps.next()?),
-                        _ => return None,
-                    };
-                    stores.push((dst, action));
-                    Input::Unknown
-                }
-                GetById { obj, ic, .. } if matches!(get(obj), Input::Element(..)) => {
-                    Input::Method(obj, ic)
-                }
-                Call {
-                    callee,
-                    this_val,
-                    ref args,
-                    ..
-                } if args.len() == 2 => {
-                    let Input::Method(receiver, ic) = get(callee) else {
-                        return None;
-                    };
-                    let Input::Element(array, index) = get(receiver) else {
-                        return None;
-                    };
-                    let IcHint::ProtoJsMethod {
-                        recv_shape_id,
-                        fn_id,
-                        proto_hops: 1,
-                        proto_mutation_epoch,
-                        holder_slot,
-                        holder_is_overflow,
-                    } = *feedback.ic_hints.get(&ic)?
-                    else {
-                        return None;
-                    };
-                    if receiver != this_val || m.funcs.get(fn_id as usize)?.code.is_null() {
-                        return None;
-                    }
-                    let mut p = super::select(vm, module, &h, inst.val, fn_id, recv_shape_id, cfg)?;
-                    let Input::Slot(peer) = get(args[p.peer as usize]) else {
-                        return None;
-                    };
-                    // Distinct shapes keep the prefix stores disjoint from the
-                    // comparison, the nested update, and each other.
-                    if !matches!(get(args[p.input as usize]), Input::Raw(ARG))
-                        || p.update.epoch != proto_mutation_epoch
-                        || shapes[0] == shapes[1]
-                        || shapes.iter().any(|&s| s == 0 || !can_write(vm, s))
-                        || shapes.contains(&p.shape)
-                        || shapes.contains(&p.peer_shape)
-                    {
-                        return None;
-                    }
-                    for input in &inputs {
-                        if let Input::Integer(field) = *input
-                            && field != index
-                            && !stores
-                                .iter()
-                                .any(|&(_, w)| matches!(w, Write::Number(src, ..) if src == field))
-                        {
-                            return None;
-                        }
-                    }
-                    p.update.regs = p.update.regs.checked_add(meta.num_regs)?;
-                    let chain = chain::select(vm, &p, shapes[1], &stores, meta.num_regs);
-                    if let Some(c) = chain {
-                        p.update.regs = p.update.regs.max(c.regs);
-                    }
-                    p.indexed = Some(Box::new(Prefix {
-                        id,
-                        shape,
-                        arg_shape: shapes[1],
-                        method: Method(fn_id, module, holder_slot, holder_is_overflow),
-                        cap,
-                        array,
-                        index,
-                        peer,
-                        stores: std::mem::take(&mut stores),
-                        chain,
-                    }));
-                    plan = Some(p);
-                    Input::Result
-                }
-                _ => return None,
-            };
-            inputs[inst.val.0 as usize] = value;
-        }
-        match b.term {
-            Terminator::Branch {
-                cond,
-                else_bb,
-                else_backedge: false,
-                ..
-            } if matches!(inputs[cond.0 as usize], Input::Nullish) => {
-                // The single indexed read must yield an object.
-                block = else_bb;
-            }
-            Terminator::Return(v) if matches!(inputs[v.0 as usize], Input::Result) => return plan,
-            _ => return None,
-        }
+            (field(dst), write)
+        })
+        .collect();
+    p.update.regs = p.update.regs.checked_add(prefix.regs)?;
+    let arg_shape = prefix.shapes[1];
+    let chain = chain::select(vm, &p, arg_shape, &stores, prefix.regs);
+    if let Some(c) = chain {
+        p.update.regs = p.update.regs.max(c.regs);
     }
-    None
+    p.indexed = Some(Box::new(Prefix {
+        id: prefix.id,
+        shape,
+        arg_shape,
+        method: Method(
+            p.wrapper,
+            module,
+            prefix.holder_slot,
+            prefix.holder_is_overflow,
+        ),
+        cap: prefix.cap,
+        array: field(prefix.array),
+        index: field(prefix.index),
+        peer: field(prefix.peer),
+        stores,
+        chain,
+    }));
+    Some(p)
 }
 
 fn compact_object(a: &mut X64Asm<'_>, miss: Label) {
@@ -782,81 +602,7 @@ mod tests {
     #[test]
     fn indexed_updates_resume_before_and_after_a_short_chain() {
         super::WALK_HEADER_READ.set(false);
-        let source = r#"
-var mask=4;
-function Entry(k){this.next=null;this.key=k;}
-Entry.prototype.join=function(list){
-    this.next=null;
-    if(list==null)return this;
-    var n,cur=list;
-    while((n=cur.next)!=null)cur=n;
-    cur.next=this;
-    return list;
-};
-function Group(rank){this.first=null;this.rank=rank;this.flags=0;}
-Group.prototype.toggle=function(){this.flags=this.flags^mask;};
-Group.prototype.insert=function(other,item){
-    if(this.first==null){
-        this.first=item;
-        this.toggle();
-        if(this.rank>other.rank)return this;
-    }else{
-        this.first=item.join(this.first);
-    }
-    return other;
-};
-function Store(group,other){this.count=0;this.slots=[group];this.other=other;this.key=0;}
-Store.prototype.put=function(item){
-    var group=this.slots[item.key];
-    if(group==null)return group;
-    this.count++;
-    item.next=null;
-    item.key=this.key;
-    return group.insert(this.other,item);
-};
-function Client(store){this.store=store;this.count=0;}
-Client.prototype.step=function(item){
-    for(let i=0;i<2;++i)this.count+=item.key+1;
-    item.key=0;
-    return this.store.put(item);
-};
-var g=new Group(3),other=new Group(1),store=new Store(g,other),client=new Client(store);
-var a=new Entry(0),b=new Entry(0),c=new Entry(0),d=new Entry(0);
-store.put(a);
-store.put(b);
-store.put(c);
-for(let k=0;k<23;k++){
-    g.first=null;
-    if(client.step(a)!==g || g.first!==a || a.next!==null)throw 1;
-    if(client.step(b)!==other || a.next!==b) throw 2;
-    if(client.step(c)!==other || b.next!==c) throw 3;
-    if(client.step(d)!==other || c.next!==d) throw 4;
-}
-print(g.flags,store.count,client.count);
-// A layout miss at the second link must replay the prefix exactly once.
-var tail=new Entry(0), reads=0, writes=0, before=store.count;
-Object.defineProperty(tail,"next",{
-    get(){if(store.count!==before+1 || d.next!==null)throw 5; ++reads; return null;},
-    set(v){if(v!==d)throw 6; ++writes;}
-});
-g.first=a;
-a.next=tail;
-d.next=a;
-if(client.step(d)!==other || reads!==1 || writes!==1 || store.count!==before+1)throw 7;
-g.first=a;
-client.step(a);
-print(a.next===a);
-g.first=undefined;
-store.count=268435455;
-client.step(a);
-print(store.count,g.flags,a.next===null);
-store.slots.length=0;
-print(client.step(b)===undefined,store.count);
-store.slots=[g];
-store.count=0;
-Entry.prototype.join=function(x){return this;};
-print(client.step(c)===other,g.first===c,store.count);
-"#;
+        let source = crate::arch::forward::indexed::EXAMPLE;
         for overflow in [true, false] {
             for step in [u64::MAX, 1, 2, 3, 4, 7, 23] {
                 let run = |jit| {

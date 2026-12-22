@@ -627,3 +627,284 @@ console.log("ok");
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
 }
+
+// @ref LLP 0019.003#5-http-server — an alarm from an earlier reply
+// must never time out a later request while its handler is active.
+#[test]
+fn keep_alive_deadline_restarts_after_a_slow_second_response() {
+    check_http_client(
+        "idle_reuse.mjs",
+        r#"
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {connect} from 'node:net';
+import {once} from 'node:events';
+const guard = setTimeout(() => process.exit(2),8000);
+let first, count = 0, sent = false;
+const server = createServer({keepAliveTimeout:120,keepAliveTimeoutBuffer:0},(req,res) => {
+  assert.equal(req.headers['x-pair'],'a, b');
+  assert.deepEqual(req.headersDistinct['x-pair'],['a','b']);
+  assert.deepEqual(req.rawHeaders.slice(-4),['X-Pair','a','x-pair','b']);
+  if (++count === 1) {
+    first = req.socket;
+    res.end('first');
+  } else {
+    assert.equal(req.socket,first);
+    assert.equal(req.socket.timeout,0);
+    assert.equal(req.url,'/slow?x=%2F');
+    setTimeout(() => { sent = true; res.end('second'); },250);
+  }
+});
+server.on('timeout',socket => {
+  assert(sent);
+  assert.equal(socket,first);
+  socket.destroy();
+});
+server.listen(0,'127.0.0.1');
+await once(server,'listening');
+const socket = connect(server.address().port,'127.0.0.1');
+const send = url => socket.write('GET '+url+' HTTP/1.1\r\nHost: localhost\r\nX-Pair: a\r\nx-pair: b\r\n\r\n');
+let wire = '', next = false;
+socket.on('data',chunk => {
+  wire += chunk.toString();
+  if (!next && wire.includes('first')) { next = true; send('/slow?x=%2F'); }
+});
+send('/');
+await once(socket,'close');
+assert.equal(count,2);
+assert(wire.endsWith('second'));
+server.close();
+clearTimeout(guard);
+console.log('ok');
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — end(buffer) owns the bytes even above
+// the high water mark. Check the lifecycle on a reused connection.
+#[test]
+fn complete_reply_snapshots_the_body_and_preserves_tick_order() {
+    check_http_client(
+        "complete.cjs",
+        r#"const http = require('node:http');
+const assert = require('node:assert/strict');
+const agent = new http.Agent({keepAlive:true,maxSockets:1});
+const events = [];
+const server = http.createServer({highWaterMark:128},(req,res) => {
+  const log = [];
+  events.push(log);
+  const bytes = Buffer.alloc(4096, 97);
+  req.on('resume',()=>log.push('resume'));
+  req.on('end',()=>log.push('end'));
+  req.on('close',()=>log.push('closed'));
+  res.on('drain',()=>log.push('drain'));
+  res.on('finish',()=>log.push('finish'));
+  res.on('close',()=>log.push('close'));
+  process.nextTick(()=>log.push('before'));
+  res.end(bytes,()=>log.push('callback'));
+  process.nextTick(value=>log.push(value),'after');
+  Promise.resolve().then(()=>log.push('promise'));
+  assert.equal(res.writableLength,0);
+  assert.equal(res.writableNeedDrain,false);
+  assert.equal(res.writableEnded,true);
+  assert.equal(res.writableFinished,false);
+  bytes.fill(98);
+});
+server.listen(0,'127.0.0.1',async()=>{
+  for(let i=0;i<2;i++)await new Promise((ok,fail)=>{
+    http.get({host:'127.0.0.1',port:server.address().port,agent},res=>{
+      let body = '';
+      res.on('data',b=>{body+=b});
+      res.on('end',()=>{assert.equal(body,'a'.repeat(4096));ok()});
+    }).on('error',fail);
+  });
+  agent.destroy();
+  const order = ['before','callback','finish','after','resume','close','end','closed','promise'];
+  assert.deepEqual(events,[order,order]);
+  server.close(()=>console.log('ok'));
+});
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — Node 26.7 calls through an overridden
+// read even at EOF. Unshift during resume can restore buffered data.
+#[test]
+fn empty_request_polls_keep_read_hooks_and_close_order() {
+    check_http_client(
+        "empty-lifecycle.cjs",
+        r#"const http = require('node:http');
+const assert = require('node:assert/strict');
+const agent = new http.Agent({keepAlive:true,maxSockets:1});
+let socket;
+const traces = [];
+const server = http.createServer((req,res)=>{
+  socket ??= req.socket;
+  assert.equal(req.socket,socket);
+  const log = [];
+  traces.push(log);
+  const parser = req.socket.parser;
+  const read = req.read;
+  req.read = function(size) {
+    log.push('read'+(size??''));
+    return read.apply(this,arguments);
+  };
+  req.on('resume',()=>{
+    log.push('resume');
+    if(req.url==='/unshift'){
+      req.unshift(Buffer.from('x'));
+      const b=req.read(1);
+      log.push('unshift:'+b);
+    }
+  });
+  req.on('end',()=>{
+    log.push('end');
+    assert.equal(req.signal.aborted,false);
+    assert.equal(req.destroyed,false);
+    assert.equal(parser.incoming,req);
+    process.nextTick(()=>{
+      log.push('destroyed:'+req.destroyed+' closed:'+req.closed);
+      assert.equal(parser.incoming,null);
+      process.nextTick(()=>log.push('closed:'+req.closed));
+    });
+  });
+  req.on('close',()=>{
+    log.push('close:'+req.listenerCount('end'));
+    assert.equal(req.closed,true);
+    assert.equal(req.signal.aborted,false);
+  });
+  res.on('finish',()=>log.push('finish'));
+  res.on('close',()=>log.push('reply'));
+  if(req.url==='/custom'){
+    req._destroy=(e,cb)=>{log.push('custom');cb(e)};
+  }
+  if(req.url==='/read')req.resume();
+  res.end('ok');
+});
+server.listen(0,'127.0.0.1',async()=>{
+  for(const path of ['/','/unshift','/custom','/read'])await new Promise((ok,fail)=>{
+    http.get({host:'127.0.0.1',port:server.address().port,agent,path},res=>{
+      res.resume();res.once('end',ok);
+    }).on('error',fail);
+  });
+  agent.destroy();
+  const reads = ['finish','read','read0','resume'];
+  const tail = ['read','read0','reply','end'];
+  const closed = ['destroyed:true closed:false','closed:true','close:2'];
+  assert.deepEqual(traces,[
+    [...reads,...tail,...closed],
+    [...reads,'read1','unshift:x',...tail,...closed],
+    [...reads,...tail,'custom','destroyed:true closed:true','close:2','closed:true'],
+    ['read0','resume','read','read0','finish','read','end','reply',...closed],
+  ]);
+  server.close(()=>console.log('ok'));
+});
+"#,
+        "ok\n",
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — framing and fields belong to one reply.
+#[test]
+fn pooled_response_fields_do_not_leak_across_custom_replies() {
+    check_http_client(
+        "field-order.cjs",
+        r#"'use strict';
+const http = require('node:http');
+const assert = require('node:assert/strict');
+const agent = new http.Agent({keepAlive:true,maxSockets:1});
+let socket;
+const log = [];
+class Reply extends http.ServerResponse {
+  constructor(req,options) {
+    super(req,options);
+    assert(!this.writableFinished && !this.writableEnded && !this.writableNeedDrain);
+  }
+}
+const server = http.createServer({ServerResponse:Reply},(req,res)=>{
+  socket ??= req.socket;
+  assert.equal(req.socket,socket);
+  assert(res instanceof Reply);
+  assert(!req.destroyed && !req.closed && !res.destroyed && !res.closed);
+  if(req.url==='/one'){
+    res.setHeader('X-Letter',['a','b']);
+    res.setHeader('Content-Length','2');
+    res.setHeader('x-Skip',[]);
+    res.sendDate=false;
+  } else if(req.url==='/two'){
+    res.setHeader('X-Letter','c');
+    res.removeHeader('X-Letter');
+    res.removeHeader('Content-Length');
+  }
+  res.end('ok');
+});
+server.listen(0,'127.0.0.1',async()=>{
+  for(const path of ['/one','/two','/three'])await new Promise((resolve,reject)=>{
+    http.get({agent,host:'127.0.0.1',port:server.address().port,path},res=>{
+      let text='';
+      res.on('data',b=>{text+=b});
+      res.on('end',()=>{
+        const h=res.headers;
+        log.push([text,h['x-letter']||'',h['content-length']||'',h['transfer-encoding']||'',!!h.date,'x-skip' in h]);
+        resolve();
+      });
+    }).on('error',reject);
+  });
+  agent.destroy();
+  server.close(()=>console.log(JSON.stringify(log)));
+});
+"#,
+        concat!(
+            r#"[["ok","a, b","2","",false,false],["ok","","","chunked",true,false],"#,
+            r#"["ok","","2","",true,false]]"#,
+            "\n"
+        ),
+    );
+}
+
+// @ref LLP 0019.003#5-http-server — compare both message types with Node 26.7.
+#[test]
+fn inherited_field_names_keep_distinct_and_raw_views() {
+    let view = r#"[[["a",true,true,true],null,["c, d",true,true,true]],"b",["b"],["c","d"]]"#;
+    check_http_client(
+        "names.cjs",
+        r#"'use strict';
+const http = require('node:http');
+const assert = require('node:assert/strict');
+function view(msg) {
+  const h = msg.headers;
+  assert.equal(Object.getPrototypeOf(h), Object.prototype);
+  const properties = ['constructor','__proto__','x-tag'].map(name=>{
+    const d = Object.getOwnPropertyDescriptor(h,name);
+    return d && [d.value,d.enumerable,d.writable,d.configurable];
+  });
+  const i = msg.rawHeaders.indexOf('__proto__');
+  assert(i>=0);
+  return [properties,msg.rawHeaders[i+1],msg.headersDistinct['__proto__'],msg.headersDistinct['x-tag']];
+}
+function fields(msg) {
+  msg.setHeader('Constructor','a');
+  msg.setHeader('__proto__','b');
+  msg.setHeader('x-tag',['c','d']);
+}
+let request;
+const server = http.createServer((req,res)=>{
+  request = view(req);
+  fields(res);
+  res.end('ok');
+});
+server.listen(0,'127.0.0.1',()=>{
+  const req=http.request({host:'127.0.0.1',port:server.address().port},res=>{
+    console.log(JSON.stringify([request,view(res)]));
+    res.resume();
+    res.on('end',()=>server.close());
+  });
+  fields(req);
+  req.end();
+});
+"#,
+        &format!("[{view},{view}]\n"),
+    );
+}

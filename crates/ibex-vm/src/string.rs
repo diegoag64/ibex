@@ -244,22 +244,10 @@ pub use crate::string_es2024::{
 /// # Safety
 /// `ptr` must point to a valid string cell inside `heap`.
 pub unsafe fn heap_string_to_utf16_units(heap: &Heap, ptr: HeapPtr32) -> Vec<u16> {
-    let mut out = Vec::new();
-    unsafe { push_heap_string_units(&mut out, heap, ptr) };
+    let (raw, wide, len, _) = unsafe { string_parts(heap, ptr) };
+    let mut out = Vec::with_capacity(len as usize);
+    crate::string_es2024::append_raw_units(&mut out, raw, wide);
     out
-}
-
-/// Append a heap string without replacing unpaired surrogates.
-///
-/// # Safety
-/// The pointer must identify a valid string cell in the heap.
-pub(crate) unsafe fn push_heap_string_units(out: &mut Vec<u16>, heap: &Heap, ptr: HeapPtr32) {
-    let (raw, is_two_byte, _, _) = unsafe { string_parts(heap, ptr) };
-    if is_two_byte {
-        out.extend(raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)));
-    } else {
-        out.extend(raw.iter().map(|&b| u16::from(b)));
-    }
 }
 
 /// Compare a heap string against a UTF-16 code-unit slice in JS lexicographical order.
@@ -392,6 +380,8 @@ impl RootVisitor for WithOnePtrRoot<'_> {
     fn begin_major_gc(&mut self) {
         self.inner.begin_major_gc();
     }
+    fn visit_native_cursors(&mut self, f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) { self.inner.visit_native_cursors(f); }
+    fn for_each_active_cursor_col(&self, f: &mut dyn FnMut(HeapPtr32)) { self.inner.for_each_active_cursor_col(f); }
     fn on_live_native_fn(
         &mut self,
         builtin_id: u32,
@@ -531,8 +521,13 @@ pub fn alloc_rust_string(
     if is_all_ascii(s.as_bytes()) {
         return alloc_ascii_string(heap, s.as_bytes(), roots);
     }
-    let units: Vec<u16> = s.encode_utf16().collect();
-    alloc_utf16_string(heap, &units, roots)
+    // Count surrogate pairs as two units to avoid resizing when boxing the payload.
+    let units = s.chars().count() + s.bytes().filter(|&b| b >= 0xf0).count();
+    let mut bytes = Vec::with_capacity(units * 2);
+    for unit in s.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    alloc_utf16_raw_bytes(heap, bytes, roots)
 }
 
 /// Allocate a 2-byte UTF-16 string on the heap from owned little-endian UTF-16 bytes.
@@ -549,8 +544,7 @@ pub fn alloc_utf16_raw_bytes(
         0
     };
     if byte_len <= LARGE_PAYLOAD_THRESHOLD.saturating_sub(32) {
-        let sz = string_inline_size(byte_len);
-        let ptr = heap.alloc_gc(sz, roots)?;
+        let ptr = heap.alloc_gc(string_inline_size(byte_len), roots)?;
         unsafe {
             let raw = heap.ptr_to_raw(ptr);
             let cell = raw as *mut StringInlineCell;
@@ -558,11 +552,8 @@ pub fn alloc_utf16_raw_bytes(
                 CellHeader::new(CellKind::StringInline, FLAG_TWO_BYTE, 0, unit_len as u32);
             (*cell).hash = hash;
             (*cell).byte_len = byte_len as u32;
-            core::ptr::copy_nonoverlapping(
-                raw_bytes.as_ptr(),
-                raw.add(core::mem::size_of::<StringInlineCell>()),
-                byte_len,
-            );
+            let dst = raw.add(core::mem::size_of::<StringInlineCell>());
+            core::ptr::copy_nonoverlapping(raw_bytes.as_ptr(), dst, byte_len);
         }
         Ok(ptr)
     } else {

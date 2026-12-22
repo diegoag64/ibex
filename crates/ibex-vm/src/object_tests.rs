@@ -23,6 +23,207 @@ use ibex_heap::{ElementsKind, TypedArrayKind};
 use ibex_value::{HeapPtr32, Value};
 
 #[test]
+fn full_property_cache_rechecks_a_missing_key_after_prototype_changes() {
+    // @ref LLP 0007.015#2.1 — the final two shapes share the realm cache.
+    let src = r#"
+        const proto = {}, late = Object.create(proto);
+        late.data = 20;
+        let calls = 0;
+        const items = [{x:1}, {a:1,x:2}, {b:2,x:3}, {c:3,x:4}, {d:4,x:5}, late];
+        function read(o) { return o.x; }
+        for (let i = 0; i < 48; ++i) {
+            const j = i % 6;
+            if (read(items[j]) !== (j === 5 ? undefined : j + 1)) throw 1;
+        }
+        proto.x = 11;
+        for (let i = 0; i < 8; ++i) if (read(late) !== 11) throw 2;
+        Object.defineProperty(proto, "x", {get() { return this.data + ++calls; }, configurable:true});
+        for (let i = 0; i < 8; ++i) if (read(late) !== 21 + i) throw 3;
+        delete proto.x;
+        if (read(late) !== undefined || calls !== 8) throw 4;
+        late.x = 31;
+        if (read(late) !== 31 || read(items[4]) !== 5) throw 5;
+        globalThis.count = calls;
+    "#;
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    vm.run_module(code).unwrap();
+    assert_eq!(vm.get_global("count").as_f64(), Some(8.0));
+}
+
+#[test]
+fn cached_reads_and_method_calls_follow_prototype_changes() {
+    // @ref LLP 0030.002#4 — keep the receiver and recheck the prototype
+    // after shadowing, replacing a method in place and installing getters.
+    let src = r#"
+        let calls = 0;
+        const obj = {a:1, b:2, c:3, x:0};
+        const values = [obj, "text", 1.25, -0, NaN, true, undefined, Symbol("x"), null];
+        function read(o) { return o.x; }
+        for (let i = 0; i < 72; ++i) {
+            const v = values[i % values.length];
+            obj.x = v;
+            if (!Object.is(read(obj), v)) throw "own";
+        }
+        const proto = {x:23, f() { return this.x; }};
+        Object.setPrototypeOf(obj, proto);
+        function call(o) { return o.f(); }
+        for (let i = 0; i < 12; ++i) {
+            if (read(obj) !== null || call(obj) !== null) throw "own null";
+        }
+        delete obj.x;
+        if (read(obj) !== 23 || call(obj) !== 23) throw "inherited";
+        proto.f = function() { return this.a; };
+        if (call(obj) !== 1) throw "replacement";
+        Object.defineProperty(proto, "x", {get() { ++calls; return this.c; }});
+        if (read(obj) !== 3) throw "getter";
+        Object.defineProperty(obj, "x", {get() { ++calls; throw this.b; }});
+        try { read(obj); throw "missing throw"; } catch (e) { if (e !== 2) throw e; }
+        globalThis.answer = calls;
+    "#;
+    check_cached_calls(src, 2.0, true);
+}
+
+#[test]
+fn closure_method_cache_follows_shadowing_and_prototype_edits() {
+    // @ref LLP 0030.002#4 — warm a single site, then vary both the function and the holder.
+    let src = r#"
+        const receiver = { n: 12 };
+        function invoke(f) { return f.call(receiver); }
+        function first() { return this.n; }
+        function second() { return this.n + 1; }
+        function third() { return this.n + 2; }
+        for (let i = 0; i < 8; ++i) {
+            if (invoke(first) !== 12 || invoke(second) !== 13) throw "warm";
+        }
+        first.call = function() { return this === first ? 20 : -1; };
+        if (invoke(first) !== 20 || invoke(second) !== 13) throw "shadow";
+        Object.setPrototypeOf(first, { call() { return 30; } });
+        delete first.call;
+        if (invoke(first) !== 30 || invoke(second) !== 13) throw "custom prototype";
+        function fourth() { return 0; }
+        Object.setPrototypeOf(fourth, { call() { return 31; } });
+        if (invoke(fourth) !== 31) throw "fresh custom prototype";
+        Function.prototype.call = function() { return this === third ? 40 : -1; };
+        if (invoke(third) !== 40) throw "replacement";
+        let reads = 0;
+        Object.defineProperty(Function.prototype, "call", {
+            get() { ++reads; if (this === third) throw 50; return first; }
+        });
+        try { invoke(third); throw "missing throw"; } catch (e) { if (e !== 50) throw e; }
+        globalThis.answer = reads;
+    "#;
+    check_cached_calls(src, 1.0, false);
+}
+
+fn check_cached_calls(src: &str, answer: f64, lockdown: bool) {
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let mut ticks = None;
+    for stress in [false, true] {
+        for step in [1, 7, u64::MAX] {
+            let mut vm = Vm::new(VmConfig { fuel_budget: step, lockdown, ..Default::default() }).unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            while matches!(result, crate::RunOutcome::OutOfFuel) {
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert_eq!(vm.get_global("answer").as_f64(), Some(answer));
+            assert_eq!(vm.fuel_spent(), *ticks.get_or_insert(vm.fuel_spent()));
+        }
+    }
+}
+
+#[test]
+fn literal_branches_preserve_string_values_and_backedge_fuel() {
+    // @ref LLP 0001#3.4 — cached strings compare by value. A backward jump still pays its tick.
+    let src = r#"
+        function classify(x) {
+            switch (x) {
+                case "alpha": return 1;
+                case "βeta": return 2;
+                case "a\0b": return 3;
+                case "": return 4;
+                default: return 0;
+            }
+        }
+        function check(x, expected) {
+            if (classify(x) !== expected) throw 1;
+            if (x === "alpha") {
+                if (expected !== 1) throw 2;
+            } else if (expected === 1) throw 3;
+            if (x !== "βeta") {
+                if (expected === 2) throw 4;
+            } else if (expected !== 2) throw 5;
+        }
+        const obj = { valueOf() { throw 6; }, toString() { throw 7; } };
+        const items = ["alpha", "βeta", "a\0b", "", "Alpha"];
+        for (let i = 0; i < 16; ++i) {
+            for (let j = 0; j < items.length; ++j) {
+                const s = items[j];
+                check(s.slice(0, 1) + s.slice(1), j === 4 ? 0 : j + 1);
+            }
+            check(obj, 0);
+            check(null, 0);
+            check(0, 0);
+        }
+        let i = 0;
+        do { ++i; } while (items[i] !== "a\0b");
+        globalThis.answer = i;
+    "#;
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let mut ticks = None;
+    for step in [1, 2, 7, u64::MAX] {
+        let config = VmConfig { fuel_budget: step, ..Default::default() };
+        let mut vm = Vm::new(config).unwrap();
+        let mut result = vm.run_module_stepped(code.clone()).unwrap();
+        while matches!(result, crate::RunOutcome::OutOfFuel) {
+            result = vm.resume_with_fuel(step).unwrap();
+        }
+        assert_eq!(vm.get_global("answer").as_f64(), Some(2.0));
+        assert_eq!(vm.fuel_spent(), *ticks.get_or_insert(vm.fuel_spent()));
+    }
+}
+
+#[test]
+fn arithmetic_getters_preserve_calls_and_fuel_after_field_changes() {
+    // @ref LLP 0001#8 — compare direct returns to one-tick pauses and GC stress.
+    let src = r#"
+        const proto = {
+            get length() { return this.head + 1; },
+            get prev() { return this.head - 3; }
+        };
+        let calls = 0, sum = 0;
+        const obj = Object.create(proto);
+        for (let i = 0; i < 32; ++i) {
+            obj.head = i - 16;
+            if (obj.length !== i - 15 || obj.prev !== i - 19) throw 1;
+            sum += obj.length;
+        }
+        obj.head = 1.25;
+        if (obj.length !== 2.25 || obj.prev !== -1.75) throw 2;
+        obj.head = "a";
+        if (obj.length !== "a1") throw 3;
+        obj.head = {valueOf() { ++calls; return 7; }};
+        if (obj.length !== 8 || calls !== 1) throw 4;
+        Object.defineProperty(obj, "head", {get() { ++calls; throw 17; }});
+        try { obj.length; throw 5; } catch (e) { if (e !== 17 || calls !== 2) throw 6; }
+        globalThis.answer = sum;
+    "#;
+    let code = ibex_compile::compile_source(src, &Default::default()).unwrap();
+    let mut ticks = None;
+    for step in [1, 2, 7, u64::MAX] {
+        let mut vm = Vm::new(VmConfig { fuel_budget: step, ..Default::default() }).unwrap();
+        let mut result = vm.run_module_stepped(code.clone()).unwrap();
+        while matches!(result, crate::RunOutcome::OutOfFuel) {
+            result = vm.resume_with_fuel(step).unwrap();
+        }
+        assert_eq!(vm.get_global("answer").as_f64(), Some(16.0));
+        assert_eq!(vm.fuel_spent(), *ticks.get_or_insert(vm.fuel_spent()));
+    }
+}
+
+#[test]
 fn coerced_keys_index_primitive_strings_once_before_prototypes() {
     let src = r#"
         let count = 0;
@@ -895,6 +1096,62 @@ fn script_declarations_extend_only_the_global_transition_chain() {
     vm.pop_roots(global);
 }
 
+#[test]
+fn fresh_string_arrays_preserve_registers_and_survive_collection() {
+    // @ref LLP 0001#3.4 — r0 starts as a string but a push from r0 must
+    // observe the newly allocated array. A cached load must also update r1.
+    for (load, first, second) in [(true, 1, 1), (true, 1, 2), (false, 1, 1), (false, 0, 1)] {
+        let mut m = ModuleBuilder::new();
+        let name_str = m.intern_string("main");
+        let a = m.intern_string("first") as u8;
+        let b = m.intern_string("other") as u8;
+        let mut e = Emitter::new();
+        e.emit_u8_u8(Opcode::LoadStr8, 0, a);
+        e.emit_u8_u8(Opcode::LoadStr8, 1, if load { b } else { a });
+        e.emit_u8_u8(Opcode::LoadStr8, 2, b);
+        e.emit_u8_u8(Opcode::NewArray8, 0, 3);
+        if load {
+            e.emit_u8_u8(Opcode::LoadStr8, 1, a);
+        }
+        for src in [first, second, 1] {
+            e.emit_u8_u8(Opcode::ArrayPush, 0, src);
+        }
+        e.emit_u8(Opcode::Ret, 0);
+        let id = m.add_function(FuncBuild {
+            name_str,
+            num_regs: 3,
+            num_params: 0,
+            num_ics: 0,
+            num_upvalues: 0,
+            flags: 0,
+            code: e.finish(),
+            handlers: vec![],
+        });
+        m.set_entry(u32::from(id));
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let array = vm.run_module(m.finish()).unwrap();
+        let root = vm.push_root(array);
+        vm.collect_minor().unwrap();
+        vm.collect_major().unwrap();
+        let ptr = vm.root_at(root).as_ptr().unwrap();
+        let values = [
+            vm.root_at(root),
+            Value::from_string(vm.roots.mod_strings[0][a as usize]),
+            Value::from_string(vm.roots.mod_strings[0][b as usize]),
+        ];
+        assert_eq!(array_len(&vm, ptr), 3);
+        for (i, src) in [first, second, 1].into_iter().enumerate() {
+            assert_eq!(array_get(&vm, ptr, i), values[src as usize]);
+        }
+        array_set_length(&mut vm, ptr, 1).unwrap();
+        let ptr = vm.root_at(root).as_ptr().unwrap();
+        array_set_length(&mut vm, ptr, 4).unwrap();
+        let ptr = vm.root_at(root).as_ptr().unwrap();
+        assert!((1..4).all(|i| !array_has(&vm, ptr, i)));
+        vm.pop_roots(root);
+    }
+}
+
 #[cfg(feature = "jit")]
 #[test]
 fn jit_preserves_first_constructor_overflow_slots() {
@@ -927,4 +1184,70 @@ fn jit_preserves_first_constructor_overflow_slots() {
         assert!(caps.contains(&4));
         assert_eq!(caps.iter().copied().max(), Some(if jit { 12 } else { 14 }));
     }
+}
+
+#[cfg(not(feature = "jit"))]
+#[test]
+fn frozen_lengths_share_an_immutable_descriptor_but_keep_their_values() {
+    // @ref LLP 0007.017#2.1 — a new length descriptor needs no dictionary.
+    use crate::object_es2024::{aux_props_of, set_integrity_level};
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let mut shape = None;
+    let epoch = vm.shapes.proto_mutation_epoch;
+    let optimized = !vm.heap.gc_stress && vm.state.gc_stress == 0;
+    for n in [0, 2, 1, 4] {
+        let array = alloc_array(&mut vm, 4, ElementsKind::PackedDouble).unwrap();
+        let r = vm.push_root(Value::from_object(array));
+        for _ in 0..n {
+            let current = vm.root_at(r).as_ptr().unwrap();
+            array_push(&mut vm, current, Value::from_f64(4.0)).unwrap();
+        }
+        let live = vm.root_at(r);
+        let frozen = set_integrity_level(&mut vm, live, true).unwrap();
+        assert_eq!(vm.root_at(r), frozen);
+        let props = aux_props_of(&vm, frozen.as_ptr().unwrap());
+        assert!(!props.is_null());
+        let id = unsafe { (*vm.heap.ptr_to_raw(props).cast::<ibex_heap::CellHeader>()).extra };
+        let length = vm.shapes.lookup(id, vm.wk.length).unwrap();
+        assert_eq!(length.attrs, 0);
+        assert_eq!(
+            crate::object::read_own_slot(&vm, props, length.slot).as_f64(),
+            Some(f64::from(n))
+        );
+        if optimized {
+            assert!(!vm.shapes.is_dict(id));
+            assert_eq!(id, *shape.get_or_insert(id));
+            assert_eq!(vm.shapes.proto_mutation_epoch, epoch);
+        }
+        vm.pop_roots(r);
+    }
+}
+
+#[test]
+fn freezing_dense_and_sparse_arrays_preserves_descriptors_and_trap_entry() {
+    let src = r#"
+        let reads = 0;
+        const key = Symbol("key");
+        const handler = { get(t,k) { reads++; return t[k]; } };
+        const receiver = new Proxy({ x: 3 },handler);
+        function read() { return receiver.x; }
+        for (let i = 0; i < 6; i++) {
+            const a = i % 2 === 0 ? [1,2,3] : [1,,3];
+            if (i === 2) Object.defineProperty(a,key,{value:7,configurable:true});
+            if (i === 3) Object.defineProperty(a,"length",{writable:false});
+            if (i === 4) Object.seal(a);
+            const child = i === 5 ? Object.create(a) : null;
+            if (read() !== 3 || read() !== 3) throw 1;
+            if (Object.freeze(a) !== a || !Object.isFrozen(a)) throw 2;
+            const desc = Object.getOwnPropertyDescriptor(a,"length");
+            if (desc.value !== 3 || desc.writable || desc.configurable || desc.enumerable) throw 3;
+            if (Reflect.set(a,"length",5) || Reflect.set(a,"b",2)) throw 4;
+            if (i === 2 && (a[key] !== 7 || Reflect.ownKeys(a)[4] !== key)) throw 5;
+            if (i === 5 && child.length !== 3) throw 6;
+            if (read() !== 3 || read() !== 3) throw 7;
+            Object.freeze(a);
+        }
+        globalThis.answer = reads;
+    "#;
+    check_cached_calls(src, 24.0, true);
 }

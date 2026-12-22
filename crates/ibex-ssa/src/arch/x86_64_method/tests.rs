@@ -267,52 +267,7 @@ fn guarded_branch_calls_resume_through_both_guest_frames() {
 
 #[test]
 fn forwarded_field_updates_keep_original_arguments_and_resume_once() {
-    let source = r#"
-        var gate=2, paused=3, ready=2;
-        function Box(value) { this.value=value; }
-        function Session(sink) { this.mode=2; this.row=null; this.sink=sink; }
-        Session.prototype.a=1;Session.prototype.b=1;Session.prototype.c=1;Session.prototype.d=1;
-        Session.prototype.e=1;Session.prototype.f=1;Session.prototype.g=1;Session.prototype.h=1;
-        Session.prototype.send=function() {
-            var msg;
-            if (this.mode==gate) {
-                msg=this.row;
-                this.row=msg.value;
-                if (this.row!=null) this.mode=ready;
-                else this.mode=paused;
-            } else msg=null;
-            return this.sink.accept(msg);
-        };
-        function Sink(){this.count=0;}
-        Sink.prototype.accept=function(x){
-            for(let i=0;i<2;++i)this.count++;
-            return x==null?1:2;
-        };
-        function loop(s){
-            let n=0;
-            for(let i=0;i<8;i++)n+=s.send();
-            return n;
-        }
-        let sink=new Sink(),s=new Session(sink);
-        let single=new Box(null), pair=new Box(single);
-        for(let j=0;j<12;j++){
-            s.mode=gate; s.row=pair;
-            if(loop(s)!==10 || s.row!==null || s.mode!==3)throw j;
-        }
-        if(sink.count!==192) throw sink.count;
-
-        s.mode=2; s.row=new Box(undefined);
-        if(loop(s)!==9 || s.row!==undefined || s.mode!==3)throw 11;
-        s.mode=2; s.row=pair; ready=0.25;
-        if(loop(s)!==9 || s.row!==single || s.mode!==ready)throw 12;
-        s.mode=2; s.row=pair; ready=2;
-        let reads=0;
-        Object.defineProperty(pair,'value',{get(){++reads; return single;}});
-        if(loop(s)!==10 || reads!==1)throw 13;
-        s.mode=2; s.row=pair;
-        Sink.prototype.accept=function(x){if(x!==pair || s.row!==single)throw 14;throw x;};
-        try{loop(s);throw 15;}catch(e){if(e!==pair || reads!==2)throw 16;}
-    "#;
+    let source = crate::arch::forward::FORWARD_UPDATES;
     for step in [u64::MAX, 1, 2, 7, 23] {
         let check = |jit| run(source, jit, step, Some(true), 1, true, Some(true));
         assert_eq!(check(true), check(false), "step {step}");

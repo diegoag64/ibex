@@ -112,14 +112,38 @@ pub fn compile_entry_detailed_with_opts(
     ibx_mode: IbxLinkMode,
     no_cache: bool,
 ) -> Result<CompiledEntry, BundleError> {
+    compile_for_build(
+        entry, minify, mode, return_module_namespace, ibx_mode, no_cache, false,
+    )
+}
+
+/// @ref LLP 0019.003#6-source-loader — only the native graph records original function spans.
+pub fn compile_for_build(
+    entry: &Path,
+    minify: bool,
+    mode: BundlerMode,
+    snapshot: bool,
+    ibx_mode: IbxLinkMode,
+    no_cache: bool,
+    keep_source: bool,
+) -> Result<CompiledEntry, BundleError> {
+    if keep_source && (snapshot || mode == BundlerMode::Bun) {
+        return Err(BundleError::from(
+            "--keep-function-source requires the native bundler and cannot be used with --snapshot".to_owned(),
+        ));
+    }
     compile_with_mode(
         entry,
         minify,
-        mode,
-        return_module_namespace,
+        if keep_source {
+            BundlerMode::Native
+        } else {
+            mode
+        },
+        snapshot,
         ibx_mode,
         no_cache,
-        GraphMode::Closed,
+        GraphMode::Closed { keep_source },
     )
 }
 
@@ -402,13 +426,13 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:path", PATH_EXPORTS),
     ("node:path/posix", PATH_EXPORTS),
     ("node:path/win32", PATH_EXPORTS),
-    ("node:perf_hooks", &["constants","performance","Performance","createHistogram","monitorEventLoopDelay","PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver","PerformanceObserverEntryList","PerformanceResourceTiming"]),
+    ("node:perf_hooks", &["timerify","eventLoopUtilization","constants","performance","Performance","createHistogram","monitorEventLoopDelay","PerformanceEntry","PerformanceMark","PerformanceMeasure","PerformanceObserver","PerformanceObserverEntryList","PerformanceResourceTiming"]),
     ("node:process", &["domain","addUncaughtExceptionCaptureCallback","setUncaughtExceptionCaptureCallback",
         "hasUncaughtExceptionCaptureCallback","report","cpuUsage","threadCpuUsage","resourceUsage","constrainedMemory","availableMemory","kill","ref","unref",
         "allowedNodeEnvironmentFlags","setSourceMapsEnabled","sourceMapsEnabled","_kill","_events","_eventsCount","_maxListeners",
         "addListener","prependListener","removeAllListeners","removeListener",
         "getActiveResourcesInfo","loadEnvFile","getBuiltinModule","getuid","geteuid","getgid","getegid","getgroups","umask","config","features","argv","argv0","execPath","execArgv","env","pid","ppid","platform","arch","version","versions","release","title","exitCode","stdin","stdout","stderr","openStdin","cwd","chdir","uptime","memoryUsage","exit","nextTick","emitWarning","hrtime","on","once","off","emit"]),
-    ("node:punycode", &["ucs2","encode","decode","toASCII","toUnicode"]),
+    ("node:punycode", &["version","ucs2","encode","decode","toASCII","toUnicode"]),
     ("node:querystring", &["unescapeBuffer","unescape","escape","stringify","encode","parse","decode"]),
     ("node:readline", &["Interface","createInterface","emitKeypressEvents","cursorTo","moveCursor","clearLine","clearScreenDown","promises"]),
     ("node:readline/promises", &["Interface","createInterface","Readline"]),
@@ -419,7 +443,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:stream", &["promises","finished","pipeline","compose","duplexPair","destroy","Stream","Readable","Writable","Duplex","Transform","PassThrough","getDefaultHighWaterMark","setDefaultHighWaterMark","isDisturbed","isReadable","isWritable","isErrored","isDestroyed","addAbortSignal"]),
     ("node:stream/consumers", &["arrayBuffer","blob","buffer","bytes","json","text"]),
     ("node:stream/promises", &["pipeline","finished"]),
-    ("node:stream/web", &["ReadableStream","ReadableStreamDefaultReader","ReadableStreamDefaultController","ReadableStreamBYOBReader","ReadableStreamBYOBRequest","ReadableByteStreamController","WritableStream","WritableStreamDefaultController","WritableStreamDefaultWriter","TransformStream","TransformStreamDefaultController","TextDecoderStream","TextEncoderStream","CompressionStream","DecompressionStream","ByteLengthQueuingStrategy","CountQueuingStrategy"]),
+    ("node:stream/web", &["ReadableStreamTee","ReadableStream","ReadableStreamDefaultReader","ReadableStreamDefaultController","ReadableStreamBYOBReader","ReadableStreamBYOBRequest","ReadableByteStreamController","WritableStream","WritableStreamDefaultController","WritableStreamDefaultWriter","TransformStream","TransformStreamDefaultController","TextDecoderStream","TextEncoderStream","CompressionStream","DecompressionStream","ByteLengthQueuingStrategy","CountQueuingStrategy"]),
     ("node:string_decoder", &["StringDecoder"]),
     ("node:timers", &["setTimeout","clearTimeout","setInterval","clearInterval","setImmediate","clearImmediate","promises"]),
     ("node:timers/promises", &["setTimeout","setImmediate","setInterval","scheduler"]),
@@ -428,7 +452,7 @@ const NODE_NAMED_EXPORTS: &[(&str, &[&str])] = &[
     ("node:tty", &["isatty","ReadStream","WriteStream"]),
     ("node:url", &["URL","URLSearchParams","Url","parse","format","resolve","resolveObject","urlToHttpOptions",
         "domainToASCII","domainToUnicode","fileURLToPath","fileURLToPathBuffer","pathToFileURL"]),
-    ("node:util", &["parseEnv","getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","transferableAbortController","transferableAbortSignal","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
+    ("node:util", &["getSystemErrorMap","getSystemErrorMessage","diff","MIMEType","MIMEParams","convertProcessSignalToExitCode","isArray","toUSVString","parseEnv","getSystemErrorName","debuglog","debug","format","formatWithOptions","inspect","getCallSites","promisify","callbackify","aborted","transferableAbortController","transferableAbortSignal","deprecate","stripVTControlCharacters","styleText","parseArgs","isDeepStrictEqual","inherits","TextEncoder","TextDecoder","types"]),
     ("node:util/types", &[
         "isArgumentsObject","isAsyncFunction","isGeneratorFunction","isGeneratorObject","isExternal",
         "isBoxedPrimitive","isBooleanObject","isNumberObject","isStringObject","isSymbolObject","isBigIntObject",
@@ -507,6 +531,10 @@ pub(crate) fn node_bridge(name: &str, commonjs: bool, source_loader: bool) -> St
             }
             _ => {}
         }
+    } else if name == "node:worker_threads" {
+        // @ref LLP 0019.003#45-worker-threads — permit optional imports in a
+        // compiler-free package. Like the CJS property, the value is undefined.
+        exports.push("Worker");
     }
     // Keep the exported names fixed while allowing an explicit refresh to
     // update their values, including bindings already re-exported elsewhere.

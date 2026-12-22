@@ -184,6 +184,7 @@ struct Function {
 
 #[derive(Default)]
 struct Env {
+    module_url: CString,
     active: Cell<Raw>,
     uv: Rc<uv::Runtime>,
     weak: std::rc::Weak<Env>,
@@ -286,6 +287,9 @@ pub(super) fn load(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     if !path.extension().is_some_and(|ext| ext == "node") {
         return Err(load_error(scope.vm(), "Expected a .node library"));
     }
+    // Each initialization owns its URL, including repeated loads of a cached library.
+    let module_url = CString::new(ibex_compile::path_to_file_url(&path))
+        .map_err(|_| load_error(scope.vm(), "Invalid native module URL"))?;
     let vm = scope.vm();
     let init = if let Some(lib) = host(vm).and_then(|h| h.libraries.get(&path)) {
         lib.init
@@ -307,6 +311,7 @@ pub(super) fn load(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     }
     let addons = host(scope.vm()).unwrap();
     let env = Rc::new_cyclic(|weak| Env {
+        module_url,
         weak: weak.clone(),
         uv: addons.uv.clone(),
         thread: Some(std::thread::current().id()),
@@ -545,24 +550,25 @@ unsafe extern "C" fn napi_create_function(
     data: Raw,
     out: *mut Raw,
 ) -> Status {
-    let Some(callback) = callback else {
-        return INVALID;
-    };
-    if out.is_null() {
-        return INVALID;
-    }
-    let name = if name.is_null() {
-        String::new()
-    } else if let Some(s) = utf8(name, len) {
-        s
-    } else {
-        return INVALID;
-    };
     with_frame(env, |frame| {
-        let Some(value) = function(frame, &name, callback, data) else {
+        let Some(callback) = callback else {
+            return INVALID;
+        };
+        if out.is_null() {
+            return INVALID;
+        }
+        let name = if name.is_null() {
+            String::new()
+        } else if let Some(s) = utf8(name, len) {
+            s
+        } else {
+            return INVALID;
+        };
+        let Some((ctor, _)) = values::create_constructor(frame, &name, callback, data) else {
             return FAILED;
         };
-        frame.finish(Ok(value), out)
+        unsafe { out.write(ctor) };
+        OK
     })
 }
 
@@ -642,6 +648,50 @@ unsafe extern "C" fn napi_get_boolean(env: *const Env, value: bool, out: *mut Ra
     with_frame(env, |frame| frame.finish(Ok(Value::from_bool(value)), out))
 }
 
+// @ref LLP 0019.003#61-native-addons — metadata is valid between JS frames and through cleanup.
+#[repr(C)]
+struct NodeVersion {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    release: *const c_char,
+}
+
+// Report the same compatibility target and release name as process.versions and process.release.
+const NODE_VERSION: &NodeVersion = &NodeVersion {
+    major: 26,
+    minor: 7,
+    patch: 0,
+    release: c"ibex".as_ptr(),
+};
+
+fn metadata<T>(env: *const Env, out: *mut T, get: impl FnOnce(&Env) -> T) -> Status {
+    let Some(env) = (unsafe { owner(env) }) else {
+        return INVALID;
+    };
+    if out.is_null() {
+        return env.record(INVALID);
+    }
+    // The caller provides an output slot of the C signature's declared type.
+    unsafe { out.write(get(env)) };
+    env.record(OK)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_get_version(env: *const Env, out: *mut u32) -> Status {
+    metadata(env, out, |_| 10)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn napi_get_node_version(env: *const Env, out: *mut *const NodeVersion) -> Status {
+    metadata(env, out, |_| NODE_VERSION)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn node_api_get_module_file_name(env: *const Env, out: *mut *const c_char) -> Status {
+    metadata(env, out, |env| env.module_url.as_ptr())
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn napi_get_last_error_info(
     env: *const Env,
@@ -666,6 +716,13 @@ unsafe extern "C" fn napi_is_exception_pending(env: *const Env, out: *mut bool) 
         unsafe { out.write(frame.exception.is_some()) };
         OK
     })
+}
+
+// @ref LLP 0019.003#61-native-addons — a callback outside JS dispatch has no
+// interpreter frame to publish its throw. The CLI inspects this exact root.
+fn callback_error(vm: &mut Vm, error: Value) -> ibex_vm::VmError {
+    vm.roots.pending_exception = error;
+    ibex_vm::VmError::Thrown(vm.format_value(error))
 }
 
 fn clear_caught_exception(vm: &mut Vm) {
@@ -740,6 +797,15 @@ unsafe extern "C" fn napi_throw_type_error(
     message: *const c_char,
 ) -> Status {
     throw_error(env, code, message, Vm::make_type_error)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn node_api_throw_syntax_error(
+    env: *const Env,
+    code: *const c_char,
+    message: *const c_char,
+) -> Status {
+    throw_error(env, code, message, Vm::make_syntax_error)
 }
 
 #[unsafe(no_mangle)]

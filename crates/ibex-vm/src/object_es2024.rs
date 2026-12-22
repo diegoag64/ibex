@@ -808,11 +808,36 @@ pub fn set_integrity_level(vm: &mut Vm, val: Value, freeze: bool) -> Result<Valu
             }
         }
         Some(CellKind::Array) => {
+            // @ref LLP 0007.017#2.1 — an array with no side properties
+            // can install length with its final descriptor. Existing side
+            // objects and prototype arrays retain the full mutation path.
+            let fresh = freeze
+                && !cfg!(feature = "jit")
+                && !scope.vm_ref().heap.gc_stress
+                && scope.vm_ref().state.gc_stress == 0
+                && !hdr.is_frozen_cell()
+                && hdr.meta & ibex_heap::FLAG_CELL_IS_PROTO == 0
+                && aux_props_of(scope.vm_ref(), ptr).is_null();
             let props = ensure_aux_props(scope.vm(), ptr)
                 .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
             if freeze {
                 let ap = scope.get_ptr(h_obj);
-                mark_array_length_readonly(scope.vm(), ap)?;
+                if fresh && !props.is_null() {
+                    let len = Value::from_f64(array_len(scope.vm_ref(), ap) as f64);
+                    let key = scope.vm_ref().wk.length;
+                    crate::object::put_own_prop_with_attrs(scope.vm(), props, key, len, 0)
+                        .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
+                    let live = scope.get_ptr(h_obj);
+                    unsafe {
+                        let cell = scope.vm_ref().heap.ptr_to_raw(live).cast::<ArrayCell>();
+                        (*cell).header.meta |= ibex_heap::FLAG_ARRAY_HAS_INDEX_PROPS;
+                    }
+                    // A warm trap uses direct frame entry and pays a call
+                    // tick there. Keep the cold boundary of dictionary freeze.
+                    scope.vm().clear_proxy_handlers();
+                } else {
+                    mark_array_length_readonly(scope.vm(), ap)?;
+                }
                 let ap = scope.get_ptr(h_obj);
                 freeze_object(scope.vm(), ap);
             } else if !props.is_null() {

@@ -155,11 +155,12 @@ pub struct VmRoots {
     pub(crate) live_object_shapes_committed: bool,
     /// Dedicated GC-traced temporary root stack for compiled SSA/JIT frames (`LLP 0029` §3.1).
     pub jit_root_stack: Box<[Value]>,
-    /// Active live prefix of `jit_root_stack` synced from `VmState::jit_root_sp` before GC
-    /// (`LLP 0032.000` §2.4).
+    /// Live prefix of `jit_root_stack`, synced from `VmState::jit_root_sp` before GC (`LLP 0032.000` §2.4).
     pub jit_root_active_len: usize,
     /// Optional GC-traced prototype/constant handle slots used by compiled code (`LLP 0029` §3.4).
     pub jit_handles: Vec<HeapPtr32>,
+    /// @ref LLP 0036#22-native-cursors — `(collection, entries, entry index)` of each active native cursor
+    pub(crate) active_coll_cursors: Vec<(HeapPtr32, HeapPtr32, u32)>,
 }
 
 include!("vm_config.rs");
@@ -227,6 +228,7 @@ pub struct Vm {
     pub nested_overdraw_cap: u64,
     pub(crate) nested_rust_depth: u32,
     pub(crate) overdraw_slice_active: bool,
+    pub(crate) aot_serial: u32,
     pub(crate) overdraw_exceeded: bool,
     pub(crate) restore_unlimited_after_drain: bool,
     pub(crate) null_proto_root_shape: u32,
@@ -266,6 +268,8 @@ pub struct Vm {
     pub console_state: crate::console::ConsoleState,
     /// Bytes currently charged to `Heap::aux_bytes` for kernel vectors outside the GC cage (`T2`).
     pub(crate) kernel_aux_charged_bytes: usize,
+    #[cfg(ibex_direct_dispatch)]
+    pub(crate) dispatch_map_bytes: usize,
     /// Surviving `bound_callbacks` count after the most recent major GC (prevents O(N^2) minor-GC scans).
     pub(crate) last_major_live_callbacks: usize,
     /// Surviving dictionary shape count after the most recent major GC (bounds dead dict shape accumulation).
@@ -321,7 +325,7 @@ impl Vm {
         let mut reg_stack: Box<[Value]> =
             unsafe { Box::<[Value]>::new_zeroed_slice(registers).assume_init() };
         let mut frames: Box<[CallFrame]> =
-            unsafe { Box::<[CallFrame]>::new_zeroed_slice(max_frames).assume_init() };
+            unsafe { Box::<[CallFrame]>::new_zeroed_slice(max_frames + 1).assume_init() }; // a compiled caller writes the next frame before the limit check
         let cage_base = heap.cage_base();
         let nursery_start = heap.nursery_start;
         let nursery_end = heap.nursery_end;
@@ -344,7 +348,7 @@ impl Vm {
             nursery_size: heap.old_start_for(false) - nursery_start,
             fp: frames.as_mut_ptr(),
             frames_base: frames.as_mut_ptr(),
-            frames_end: unsafe { frames.as_mut_ptr().add(frames.len()) },
+            frames_end: unsafe { frames.as_mut_ptr().add(max_frames) },
             entry_fp: frames.as_mut_ptr(),
             reg_stack_base: reg_stack.as_mut_ptr() as *mut u64,
             reg_stack_end: unsafe { (reg_stack.as_mut_ptr() as *mut u64).add(reg_stack.len()) },
@@ -436,15 +440,15 @@ impl Vm {
             float64_array_proto: HeapPtr32::NULL,
             #[cfg(feature = "host-async-context")]
             async_context_atom: 0,
+            #[cfg(ibex_direct_dispatch)]
+            dispatch_window: [0; 3],
             proto_mutation_epoch: 1,
             match_props_shape: 0,
             obj_hash_epoch: 1,
             regexp_split_valid_epoch: 0,
-            record_box_floor: 0,
-            record_box_end: 0,
-            jit_root_sp: core::ptr::null_mut(),
-            jit_root_end: core::ptr::null_mut(),
-            jit_helpers: crate::jit_rt::jit_helper_table(),
+            record_box_floor: 0, record_box_end: 0,
+            jit_root_sp: core::ptr::null_mut(), jit_root_end: core::ptr::null_mut(),
+            jit_helpers: crate::jit_rt::initial_helper_table(),
             jit_stubs: core::ptr::null(),
             #[cfg(feature = "jit")]
             jit_fns: core::ptr::null_mut(),
@@ -452,11 +456,13 @@ impl Vm {
             jit_hotness: core::ptr::null_mut(),
             #[cfg(feature = "jit")]
             jit_depth: 0,
-            #[cfg(feature = "jit")]
+            #[cfg(any(feature = "jit", target_arch = "aarch64"))]
             map_key_slot: 0,
             #[cfg(feature = "jit")]
             jit_loops: core::ptr::null_mut(),
             concat_keys: [0; 2], concat_results: [0; 2],
+            #[cfg(any(feature = "jit", target_arch = "aarch64"))]
+            decimals: Default::default(),
             #[cfg(feature = "jit")]
             forward_cache: crate::abi::ForwardCache::new(),
             #[cfg(feature = "jit")]
@@ -469,6 +475,14 @@ impl Vm {
             wide_captures: u32::from(std::env::var_os("IBEX_JIT_NO_WIDE_CAPTURES").is_none()),
             #[cfg(feature = "jit")]
             no_regexp_route: u32::from(std::env::var_os("IBEX_JIT_NO_REGEXP_ROUTE").is_some()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            literals: crate::abi::LiteralCache::new(heap.max_heap_bytes),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            forward_index: u8::from(std::env::var_os("IBEX_JIT_NO_FORWARD_INDEX").is_none()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            direct_view: u8::from(std::env::var_os("IBEX_JIT_NO_DIRECT_VIEW").is_none()),
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            compiled_fields: u8::from(std::env::var_os("IBEX_JIT_NO_COMPILED_FIELDS").is_none()),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
             numeric_powers: Default::default(),
             #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -556,6 +570,7 @@ impl Vm {
                 jit_root_stack: Box::default(),
                 jit_root_active_len: 0,
                 jit_handles: Vec::new(),
+                active_coll_cursors: Vec::new(),
             },
             shapes: ShapeTable::empty_for_init(),
             wk: WellKnownAtoms::default(),
@@ -605,6 +620,7 @@ impl Vm {
             nested_overdraw_cap: cfg.nested_overdraw_cap,
             nested_rust_depth: 0,
             overdraw_slice_active: false,
+            aot_serial: crate::aot_typed_rt::next_serial(),
             overdraw_exceeded: false,
             restore_unlimited_after_drain: false,
             null_proto_root_shape: 0,
@@ -650,6 +666,8 @@ impl Vm {
             unhandled_rejections_overflow: 0,
             console_state: crate::console::ConsoleState::default(),
             kernel_aux_charged_bytes: 0,
+            #[cfg(ibex_direct_dispatch)]
+            dispatch_map_bytes: 0,
             last_major_live_callbacks: 0,
             last_major_live_dict_shapes: 0,
             callback_gc_threshold: cfg.callback_gc_threshold.max(1024),
@@ -960,8 +978,7 @@ impl Vm {
         }
     }
 
-    /// Sweep unreachable dictionary shapes marked during a committed major GC and release their
-    /// `aux_bytes` back to `Heap`.
+    /// Sweep dictionary shapes left unreachable by a committed major GC; release their `aux_bytes`.
     #[inline]
     pub(crate) fn reclaim_dead_dict_shapes_after_major(&mut self) {
         if self.roots.live_object_shapes_committed {
@@ -995,21 +1012,6 @@ impl Vm {
             return;
         }
         self.clamp_nursery_to_heap_limit();
-    }
-
-    #[inline]
-    pub(crate) fn clamp_nursery_to_heap_limit(&mut self) {
-        let rem = self
-            .heap
-            .max_heap_bytes
-            .saturating_sub(self.heap.charged_bytes());
-        let cap_end = self
-            .state
-            .nursery_ptr
-            .saturating_add(rem.min(u32::MAX as usize) as u32);
-        if cap_end < self.state.nursery_end {
-            self.state.nursery_end = cap_end;
-        }
     }
 
     /// GC-safe `ShapeTable` aux-byte sync: if charging fails, runs a major GC to reclaim dead
@@ -1440,8 +1442,7 @@ impl Vm {
     /// runs a compacting major GC treating `WeakRef` target slots as weak after the strong +
     /// ephemeron fixpoint, clears unmarked targets to `undefined`, and rewrites surviving targets
     /// to their evacuated addresses. Returns the number of cleared `WeakRef` cells.
-    /// With `web-apis`, drain microtasks afterwards to run any newly queued
-    /// `FinalizationRegistry` cleanup callbacks.
+    /// With `web-apis`, drain microtasks afterwards to run queued `FinalizationRegistry` callbacks.
     ///
     /// Refuses execution if a JS frame is currently active or fuel-paused.
     ///
@@ -1483,8 +1484,6 @@ impl Vm {
         let g = self.roots.intrinsics.global_obj;
         object::get_prop_by_atom(self, Value::from_object(g), atom)
     }
-
-
 }
 
 #[path = "vm_exec.rs"]

@@ -725,6 +725,73 @@ fn snapshot_checks_reserved_nursery_geometry_before_restore() {
     }
 }
 
+/// @ref LLP 0004#adaptive-nursery — a shrinking minor must still sweep the part it gives up
+#[test]
+fn shrinking_an_adaptive_nursery_drops_cached_keys_above_it() {
+    let grow = r#"
+        var ring = [], objs = [], live = [], bad = 0;
+        // Little survives each minor, so the nursery grows.
+        for (var i = 0; i < 600000; i++) {
+            ring[i % 4000] = { a: i, b: [i] };
+            // Create and cache new key strings all over the larger nursery.
+            if (i >= 400000 && i % 1000 == 0) {
+                var o = {}; o["key" + i] = i; objs.push(o);
+                for (var j = 0; j < 3; j++) Object.keys(o);
+            }
+        }
+    "#;
+    let shrink = r#"
+        // Most of these survive, so a minor shrinks it again.
+        for (var i = 0; i < 100000; i++) live.push({ a: i, b: [i] });
+        for (var i = 0; i < objs.length; i++)
+            if (Object.keys(objs[i])[0] !== "key" + (400000 + i * 1000)) bad++;
+    "#;
+    let mut vm = Vm::new(VmConfig {
+        adaptive_nursery: true,
+        max_heap_bytes: 128 << 20,
+        ..VmConfig::default()
+    })
+    .unwrap();
+    // Stress collects before the nursery can fill.
+    (vm.heap.gc_stress, vm.state.gc_stress) = (false, 0);
+    let mut run = |src| {
+        let opts = ibex_compile::CompileOptions { is_script: true, ..Default::default() };
+        let _ = vm.run_module(ibex_compile::compile_source(src, &opts).unwrap()).unwrap();
+        vm.heap.nursery_end - vm.heap.nursery_start
+    };
+    assert_eq!(run(grow), 16 << 20);
+    assert_eq!(run(shrink), 4 << 20);
+    assert_eq!(vm.get_global("i").as_f64(), Some(200.0));
+    assert_eq!(vm.get_global("bad").as_f64(), Some(0.0));
+}
+
+#[test]
+fn snapshot_checks_adaptive_nursery_geometry_before_restore() {
+    let config = |adaptive_nursery, hardened_va_cage| VmConfig {
+        adaptive_nursery,
+        hardened_va_cage,
+        ..VmConfig::default()
+    };
+    for adaptive in [false, true] {
+        let mut vm = Vm::new(config(adaptive, false)).unwrap();
+        let old = vm.heap.old_start_for(false);
+        assert_eq!(vm.state.nursery_size, old - vm.heap.nursery_start);
+        assert_eq!(old > vm.heap.nursery_end, adaptive);
+        let snap = save_snapshot(&mut vm).unwrap();
+        drop(vm);
+        assert!(matches!(
+            ibex_vm::restore_snapshot(&snap, config(!adaptive, false)),
+            Err(ibex_vm::VmError::Verify(msg)) if msg.contains("geometry")
+        ));
+        assert!(ibex_vm::restore_snapshot(&snap, config(adaptive, false)).is_ok());
+    }
+    #[cfg(all(unix, target_pointer_width = "64"))]
+    {
+        let vm = Vm::new(config(true, true)).unwrap();
+        assert_eq!(vm.heap.old_start_for(false), vm.heap.nursery_end);
+    }
+}
+
 /// Regression for LLP 0028.003 §2.1: valid near-full heap snapshot AND snapshots with embedded
 /// modules + external buffers round-trip cleanly (passing post-sync `assert_heap_wf()`), while
 /// mismatched heap geometry / inflated header counts fail closed BEFORE allocating `SnapshotCells`.

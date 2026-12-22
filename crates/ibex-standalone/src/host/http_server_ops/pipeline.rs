@@ -233,22 +233,36 @@ fn matched(raw: &[httparse::Header<'_>], headers: &http::HeaderMap) -> Option<Wi
     if raw.len() != headers.len() {
         return None;
     }
-    let mut seen = HashMap::new();
-    let mut fields = Vec::with_capacity(raw.len());
-    for field in raw {
-        let name = HeaderName::from_bytes(field.name.as_bytes()).ok()?;
-        let value = seen
-            .entry(name.clone())
-            .or_insert_with(|| headers.get_all(name).into_iter())
-            .next()?;
-        if value.as_bytes() != field.value {
-            return None;
+    // @ref LLP 0019.003#5-http-server — in wire order the two iterators
+    // prove both occurrence and value equality without a second table.
+    // Interleaved duplicates can still match in per-name order.
+    if !raw.iter().zip(headers).all(|(field, (name, value))| {
+        name.as_str().eq_ignore_ascii_case(field.name) && value.as_bytes() == field.value
+    }) {
+        let mut seen = HashMap::new();
+        for field in raw {
+            let name = HeaderName::from_bytes(field.name.as_bytes()).ok()?;
+            let value = seen
+                .entry(name.clone())
+                .or_insert_with(|| headers.get_all(name).into_iter())
+                .next()?;
+            if value.as_bytes() != field.value {
+                return None;
+            }
         }
-        fields.push((
-            field.name.to_owned(),
-            field.value.iter().copied().map(char::from).collect(),
-        ));
     }
+    let fields = raw
+        .iter()
+        .map(|field| {
+            // An ASCII slice copies directly. Even valid multibyte UTF-8
+            // must expand byte for byte for Node's Latin-1 presentation.
+            let value = match std::str::from_utf8(field.value) {
+                Ok(s) if s.is_ascii() => s.to_owned(),
+                _ => field.value.iter().copied().map(char::from).collect(),
+            };
+            (field.name.to_owned(), value)
+        })
+        .collect();
     Some(WireFields(fields))
 }
 
@@ -747,4 +761,36 @@ fn parse(bytes: &[u8], limits: HeaderLimits) -> Option<Request> {
         return None;
     }
     parsed.into_inner().unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_fields_require_equal_values_in_each_name_group() {
+        let mut headers = http::HeaderMap::new();
+        headers.append("a", HeaderValue::from_static("one"));
+        headers.append("b", HeaderValue::from_static("two"));
+        headers.append("a", HeaderValue::from_bytes(b"\xe9").unwrap());
+        let first = httparse::Header { name: "A", value: b"one" };
+        let second = httparse::Header { name: "b", value: b"two" };
+        let last = httparse::Header { name: "a", value: b"\xe9" };
+        for raw in [[first, last, second], [first, second, last]] {
+            let fields = matched(&raw, &headers).unwrap().0;
+            assert_eq!(fields[0].0, "A");
+            assert_eq!(fields.iter().find(|(k, _)| k == "a").unwrap().1, "é");
+            assert_eq!(fields[1].0, raw[1].name);
+        }
+        assert!(matched(&[last, first, second], &headers).is_none());
+        assert!(matched(&[last, second, first], &headers).is_none());
+        assert!(matched(&[first, second, second], &headers).is_none());
+        assert!(matched(&[first, second], &headers).is_none());
+
+        // Bytes which form valid UTF-8 are still independent Latin-1 characters.
+        let mut utf = http::HeaderMap::new();
+        utf.insert("x", HeaderValue::from_bytes("é".as_bytes()).unwrap());
+        let raw = [httparse::Header { name: "X", value: "é".as_bytes() }];
+        assert_eq!(matched(&raw, &utf).unwrap().0[0].1, "\u{c3}\u{a9}");
+    }
 }

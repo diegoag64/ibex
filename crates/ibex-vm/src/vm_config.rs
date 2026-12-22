@@ -74,6 +74,9 @@ pub struct VmConfig {
     /// Save and restore snapshots with the same setting and heap budget.
     #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
     pub grow_nursery: bool,
+    /// Let the nursery grow to one eighth of the heap cap (at most 32 MiB) while little survives.
+    /// Save and restore snapshots with the same setting and heap budget. Ignored in a hardened cage.
+    pub adaptive_nursery: bool,
     /// JS frame budget, rounded up to at least 8. Values above 65,536 are
     /// rejected. Wide frames can exhaust registers first. Native calls
     /// have an independent limit even when the JS stack is enlarged.
@@ -103,6 +106,7 @@ impl Default for VmConfig {
             prefer_huge_pages: false,
             #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
             grow_nursery: false,
+            adaptive_nursery: false,
             max_frames: DEFAULT_MAX_FRAMES,
             fuel_budget: u64::MAX,
             nested_overdraw_cap: DEFAULT_NESTED_OVERDRAW_CAP,
@@ -119,6 +123,9 @@ impl Default for VmConfig {
 impl VmConfig {
     // @ref LLP 0028.003#2.1 — check the same old-space offsets before allocating the VM.
     pub(crate) fn heap_layout(&self) -> Result<ibex_heap::HeapLayout, &'static str> {
+        if self.adaptive_nursery && !self.hardened_va_cage {
+            return Heap::adaptive_layout(self.max_heap_bytes);
+        }
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         if self.grow_nursery && !self.hardened_va_cage {
             return Heap::growable_layout(self.max_heap_bytes);
@@ -127,6 +134,9 @@ impl VmConfig {
     }
 
     fn new_heap(&self) -> Result<Heap, &'static str> {
+        if self.adaptive_nursery && !self.hardened_va_cage {
+            return Heap::new_with_adaptive_nursery(self.max_heap_bytes);
+        }
         #[cfg(all(feature = "jit", target_os = "linux", target_arch = "x86_64"))]
         if self.grow_nursery && !self.hardened_va_cage {
             return Heap::new_with_nursery_growth(self.max_heap_bytes);
@@ -511,6 +521,10 @@ impl RootVisitor for VmRoots {
         for p in &mut self.jit_handles {
             v.visit_ptr(p);
         }
+        for (col, entries, _) in &mut self.active_coll_cursors {
+            v.visit_ptr(col);
+            v.visit_ptr(entries);
+        }
     }
 
     fn begin_minor_gc(&mut self) {
@@ -545,6 +559,18 @@ impl RootVisitor for VmRoots {
                 crate::aux_budget::bound_callbacks_preset_bytes(&self.bound_callbacks);
         }
         result
+    }
+
+    fn visit_native_cursors(&mut self, f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {
+        for (_, entries, idx) in &mut self.active_coll_cursors {
+            f(entries, idx);
+        }
+    }
+
+    fn for_each_active_cursor_col(&self, f: &mut dyn FnMut(HeapPtr32)) {
+        for &(col, _, _) in &self.active_coll_cursors {
+            f(col);
+        }
     }
 
     fn begin_major_gc(&mut self) {

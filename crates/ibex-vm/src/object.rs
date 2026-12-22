@@ -654,7 +654,7 @@ fn get_prop_result_with_getter(
                 let inline_cap = hdr.aux() as u32;
                 if atom != vm.wk.proto_key && !vm.shapes.is_dict(shape_id) && let Some(p) = pic {
                     let (kind, slot, aux_u32) = if desc.slot < inline_cap {
-                        (PIC_OWN_INLINE, desc.slot, 0)
+                        (PIC_OWN_INLINE, desc.slot, PicEntry::own_key(inline_cap))
                     } else {
                         (PIC_OWN_OVERFLOW, desc.slot - inline_cap, inline_cap)
                     };
@@ -1044,7 +1044,7 @@ fn lookup_proto_with_getter(
 #[path = "object_put.rs"]
 mod object_put;
 pub use object_put::put_prop_with_ic;
-pub(crate) use object_put::set_property;
+pub(crate) use object_put::{reject_read_only, set_property, set_property_for_dispatch};
 
 pub fn has_prop_by_atom(vm: &Vm, receiver: Value, atom: u32) -> bool {
     crate::object_es2024::has_prop_by_atom_impl(vm, receiver, atom)

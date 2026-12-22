@@ -633,11 +633,20 @@ pub struct HirFunction {
     /// Live own data slot hints for generic named reads, indexed by result.
     pub soft_reads: Vec<(ValId, InlineSlots)>,
     /// @ref LLP 0032.002#2.4 — hint only, recheck the saved native before using either input.
-    #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+    #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
     pub(crate) power_calls: Vec<u32>,
     /// @ref LLP 0032.001#2.3 — caller writes that can retry at their own bytecode PC.
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     pub(crate) own_store_pcs: Vec<u32>,
+    /// @ref LLP 0032.002#2.4 — live chained calls in a loop without handlers.
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    pub(crate) factory_loop: bool,
+    /// @ref LLP 0032.003#2.1 — keep the calls surrounding a receiver update in compiled code.
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    pub(crate) repeated_methods: bool,
+    /// @ref LLP 0032.003#2.1 — function ID and register count of each omitted predicate frame.
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) type_frames: Vec<(u32, u16)>,
     /// Top-level own reads with an unambiguous inline cache and property name.
     pub poly_atoms: std::collections::HashMap<ValId, u16>,
     /// Verified String.prototype.slice loads and their prototype epochs.
@@ -675,10 +684,16 @@ impl HirFunction {
             has_cold_deopt: false,
             guarded_method_update: false,
             soft_reads: Vec::new(),
-            #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
+            #[cfg(all(unix, feature = "jit", any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
             power_calls: Vec::new(),
             #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
             own_store_pcs: Vec::new(),
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            factory_loop: false,
+            #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+            repeated_methods: false,
+            #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+            type_frames: Vec::new(),
             string_slices: Vec::new(),
             regexp_tests: Vec::new(),
             last_index_atom: None,

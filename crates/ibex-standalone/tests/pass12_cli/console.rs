@@ -651,6 +651,102 @@ fn check_both(script: &str) {
     }
 }
 
+// @ref LLP 0019.003#32-binary-data — offsets, word access and aliasing survive moving GC.
+#[test]
+fn binary_ranges_and_swaps_respect_view_boundaries() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+import {StringDecoder} from 'node:string_decoder'
+const encoder = new TextEncoder()
+for (const value of ['é','Ω','😀','\ud800','\udc00','\ufeffA','a'.repeat(200)+'λ']) {
+  const text = ('@'+value+'!').slice(1,-1)
+  const bytes = encoder.encode(text)
+  const buf = Buffer.from(text)
+  assert.equal(buf.length,bytes.length)
+  assert.deepEqual([...buf],[...bytes])
+  assert.equal(Buffer.alloc(7).fill(text).toString('hex'),
+    Buffer.from(Array.from({length:7},(_,i)=>bytes[i%bytes.length])).toString('hex'))
+}
+for (const enc of ['latin1','ascii']) {
+  assert.deepEqual([...Buffer.alloc(5).fill('Ω',1,4,enc)],[0,169,169,169,0])
+}
+assert.equal(Buffer.alloc(5).fill('a','utf16le').toString('hex'),'6100610061')
+const long = Buffer.from('😀'.repeat(17000))
+assert.equal(long.length,68000)
+assert.equal(long.buffer.byteLength,long.length)
+assert.equal(long.toString('utf8',long.length-4),'😀')
+const outer = Buffer.alloc(18,0xff)
+const b = outer.subarray(1,17)
+b.constructor = {[Symbol.species](){throw Error('unexpected species')}}
+const alias = b.slice(-16.75,Infinity)
+assert.equal(alias.buffer,outer.buffer)
+alias.writeUInt32LE(0x89abcdef,1)
+assert.equal(b.readInt32BE(1),-271733879)
+assert.equal(b.readUInt32LE(1),0x89abcdef)
+b.writeIntBE(-129,1,3)
+assert.equal(alias.readIntBE(1,3),-129)
+assert.equal(b.writeDoubleBE(-0,5),13)
+assert(Object.is(alias.readDoubleBE(5),-0))
+alias.writeFloatLE({valueOf:()=>-1.5},9)
+assert.equal(b.readFloatLE(9),-1.5)
+assert.throws(()=>b.writeDoubleLE(1,9),{code:"ERR_OUT_OF_RANGE"})
+for (const n of [16,32,64]) {
+  for(let i=0;i<b.length;i++) b[i]=i
+  assert.equal(b['swap'+n](),b)
+  for(let i=0;i<b.length;i++) assert.equal(b[i],i^(n/8-1))
+}
+assert.throws(()=>b.slice(1).swap16(),{code:"ERR_INVALID_BUFFER_SIZE"})
+assert.equal(b.indexOf(0xff),-1)
+assert.equal(b.lastIndexOf(256),7)
+assert.equal(outer[0],255)
+assert.equal(outer[17],255)
+const copy = Buffer.from([1,2,3,4,5])
+assert.equal(copy.subarray(0,4).copy(copy,1),4)
+assert.deepEqual([...copy],[1,1,2,3,4])
+const dec = new StringDecoder()
+assert.equal(dec.write(new Uint8Array([65,0xe2,0x82])),'A')
+assert.equal(dec.end(new Uint8Array([0xac])),'€')
+const gone = Buffer.alloc(8)
+structuredClone(gone.buffer,{transfer:[gone.buffer]})
+assert.throws(()=>gone.readDoubleLE(),{code:"ERR_BUFFER_OUT_OF_BOUNDS"})
+assert.equal(gone.swap64(),gone)
+console.log('ok')
+"#);
+}
+
+// @ref LLP 0019.003#47-node-and-web-streams — same stream state for new, super and call.
+#[test]
+fn stream_receivers_and_reentrant_writes() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+import {PassThrough,Transform,Writable,Duplex,Readable,setDefaultHighWaterMark} from 'node:stream'
+import {inherits} from 'node:util'
+function Legacy() { PassThrough.call(this,{highWaterMark:7}) }
+inherits(Legacy,PassThrough)
+class Modern extends Transform { _transform(data,enc,done){ done(null,data) } }
+for (const C of [Readable,Writable,Duplex,Transform,PassThrough]) assert(new C(null) instanceof C)
+setDefaultHighWaterMark(false,123)
+const legacy=new Legacy(),modern=new Modern()
+assert(legacy instanceof Writable && modern instanceof Duplex)
+assert.equal(legacy.writableHighWaterMark,7)
+assert.equal(modern.readableHighWaterMark,123)
+for (const s of [legacy,modern]) { s.write('x'); assert.equal(s.read().toString(),'x'); s.end() }
+const seen=[]
+const out=new Writable({write(b,enc,done){
+  seen.push(b.toString())
+  if (seen.length===1) { this.write('second'); assert.equal(this.writableLength,11) }
+  done()
+}})
+out.write('first')
+assert.deepEqual(seen,['first','second'])
+const vec=new Writable({writev(chunks,done){chunks.length=0;done()}})
+vec.cork()
+vec.write('a',()=>seen.push('a'))
+vec.write('b',()=>seen.push('b'))
+vec.end(()=>{assert.deepEqual(seen,['first','second','a','b']);console.log('ok')})
+"#);
+}
+
 // @ref LLP 0019.003#32-binary-data — only small copies and unsafe allocations share storage.
 #[test]
 fn buffer_pool_ownership_and_inspection() {
@@ -818,6 +914,14 @@ assert.equal(gunzipSync(gzipSync(view)).toString('hex'), bytes.toString('hex'));
 for (const make of [() => createHash('sha256'), () => createHmac('sha256','abc')])
   assert.equal(make().update(view).digest('hex'), make().update(bytes).digest('hex'));
 assert.ok(timingSafeEqual(bytes, view));
+const src=Buffer.alloc(65539,71);
+const gz=gzipSync(src);
+assert(Buffer.isBuffer(gz));
+assert(gunzipSync(gz).equals(src));
+assert(gunzipSync(gz,{chunkSize:128,maxOutputLength:src.length}).equals(src));
+assert.throws(()=>gunzipSync(gz,{maxOutputLength:src.length-1}),{code:"ERR_BUFFER_TOO_LARGE"});
+const multi=Buffer.concat([gzipSync(src.subarray(0,16384)),gzipSync(src.subarray(16384))]);
+assert(gunzipSync(multi).equals(src));
 console.log('ok');
 "#).unwrap();
     assert_eq!(run_node_fixture(&dir, "view.cjs", &[]), "ok\n");
@@ -833,4 +937,244 @@ fn live_query_and_iterator_inspection() {
 #[test]
 fn abort_signal_transfer_and_inspection() {
     check_both(include_str!("../fixtures/abort-transfer.mjs"));
+}
+
+// @ref LLP 0019.003#49-performance-timeline — function entries are delivered to observers only.
+#[test]
+fn node_function_timing_and_event_loop_snapshots() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+import {performance, PerformanceObserver, eventLoopUtilization, timerify, createHistogram} from 'node:perf_hooks'
+assert.equal(performance.timerify,timerify)
+assert.equal(performance.eventLoopUtilization,eventLoopUtilization)
+await new Promise(resolve => setTimeout(resolve,1))
+assert.deepEqual(eventLoopUtilization({idle:3,active:5},{idle:2,active:2}),{idle:1,active:3,utilization:0.75})
+const base = eventLoopUtilization()
+const hist = createHistogram()
+const obs = new PerformanceObserver(() => {})
+obs.observe({entryTypes:['function']})
+const plus = timerify(function plus(x) {return x + this.a}, {histogram:hist})
+assert.equal(plus.name,'timerified plus')
+assert.equal(plus.length,1)
+assert.equal(plus.call({a:2},5),7)
+assert.throws(timerify(()=>{throw Error('boom')}),/boom/)
+assert.throws(()=>timerify(plus,{histogram:{}}),{code:'ERR_INVALID_ARG_TYPE'})
+class Foo {constructor(x) {this.x=x}}
+const value = new (timerify(Foo))(1)
+assert.ok(value instanceof Foo)
+const records = obs.takeRecords()
+assert.deepEqual(records.map(e => [e.name,e.detail]),[['plus',[5]],['Foo',[1]]])
+assert.equal(performance.getEntriesByType('function').length,0)
+obs.disconnect()
+const timed = timerify(async function task(fail) {if(fail) throw Error('fail'); return 12},{histogram:hist})
+assert.equal(await timed(false),12)
+await assert.rejects(timed(true),/fail/)
+assert.equal(hist.count,3)
+// A due timer can run without parking if GC or scheduling consumed its delay.
+// Allow a longer turn only when the host recorded no wait.
+for (const delay of [15, 60, 240]) {
+  await new Promise(resolve => setTimeout(resolve,delay))
+  if (performance.nodeTiming.idleTime > base.idle) break
+}
+const delta = eventLoopUtilization(base)
+assert.ok(delta.idle > 0 && delta.active >= 0 && delta.utilization <= 1)
+assert.equal(delta.idle, performance.nodeTiming.idleTime - base.idle)
+console.log('ok')
+"#);
+}
+
+// @ref LLP 0019.003#47-node-and-web-streams — isolate the second branch when requested.
+#[cfg(feature = "web-fetch")]
+#[test]
+fn node_stream_tee_clone_and_mime_parameters() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+import {MIMEType,MIMEParams,toUSVString,convertProcessSignalToExitCode,isArray} from 'node:util'
+import {ReadableStream,ReadableStreamTee} from 'node:stream/web'
+const mime = new MIMEType(' TEXT/PLAIN ; Charset=utf-8; charset=ignored; X="a;b"; Bad =X; empty=""')
+assert.ok(mime.params instanceof MIMEParams)
+assert.equal(mime.params.get('CHARSET'),'utf-8')
+assert.equal(mime.params.get('bad'),null)
+assert.deepEqual([...mime.params.keys()],['charset','x','empty'])
+mime.type='APPlication'
+mime.params.delete('X')
+mime.params.set('Test','x"y')
+assert.equal(String(mime),'application/plain;charset=utf-8;empty="";test="x\\"y"')
+assert.equal(JSON.parse(JSON.stringify(mime)),String(mime))
+assert.throws(()=>mime.subtype='bad value',{code:'ERR_INVALID_MIME_SYNTAX'})
+assert.throws(()=>mime.params.set('test','\n'),{code:'ERR_INVALID_MIME_SYNTAX'})
+assert.equal(toUSVString('a\ud800x'),'a\ufffdx')
+assert.ok(isArray([]))
+assert.equal(convertProcessSignalToExitCode('SIGTERM'),143)
+assert.throws(()=>convertProcessSignalToExitCode('toString'),{code:'ERR_INVALID_ARG_VALUE'})
+for (const clone of [true,false]) {
+  const source = new ReadableStream({start(c){c.enqueue({a:[1]}); c.close()}})
+  const [a,b] = ReadableStreamTee(source,clone)
+  const left = (await a.getReader().read()).value
+  left.a.push(2)
+  const right = (await b.getReader().read()).value
+  assert.equal(left === right,!clone)
+  assert.deepEqual(right.a,clone ? [1] : [1,2])
+}
+console.log('ok')
+"#);
+}
+
+// @ref LLP 0019.003#33-assertions — string edits and libuv diagnostics are public in both loaders.
+#[test]
+#[cfg(unix)]
+fn node_error_map_and_sequence_diffs() {
+    check_both(r#"
+import assert from 'node:assert/strict'
+import {getSystemErrorMessage,getSystemErrorMap,getSystemErrorName,diff} from 'node:util'
+import {constants} from 'node:os'
+const missing = -constants.errno.ENOENT
+const errors = getSystemErrorMap()
+assert.deepEqual(errors.get(missing),['ENOENT','no such file or directory'])
+errors.get(missing)[0] = 'modified'
+errors.clear()
+assert.equal(getSystemErrorName(missing),'ENOENT')
+assert.equal(getSystemErrorMessage(missing),'no such file or directory')
+assert.equal(getSystemErrorName(-3008),'EAI_NONAME')
+assert.equal(getSystemErrorMessage(-12345),'Unknown system error -12345')
+assert.throws(()=>getSystemErrorMessage(1),{code:'ERR_OUT_OF_RANGE'})
+assert.throws(()=>getSystemErrorMessage('x'),{code:'ERR_INVALID_ARG_TYPE'})
+assert.deepEqual(diff('ab','ba'),[[1,'a'],[0,'b'],[-1,'a']])
+assert.deepEqual(diff(['ab','c'],['ab','d']),[[0,'ab'],[1,'c'],[-1,'d']])
+assert.deepEqual(diff('x','x'),[])
+assert.deepEqual(diff('😀','😀!'),[[0,'\ud83d'],[0,'\ude00'],[-1,'!']])
+assert.throws(()=>diff([1],['1']),{code:'ERR_INVALID_ARG_TYPE'})
+console.log('ok')
+"#);
+}
+
+// @ref LLP 0019.003#32-binary-data — exact host storage, code units and live ranges.
+#[test]
+fn buffer_codecs_preserve_units_and_storage() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { isAscii, isUtf8 } from 'node:buffer';
+const text = 'A\x80\u0101\ud800\ud83d\ude01';
+const bytes = Buffer.from(text, 'ucs2');
+assert.equal(bytes.toString('hex'), '41008000010100d83dd801de');
+assert.equal(bytes.toString('utf16le'), text);
+assert.equal(bytes.toString('ucs2', 2, 9), text.slice(1,4));
+assert.equal(Buffer.from([1]).toString('ucs2'), '');
+for (const enc of ['binary','latin1','ascii']) {
+  const b = Buffer.from(text,enc);
+  assert.equal(b.toString('hex'),'418001003d01');
+  assert.equal(b.toString(enc), enc === 'ascii' ? 'A\0\x01\0=\x01' : 'A\x80\x01\0=\x01');
+}
+assert.equal(Buffer.from('\u0141\u0142','base64').toString('hex'),'00');
+const raw = Buffer.from([255,65,0xc3,0x80,255]);
+assert(isAscii(raw.subarray(1,2)));
+assert(!isAscii(raw.subarray(1,4)));
+assert(isUtf8(raw.subarray(1,4)));
+assert(!isUtf8(raw.subarray(1,3)));
+assert(!isUtf8(raw));
+assert(isAscii(new DataView(raw.buffer,raw.byteOffset+1,1)));
+const save = Buffer.poolSize;
+Buffer.poolSize = 32;
+for (const enc of ['utf8','latin1','utf16le','base64','hex']) {
+  const value = '61626364'.repeat(8);
+  const a = Buffer.from(value,enc), b = Buffer.from(value,enc);
+  assert(Buffer.isBuffer(a));
+  assert.equal(a.byteOffset,0);
+  assert.equal(a.buffer.byteLength,a.length);
+  assert.notEqual(a.buffer,b.buffer);
+  a[0] ^= 1;
+  assert.notEqual(a[0],b[0]);
+}
+Buffer.poolSize = save;
+const dst = Buffer.alloc(8,0x2e);
+assert.equal(dst.write('a€',1,3,'utf8'),1);
+assert.equal(dst.write('AB',2,3,'ucs2'),2);
+assert.equal(dst.toString('hex'),'2e6141002e2e2e2e');
+const repeat = Buffer.from('abcdefghi');
+repeat.fill(repeat.subarray(2,5),1,8);
+assert.equal(repeat.toString(),'acdecdeci');
+repeat.fill('x',2,5);
+assert.equal(repeat.toString(),'acxxxdeci');
+if (typeof SharedArrayBuffer !== 'undefined') {
+  const shared = Buffer.from(new SharedArrayBuffer(12));
+  shared.fill('ab',1,10);
+  assert.equal(shared.toString('ascii',1,10),'ababababa');
+  assert(isAscii(shared));
+}
+console.log('ok');
+"#);
+}
+
+// @ref LLP 0019.003#3-built-in-identity-and-discovery — nested snapshots
+// preserve the removed listener, receiver and argument count.
+#[test]
+fn event_pair_snapshot_survives_recursive_removal() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+const ee = new EventEmitter(), log = [];
+function second(...args) { assert.equal(this,ee); log.push(args); }
+second.apply = null;
+ee.on('x', value => {
+  log.push(value);
+  if (value === 1) {
+    ee.off('x',second);
+    ee.once('x',second);
+    ee.emit('x',2,3);
+  }
+});
+ee.on('x',second);
+assert(ee.emit('x',1));
+assert.deepEqual(log,[1,2,[2,3],[1]]);
+console.log('ok');
+"#);
+}
+
+// @ref LLP 0019.003#31-paths — dirty paths preserve unresolved parents,
+// clamping only at an absolute root. Wide strings keep their code units.
+#[test]
+fn posix_components_distinguish_root_and_relative_parents() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import { posix as p } from 'node:path';
+assert.equal(p.normalize('../../x/..//../'), '../../../');
+assert.equal(p.normalize('/../../x/..//../'), '/');
+assert.equal(p.join('/a//','b','./c','../../d/'), '/a/d/');
+assert.equal(p.join('', '.',''), '.');
+assert.equal(p.resolve('/x/y/z','..','../file'), '/x/file');
+assert.equal(p.resolve('/a/..','./'), '/');
+assert.equal(p.normalize('ø/./a/../\ud800//'), 'ø/\ud800/');
+assert.throws(()=>p.join('a','',null),{code:'ERR_INVALID_ARG_TYPE'});
+console.log('ok');
+"#);
+}
+
+// @ref LLP 0019.003#41-file-io — whole-file reads own independent, exact buffers.
+#[test]
+fn binary_file_results_keep_a_private_view() {
+    check_both(r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import {join} from 'node:path';
+const dir = fs.mkdtempSync(join(os.tmpdir(),'ibex-bytes-'));
+const file = join(dir,'data');
+try {
+  for (const value of [Buffer.alloc(0),Buffer.from([0,255,1]),Buffer.alloc(65537,42)]) {
+    fs.writeFileSync(file,value);
+    const a = fs.readFileSync(file);
+    const b = await fs.promises.readFile(file);
+    assert.notEqual(a.buffer,b.buffer);
+    for (const result of [a,b]) {
+      assert.equal(Object.getPrototypeOf(result),Buffer.prototype);
+      assert.equal(result.byteOffset,0);
+      assert.equal(result.buffer.byteLength,result.length);
+      assert(result.equals(value));
+    }
+    if (a.length) a[0] ^= 1;
+    assert(b.equals(value));
+  }
+} finally { fs.rmSync(dir,{recursive:true,force:true}); }
+console.log('ok');
+"#);
 }

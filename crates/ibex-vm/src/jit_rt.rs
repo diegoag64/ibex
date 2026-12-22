@@ -1,14 +1,9 @@
 //! Runtime VM hooks for `crates/ibex-ssa` (shared between Arm A AOT `.o` and Arm B opt-in JIT).
-//!
-//! Separated into its own module to keep `vm.rs`, `aot_rt.rs`, and `dispatch_abi.h` cleanly under
-//! the 1,500-line cap while keeping every `--features jit` runtime hook `0 B` in default/iOS builds.
-//!
 //! @ref LLP 0029#31-dedicated-vm-owned-jit_root_stack-never-extending-fp-regsbc_num_regs — dedicated GC-traced jit_root_stack
 //! @ref LLP 0029#32-explicit-deopt-trampoline-osr-entry-leaf-entry-fuel--jit_depth-fallback — explicit deopt trampoline
 
 use crate::abi::{
-    CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR,
-    VmState,
+    CallFrame, DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR, VmState,
 };
 #[cfg(feature = "jit")]
 use crate::abi::IbexAotFn;
@@ -90,12 +85,12 @@ pub const DEFAULT_JIT_ROOT_STACK_LEN: usize = 8_192;
 
 /// Number of C/Rust runtime helper slots exposed in `VmState::jit_helpers` (`LLP 0029` §4, `LLP 0032.000`–`.002`).
 pub const JIT_HELPER_COUNT: usize = 60
-    + 15 * cfg!(feature = "jit") as usize
-    + cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
+    + 10 * cfg!(all(feature = "jit", target_os = "macos", target_arch = "aarch64")) as usize
+    + 16 * cfg!(feature = "jit") as usize
+    + 2 * cfg!(all(unix, feature = "jit", target_arch = "aarch64")) as usize
     + 4 * cfg!(all(unix, feature = "jit", target_arch = "x86_64")) as usize;
 
-/// Number of position-independent shared x86-64 VM stub entries exposed in `VmState::jit_stubs`
-/// (`LLP 0032.001` §2.3, unified across Arm A `.o` and Arm B runtime W^X JIT).
+/// Shared x86-64 stubs in `VmState::jit_stubs` (LLP 0032.001 §2.3, AOT and JIT).
 pub const JIT_STUB_COUNT: usize = 13;
 
 /// Fixed indices into `VmState::jit_stubs` (`*const *const core::ffi::c_void`).
@@ -231,35 +226,67 @@ pub enum JitHelperId {
     // @ref LLP 0032.001#2.3 — the target-specific suffix starts after TryOldBatch.
     #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
     TryStoreSlot = 75,
+    // @ref LLP 0032.003#2.3 — append after the target-specific helpers.
+    #[cfg(feature = "jit")]
+    StringFold,
+    #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+    TryInlineCharge,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    RecordTree,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    CompactPair,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    TryObjectTemplate,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    AppendMethod,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    NullishScan,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    AsciiScan,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    ByteString,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    ByteReader,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    RestIndex,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    RecordCompare,
 }
 
 #[cfg(feature = "jit")]
 pub(crate) mod regexp_scan;
-
+#[cfg(feature = "jit")]
+mod scans;
+#[cfg(feature = "jit")]
+mod string_fold;
 #[cfg(feature = "jit")]
 mod batch;
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+mod tree;
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+mod byte_reader;
 #[cfg(feature = "jit")]
 pub(crate) use batch::BatchSample;
 
 /// @ref LLP 0032.003#2.3 — the batch owns all its references except
 /// intrinsic prototypes. Never collect while guest scratch is unpublished.
 #[cfg(feature = "jit")]
-unsafe extern "C" fn try_old_batch(
-    state: *mut VmState,
-    tag: u64,
-    prefix: u32,
-    suffix: u32,
-    bytes: u32,
+unsafe extern "C" fn try_old_batch(state: *mut VmState, tag: u64, prefix: u32, suffix: u32, bytes: u32) -> u64 {
+    let mut vm = unsafe { crate::slow::vm_from_state(state) };
+    reserve_batch::<false>(&mut vm, Value(tag), prefix, suffix, bytes, true)
+}
+
+// @ref LLP 0032.003#2.3 — the reservation and its one immutable string
+// must stay in the same generation. Neither allocator may collect.
+#[cfg(feature = "jit")]
+fn reserve_batch<const NURSERY: bool>(
+    vm: &mut Vm, tag: Value, prefix: u32, suffix: u32, bytes: u32, allow_old: bool,
 ) -> u64 {
     use ibex_heap::{CellHeader, CellKind, FLAG_TWO_BYTE, StringInlineCell, string_inline_size};
-    let mut vm = unsafe { crate::slow::vm_from_state(state) };
-    let tag = Value(tag);
-    if !tag.is_string()
-        || vm.heap.is_nursery(vm.state.array_proto)
-        || vm.heap.is_nursery(vm.state.object_proto)
-    {
-        return 0;
-    }
+    if !tag.is_string() { return 0; }
+    let old_safe = !vm.heap.is_nursery(vm.state.array_proto)
+        && !vm.heap.is_nursery(vm.state.object_proto);
+    if !NURSERY && !old_safe { return 0; }
     let Some(middle) = tag.as_ptr() else { return 0 };
     // Empty module slots must still be initialized by the usual LoadStr.
     let id = vm.state.cur_module_id as usize;
@@ -293,13 +320,21 @@ unsafe extern "C" fn try_old_batch(
 
     let size = string_inline_size(len);
     let total = size + bytes as usize;
-    let vm = &mut *vm;
     let Some(module) = vm.modules.get_mut(id) else { return 0 };
     let heap = &mut vm.heap;
-    if !module.batch_sample.allow(heap, total) {
-        return 0;
-    }
-    let Some(start) = heap.try_alloc_old(total) else { return 0 };
+    let start = if old_safe && allow_old && module.batch_sample.allow(heap, total) {
+        heap.try_alloc_old(total)
+    } else {
+        None
+    };
+    let start = match start {
+        Some(p) => p,
+        None if NURSERY && total <= vm.state.nursery_end.saturating_sub(heap.nursery_ptr) as usize => {
+            let Some(p) = heap.try_alloc_nursery(total) else { return 0 };
+            p
+        }
+        None => return 0,
+    };
     // SAFETY: size covers the header, payload and alignment. The compiled
     // loop fills exactly the rest of the span, with no possible side exits.
     let dst = heap.ptr_to_raw(start).cast::<StringInlineCell>();
@@ -362,7 +397,7 @@ pub type JitLifecycleHook = Box<dyn FnMut(&mut Vm, bool)>;
 ///
 /// @ref LLP 0029#32-explicit-deopt-trampoline-osr-entry-leaf-entry-fuel--jit_depth-fallback — ibex_jit_deopt_to_interp
 #[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "ssa-abi", unsafe(no_mangle))]
 pub unsafe extern "C" fn ibex_jit_deopt_to_interp(
     state: *mut VmState,
     fp: *mut CallFrame,
@@ -421,9 +456,8 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp_with_reason(
     if status == DISPATCH_OK && !out_ret.is_null() {
         unsafe { *out_ret = vm.state.return_val.raw() };
     }
-    // Hot-deopt adaptive recompile / eviction (`LLP 0032.000` §2.3):
-    // Evict stale JIT code after 8 speculation deopts (NEVER on fuel/budget pause or throw!),
-    // recording the deopting `bc_pc` so recompile de-speculates specifically that site!
+    // @ref LLP 0032.000#2.3 — only successful speculation exits count.
+    // The first eviction records failed PCs for the sole recompile.
     #[cfg(feature = "jit")]
     if reason == crate::jit_exit::JIT_EXIT_REASON_SPEC_GUARD
         && status != DISPATCH_BUDGET
@@ -478,7 +512,7 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp_with_reason(
                     pcs.push(deopt_pc);
                 }
                 let hc = m.jit_hotness[fn_id as usize];
-                if hc > 0xFFF7 {
+                if crate::jit_exit::keep_after_guard(m, fn_id as usize) {
                     m.jit_hotness[fn_id as usize] = hc - 1;
                     None
                 } else {
@@ -514,7 +548,7 @@ pub unsafe extern "C" fn ibex_jit_deopt_to_interp_with_reason(
 /// - If a handler covers `throw_pc`: stores `vm->exception` into `fp->regs[h.exc_reg]`, resets
 ///   `vm->status = DISPATCH_OK`, and resumes `fp` in `dispatch.c` at `h.handler_pc`!
 #[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
+#[cfg_attr(feature = "ssa-abi", unsafe(no_mangle))]
 pub unsafe extern "C" fn ibex_jit_throw_to_interp(
     state: *mut VmState,
     fp: *mut CallFrame,
@@ -569,18 +603,14 @@ pub unsafe extern "C" fn ibex_jit_throw_to_interp(
     status
 }
 
-/// Cold runtime JIT hotness trigger called from `dispatch.c` when a function's `u16` hotness
-/// counter reaches zero (`#ifdef IBEX_JIT` only).
+/// Dispatch calls this hook when a function’s JIT hotness counter reaches zero.
 ///
 /// Never throws or mutates `fp->regs`; returns the newly compiled `IbexAotFn` or `NULL` (in which
 /// case `dispatch.c` continues interpreting and retires the probe unless the hook rearmed it).
 #[cfg(feature = "jit")]
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibex_slow_jit_compile(
-    state: *mut VmState,
-    fn_id: u32,
-) -> Option<IbexAotFn> {
+pub unsafe extern "C" fn ibex_slow_jit_compile(state: *mut VmState, fn_id: u32) -> Option<IbexAotFn> {
     let mut vm_guard = unsafe { crate::slow::vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     let mod_id = vm.active_module;
@@ -749,6 +779,12 @@ unsafe extern "C" {
         dst: u8,
         out_ret: *mut u64,
     ) -> i32;
+    #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+    fn ibex_jit_compact_call_site(
+        vm: *mut VmState, fp: *mut CallFrame, fm: *mut crate::abi::FuncExecMeta,
+        site: u64, out_ret: *mut u64, cv: u64, tv: u64, args: *const u64,
+    ) -> i32;
+    #[cfg(not(all(feature = "jit", target_arch = "aarch64", target_os = "macos")))]
     fn ibex_jit_compact_call_noleaf(
         vm: *mut VmState,
         fp: *mut CallFrame,
@@ -762,6 +798,11 @@ unsafe extern "C" {
         dst: u8,
         out_ret: *mut u64,
     ) -> i32;
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    fn ibex_jit_pair_site(vm: *mut VmState, fp: *mut CallFrame, fm: *mut crate::abi::FuncExecMeta,
+        site: u64, out: *mut u64, cv: u64, first: u64, second: u64) -> i32;
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    fn ibex_aot_try_new_object_buf(vm: *mut VmState, cage: *mut u8, tid: u32, out: *mut u64) -> i32;
     fn ibex_jit_compact_construct(
         vm: *mut VmState,
         fp: *mut CallFrame,
@@ -833,32 +874,6 @@ unsafe extern "C" {
         start: u32,
         out_val: *mut u64,
     ) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_try_iter_open_fast(vm: *mut VmState, cage: *mut u8, src: u64, out_iter: *mut u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_try_iter_close_fast(vm: *const VmState, cage: *const u8, iter: u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_filter_keys(vm: *mut VmState, regs: *mut u64, inputs: u64, outputs: u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_compare_prefix(vm: *mut VmState, regs: *mut u64, args: u64) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_coll_lookup(
-        vm: *mut VmState,
-        cage: *mut u8,
-        recv: u64,
-        args: *const u64,
-        bid_argc: u32,
-        out: *mut u64,
-    ) -> i32;
-    #[cfg(feature = "jit")]
-    fn ibex_jit_append_strings(
-        vm: *mut VmState,
-        cage: *mut u8,
-        acc: u64,
-        slots: *const u32,
-        out: *mut u64,
-        count: u32,
-    ) -> u32;
     fn ibex_try_iter_next_raw(
         vm: *mut VmState,
         cage: *mut u8,
@@ -942,6 +957,16 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+// @ref LLP 0029#35-realistic-compilation-cap--strict-0-b-feature-gate — the table
+// would keep every compiled exit reachable in an interpreter-only shared library.
+pub(crate) fn initial_helper_table() -> *const *const core::ffi::c_void {
+    if cfg!(feature = "ssa-abi") {
+        jit_helper_table()
+    } else {
+        core::ptr::null()
+    }
+}
+
 /// Static immutable helper-pointer table bound into `VmState::jit_helpers` so compiled machine
 /// code calls runtime slow paths indirectly via `[vm + OFF_JIT_HELPERS]` (position-independent).
 pub fn jit_helper_table() -> *const *const core::ffi::c_void {
@@ -995,6 +1020,9 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_aot_compact_get_by_val as *const core::ffi::c_void),
         SyncPtr(ibex_aot_compact_put_by_val as *const core::ffi::c_void),
         SyncPtr(ibex_jit_compact_call_reg_noleaf as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_arch = "aarch64", target_os = "macos"))]
+        SyncPtr(ibex_jit_compact_call_site as *const core::ffi::c_void),
+        #[cfg(not(all(feature = "jit", target_arch = "aarch64", target_os = "macos")))]
         SyncPtr(ibex_jit_compact_call_noleaf as *const core::ffi::c_void),
         SyncPtr(ibex_jit_compact_construct as *const core::ffi::c_void),
         SyncPtr(ibex_try_call_native_fast as *const core::ffi::c_void),
@@ -1013,17 +1041,17 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         #[cfg(feature = "jit")]
         SyncPtr(ibex_jit_deopt_to_interp_with_reason as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_try_iter_open_fast as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_try_iter_open_fast as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_try_iter_close_fast as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_try_iter_close_fast as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_filter_keys as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_filter_keys as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_compare_prefix as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_compare_prefix as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_coll_lookup as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_coll_lookup as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
-        SyncPtr(ibex_jit_append_strings as *const core::ffi::c_void),
+        SyncPtr(scans::ibex_jit_append_strings as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
         SyncPtr(ibex_try_await_promise_pending_fast as *const core::ffi::c_void),
         #[cfg(feature = "jit")]
@@ -1051,6 +1079,30 @@ pub fn jit_helper_table() -> *const *const core::ffi::c_void {
         SyncPtr(ibex_aot_paid_continue as *const core::ffi::c_void),
         #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
         SyncPtr(ibex_aot_store_slot as *const core::ffi::c_void),
+        #[cfg(feature = "jit")]
+        SyncPtr(string_fold::run as *const core::ffi::c_void),
+        #[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+        SyncPtr(slow::try_inline_charge as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(tree::run as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(ibex_jit_pair_site as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(ibex_aot_try_new_object_buf as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_append_method as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_nullish_scan as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(string_fold::ascii_scan as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(string_fold::byte_string as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(byte_reader::read as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_rest_index as *const core::ffi::c_void),
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        SyncPtr(scans::ibex_jit_record_compare as *const core::ffi::c_void),
     ];
     TABLE.as_ptr() as *const *const core::ffi::c_void
 }
@@ -1088,6 +1140,8 @@ pub fn ensure_jit_root_stack(vm: &mut Vm) {
             vec![Value::UNDEFINED; DEFAULT_JIT_ROOT_STACK_LEN].into_boxed_slice();
         let base = stack.as_mut_ptr() as *mut u64;
         let end = unsafe { base.add(stack.len()) };
+        // An embedder can also enter the SSA runtime explicitly through the Rust API.
+        vm.state.jit_helpers = jit_helper_table();
         vm.state.jit_root_sp = base;
         vm.state.jit_root_end = end;
         vm.roots.jit_root_stack = stack;
@@ -1348,9 +1402,8 @@ fn string_ctor_decimal_matches_vm_and_retries_before_allocating() {
     small.state.jit_stubs = core::ptr::null();
 }
 
-/// Visit a live normal JIT entry on the VM thread. The callback's first value
-/// is the entry for this invocation. Its second value requests publication
-/// of that entry for later calls.
+/// Visit a live JIT entry on the VM thread. The callback returns the entry
+/// to invoke and whether to publish it for later calls.
 ///
 /// # Safety
 /// `state` belongs to the executing VM. The callback may publish immutable

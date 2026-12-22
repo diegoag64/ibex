@@ -11,6 +11,7 @@ pub(crate) enum Ast {
     Lit(u16),
     Dot,
     Class(CharClass),
+    Strings(crate::regexp::StringSet),
     Digit(bool),
     Word(bool),
     Space(bool),
@@ -429,6 +430,11 @@ impl Parser {
             c if c == b'B' as u16 => Ok(Ast::WordBoundary(true)),
             c if c == b'p' as u16 || c == b'P' as u16 => {
                 if self.unicode() || self.peek() == Some(b'{' as u16) {
+                    if self.flags & crate::regexp::FLAG_V != 0
+                        && let Some(strings) = self.string_property(c == b'P' as u16)?
+                    {
+                        return Ok(strings.into_ast());
+                    }
                     let (prop, neg) = self.parse_unicode_property(c == b'P' as u16)?;
                     let mut cc = CharClass::new(false);
                     cc.unicode_props.push((prop, neg));

@@ -2,6 +2,7 @@
 //! a leaf when all nested calls end in checked integer or indexed writes.
 //! On a miss, finish the wrapper frame and enter it normally.
 use super::*;
+use crate::arch::forward::indexed::{inline, null_path};
 mod alternate;
 pub(in crate::arch) mod masks;
 mod transfer;
@@ -44,13 +45,6 @@ struct Take {
     update: Plan,
 }
 
-fn inline(s: &FeedbackSnapshot, shape: u32, ic: u8) -> Option<u16> {
-    let IcHint::MonoOwnInline { shape_id, slot } = *s.ic_hints.get(&ic)? else {
-        return None;
-    };
-    (shape == shape_id && slot != u16::MAX).then_some(slot)
-}
-
 fn method(s: &FeedbackSnapshot, module: u32, epoch: u32, ic: u8) -> Option<(u32, Method)> {
     let IcHint::ProtoJsMethod {
         recv_shape_id,
@@ -71,20 +65,6 @@ fn method(s: &FeedbackSnapshot, module: u32, epoch: u32, ic: u8) -> Option<(u32,
 
 // Both arms start with the live registers from the nullish test.
 // Follow only forward edges so no backedge tick is missed.
-fn null_path(body: &[DecodedInst], value: u8) -> Option<(&[DecodedInst], &[DecodedInst])> {
-    let (branch, rest) = body.split_first()?;
-    let (cond, target, jump) = match branch.op {
-        Op::JNullish { cond, target } => (cond, target, true),
-        Op::JNotNullish { cond, target } => (cond, target, false),
-        _ => return None,
-    };
-    if cond != value {
-        return None;
-    }
-    let taken = &rest[rest.iter().position(|i| i.pc == target)?..];
-    Some(if jump { (taken, rest) } else { (rest, taken) })
-}
-
 pub(in crate::arch) fn select(
     vm: &Vm,
     module: u32,
@@ -328,66 +308,10 @@ impl Clear {
         shape: u32,
         test: u16,
     ) -> Option<Self> {
-        let [read, null, write, base, call, ret, ..] = code else {
-            return None;
-        };
-        let Op::GetById {
-            obj, dst: item, ic, ..
-        } = read.op
-        else {
-            return None;
-        };
-        let Op::LoadNull(literal) = null.op else {
-            return None;
-        };
-        let Op::PutById {
-            obj: target,
-            val,
-            ic: store,
-            ..
-        } = write.op
-        else {
-            return None;
-        };
-        let Op::GetById {
-            obj: owner,
-            dst,
-            ic: field,
-            ..
-        } = base.op
-        else {
-            return None;
-        };
-        let Op::CallProp1 {
-            obj: recv,
-            dst: out,
-            a0,
-            ic: site,
-            ..
-        } = call.op
-        else {
-            return None;
-        };
-        let base = inline(feedback, shape, field)?;
-        if [obj, target, owner] != [this; 3]
-            || item == this
-            || item == dst
-            || [this, item].contains(&literal)
-            || val != literal
-            || recv != dst
-            || a0 != item
-            || ret.op != Op::Ret(out)
-            || inline(feedback, shape, ic)? != test
-            || inline(feedback, shape, store)? != test
-            || base == test
-        {
-            return None;
-        }
-        Some(Self {
-            base,
-            site,
-            link: None,
-        })
+        let (base, site) = crate::arch::forward::indexed::clear_literal(
+            code, feedback, this, shape, test,
+        )?;
+        Some(Self { base, site, link: None })
     }
 
     fn select(

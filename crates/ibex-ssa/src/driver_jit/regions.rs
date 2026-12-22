@@ -29,12 +29,43 @@ pub(super) fn try_loop_region(
         let meta = view.function_meta(id)?;
         let special =
             ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_ASYNC | ibex_bc::FUNC_FLAG_GENERATOR;
-        if meta.exc_count != 0 || meta.flags & special != 0 || m.funcs[index].code.is_null() {
+        if meta.flags & special != 0 || m.funcs[index].code.is_null() {
             return None;
         }
-        let regions = crate::arch::regexp_scan::select(code, sampled_pc, view, |scan| {
-            crate::arch::aarch64::regexp::emit(id, scan)
-        })?;
+        #[cfg(target_os = "macos")]
+        if crate::arch::leaf::ordinary_frame(&meta)
+            && let Some(region) = crate::arch::aarch64::regexp::compare_records(id, &view, code)
+        {
+            return publish_regions(vm, module, id, vec![Some(region), None], started);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(scan) =
+            sampled_pc.and_then(|pc| crate::arch::aarch64::regexp::key_filter(id, code, pc))
+        {
+            let prefix = crate::arch::aarch64::regexp::prefix(id, code);
+            return publish_regions(vm, module, id, vec![prefix, Some(scan)], started);
+        }
+        #[cfg(target_os = "macos")]
+        if crate::arch::leaf::ordinary_frame(&meta)
+            && let Some(pc) = sampled_pc
+            && let Some(scan) = crate::arch::aarch64::regexp::append(vm, module, id, code, pc)
+        {
+            return publish_regions(vm, module, id, vec![None, Some(scan)], started);
+        }
+        // @ref LLP 0032.003#2.3 — nullish scans and numeric record filters.
+        #[cfg(target_os = "macos")]
+        if let Some(regions) =
+            crate::arch::aarch64::filter::array_regions(vm, module, id, code, sampled_pc)
+        {
+            return publish_regions(vm, module, id, regions, started);
+        }
+        let regions = crate::arch::regexp_scan::select(
+            code,
+            sampled_pc,
+            view,
+            meta.exc_count == 0,
+            |scan| crate::arch::aarch64::regexp::emit(id, scan),
+        )?;
         publish_regions(vm, module, id, regions, started)
     }
     #[cfg(target_arch = "x86_64")]

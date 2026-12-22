@@ -197,6 +197,14 @@ impl Vm {
             self.state.parent_warm.fill(0);
         }
 
+        // @ref LLP 0007.004#2.2 — module and shape IDs can acquire new
+        // meanings on rewind. Drop maps even when the bytecode is reused.
+        // Reconcile all auxiliary bytes below against the restored heap.
+        #[cfg(ibex_direct_dispatch)]
+        {
+            self.state.dispatch_window = [0; 3];
+            self.dispatch_map_bytes = 0;
+        }
         if can_reuse_modules {
             if self.modules.len() > tmpl.modules.len() {
                 self.modules.truncate(tmpl.modules.len());
@@ -214,6 +222,10 @@ impl Vm {
             let old_end = old_start.saturating_add(tmpl.old_bytes.len() as u32);
             for (mid, tm) in tmpl.modules.iter().enumerate() {
                 let m = &mut self.modules[mid];
+                #[cfg(ibex_direct_dispatch)]
+                {
+                    m.dispatch_map = Default::default();
+                }
                 // Keep any functions verified during earlier turns on the same immutable Arc<[u8]>;
                 // selectively prune reclaimed-shape PICs on O(Δ) rewind so SYNTH_SHAPE_* and
                 // template-shape PICs stay hot across resets!
@@ -316,7 +328,6 @@ impl Vm {
             for tm in &tmpl.modules {
                 let nf = tm.func_metas.len();
                 let base_ptr = tm.bytes.as_ptr();
-                let consts_ptr = tm.consts.as_ptr();
                 let mut funcs = Vec::with_capacity(nf);
                 let mut ics_storage = Vec::with_capacity(nf);
                 let mut verified = Vec::with_capacity(nf);
@@ -336,7 +347,7 @@ impl Vm {
                     funcs.push(FuncExecMeta {
                         code,
                         ics: ics_ptr,
-                        consts: consts_ptr,
+                        loop_operands: [0; size_of::<usize>()],
                         aot_fn: tm.aot_fns[i],
                         num_regs: meta.num_regs,
                         num_params: meta.num_params,
@@ -394,6 +405,8 @@ impl Vm {
                 self.roots.mod_strings.push(tm.mod_strings.clone());
                 self.roots.obj_tmpl_slots.push(obj_slots);
                 self.modules.push(LoadedModule {
+                    #[cfg(ibex_direct_dispatch)]
+                    dispatch_map: Default::default(),
                     #[cfg(feature = "host-source-text")]
                     source_files: Vec::new(),
                     bytes: Arc::clone(&tm.bytes),
@@ -427,8 +440,7 @@ impl Vm {
                     jit_param_poly2: vec![Vec::new(); nf].into_boxed_slice(),
                     #[cfg(feature = "jit")]
                     jit_osr_fns: Vec::new(),
-                    #[cfg(feature = "jit")]
-                    jit_reads: None,
+                    native_reads: None,
                     #[cfg(feature = "jit")]
                     batch_sample: Default::default(),
                     #[cfg(feature = "jit")]
@@ -486,6 +498,7 @@ impl Vm {
         {
             let Vm {
                 heap: _heap_restored,
+                aot_serial,
                 roots,
                 shapes: _shapes_restored,
                 wk: _wk_restored,
@@ -573,6 +586,8 @@ impl Vm {
                 unhandled_rejections_overflow,
                 console_state,
                 kernel_aux_charged_bytes,
+                #[cfg(ibex_direct_dispatch)]
+                dispatch_map_bytes: _dispatch_map_bytes_cleared,
                 last_major_live_callbacks,
                 last_major_live_dict_shapes,
                 callback_gc_threshold: _callback_gc_threshold_preserved,
@@ -638,6 +653,7 @@ impl Vm {
                 jit_root_stack,
                 jit_root_active_len,
                 jit_handles,
+                active_coll_cursors,
             } = roots;
 
             *active_frames = 0;
@@ -646,6 +662,7 @@ impl Vm {
             jit_handles.clear();
             #[cfg(feature = "host-source-text")]
             { *explicit_gc = None; }
+            active_coll_cursors.clear();
             handles.clear();
             if handles.capacity() > 256 {
                 handles.shrink_to(64);
@@ -709,6 +726,8 @@ impl Vm {
             *slow_new_obj_cnt = 0;
             *slow_call_cnt = 0;
             *slow_budget_cnt = 0;
+            // The restored shape table may reuse ids that typed AOT code has learned.
+            *aot_serial = crate::aot_typed_rt::next_serial();
             *pause_pending = false;
             *nested_overdraw_used = 0;
             *nested_rust_depth = 0;
@@ -796,6 +815,9 @@ impl Vm {
         #[cfg(feature = "jit")]
         {
             self.state.jit_depth = 0;
+        }
+        #[cfg(any(feature = "jit", target_arch = "aarch64"))]
+        {
             self.state.map_key_slot = 0;
         }
         self.state.proto_mutation_epoch = self.shapes.proto_mutation_epoch;
@@ -854,6 +876,11 @@ impl Vm {
         self.state.proto_mutation_epoch = self.shapes.proto_mutation_epoch;
     }
 
+    pub(crate) fn clear_proxy_handlers(&mut self) {
+        self.state.proxy_get_shapes = [0; 4];
+        self.state.proxy_set_shapes = [0; 4];
+    }
+
     /// Clear only the dynamic caches dirtied since the last clear (`LLP 0007.003` §2.3).
     #[inline]
     pub(crate) fn clear_dirty_caches(&mut self) {
@@ -861,8 +888,7 @@ impl Vm {
         if dirty != 0 {
             self.caches.clear_dirty_tables(dirty);
             if dirty & 64 != 0 {
-                self.state.proxy_get_shapes = [0; 4];
-                self.state.proxy_set_shapes = [0; 4];
+                self.clear_proxy_handlers();
             }
         }
         self.has_nursery_pic_holders.set(false);
@@ -898,7 +924,12 @@ impl crate::abi::VmCaches {
             self.instanceof_cache.fill(crate::abi::InstanceOfEntry::default());
         }
         if dirty & 4096 != 0 {
+            self.json_layout = Default::default();
             self.json_pred.fill(crate::abi::JsonKeyPredEntry::default());
+        }
+        #[cfg(not(feature = "jit"))]
+        if dirty & crate::abi::ByteSlot::DIRTY != 0 {
+            self.byte_slots.fill(core::cell::Cell::new(crate::abi::ByteSlot::default()));
         }
         if dirty & crate::abi::JsonPair::DIRTY != 0 {
             self.json_pairs.fill(core::cell::Cell::new(crate::abi::JsonPair::EMPTY));
@@ -975,6 +1006,12 @@ fn epoch_and_template_reset_clear_sparse_and_dense_lookups() {
             }
             vm.note_lookup_write(16, 255, 1023);
             vm.caches.mega_put[1023].shape_id = 255;
+            #[cfg(not(feature = "jit"))]
+            {
+                use crate::abi::ByteSlot;
+                vm.caches.byte_slots[127].set(ByteSlot { epoch: 1, shape: 23, slot: 7 });
+                vm.caches_dirty |= ByteSlot::DIRTY;
+            }
             if reset {
                 vm.reset_from_template(&template).unwrap();
             } else {
@@ -985,6 +1022,8 @@ fn epoch_and_template_reset_clear_sparse_and_dense_lookups() {
             assert!(vm.caches.by_val_put.iter().all(|e| e.shape_id == 0));
             assert!(vm.caches.mega_get.iter().all(|e| e.shape_id == 0));
             assert!(vm.caches.mega_put.iter().all(|e| e.shape_id == 0));
+            #[cfg(not(feature = "jit"))]
+            assert_eq!(vm.caches.byte_slots[127].get().shape, 0);
             assert_eq!(vm.caches.lookup_blocks, [0; 128]);
             assert_eq!(vm.caches_dirty, 0);
         }

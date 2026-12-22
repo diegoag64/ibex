@@ -614,3 +614,77 @@ d.run(() => Promise.reject(new Error('rejected')));
         "rejected false false",
     );
 }
+
+// @ref LLP 0019.003#4-scheduling — async tracking can start partway
+// through a batch. Report each throw once, in the originating context.
+#[test]
+fn mixed_ticks_keep_the_receiver_arguments_and_throw_context() {
+    check(
+        "mixed.cjs",
+        r#"'use strict';
+const log = [];
+const {AsyncLocalStorage} = require('node:async_hooks');
+let storage;
+process.on('uncaughtException',e=>log.push(e.message,storage?.getStore() || 'root'));
+process.nextTick(function() {
+  log.push(this===undefined,arguments.length);
+  process.nextTick(()=>log.push('nested'));
+  throw Error('plain');
+});
+process.nextTick(function(x,y) {log.push(this===undefined,x,y)},'with','args');
+process.nextTick((a,b)=>{ throw Error(a+b); },'with','args');
+storage = new AsyncLocalStorage();
+storage.run('inside',()=>process.nextTick(()=>{throw Error('captured')}));
+process.nextTick(()=>log.push('last'));
+Promise.resolve().then(()=>console.log(log.join(' ')));
+"#,
+        &[],
+        &[],
+        0,
+        "true 0 plain root true with args withargs root captured inside last nested",
+    );
+}
+
+// @ref LLP 0019.003#4-scheduling — streams must see nextTick replacement
+// and the transition to tracked ticks between end and close.
+#[test]
+fn stream_ticks_honor_replacement_and_late_tracking() {
+    check(
+        "stream-ticks.cjs",
+        r#"'use strict';
+const assert = require('node:assert/strict');
+const {Readable} = require('node:stream');
+const {AsyncLocalStorage,executionAsyncResource} = require('node:async_hooks');
+const stream = new Readable({read(){}});
+const original = process.nextTick;
+let store, observed = 0;
+const trace = [];
+stream.on('end',()=>{
+  trace.push('end');
+  store = new AsyncLocalStorage();
+  store.enterWith('inside end');
+});
+stream.on('close',()=>{
+  trace.push('close');
+  assert.equal(store.getStore(),'inside end');
+  assert.equal(typeof executionAsyncResource().callback,'function');
+  console.log(trace.join('/'));
+});
+process.nextTick = function(fn,...args) {
+  assert.equal(this,process);
+  observed++;
+  return original.call(this,fn,...args);
+};
+stream.resume();
+assert.ok(observed>0);
+const scheduled = observed;
+stream.push(null);
+assert.ok(observed>scheduled);
+process.nextTick = original;
+"#,
+        &[],
+        &[],
+        0,
+        "end/close",
+    );
+}

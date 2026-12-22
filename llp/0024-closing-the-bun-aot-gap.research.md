@@ -151,3 +151,186 @@ Following the 4-seat panel's #1 requirement, we benchmarked all 10 real-world ap
 - **Tier 1 (16 `.ibx.ts` kernels):** `audio-biquad-fft --emit-c` `412 ms` → `41.9 ms` (`9.8×`), `--bundle` `711.2 ms` → `278.6 ms` (`-60.8%`), `k5-pool-map-churn` `-31.5%`, `spatial-hash-broadphase` `-20.5%`, 16-kernel compile geomean `199.6 ms` → `179.3 ms`; warm runtime geomean **`1.73×` faster than `bun-aot`** (14/16 faster or tied, 16/16 faster cold start).
 - **Tier 2 (21 canonical JS workloads):** `m-alloc-concat` AOT `11.63` → `8.75 ms` (`-24.8%`), `j4-schema` AOT `3.77` → `2.83 ms` (`-24.9%`) / interp `3.78` → `3.07 ms` (`-18.8%`), `m-alloc-obj4` AOT `7.48` → `5.70 ms` (`-23.8%`), `j3-json-1m` AOT `1.85` → `1.46 ms` (`-21.1%`), `m-alloc-arr4` AOT `6.82` → `5.87 ms` (`-13.9%`) / interp `11.90` → `9.94 ms` (`-16.5%`). `ibex3` sweeps pinned Hermes **21/21**; `ibex3-aot` beats `bun-aot` on **13/21** workloads with `3–5×` lower RSS and `22×` smaller binary (`2.61 MiB` vs `59.02 MiB`).
 - **Tier 3 (10 real-world apps):** `search-etl-minisearch` `[Symbol.iterator]` dropped from `32.4%` (`9,426` hits) to **`0%`** (total profiler samples `29,094` → `2,940`, `9.9×` reduction), cutting `ibex3` wall `69.9` → `63.4 ms` (`63` → `56 ms` exec) and `aot-full` `55.9` → `52.1 ms` (`50` → `46 ms` exec). Shared runtime helpers (`0024.003` §2.1) reduced 10-app `(other .text)` by **`-74.3%`** on `auto@128` (`102.1` → `26.2 KiB`) and **`-72.6%`** on `pgo@128` (`71.7` → `19.7 KiB`), increasing packed functions on 5/10 apps (`3.03 MiB` avg binary vs `59.55 MiB` `bun-aot`, `12.2 MiB` avg RSS vs `43.0 MiB` `bun-aot`). `0024.003` §2.2 (`use_inline_hot_paths` on `frame_backed`) was ablated and dropped after regressing packing (`5/132` → `2/132` on `search-etl-minisearch`) and full compile time (`392 s` → `455 s`).
+
+---
+
+## 11. Typed tier (2026-12-12)
+
+Ordinary AOT compiles each function alone. Every call builds a frame and every property access checks a cache. The typed tier compiles a call tree as C functions that call each other directly, with registers in C locals and fields at fixed offsets. It covers prototype methods, global functions assigned once and nested closures. It is built from the script alone, without running it.
+
+`closed_world.rs` finds the classes of the script: constructors, their fields in slot order and their methods. It then propagates the classes that can reach each field, parameter, return value and global. These sets are predictions. They only choose which checks to emit.
+
+### 11.1 Entry
+
+Loops of ordinary code stay as they are, because even one extra compare in a small loop changes its time noticeably. A function enters its graph only where it starts, and only after a sample suggests that the entry will pay. The initializer word of `FuncExecMeta`, unused outside module initializers, holds that state. A refill of fuel at one of the function's own loops marks it. Functions that call themselves or an unknown target can use up a slice without a refill in their own frame, so roots of that kind that are not methods also try the graph on their eighth call, even when the calls are short. A failed guard makes the function wait for 16 more refills or 1,024 calls, and so do runs that on average are too short to pay for the entry checks. An entry counts as 28 units of fuel: small programs win its time back after 10 to 33. A function may owe the price of eight entries and bank the work of one slice, so a recursion that does most of its work in a few long runs stays in the graph between its short ones. An entry that repeats the full check of all witnesses owes that time as well, and any wait that follows such a check is longer, up to 1,024 refills or 65,534 calls. The check repeats at every entry until the first minor collection moves the global object out of the nursery, and whenever two VMs take turns. One wrong guess costs a function the same wait, although 1,024 calls can be much less work than 16 refills: an exit builds frames and resumes in the middle of ordinary code, and what it met is likely to come back. All paths have the same effects, fuel and stack limit, so this state changes only speed.
+
+A function with a loop that ordinary AOT already replaces, such as a counted, affine or record loop, keeps that loop and gets no graph. One exception is a single loop that fills an array parameter. Other typed functions may call it for a tagged array of at most 1024 elements.
+
+The first entry checks every global, class and method that the graph relies on and records each word it read as a witness. Later entries compare the witnesses of their own call tree, after checking that no prototype changed and no major collection ran. A minor collection can give another object an address in the nursery, so a witness counts only once neither its place nor the object it holds lives there. The learned state is static C data. It belongs to one VM and one module instance at a time. Another VM, or the same VM after a reset, starts over, and a thread that finds the state in use runs ordinary code.
+
+A profiler, a deadline, an interrupt or a preemption check needs exact positions. The graph is not entered while one is active.
+
+### 11.2 Classes and allocation
+
+The first instance of a class supplies its layout: a plain object with exactly the expected writable inline fields. Objects that are prototypes, frozen, in dictionary mode or with an unknown own property never match, so an own property cannot hide a method and a store cannot replace one. A check covers at most four classes. Two classes that share one prototype are told apart by nothing, so neither enters the graph then. Among classes that a check already allowed, the shape decides and not the whole header, because instances of one class can differ in inline capacity. A class whose instances add fields later has a family of shapes, learned from the shape table as they are met.
+
+`new C(...)` with a straight-line constructor allocates in the nursery with the final shape. Every field that the constructor sets must be free of setters and read-only properties on the whole prototype chain. A full nursery leaves the graph at the `new`, and so does every allocation under GC stress, so that the collections happen in ordinary code. Typed registers hold raw slots, so one number box can have several owners, and a module with a graph never updates boxes in place ([LLP 0031.020](./0031.020-record-number-storage.rfc.md#revised-ownership-boundary)).
+
+Field reads are reused until a store or a call that can write the same name. Each call carries the names that its callees can write. An indirect call can write any name that the graph writes. A store after which ordinary code may repack an array as numbers leaves the graph.
+
+### 11.3 Lean and general copies
+
+Each function is emitted twice. The lean copy compares only small integers inline, which lets Clang inline it. The general copy handles every number, string and object. A root starts lean and changes to the general tree at the first comparison that the lean code cannot decide. In the general copy, a function of up to 128 instructions that calls itself is inlined once into itself. Each level still counts as a frame.
+
+### 11.4 Certified graphs
+
+A root method without parameters that allocates nothing, calls no closure and reads no mutable global can get a third copy without shape checks or write barriers. On Richards this copy saves about 40% of the time.
+
+`typed_cert.rs` infers one type for every field, parameter and return value that the call tree uses. At entry, a walk over at most 64 reachable objects checks every field, every array, with one element class for each array, and that all objects are in the same generation. An object in a place without a type fails the walk, because nobody checked its fields. If the walk fails, the guarded copy runs.
+
+The inference only proposes. The emitter proves again that each value fits the type of the field, parameter or result it goes to. While the copy has typed arrays, it stores into those only, since any other array could be one of them under a second name. One value without a proof drops the certificate.
+
+### 11.5 Closures and arguments
+
+A call through a cell may have a predicted target. The call compares the closure, module, function and argument count. Another live target goes through a checked dispatch, and a target outside the graph leaves at the call. Until a closure captures a cell, only its own activation can read it, so its value stays in a C local and is written to the cell at the capture or on exit.
+
+A rest array or `arguments` that only serves `.length` and element reads stays on the C stack, for at most 16 arguments that also fit the frame. For `arguments`, ordinary code must have built the shape of that length first, and `Array.prototype.values` must be a plain property. An exit builds one array for all live aliases after rooting all values.
+
+### 11.6 Exits
+
+A failed check writes the live registers into the frame that ordinary code would have, with the position of the failing instruction. Callers write their frames with the position after the call. Nothing is undone, because completed stores and fuel charges are final. Each function of the graph has a cold copy of its ordinary code that can start at any of those positions. The frames finish there, innermost first, at the native depth they have in ordinary AOT. At its first back edge a cold copy moves on to a second copy, which has the ordinary caches and starts at loop headers. A pause for fuel leaves the same frames for the next slice.
+
+The stack limit counts every activation, also a closure that calls itself last, so `RangeError` comes at the same call as in ordinary code. Only calls that can recurse check the limit, and they leave room for the longest chain of other calls. An earlier version turned such calls into jumps and missed the limit.
+
+### 11.7 Compile time
+
+The graph is limited by C text: 30,000 bytes plus half of the module's ordinary C, not counting the first 3,200 bytes of each function. A body counts twice for its two copies, however many roots share it, and a copy that starts at loop headers counts 1.7 times. An indirect call reaches only the functions that are in the graph for another reason: adding every function it might reach put 273 of them behind four roots of a React bundle, 8.5% of its C. A root whose only calls are such calls gets no graph, since it would leave at nearly every one. Some scripts with 200 or more global functions refuse every entry for a reason not yet known, for example one with two classes of four methods and 200 small functions. They still pay for compiling the graph. The roots with more callees come first, then those with indirect calls, then module order, and a function that is left out runs as ordinary code. A build with several C files compiles the graph in one of them. Reports do not emit graphs.
+
+## 12. Calls, captures and property access in ordinary code (2026-12-18)
+
+On application code such as a React list, server rendering and an HTTP router, most time of ordinary AOT code went to the cost of simple operations: entering a function, copying its captured values and reading named properties. These changes make those operations cheaper for every function. They need no types and assume nothing about the program.
+
+### 12.1 Register entries
+
+Every compiled function has a body that Clang inlines into one `_run` function, and two ways in. The runtime calls the plain entry with a frame that is ready. Compiled code calls the `_reg` entry with the closure, `this` and up to four arguments in registers, and gets the value and the status back in registers. The caller writes the half of the next frame that describes the return: destination, argument count, saved PC, registers and caches. The callee writes the rest, because it knows its own register count. The frames array has one spare record, so the caller may write before the callee checks the limit.
+
+A table of register entries per module, indexed by function id, replaces the load of `aot_fn` at a call site. The site checks that the value is a closure of the current module. A missing entry, as for natives, proxies, class constructors, interpreted functions and other modules, goes through `ibex_aot_reg_slow`, which has the same signature. The entry itself goes there when the stack, the depth or the fuel does not allow a direct start. Frames, fuel and the depth limit are the same as before. A frame has at least four registers, so a program of very small functions can fill the register stack up to three slots per call earlier.
+
+The table is fixed when the module is built. A host that leaves `aot_fn` empty for a function keeps the runtime from entering its native code, but compiled callers still call it directly.
+
+Calls with more than four arguments keep the older path.
+
+Calls from compiled code through `map`, `some`, `call` and similar natives used to lose their fast path after 64 nested native frames. React server rendering nests deeper than that and gains 7 to 8% from keeping the fast path up to the limit of 256, which applies to every compiled call. Results, fuel and the depth of the `RangeError` do not change. On macOS ARM64 254 levels of `map` and `call` fit in a native stack of 192 KB, as before.
+
+### 12.2 Captures are read where they are used
+
+A function used to copy all its captured values to registers at entry. On the React list 84% of them were never read on the path that ran. A capture slot does not change after its closure is created, so a register that holds one capture for the whole function can be read from the closure at each use. It then needs no spills or reloads. Only cells and objects are decoded in place, because a function can read its captures in hundreds of places.
+
+A register qualifies if its only definition is a capture load in the entry block, and neither a loop nor a call that takes its arguments from the frame reads it. Before the interpreter takes over a frame, for a fuel pause or a call that it has to finish, the skipped captures are written to the frame. Async functions and generators keep the copy at entry, and so do the copies of a function that resume after a graph exit.
+
+### 12.3 Property access
+
+The first cache entry of a read or a write of an own inline slot is checked with one 64-bit comparison of the shape, the entry kind and the cell kind. Large functions now have this check inline, with the store and the other cases in shared helpers. On Apple ARM64 those helpers preserve most registers, so a rare call does not make its caller save every live value. Other targets use the normal convention, because the runtime library may come from another compiler there.
+
+A read such as `exports[key]` that finds a getter in the cache calls the getter directly instead of entering the runtime. Such a getter call is free of fuel, as in the interpreter. With limited fuel the read stays in the runtime, so a fuel slice never ends inside the getter. Without a limit an interrupt can still pause the program there, as it can in a getter behind `o.x`.
+
+## 13. Where specialization paid off in five application studies (2026-12-22)
+
+The strongest result came from keeping a group of typed-array operations
+and calls together while preserving a way to resume the original code.
+The [addition-order fix](0004-aot-native-compilation.rfc.md#ordered-typed-reductions)
+is implemented. The timing results below describe isolated experiments
+on an Ibex3 C11 development build. They measure opportunities for code
+generation. No benchmark-specific fast paths ship with these results.
+
+### 13.1. Edge legalization in Spatial
+
+Delaunator inserts a point and flips nearby edges until the triangles
+satisfy the Delaunay condition. A hand-lowered insertion loop ran in
+0.83 ms versus 1.31 ms for compiled Bun 1.5.0. The full application
+still took 3.37 times as long as Bun. The smaller `_legalize` helper
+accounts for about 61% of the larger region's instruction savings.
+
+A second experiment kept the guest unchanged and checked callee and
+property identities, frame capacity and all 15 pairs of effective byte
+ranges for the six typed views. Before each write it logged the previous
+word and address, including changes to the edge stack. If a guard failed
+or a guest charge would trigger a poll, it reversed the writes and let the
+original body execute. A successful shortcut never crossed a poll.
+
+**Check a field only on the path that needs it.** Requiring a warm
+`_hullStart` cache entry on entry rejected every call on two alternate
+inputs. The hull repair that reads it was rare enough to leave the
+cache cold. Deferring that check restored the gain on both inputs.
+
+| Whole application vs stock Ibex3 | Original | Alternate | Third |
+|---|---:|---:|---:|
+| Guarded legalization, fewer retired instructions | 27.80% | 26.94% | 26.49% |
+| Guarded legalization, less warm time | 21.92% | 20.55% | 20.34% |
+| Also specialize each RBush comparison, less warm time | 23.05% | 20.46% | 21.54% |
+
+The last row comes from a separate paired comparison. Forcing rollback
+after tentative writes in 163,726 calls preserved output and fuel.
+The complete topology transcript matched Node on 20 cases. All 978
+observed poll events on the original agreed with the control. The
+experiment relies on verified guest code, coherent caches and exclusive
+access between polls. A compiler still has to establish those conditions.
+
+### 13.2. Call targets and the work behind a call
+
+In a synthetic Float64Array sum, one callback was loaded before each
+traversal. Adding an unused fifth function to the table while keeping
+the index in 0–3 made the loop 4.72 times slower on Bun AOT canary
+a4f705de7. Repeating the first function in that slot kept it fast.
+A separate function with an identical body triggered the slowdown.
+Testing the captured callee outside the loop and cloning the loop into
+each known arm recovered the speed. The generic fallback still matters
+when an entry is replaced.
+
+The real RBush workload made 88,561 comparisons in 417 calls to
+`quickselect` per batch. Checking the target at each comparison and
+exposing the guarded property reads and subtraction saved about 1% of
+warm time. Selecting the target just once used 0.24% fewer instructions
+than checking each time but spent 1.31% more cycles on the original.
+The incremental warm saving from the per-use version on top of edge
+legalization was 1.03%, 0.56% and 0.77%. The middle interval included zero.
+
+A separate MessagePack source experiment expanded direct numeric view
+reads inside the decoder. It saved 0.52% of process instructions.
+Expanding header handling alone saved 5.87%. Together they also exposed
+the nested byte read, saving 10.62% on isolated decoding, 10.04% on
+changed records and 4.97% on the full Protocols application in two runs.
+Keep the original method lookup, exception order and position at a
+failed read unless proofs allow removing them.
+
+### 13.3. Allocation and string lifetime
+
+- Passing the captured cell directly into a rooted child frame removed
+  19,210 immediate async closures across 3,600 Hono requests, about
+  171 bytes per request. Two runs saved 0.24–0.25% of instructions
+  without a consistent warm-time gain.
+- Returning parent-backed Latin-1 views starting at nine bytes had no
+  clear timing benefit on Hono, PostCSS, Protocols or MiniSearch.
+  Retaining 15 bytes from each of 200 distinct 49,152-byte strings
+  raised peak footprint from 4.60 to 11.81 MB and exhausted an 8 MiB
+  heap that handled copies. Populating cold ASCII cache entries
+  independently saved 0.92–0.95% of instructions on PostCSS.
+
+### 13.4. Measurement and numerical controls
+
+Fresh processes ran in randomized paired blocks on a shared M1 Max with
+Apple Clang 21 and Node 26.15. The first block was discarded. Guarded
+legalization used ten retained blocks, the combined application twelve,
+and the other primary comparisons twenty. Application warm times use
+medians of the final ten of thirty batches. The separate decoder study
+uses batches 2–30. Instruction counts cover the process. Small timing
+effects on a shared machine warrant replication.
+
+Floating-point cancellation invalidated an apparent 0.026 ms reduction.
+Strict compiler flags alone did not prevent a forced vectorization or
+interleaving hint from changing addition order. Omitting both hints for
+loop-carried arithmetic allowed Clang to vectorize independent operations
+while preserving the sequence of additions. On three programs across 28
+fuel settings, the fix reduced mismatches against Node from 37 to zero
+with all 84 fuel totals unchanged. The regression test is
+`typed_reductions_keep_javascript_addition_order_across_chunks`.

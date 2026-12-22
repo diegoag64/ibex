@@ -295,6 +295,7 @@ export function init(host, handle) {
       this.threadName = null;
       this._port.close();
       this._finishIO?.();
+      this._finishIO = undefined;
       // @ref LLP 0019.003#45-worker-threads — exit listeners can change
       // both the error and the final status before the parent sees them.
       if (error !== undefined && this._failure) {
@@ -307,7 +308,13 @@ export function init(host, handle) {
         if (split) err.name = split[1];
         this.emit("error",err);
       }
-      this.emit("exit",code);
+      // Termination promises listen for exit. Drop user closures only
+      // after delivering that last event, including on a listener throw.
+      try { this.emit("exit",code); }
+      finally {
+        this._failure = undefined;
+        this.removeAllListeners();
+      }
     }
   }
 

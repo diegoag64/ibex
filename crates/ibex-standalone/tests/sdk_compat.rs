@@ -1171,15 +1171,16 @@ fn node_workers_shutdown_and_errors() {
         r#"import {Worker,isMainThread,parentPort,workerData} from "node:worker_threads";
 import assert from "node:assert/strict";
 if (isMainThread) {
-  setTimeout(()=>process.exit(73),10000).unref();
   (async()=>{
     for (const mode of ["explicit","exception","spin","block","idle"]) {
+      const guard = setTimeout(()=>process.exit(73),10000).unref();
       const worker = new Worker(new URL(import.meta.url),{workerData:mode});
       let failure, stopped;
       worker.once("error",err=>{failure=err.message});
       worker.on("message",()=>{stopped=worker.terminate()});
       const code = await new Promise(resolve=>worker.once("exit",resolve));
       if (stopped) assert.equal(await stopped,code);
+      clearTimeout(guard);
       assert.equal(failure,mode==="exception" ? "worker failure" : undefined);
       console.log(mode,code);
     }
@@ -1260,12 +1261,11 @@ console.log(w.isMainThread,typeof w.Worker,typeof SharedArrayBuffer,typeof Atomi
     let out = Command::new(&exe).output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     assert_eq!(out.stdout, b"true undefined undefined undefined\n");
-
     let esm = dir.path().join("worker.mjs");
     std::fs::write(&esm, "import {Worker} from 'worker_threads'; console.log(Worker);").unwrap();
-    let out = builder().arg(&esm).arg("-o").arg(dir.path().join("esm")).output().unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && err.contains("worker_threads") && err.contains("Worker"), "{out:?}");
+    assert!(builder().arg(&esm).arg("-o").arg(&exe).output().unwrap().status.success());
+    let out = Command::new(exe).output().unwrap();
+    assert!(out.status.success() && out.stdout == b"undefined\n", "{out:?}");
 }
 
 // @ref LLP 0019.003#45-worker-threads — repeatedly transfer fresh ports while

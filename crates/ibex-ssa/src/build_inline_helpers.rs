@@ -281,7 +281,7 @@ fn is_nested_proto_callee_supported(
         return matches!(field_result(outer, snap, outer_id),
             Some(DecodedOp::CallProp0 { .. } | DecodedOp::CallProp1 { .. }))
             && meta.flags & (ibex_bc::FUNC_FLAG_CLASS_CTOR | ibex_bc::FUNC_FLAG_GENERATOR | ibex_bc::FUNC_FLAG_ASYNC) == 0
-            && cfg!(target_arch = "x86_64")
+            && cfg!(any(target_arch = "x86_64", all(target_arch = "aarch64", unix, feature = "jit")))
             && std::env::var_os("IBEX_JIT_NO_ARRAY_ACCESSOR").is_none();
     }
     let mut cold_deopt_pc: Option<usize> = None;
@@ -348,7 +348,8 @@ fn is_nested_proto_callee_supported(
                     return false;
                 }
             }
-            DecodedOp::PutById { obj, ic, .. } => {
+            // @ref LLP 0032.003#2.1 — an ARM64 store exit would replay both charged calls.
+            DecodedOp::PutById { obj, ic, .. } if !cfg!(all(feature = "jit", unix, target_arch = "aarch64")) => {
                 match snap.callee_ic_hints.get(&(cfid, ic)) {
                     Some(&IcHint::MonoOwnInline { shape_id, .. }) => {
                         if let Some((prev_r, prev_sh)) = put_target {
@@ -894,7 +895,8 @@ pub(crate) fn is_eligible_cfg_callee(
                 seen_store = true;
                 has_effect_or_branch = true;
             }
-            DecodedOp::PutById { ic, .. } => {
+            // @ref LLP 0032.003#2.1 — keep the store in its own frame on ARM64.
+            DecodedOp::PutById { ic, .. } if !cfg!(all(feature = "jit", unix, target_arch = "aarch64")) => {
                 if !matches!(
                     snap.callee_ic_hints.get(&(cfid, ic)),
                     Some(IcHint::MonoOwnInline { .. } | IcHint::MonoOwnOverflow { .. })
@@ -904,9 +906,7 @@ pub(crate) fn is_eligible_cfg_callee(
                 seen_store = true;
                 has_effect_or_branch = true;
             }
-            DecodedOp::GetById { ic, .. } => {
-                let _ = (ic, snap);
-            }
+            DecodedOp::GetById { .. } => {}
             DecodedOp::GetByVal { .. } | DecodedOp::GetByIdx { .. } => {
                 has_effect_or_branch = true;
             }
@@ -1315,7 +1315,7 @@ fn paired_selectors_guard_the_unseen_branch_of_an_inherited_method() {
     assert_eq!(run(true, true), expected);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
 #[test]
 fn repeated_bounds_recheck_method_and_storage_after_callback() {
     let source = r#"
@@ -1352,7 +1352,7 @@ fn repeated_bounds_recheck_method_and_storage_after_callback() {
     check_collection_case(source, 0, true);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn direct_collection_reads_compare_identity_before_coercion() {
     let source = r#"
@@ -1383,7 +1383,7 @@ fn direct_collection_reads_compare_identity_before_coercion() {
     check_collection_case(source, 1, false);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn nested_collection_methods_replay_accessors_and_charge_both_calls() {
     let src = r#"
@@ -1414,7 +1414,7 @@ fn nested_collection_methods_replay_accessors_and_charge_both_calls() {
     check_collection_case(src, 2, false);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[test]
 fn filtered_method_receivers_preserve_coercion_getters_and_fuel() {
     let source = r#"
@@ -1442,7 +1442,7 @@ fn filtered_method_receivers_preserve_coercion_getters_and_fuel() {
     check_collection_case(source, 0, false);
 }
 
-#[cfg(all(test, feature = "jit", unix, target_arch = "x86_64"))]
+#[cfg(all(test, feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn check_collection_case(src: &str, entries: u8, repeated: bool) {
     use ibex_compile::{CompileOptions, compile_source};
     use ibex_vm::{RunOutcome, Vm, VmConfig};

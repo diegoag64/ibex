@@ -138,7 +138,7 @@ fn snapshots_reject_open_connections_and_cannot_reuse_closed_statements() {
     let exe = dir.path().join("snapshot");
     let build = |source| {
         std::fs::write(&entry, source).unwrap();
-        crate::compat::trusted(std::process::Command::new(super::ibex_bin()))
+        crate::compat::snapshot()
             .args([
                 "build",
                 "--snapshot",

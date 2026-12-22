@@ -75,7 +75,7 @@ impl From<String> for NativeCompileError {
 }
 
 pub(crate) enum GraphMode {
-    Closed,
+    Closed { keep_source: bool },
     Source { typescript: bool },
     Runtime {
         cached: std::collections::HashSet<String>,
@@ -133,7 +133,7 @@ impl StandaloneResolver {
             GraphMode::Runtime { extra, module_sync, typescript, preserve_symlinks, .. } => {
                 resolvers_with_conditions(true, *module_sync, None, extra, *typescript, *preserve_symlinks)
             }
-            _ => build_resolvers(!matches!(mode, GraphMode::Closed)),
+            _ => build_resolvers(!matches!(mode, GraphMode::Closed { .. })),
         };
         let no_cache = no_cache || crate::capabilities::restricted();
         let leaf_cache_dir = if no_cache {
@@ -400,7 +400,7 @@ impl StandaloneResolver {
     fn scan_source_features(&mut self, src: &str) {
         // @ref LLP 0019.003#6-source-loader — a launcher can enable the
         // cache before its first require. A false positive just defers work.
-        if !matches!(self.mode, GraphMode::Closed) && src.contains("enableCompileCache") {
+        if !matches!(self.mode, GraphMode::Closed { .. }) && src.contains("enableCompileCache") {
             self.eager_bytes = 0;
         }
         if !self.needs_net
@@ -473,14 +473,14 @@ impl ModuleResolver for StandaloneResolver {
 
     // @ref LLP 0019.003#6-source-loader — opt in only from trusted source execution.
     fn source_loader(&self) -> Option<&'static str> {
-        (!matches!(self.mode, GraphMode::Closed)).then_some(SOURCE_LOADER)
+        (!matches!(self.mode, GraphMode::Closed { .. })).then_some(SOURCE_LOADER)
     }
 
     // @ref LLP 0019.003#6-source-loader — keep the directory layout of packaged
     // files relative to the entry, including dependencies above its directory.
     fn packaged_location(&self, id: &str) -> Option<(&'static str, String)> {
         let path = Path::new(id);
-        if !matches!(self.mode, GraphMode::Closed) || !path.is_absolute() {
+        if !matches!(self.mode, GraphMode::Closed { .. }) || !path.is_absolute() {
             return None;
         }
         let relative = if path == self.entry_canon {
@@ -503,6 +503,10 @@ impl ModuleResolver for StandaloneResolver {
         matches!(self.mode, GraphMode::Source { .. } | GraphMode::Runtime { .. })
     }
 
+    fn retain_function_sources(&self) -> bool {
+        matches!(self.mode, GraphMode::Closed { keep_source: true })
+    }
+
     fn record_function_sources(
         &mut self,
         base: u16,
@@ -522,13 +526,13 @@ impl ModuleResolver for StandaloneResolver {
     }
 
     fn allow_require_main(&self) -> bool {
-        matches!(self.mode, GraphMode::Closed)
+        matches!(self.mode, GraphMode::Closed { .. })
     }
 
 
     // @ref LLP 0019.003#4-scheduling — only the outer CommonJS wrapper owns this checkpoint.
     fn cjs_entry_checkpoint(&self) -> Option<&'static str> {
-        matches!(self.mode, GraphMode::Source { .. } | GraphMode::Closed).then_some("__ibex_drain_ticks")
+        matches!(self.mode, GraphMode::Source { .. } | GraphMode::Closed { .. }).then_some("__ibex_drain_ticks")
     }
 
     fn resolve(&mut self, req: ResolveRequest<'_>) -> Result<ResolvedModule, ResolveError> {
@@ -744,7 +748,7 @@ impl StandaloneResolver {
             let key = if commonjs && can_defer { spec } else { &norm };
             return Ok(ResolvedModule {
                 id: format!("__ibex_node/{key}.{ext}"),
-                source: node_bridge(&norm, commonjs, !matches!(self.mode, GraphMode::Closed)),
+                source: node_bridge(&norm, commonjs, !matches!(self.mode, GraphMode::Closed { .. })),
                 format,
                 package_id: "node".into(),
                 side_effects: false,
@@ -1080,7 +1084,7 @@ pub fn compile_entry_native_with_mode_opts(
         return_module_namespace,
         ibx_mode,
         no_cache,
-        GraphMode::Closed,
+        GraphMode::Closed { keep_source: false },
         None,
     )
 }
@@ -1108,7 +1112,7 @@ pub(crate) fn compile_graph(
         ..CompileLimits::default()
     };
     // @ref LLP 0019.003#6-source-loader — trusted applications can ship large bundled dependencies.
-    if !matches!(resolver.mode, GraphMode::Closed) {
+    if !matches!(resolver.mode, GraphMode::Closed { .. }) {
         limits.max_source_bytes = 16 * 1024 * 1024;
     }
     let opts = CompileOptions {
@@ -1241,7 +1245,7 @@ fn compile_inline_entry(
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let anchor = cwd.join(virtual_name);
     if is_script {
-        let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false, GraphMode::Closed);
+        let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false, GraphMode::Closed { keep_source: false });
         resolver.scan_source_features(source);
         let opts = CompileOptions {
             is_typescript: true,
@@ -1264,7 +1268,7 @@ fn compile_inline_entry(
         });
     }
 
-    let mode = command.as_ref().map_or(GraphMode::Closed, |options| {
+    let mode = command.as_ref().map_or(GraphMode::Closed { keep_source: false }, |options| {
         GraphMode::Source { typescript: options.strip_types }
     });
     let mut resolver = StandaloneResolver::new(anchor, IbxLinkMode::Js, false, mode);

@@ -1,5 +1,28 @@
+/* @ref LLP 0003#2 — use the fixed arity helper only on direct calls. */
+#if defined(IBEX_JIT) || defined(IBEX_ARM64_INTERP_FAST_PATHS)
+extern int ibex_direct_exec(VmState *, uint8_t *, uint64_t, const uint64_t *, uint64_t *);
+extern int ibex_direct_replace(VmState *, uint8_t *, uint64_t, const uint64_t *, uint64_t *);
+#endif
+
+static inline int dispatch_native_fast(VmState *vm, uint8_t *cage, uint32_t bid,
+                                       uint64_t receiver, const uint64_t *args, uint32_t argc,
+                                       uint64_t *out) {
+#ifdef IBEX_JIT
+    if (bid == BID_REGEXP_EXEC && argc == 1 && !vm->no_regexp_route)
+        return ibex_direct_exec(vm, cage, receiver, args, out);
+    if (bid == BID_STRING_REPLACE && argc == 2 && !vm->no_regexp_route)
+        return ibex_direct_replace(vm, cage, receiver, args, out);
+#elif defined(IBEX_ARM64_INTERP_FAST_PATHS)
+    if (bid == BID_REGEXP_EXEC && argc == 1)
+        return ibex_direct_exec(vm, cage, receiver, args, out);
+    if (bid == BID_STRING_REPLACE && argc == 2)
+        return ibex_direct_replace(vm, cage, receiver, args, out);
+#endif
+    return ibex_try_call_native_fast(vm, cage, bid, receiver, args, argc, out);
+}
+
 /* @ref LLP 0001#8 — only a local, callable closure can use the regular
- * frame entry for Function.prototype.call. Keep other targets on their own path. */
+ * frame entry for forwarded calls. Keep other targets on their own path. */
 IBEX_ALWAYS_INLINE uint32_t forwarded_closure_id(const VmState *vm, uint64_t target) {
     if ((target & PTAG_MASK) != PTAG_OBJECT) return UINT32_MAX;
     const uint8_t *cl = vm->cage_base + (uint32_t)target;
@@ -10,6 +33,18 @@ IBEX_ALWAYS_INLINE uint32_t forwarded_closure_id(const VmState *vm, uint64_t tar
     if (mod != vm->cur_module_id || id >= vm->num_funcs
         || (vm->funcs[id].flags & FUNC_FLAG_CLASS_CTOR)) return UINT32_MAX;
     return id;
+}
+
+/* @ref LLP 0001#8 — charge a forwarded guest entry identically on the first and later calls. */
+IBEX_ALWAYS_INLINE int verify_forward_target(VmState *vm, uint64_t target, CallFrame *fp,
+                                              const uint8_t *ip, uint32_t budget) {
+    uint32_t id = forwarded_closure_id(vm, target);
+    if (id == UINT32_MAX || vm->funcs[id].code) return 1;
+    /* A retry here would evaluate the callee or its property getter again. */
+    vm->cur_ip = ip;
+    vm->fp = fp;
+    vm->fuel_budget_left = budget;
+    return ibex_slow_verify_fn(vm, id) != NULL;
 }
 
 /* @ref LLP 0007.019#2.2 — the constructor needs the live prototype offset.
@@ -29,7 +64,7 @@ IBEX_ALWAYS_INLINE int ctor_proto_offset(
     else return 0;
     if (__builtin_expect(pslot >= (pmeta >> 16), 0)) return 0;
     uint32_t psv; memcpy(&psv, pr + OFF_OBJ_SLOTS + (size_t)pslot * 4u, 4);
-#ifdef IBEX_JIT
+#if defined(IBEX_JIT) || defined(IBEX_ARM64_INTERP_FAST_PATHS)
     _Static_assert(STAG_OBJECT == 0u, "compressed object offset");
     if (__builtin_expect((psv & STAG_MASK) != STAG_OBJECT, 0)) return 0;
     *proto = psv;
@@ -41,14 +76,25 @@ IBEX_ALWAYS_INLINE int ctor_proto_offset(
     return cage[*proto] == CELL_OBJECT;
 }
 
+#if defined(IBEX_JIT) || defined(IBEX_ARM64_INTERP_FAST_PATHS)
+/* @ref LLP 0007.019#2.2 — matches modules_rt/initializer.rs and modules_rt/interpreter.rs. */
+enum { INIT_FORWARD = 1, INIT_FIELDS, INIT_DIRECT };
+
 #ifdef IBEX_JIT
-/* @ref LLP 0007.019#2.2 — matches modules_rt/initializer.rs. */
 enum {
-    INIT_FORWARD = 1, INIT_FIELDS, INIT_DIRECT, INIT_NESTED, INIT_ARGUMENT_FOLD, READ_PROBE,
+    INIT_NESTED = 4, INIT_ARGUMENT_FOLD, READ_PROBE,
     INIT_RECORD_UPDATES, INIT_MIXED, INIT_SUPER_PREFIX, APPEND_WRAPPER, APPEND_CALLS,
     INIT_PARENT_CALL, RETURN_APPEND, UNARY_PREDICATE, PRIMITIVE_WRITER,
-    FIELD_ARRAY_READ = 17, FORWARD_ARRAY_READ, FIELD_CHOICE
+    FIELD_ARRAY_READ = 17, FORWARD_ARRAY_READ, FIELD_CHOICE, FIELD_EQ, FIELD_NE, FIELD_NOT, FIELD_PUSH,
+    FIELD_LT, FIELD_GT, ARG_SELECT, LIMIT_GUARD
 };
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+int ibex_select_argument(VmState *, uint8_t *, const FuncExecMeta *, uint32_t,
+    uint64_t, const CallFrame *, const uint64_t *, const uint64_t *, uint64_t *);
+uint32_t ibex_try_field_read(VmState *, uint8_t *, const FuncExecMeta *, uint32_t,
+    uint64_t, uint32_t, uint64_t, uint32_t, const CallFrame *, const uint64_t *, uint64_t *);
+#endif
 
 #ifdef __x86_64__
 #if defined(__unix__) || defined(__APPLE__)
@@ -62,6 +108,8 @@ IBEX_ALWAYS_INLINE int can_init_constructor(const FuncExecMeta *f) {
     return f->init_kind == INIT_FORWARD || f->init_kind == INIT_DIRECT || f->init_kind == INIT_NESTED
         || f->init_kind == INIT_MIXED;
 }
+
+#endif
 
 /* @ref LLP 0007.019#2.2 — no setter or observable writes can intervene
  * along a full sequence of current inline-add transitions. */
@@ -90,6 +138,16 @@ IBEX_ALWAYS_INLINE uint32_t ibex_init_direct(
     if (!shape) return 0;
     for (uint32_t i = 0; i < argc; ++i) {
         uint64_t v = args[i];
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+        /* @ref LLP 0007.019#2.2 — check links before numbers in two-field
+         * records. Include the alignment bits in both pointer tests. */
+        if (argc == 2u) {
+            uint64_t tag = v & (PTAG_MASK | STAG_MASK);
+            if (tag == PTAG_OBJECT) { values[i] = (uint32_t)v | STAG_OBJECT; continue; }
+            if (v == ETAG_NULL) { values[i] = SV_NULL; continue; }
+            if (tag == PTAG_STRING) { values[i] = (uint32_t)v | STAG_STRING; continue; }
+        }
+#endif
         if ((v & PTAG_MASK) == PTAG_CELL || v == ETAG_EMPTY || !pack_sv_noalloc(v, &values[i])) return 0;
     }
     memcpy(inst + OFF_OBJ_SLOTS, values, argc * sizeof values[0]);
@@ -97,6 +155,7 @@ IBEX_ALWAYS_INLINE uint32_t ibex_init_direct(
     return 1;
 }
 
+#ifdef IBEX_JIT
 /* @ref LLP 0007.019#2.2 — both callers already checked room for a
  * full object. Reserve two spare fields only after both arguments pack. */
 IBEX_ALWAYS_INLINE int ibex_init_pair(
@@ -113,6 +172,11 @@ IBEX_ALWAYS_INLINE int ibex_init_pair(
     vm->nursery_ptr += 32u;
     return 1;
 }
+
+#if defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+uint32_t ibex_init_nested(VmState *vm, CallFrame *fp, uint64_t cv);
+uint32_t ibex_init_triple(VmState *vm, CallFrame *fp, uint64_t cv, const uint64_t *args);
+#endif
 
 int ibex_init_factory(VmState *vm, uint8_t *cage, const FuncExecMeta *f, CallFrame *frame,
                       uint64_t *args, uint64_t *result);
@@ -136,30 +200,4 @@ IBEX_ALWAYS_INLINE uint32_t ibex_try_initialize(
     return ibex_initialize_general(vm, cage, ctor, inst, shape, frame, args, argc, remaining, budget);
 }
 #endif
-
-/* @ref LLP 0007.018#2.3 — the live Number function can read a short
- * unsigned decimal from an inline Latin-1 string without coercion. */
-IBEX_ALWAYS_INLINE int try_short_decimal(const VmState *vm, uint64_t arg, uint64_t *result) {
-    if ((arg & PTAG_MASK) != PTAG_STRING || vm->cage_size < 16u) return 0;
-    uint32_t off = (uint32_t)arg;
-    if (off > vm->cage_size - 16u) return 0;
-    const uint8_t *cell = vm->cage_base + off;
-    uint64_t header;
-    uint32_t bytes;
-    memcpy(&header, cell, 8);
-    memcpy(&bytes, cell + 12, 4);
-    uint32_t len = (uint32_t)(header >> 32);
-    if (((uint32_t)header & (0xffu | FLAG_TWO_BYTE)) != CELL_STRING_INLINE ||
-        len < 4u || len > 9u || len != bytes || len > vm->cage_size - 16u - off) return 0;
-    const uint8_t *s = cell + 16;
-    uint32_t whole = s[0] - '0', high = s[len - 2u] - '0', low = s[len - 1u] - '0';
-    if (s[len - 3u] != '.' || whole > 9u || high > 9u || low > 9u) return 0;
-    for (uint32_t j = 1u; j < len - 3u; ++j) {
-        uint32_t digit = s[j] - '0';
-        if (digit > 9u) return 0;
-        whole = whole * 10u + digit;
-    }
-    /* Every integer through 99,999,999 is exactly representable. */
-    *result = f64_to_u64((double)(whole * 100u + high * 10u + low) / 100.0);
-    return 1;
-}
+#endif

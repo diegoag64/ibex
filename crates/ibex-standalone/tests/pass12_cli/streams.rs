@@ -487,6 +487,7 @@ console.log('ok');
     );
 }
 
+#[cfg(feature = "net")]
 #[test]
 fn http_response_commits_headers_before_flushing_them() {
     check(
@@ -1122,12 +1123,18 @@ const registry = new FinalizationRegistry(function (value) {
 });
 (function () {
   const o = {};
+  const targets=Array.from({length:64},()=>({}));
+  for (const t of targets) registry.register(t,41,t);
+  for (const t of targets.reverse()) assert(registry.unregister(t));
+  assert.throws(()=>registry.unregister(0), TypeError);
   registry.register(o,42);
   registry.register(keep,43);
   registry.register(o,44,token);
-  registry.register(o,45,token);
+  registry.register(keep,45,token);
   assert.equal(registry.unregister(token),true);
   assert.equal(registry.unregister(token),false);
+  registry.register(o,46,token);
+  assert(registry.unregister(token));
   assert.throws(() => registry.register(o,o), TypeError);
   assert.throws(() => registry.register(0,'value'), TypeError);
 })();

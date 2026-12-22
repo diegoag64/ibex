@@ -315,3 +315,24 @@ fn opaque_handle_unforgeable_partition_fenced_and_zero_byte_pipeline() {
         Err(HandleError::StaleGeneration)
     );
 }
+
+#[test]
+fn repeated_large_host_json_preserves_utf16_length_and_surrogate_pairs() {
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    eval_js(&mut vm, r#"
+        globalThis.readLabel = function(text) {
+            const label = JSON.parse(text).label;
+            return [text.length, label.length, label].join("|");
+        };
+    "#);
+    let padding = " ".repeat(4 * 1024 * 1024);
+    let text = format!(r#"{padding}{{"label":"麺🍜€"}}"#);
+    let expected = format!("{}|4|麺🍜€", text.encode_utf16().count());
+    for _ in 0..4 {
+        let input = ibex_seam::intern_host_string(&mut vm, &text).unwrap();
+        let read = vm.get_global("readLabel");
+        let result = vm.call_value(read, Value::UNDEFINED, &[input]).unwrap();
+        assert_eq!(vm.format_value(result), expected);
+        ibex_seam::end_seam_turn(&mut vm).unwrap();
+    }
+}

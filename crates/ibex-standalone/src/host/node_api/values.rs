@@ -204,9 +204,13 @@ fn define(f: &mut Frame<'_>, object: Raw, p: &Property) -> Status {
             "get" | "set" if !accessor => continue,
             _ => {
                 if let Some(cb) = callback {
-                    let Some(value) = function(f, name.as_deref().unwrap_or(""), cb, p.data) else {
-                        return FAILED;
+                    let name = name.as_deref().unwrap_or("");
+                    let value = if accessor {
+                        function(f, name, cb, p.data)
+                    } else {
+                        create_constructor(f, name, cb, p.data).and_then(|(ctor, _)| f.get(ctor))
                     };
+                    let Some(value) = value else { return FAILED };
                     value
                 } else if field == "value" && !p.value.is_null() {
                     let Some(v) = f.get(p.value) else {
@@ -260,6 +264,36 @@ unsafe extern "C" fn napi_define_properties(
     })
 }
 
+// @ref LLP 0019.003#61-native-addons — both normal native functions and classes
+// can be used as the base of a JS subclass. Keep both ends rooted while linking.
+pub(super) fn create_constructor(
+    f: &mut Frame<'_>,
+    name: &str,
+    callback: Callback,
+    data: Raw,
+) -> Option<(Raw, Raw)> {
+    use ibex_vm::{
+        object::put_own_prop_with_attrs,
+        shape::{PROP_CONFIGURABLE, PROP_WRITABLE},
+    };
+    let value = function(f, name, callback, data)?;
+    let ctor = f.local(value);
+    let vm = f.scope.vm();
+    let ptr = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4).ok()?;
+    let proto = f.local(Value::from_object(ptr));
+    for (obj, key, val, attrs) in [
+        (proto, "constructor", ctor, PROP_WRITABLE | PROP_CONFIGURABLE),
+        (ctor, "prototype", proto, PROP_WRITABLE),
+    ] {
+        let ptr = f.get(obj)?.as_ptr()?;
+        let v = f.get(val)?;
+        let vm = f.scope.vm();
+        let atom = vm.roots.atoms.intern(key);
+        put_own_prop_with_attrs(vm, ptr, atom, v, attrs).ok()?;
+    }
+    Some((ctor, proto))
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn napi_define_class(
     env: *const Env,
@@ -271,10 +305,6 @@ unsafe extern "C" fn napi_define_class(
     properties: *const Property,
     out: *mut Raw,
 ) -> Status {
-    use ibex_vm::{
-        object::put_own_prop_with_attrs,
-        shape::{PROP_CONFIGURABLE, PROP_WRITABLE},
-    };
     with_frame(env, |f| {
         let (Some(name), Some(cb)) = (utf8(name, length), constructor) else {
             return INVALID;
@@ -282,32 +312,9 @@ unsafe extern "C" fn napi_define_class(
         if out.is_null() || (count > 0 && properties.is_null()) {
             return INVALID;
         }
-        let Some(ctor) = function(f, &name, cb, data) else {
+        let Some((ctor, proto)) = create_constructor(f, &name, cb, data) else {
             return FAILED;
         };
-        let ctor = f.local(ctor);
-        let vm = f.scope.vm();
-        let Ok(ptr) = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4) else {
-            return FAILED;
-        };
-        let proto = f.local(Value::from_object(ptr));
-        for (obj, key, val, attrs) in [
-            (
-                proto,
-                "constructor",
-                ctor,
-                PROP_WRITABLE | PROP_CONFIGURABLE,
-            ),
-            (ctor, "prototype", proto, PROP_WRITABLE),
-        ] {
-            let ptr = f.get(obj).unwrap().as_ptr().unwrap();
-            let v = f.get(val).unwrap();
-            let vm = f.scope.vm();
-            let atom = vm.roots.atoms.intern(key);
-            if put_own_prop_with_attrs(vm, ptr, atom, v, attrs).is_err() {
-                return FAILED;
-            }
-        }
         for i in 0..count {
             let p = unsafe { &*properties.add(i) };
             let obj = if p.attrs & (1 << 10) != 0 {
@@ -509,6 +516,16 @@ unsafe extern "C" fn napi_create_type_error(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn node_api_create_syntax_error(
+    env: *const Env,
+    code: Raw,
+    msg: Raw,
+    out: *mut Raw,
+) -> Status {
+    error(env, code, msg, out, Vm::make_syntax_error)
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn napi_create_range_error(
     env: *const Env,
     code: Raw,
@@ -563,9 +580,9 @@ unsafe extern "C" fn napi_create_array_with_length(
         if out.is_null() {
             return INVALID;
         }
-        let Ok(len) = u32::try_from(length) else {
-            return INVALID;
-        };
+        // The Node implementation narrows size_t to a signed array length.
+        // Negative values, including a sign-extended -1, produce an empty array.
+        let len = (length as i32).max(0) as u32;
         let vm = f.scope.vm();
         let Ok(a) = alloc_array(vm, 4, ibex_heap::ElementsKind::HoleyValues) else {
             return FAILED;

@@ -41,6 +41,73 @@ fn synthetic_shape_getter_pic_does_not_oob_panic() {
 }
 
 #[test]
+fn key_enumeration_keeps_the_first_argument_and_reads_the_second_method_live() {
+    run_ok(
+        r#"
+        "use strict";
+        function differences(left, right) {
+            let n = 0;
+            const a = Object.keys(left.p), b = Object.keys(right.p);
+            for (let i = 0; i < b.length; i++) {
+                const k = b[i];
+                if (left.p[k] !== right.p[k]) n++;
+            }
+            for (let i = 0; i < a.length; i++) {
+                const k = a[i];
+                if (!(k in right.p)) n++;
+            }
+            return n;
+        }
+        const right = {p: {x: 7}};
+        let hits = 0;
+        for (let i = 0; i < 12; i++) {
+            if (differences({p: {x: 1}}, right) !== 1) throw "changed value";
+        }
+        const left = {get p() {
+            hits++;
+            Object.defineProperty(this, "p", {value: right.p, configurable: true,
+                                              enumerable: true, writable: true});
+            return {oldKey: 4};
+        }};
+        if (differences(left, right) !== 1 || hits !== 1) throw "lost first key list";
+        const original = Object.keys;
+        const mutate = {get p() {
+            Object.keys = () => {hits++; return [];};
+            return right.p;
+        }};
+        if (differences(mutate, right) !== 0 || hits !== 2) throw "lost second call";
+        Object.keys = original;
+        "#,
+        false,
+    );
+}
+
+#[test]
+fn array_spread_reads_iterator_next_once_on_the_iterator() {
+    run_ok(
+        r#"
+        const proto = Object.getPrototypeOf([][Symbol.iterator]());
+        const next = proto.next;
+        let hits = 0;
+        Object.defineProperty(proto, "next", {
+            configurable: true,
+            get() {
+                if (this === proto) throw Error("eager next lookup");
+                hits++;
+                return next;
+            }
+        });
+        const a = [{}, 2];
+        a.extra = 1;
+        const b = [...a];
+        const c = [...Object.freeze([{}, 3])];
+        if (hits !== 2 || b[0] !== a[0] || c[1] !== 3) throw Error("iteration " + hits);
+        "#,
+        false,
+    );
+}
+
+#[test]
 fn array_for_in_respects_non_enumerable_index_descriptor() {
     run_ok(
         r#"
@@ -737,8 +804,46 @@ fn object_proto_method_spread_copy_data_props_and_tagged_templates() {
 }
 
 #[test]
+fn byte_copies_use_the_current_views_and_observe_earlier_writes() {
+    run_ok(
+        r#"
+        function copy(dst, src, end, offset) {
+            let i = 0;
+            for (; i < end; ++i) dst[i] = src[i + offset];
+            return i;
+        }
+        function repeat(a, start, end) {
+            function replace(x) { a = x; }
+            replace(a.subarray(1));
+            let i = start;
+            for (; i < end; ++i) a[i] = a[i - start];
+            return i;
+        }
+        const a = new Uint8Array(523);
+        a.set([63, 2, 8, 17]);
+        if (repeat(a, 3, 522) !== 522 || a[0] !== 63) throw "count";
+        for (let i = 1; i < a.length; ++i) {
+            if (a[i] !== [2, 8, 17][(i - 1) % 3]) throw "back-reference";
+        }
+        // Writes to the later view change subsequent reads from the first.
+        const later = new Uint8ClampedArray(a.buffer, 1);
+        if (copy(later, a, 522, 0) !== 522 || a[522] !== 63) throw "overlap";
+        const src = new Uint8Array([1, 2, 3, 4, 5, 6]);
+        copy(later, src, 525, 1);
+        if (later[0] !== 2 || later[4] !== 6 || later[5] !== 0 || later[521] !== 0) throw "bounds";
+        let reads = 0;
+        const obj = { get 3() { ++reads; return 259; } };
+        copy(later, obj, 20, 0);
+        if (later[3] !== 255 || reads !== 1) throw "observable";
+        "#,
+        false,
+    );
+}
+
+#[test]
 fn boxed_overwrites_preserve_missing_and_non_numeric_elements() {
-    run_ok(r#"
+    run_ok(
+        r#"
         for (let mode = 0; mode < 5; ++mode) {
             const a = new Array(128);
             for (let i = 0; i < a.length; ++i) a[i] = i;
@@ -758,5 +863,136 @@ fn boxed_overwrites_preserve_missing_and_non_numeric_elements() {
             if (mode === 3 && a[127] !== "late") throw "string";
             if (mode === 4 && a[127] !== 42) throw "getter";
         }
-    "#, false);
+    "#,
+        false,
+    );
+}
+
+#[test]
+fn property_calls_read_live_arguments_after_lookup() {
+    let code = compile_source(
+        r#"
+        "use strict";
+        function apply(receiver, value) { return receiver.run(value); }
+        let gets = 0;
+        let obj = { run(x) { return x.n + 1; } };
+        let arg = { n: 7 };
+        for (let i = 0; i < 12; ++i) if (apply(obj, arg) !== 8) throw "warm";
+        Object.defineProperty(obj, "run", { get() {
+          ++gets;
+          let keep = [];
+          for (let k = 0; k < 16; ++k) keep.push({ k });
+          return function (x) { return this === obj && x === arg && x.n === 7 && keep[15].k === 15; };
+        }});
+        if (!apply(obj, arg) || gets !== 1) throw "moved argument";
+        let alias = { run(x) { return x === this; } };
+        if (!apply(alias, alias)) throw "alias";
+        if (apply({ run: Math.abs }, -3) !== 3) throw "native";
+        let number = 17.125;
+        if (number.toFixed(2) !== "17.13") throw "digits";
+        let digits = { valueOf() { ++gets; return 1; } };
+        if (number.toFixed(digits) !== "17.1" || gets !== 2) throw "coercion";
+        let threw = false;
+        try { apply({get run() {throw 37;}}, arg); } catch(e) {threw = e === 37;}
+        if (!threw) throw "error";
+        "#,
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    for stress in [false, true] {
+        let mut vm = Vm::new(VmConfig {
+            lockdown: false,
+            ..VmConfig::default()
+        })
+        .unwrap();
+        vm.heap.gc_stress = stress;
+        vm.run_module(code.clone()).unwrap();
+    }
+}
+
+#[test]
+fn decimal_chains_read_live_methods_and_arguments() {
+    run_ok(
+        r#"
+        "use strict";
+        function value(row) { return Number(row.info.amount).toFixed(2); }
+        function label(row) { return String(row.info.text); }
+        let row = {info:{amount:"32.80",text:"rate"}};
+        for (let i = 0; i < 10; ++i) {
+          if (value(row) !== "32.80" || label(row) !== "rate") throw "warm";
+        }
+        const N = Number, S = String, fixed = N.prototype.toFixed;
+        let gets = 0;
+        globalThis.Number = s => s === "32.80" ? 1.125 : 0;
+        globalThis.String = s => s + "!";
+        if (value(row) !== "1.13" || label(row) !== "rate!") throw "replacement";
+        globalThis.Number = N;
+        globalThis.String = S;
+        N.prototype.toFixed = function(n) { return n + "!"; };
+        if (value(row) !== "2!") throw "digits";
+        N.prototype.toFixed = fixed;
+        Object.defineProperty(row.info, "amount", {get() { ++gets; return "9.995"; }});
+        if (value(row) !== "9.99" || gets !== 1) throw "lookup";
+        if (value({info:{amount:"999999.999"}}) !== "1000000.00") throw "carry";
+        "#,
+        false,
+    );
+}
+
+#[test]
+fn flag_methods_recheck_values_descriptors_and_write_access() {
+    run_ok(
+        r#"
+        "use strict";
+        var setMask = 8, keepMask = ~8, selected = 3;
+        function Box(flags) { this.flags = flags; }
+        Box.prototype.add = function() { this.flags |= setMask; };
+        Box.prototype.remove = function() { this.flags &= keepMask; };
+        Box.prototype.active = function() {
+            return (this.flags & setMask) != 0 || this.flags == selected;
+        };
+        function step(o, expected) {
+            if (o.add() !== undefined || o.flags !== expected || !o.active()) throw "set";
+            if (o.remove() !== undefined || o.flags !== 3 || !o.active()) throw "clear";
+        }
+        const box = new Box(3);
+        for (let i = 0; i < 24; i++) step(box, 11);
+        setMask = 16;
+        keepMask = ~16;
+        step(box, 19);
+        selected = 1;
+        if (box.active()) throw "tag";
+        selected = 3;
+        const frozen = Object.freeze(new Box(3));
+        const fixed = Object.defineProperty(new Box(3), "flags", { writable: false });
+        for (const o of [frozen, fixed]) {
+            let threw = false;
+            try { o.add(); } catch (e) { threw = e instanceof TypeError; }
+            if (!threw || o.flags !== 3) throw "write access";
+        }
+        let reads = 0, writes = 0, flags = 3;
+        Object.defineProperty(box, "flags", {
+            get() { reads++; return flags; },
+            set(v) { writes++; flags = v; }
+        });
+        step(box, 19);
+        if (reads !== 7 || writes !== 2) throw "accessors";
+        let calls = 0;
+        setMask = { valueOf() { calls++; return 32; } };
+        box.add();
+        if (calls !== 1 || flags !== 35) throw "coercion";
+        function make(mask) {
+            const keep = ~mask;
+            return { flags: 1, set() { this.flags |= mask; }, clear() { this.flags &= keep; } };
+        }
+        const a = make(-2), b = make(64);
+        for (let i = 0; i < 10; i++) {
+            a.set(); b.set();
+            if (a.flags !== -1 || b.flags !== 65) throw "captured mask";
+            a.clear(); b.clear();
+            if (a.flags !== 1 || b.flags !== 1) throw "captured inverse";
+        }
+        "#,
+        false,
+    );
 }

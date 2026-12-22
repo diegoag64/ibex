@@ -46,7 +46,8 @@ const MAX_PBKDF2_TOTAL_ITERATIONS: u64 = 1_000_000;
 const PBKDF2_CHUNK_ITERS: u32 = 4_096;
 const PBKDF2_FUEL_PER_ITER: u64 = 4;
 
-static WEB_CRYPTO_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/web_crypto.ibc"));
+static WEB_CRYPTO_IBC: crate::EmbeddedModule =
+    crate::EmbeddedModule::new(include_bytes!(concat!(env!("OUT_DIR"), "/web_crypto.ibc")));
 
 struct CryptoBackendSlot(Arc<dyn SubtleCryptoBackend>);
 
@@ -1058,7 +1059,7 @@ pub fn install_subtle_crypto(vm: &mut Vm) -> Result<(), VmError> {
     }
     let b_live = vm.root_at(r_b);
     vm.pop_roots(r_b);
-    let _ = run_aot_init(vm, WEB_CRYPTO_IBC, b_live)?;
+    let _ = run_aot_init(vm, &WEB_CRYPTO_IBC, b_live)?;
     vm.sync_state_from_heap();
     Ok(())
 }

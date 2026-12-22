@@ -2,7 +2,7 @@
 //!
 //! - Single-pass SIMD `scan_json_string_ascii` (NEON / SSE2 / AVX2 / SWAR) finding both
 //!   special bytes (`< 0x20`, `"`, `\`) and non-ASCII (`>= 0x80`) in one memory pass.
-//! - Per-parse shape key-prediction table matching raw `"key":` bytes in one `memcmp`.
+//! - Per-parse shape key-prediction table matching raw `"key":` bytes through the colon.
 //! - Exact-capacity `temp_roots`-staged `parse_array` (zero array resizes or over-allocation).
 //! - Serializer lives in `crate::json_stringify`.
 //!
@@ -236,6 +236,7 @@ fn parse_with_caches<const KEYS: usize, const PRED: usize>(
         key_cache: [(0, 0, 0); KEYS],
         trans_cache: [(0, 0, 0, 0); KEYS],
         key_pred: [KeyPred::EMPTY; PRED],
+        layout: Default::default(),
     };
     let val = p.parse_value(vm)?;
     p.skip_ws();
@@ -311,7 +312,11 @@ impl KeyPred {
     };
 }
 
+#[path = "json_record.rs"]
+mod json_record;
+
 struct Parser<'a, const KEYS: usize, const PRED: usize> {
+    layout: json_record::Layout,
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
@@ -342,7 +347,7 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
         vm.make_error_with_proto(vm.roots.intrinsics.syntax_error_proto, "SyntaxError", msg)
     }
 
-    #[inline]
+    #[inline(always)]
     fn parse_value(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.skip_ws();
         if self.pos >= self.bytes.len() {
@@ -400,6 +405,25 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
         }
     }
 
+    #[inline(always)]
+    fn predicted_key(&self, vm: &Vm, pos: usize, shape: u32, pred: KeyPred) -> Option<(usize, u32, u16, bool)> {
+        let input = self.bytes.get(pos..)?;
+        let len = usize::from(pred.raw_len);
+        if len > 0 && pred.parent_shape == shape
+            && predicted_key_matches(input, &self.bytes[pred.raw_start as usize..], len)
+        {
+            return Some((len, pred.next_shape, pred.slot, false));
+        }
+        let key = &vm.caches.json_pred[record_prediction_slot(shape, vm.shapes.root_shape_id())];
+        let len = usize::from(key.raw_len);
+        if len > 0 && key.parent_shape == shape
+            && predicted_key_matches(input, &key.raw_bytes, len)
+        {
+            return Some((len, key.next_shape, key.slot, true));
+        }
+        None
+    }
+
     #[inline(never)]
     fn parse_object(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.pos += 1; // '{'
@@ -424,34 +448,19 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
             // Checks per-parse predictor first, then persistent cross-call `vm.caches.json_pred` (`LLP 0026`).
             // @ref LLP 0007.012#22-tight-jsonparse-hot-loop-cratesibex-vmsrcjsonrs — inline word-wise key compare & deferred shape write
             if fast_inline {
-                let mut matched_pred: Option<(usize, u32, u16)> = None;
                 let pred = self.key_pred[prediction_slot];
-                let plen = pred.raw_len as usize;
-                let rstart = pred.raw_start as usize;
-                if plen > 0
-                    && pred.parent_shape == cur_shape
-                    && self.pos + plen <= self.bytes.len()
-                    && bytes_eq_short(
-                        &self.bytes[self.pos..self.pos + plen],
-                        &self.bytes[rstart..rstart + plen],
-                    )
-                {
-                    matched_pred = Some((plen, pred.next_shape, pred.slot));
-                } else {
-                    let vp = &vm.caches.json_pred[record_prediction_slot(cur_shape, vm.shapes.root_shape_id())];
-                    let vlen = vp.raw_len as usize;
-                    if vlen > 0
-                        && vp.parent_shape == cur_shape
-                        && self.pos + vlen <= self.bytes.len()
-                        && bytes_eq_short(
-                            &self.bytes[self.pos..self.pos + vlen],
-                            &vp.raw_bytes[..vlen],
-                        )
-                    {
-                        matched_pred = Some((vlen, vp.next_shape, vp.slot));
+                if let Some((mlen, next_shape, slot, persistent)) = self.predicted_key(vm, self.pos, cur_shape, pred) {
+                    // @ref LLP 0007.012#2.2 — remember this exact key in
+                    // the current input, including its closing quote and colon.
+                    if persistent && PRED > 1 && let Ok(raw_start) = u32::try_from(self.pos) {
+                        self.key_pred[prediction_slot] = KeyPred {
+                            parent_shape: cur_shape,
+                            next_shape,
+                            slot,
+                            raw_start,
+                            raw_len: mlen as u16,
+                        };
                     }
-                }
-                if let Some((mlen, next_shape, slot)) = matched_pred {
                     self.pos += mlen;
                     let val = match self.parse_value(vm) {
                         Ok(v) => v,
@@ -596,6 +605,132 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
         Ok(res)
     }
 
+    // @ref LLP 0007.012#2.2 — build a single array element in unpublished
+    // nursery space. No calls into JS or allocation through the VM here.
+    fn try_record(&mut self, vm: &mut Vm) -> Option<Value> {
+        if self.depth > 508 || !vm.can_nursery_bump() {
+            return None;
+        }
+        let mut next = vm.state.nursery_ptr;
+        let mut pos = self.pos;
+        // SAFETY: next starts at the aligned nursery cursor. The exclusive
+        // borrow prevents collection until we publish both cursors together.
+        let object = if let Some((end, top)) = unsafe { self.layout.replay(vm, self.bytes, pos) } {
+            let root = HeapPtr32::new(next);
+            pos = end;
+            next = top;
+            root
+        } else {
+            let mut row = json_record::Layout::default();
+            // SAFETY: a failed replay did not publish either cursor.
+            let root = unsafe { self.read_record(vm, &mut pos, &mut next, 4, (&mut row, 0))? };
+            self.layout.learn(row, self.pos, pos);
+            root
+        };
+        self.pos = pos;
+        vm.heap.nursery_ptr = next;
+        vm.state.nursery_ptr = next;
+        Some(Value::from_object(object))
+    }
+
+    // SAFETY: next must point to unused, aligned nursery space.
+    // Never expose partial cells to the collector, even on a miss.
+    #[cfg_attr(not(feature = "jit"), cold)]
+    unsafe fn read_record(
+        &self, vm: &mut Vm, pos: &mut usize, next: &mut u32, depth: u8,
+        record: (&mut json_record::Layout, usize),
+    ) -> Option<HeapPtr32> {
+        if depth == 0 {
+            return None;
+        }
+        let id = record.0.begin(record.1);
+        let object = *next;
+        *next = object.checked_add(ibex_heap::object_size(8) as u32)?;
+        if *next > vm.state.nursery_end {
+            return None;
+        }
+        let mut shape = vm.shapes.root_shape_id();
+        let mut fields = [SmallValue::EMPTY; 8];
+        for (i, field) in fields.iter_mut().enumerate() {
+            // The caller checked the opening brace or the preceding comma.
+            *pos += 1;
+            let first = *self.bytes.get(*pos + 1)?;
+            let pred = self.key_pred[(shape as usize ^ usize::from(first)) & (PRED - 1)];
+            let (len, next_shape, slot, _) = self.predicted_key(vm, *pos, shape, pred)?;
+            if usize::from(slot) != i {
+                return None;
+            }
+            *pos += len;
+            shape = next_shape;
+            *field = match *self.bytes.get(*pos)? {
+                b'{' => {
+                    // SAFETY: the parent cell is reserved and next is aligned.
+                    let child = unsafe {
+                        self.read_record(
+                            vm, pos, next, depth - 1,
+                            (record.0, id * 8 + i),
+                        )?
+                    };
+                    SmallValue::from_object(child)
+                }
+                b'"' => {
+                    let bytes = &self.bytes[*pos + 1..];
+                    let (n, ascii) = scan_json_string_ascii(&bytes[..bytes.len().min(65)]);
+                    // Leave empty and one-byte strings to the VM's shared cells.
+                    if !ascii || !(2..=64).contains(&n) || *bytes.get(n)? != b'"' {
+                        return None;
+                    }
+                    record.0.string(id * 8 + i, *pos + 1, n);
+                    *pos += n + 2;
+                    let off = *next;
+                    *next = off.checked_add(ibex_heap::string_inline_size(n) as u32)?;
+                    if *next > vm.state.nursery_end {
+                        return None;
+                    }
+                    // SAFETY: the checked reservation covers the header and
+                    // exactly n bytes from the validated input string.
+                    unsafe {
+                        let cell = vm.state.cage_base.add(off as usize).cast::<ibex_heap::StringInlineCell>();
+                        cell.write(ibex_heap::StringInlineCell {
+                            header: CellHeader::new(CellKind::StringInline, 0, 0, n as u32),
+                            hash: 0,
+                            byte_len: n as u32,
+                        });
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), cell.add(1).cast::<u8>(), n);
+                    }
+                    SmallValue::from_string(HeapPtr32::new(off))
+                }
+                b'n' if self.bytes[*pos..].starts_with(b"null") => {
+                    record.0.null(id, i);
+                    *pos += 4;
+                    SmallValue::NULL
+                }
+                _ => return None,
+            };
+            match *self.bytes.get(*pos)? {
+                b',' => continue,
+                b'}' => {
+                    *pos += 1;
+                    // SAFETY: the initial reservation includes all eight
+                    // slots. Every child has already been initialized.
+                    unsafe {
+                        let obj = vm.state.cage_base.add(object as usize).cast::<ObjectCell>();
+                        obj.write(ObjectCell {
+                            header: CellHeader::new(CellKind::Object, 0, 8, shape),
+                            proto: vm.roots.intrinsics.object_proto,
+                            overflow: HeapPtr32::NULL,
+                        });
+                        obj.add(1).cast::<[SmallValue; 8]>().write(fields);
+                    }
+                    record.0.finish(id, shape);
+                    return Some(HeapPtr32::new(object));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     #[inline(never)]
     fn parse_array(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         self.pos += 1; // '['
@@ -610,8 +745,24 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
         // GC-rooted during recursive parsing, then allocate ONE exact-sized array at `]`.
         let elem_base = vm.roots.handles.len();
         let mut all_numbers = true;
+        // @ref LLP 0007.012#2.2 — learn the first element normally.
+        // Stop retrying an unsupported layout after two consecutive misses.
+        let mut misses = 0;
         loop {
-            let val = match self.parse_value(vm) {
+            let val = if PRED > 1 && misses < 2 && vm.roots.handles.len() != elem_base
+                && self.bytes.get(self.pos) == Some(&b'{')
+            {
+                if let Some(record) = self.try_record(vm) {
+                    misses = 0;
+                    Ok(record)
+                } else {
+                    misses += 1;
+                    self.parse_value(vm)
+                }
+            } else {
+                self.parse_value(vm)
+            };
+            let val = match val {
                 Ok(v) => v,
                 Err(e) => {
                     vm.pop_roots(elem_base);
@@ -649,51 +800,51 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
             vm.pop_roots(elem_base);
             vm.make_range_error("out of memory")
         })?;
-        let arr_root = vm.push_root(Value::from_object(arr));
-        if all_numbers {
-            let cur_arr = vm.root_at(arr_root).as_ptr().unwrap();
+        // All elements remain rooted. Publish the entire numeric array or
+        // the inline prefix before any pack that might collect.
+        let packed = if all_numbers {
+            // SAFETY: the new storage fits every staged number and this copy
+            // cannot allocate. Numeric payloads need no write barriers.
             unsafe {
+                let ac = vm.heap.ptr_to_raw(arr).cast::<ArrayCell>();
+                let data = vm.heap.ptr_to_raw((*ac).storage).cast::<DoubleArrayCell>();
+                let dst = data.add(1).cast::<f64>();
+                for (i, value) in vm.roots.handles[elem_base..].iter().enumerate() {
+                    dst.add(i).write(value.as_f64_unchecked());
+                }
+                (*data).len = count as u32;
+                (*ac).header.extra = count as u32;
+            }
+            count
+        } else {
+            pack_nursery_prefix(vm, arr, elem_base)
+        };
+        if packed == count {
+            vm.pop_roots(elem_base);
+            return Ok(Value::from_object(arr));
+        }
+
+        // Publish both lengths after each possibly allocating pack.
+        let arr_root = vm.push_root(Value::from_object(arr));
+        for i in packed..count {
+            let Ok(sv) = vm.pack_small_value(vm.root_at(elem_base + i)) else {
+                vm.pop_roots(elem_base);
+                return Err(vm.make_range_error("out of memory"));
+            };
+            let cur_arr = vm.root_at(arr_root).as_ptr().unwrap();
+            let storage = unsafe {
                 let base = vm.heap.cage_base();
                 let ac = &mut *(base.add(cur_arr.raw() as usize) as *mut ArrayCell);
-                ac.header.extra = count as u32;
-                let storage = ac.storage;
-                let da_raw = base.add(storage.raw() as usize);
-                (*(da_raw as *mut DoubleArrayCell)).len = count as u32;
-                let dst = da_raw.add(16) as *mut f64;
-                for i in 0..count {
-                    *dst.add(i) = vm.root_at(elem_base + i).as_f64_unchecked();
-                }
-            }
-        } else {
-            // Pack SmallValues one by one, publishing `ac.header.extra` and `sva.len` after each
-            // slot so every initialized element is traced if a subsequent `pack_small_value` triggers GC.
-            for i in 0..count {
-                let v = vm.root_at(elem_base + i);
-                let sv = match SmallValue::try_pack_inline(v) {
-                    Ok(s) => s,
-                    Err(_) => match vm.pack_small_value(v) {
-                        Ok(s) => s,
-                        Err(_) => {
-                            vm.pop_roots(elem_base);
-                            return Err(vm.make_range_error("out of memory"));
-                        }
-                    },
-                };
-                let cur_arr = vm.root_at(arr_root).as_ptr().unwrap();
-                let storage = unsafe {
-                    let base = vm.heap.cage_base();
-                    let ac = &mut *(base.add(cur_arr.raw() as usize) as *mut ArrayCell);
-                    let st = ac.storage;
-                    let sva_raw = base.add(st.raw() as usize);
-                    *(sva_raw.add(16 + i * 4) as *mut SmallValue) = sv;
-                    let new_len = (i + 1) as u32;
-                    (*(sva_raw as *mut SmallValueArrayCell)).len = new_len;
-                    ac.header.extra = new_len;
-                    st
-                };
-                if !vm.heap.is_nursery(storage) {
-                    vm.heap.write_barrier_sv(storage, sv);
-                }
+                let st = ac.storage;
+                let sva_raw = base.add(st.raw() as usize);
+                *(sva_raw.add(16 + i * 4) as *mut SmallValue) = sv;
+                let new_len = (i + 1) as u32;
+                (*(sva_raw as *mut SmallValueArrayCell)).len = new_len;
+                ac.header.extra = new_len;
+                st
+            };
+            if !vm.heap.is_nursery(storage) {
+                vm.heap.write_barrier_sv(storage, sv);
             }
         }
         let res = vm.root_at(arr_root);
@@ -750,6 +901,7 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
         Err(self.syntax_err(vm, "JSON.parse: unterminated string"))
     }
 
+    #[inline(always)]
     fn parse_string_val(&mut self, vm: &mut Vm) -> Result<HeapPtr32, Value> {
         self.pos += 1; // opening '"'
         let start = self.pos;
@@ -959,85 +1111,59 @@ impl<const KEYS: usize, const PRED: usize> Parser<'_, KEYS, PRED> {
 
     #[inline]
     fn parse_number(&mut self, vm: &mut Vm) -> Result<Value, Value> {
-        const POW10: [f64; 23] = [
+        const POW10: [f64; 16] = [
             1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-            1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
         ];
         let start = self.pos;
-        let mut fast_ok = true;
-        let mut neg = false;
-        if self.bytes[self.pos] == b'-' {
-            neg = true;
-            self.pos += 1;
+        let neg = self.bytes[start] == b'-';
+        let digit_start = start + usize::from(neg);
+        let mut pos = digit_start;
+        // @ref LLP 0007.012#2.2 — only use the accumulator for at most 15
+        // digits. A longer token may wrap and is parsed from the original bytes.
+        let mut mant = 0u64;
+        while let Some(&d @ b'0'..=b'9') = self.bytes.get(pos) {
+            mant = mant.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
+            pos += 1;
         }
-        let digit_start = self.pos;
-        let mut mant: u64 = 0;
-        let mut sig_digits: usize = 0;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-            let d = (self.bytes[self.pos] - b'0') as u64;
-            if fast_ok && (mant != 0 || d != 0) {
-                if sig_digits < 15 {
-                    mant = mant * 10 + d;
-                    sig_digits += 1;
-                } else {
-                    fast_ok = false;
-                }
-            }
-            self.pos += 1;
-        }
-        if self.pos == digit_start {
+        if pos == digit_start {
             return Err(self.syntax_err(vm, "JSON.parse: invalid number"));
         }
-        if self.bytes[digit_start] == b'0' && self.pos > digit_start + 1 {
+        if pos > digit_start + 1 && self.bytes[digit_start] == b'0' {
             return Err(self.syntax_err(vm, "JSON.parse: leading zero not allowed"));
         }
-        let mut frac_digits: usize = 0;
-        if self.pos < self.bytes.len() && self.bytes[self.pos] == b'.' {
-            self.pos += 1;
-            let frac_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                let d = (self.bytes[self.pos] - b'0') as u64;
-                if fast_ok && (mant != 0 || d != 0) {
-                    if sig_digits < 15 {
-                        mant = mant * 10 + d;
-                        sig_digits += 1;
-                    } else {
-                        fast_ok = false;
-                    }
-                }
-                self.pos += 1;
+        let mut frac_digits = 0;
+        if self.bytes.get(pos) == Some(&b'.') {
+            pos += 1;
+            let frac_start = pos;
+            while let Some(&d @ b'0'..=b'9') = self.bytes.get(pos) {
+                mant = mant.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
+                pos += 1;
             }
-            frac_digits = self.pos - frac_start;
+            frac_digits = pos - frac_start;
             if frac_digits == 0 {
                 return Err(self.syntax_err(vm, "JSON.parse: missing digits after decimal point"));
             }
-            if frac_digits > 22 {
-                fast_ok = false;
-            }
         }
-        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
-            fast_ok = false;
+        self.pos = pos;
+        if matches!(self.bytes.get(pos), Some(b'e' | b'E')) {
             self.pos += 1;
-            if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
             let exp_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
                 self.pos += 1;
             }
             if self.pos == exp_start {
                 return Err(self.syntax_err(vm, "JSON.parse: missing exponent digits"));
             }
-        }
-        if fast_ok {
+        } else if pos - digit_start - usize::from(frac_digits != 0) <= 15 {
+            // Both operands of this division are exactly representable.
             let mut n = mant as f64;
-            if frac_digits > 0 {
+            if frac_digits != 0 {
                 n /= POW10[frac_digits];
             }
-            if neg {
-                n = -n;
-            }
-            return Ok(Value::from_f64(n));
+            return Ok(Value::from_f64(if neg { -n } else { n }));
         }
         let s = core::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.syntax_err(vm, "JSON.parse: invalid number"))?;

@@ -155,6 +155,9 @@ pub trait ModuleResolver {
         false
     }
 
+    /// Closed packages can request spans without enabling a runtime loader.
+    fn retain_function_sources(&self) -> bool { false }
+
     /// @ref LLP 0019.003#6-source-loader — source hosts may retain the parsed file
     /// and byte ranges indexed by local function ID. Never serialized in IBC.
     fn record_function_sources(
@@ -390,8 +393,8 @@ struct ResolverGraph<'a, 'o> {
     allocator: &'a Allocator,
     opts: &'o CompileOptions,
     nodes: Vec<Node<'a>>,
-    /// Cache key -> node index. VirtualCap modules are keyed by `(package_id, cap_spec)`!
-    id_map: HashMap<String, usize>,
+    /// @ref LLP 0019.003#6-source-loader — compare requests before syntax detection.
+    id_map: HashMap<String, (usize, ModuleFormat)>,
     visiting_esm: HashSet<String>,
     visiting_tla: Vec<(String, bool)>,
     pending_dynamic: Vec<(usize, u32, String)>,
@@ -498,11 +501,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             policy.check_capability(package_id, cap_spec, file, line, col)?;
         }
         let cache_key = format!("virtual_cap::{package_id}::{cap_spec}");
-        if let Some(&id) = self.id_map.get(&cache_key) {
+        if let Some(&(id, _)) = self.id_map.get(&cache_key) {
             return Ok(id);
         }
         let id = self.nodes.len();
-        self.id_map.insert(cache_key, id);
+        self.id_map.insert(cache_key, (id, ModuleFormat::VirtualCap));
         self.nodes.push(Node {
             id: cap_spec.to_string(),
             package_id: package_id.to_string(),
@@ -553,11 +556,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
             policy.check_import_edge(imp_pkg, &resolved.package_id, diag_file, line, col)?;
         }
 
-        if let Some(&existing) = self.id_map.get(&resolved.id) {
-            if self.nodes[existing].format != resolved.format {
+        if let Some(&(existing, requested)) = self.id_map.get(&resolved.id) {
+            if requested != resolved.format {
                 return Err(CompileError::new(format!(
                     "{diag_file}:{line}:{col}: module `{}` resolved with conflicting formats ({:?} vs {:?}); return distinct ResolvedModule::id values per import attribute",
-                    resolved.id, self.nodes[existing].format, resolved.format
+                    resolved.id, requested, resolved.format
                 )));
             }
             if self.visiting_esm.contains(&resolved.id) {
@@ -581,7 +584,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
         match resolved.format {
             ModuleFormat::Json | ModuleFormat::Text | ModuleFormat::Bytes => {
                 let id = self.nodes.len();
-                self.id_map.insert(resolved.id.clone(), id);
+                self.id_map.insert(resolved.id.clone(), (id, resolved.format));
                 self.nodes.push(Node {
                     id: resolved.id,
                     package_id: resolved.package_id,
@@ -689,9 +692,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 format!(
                     "{}: {}",
                     resolved.id,
-                    parsed
-                        .diagnostics
-                        .iter()
+                    parsed.diagnostics.iter()
                         .map(|d| d.clone().render_with_source_code(source).to_string())
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -699,7 +700,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                 diags,
             ));
         }
-        let program: &'a Program<'a> = self.allocator.alloc(parsed.program);
+        let program = self.allocator.alloc(parsed.program);
+        if resolver.source_loader().is_some() && self.opts.limits.max_ast_depth >= 256 {
+            crate::limits::fold_string_chains(self.allocator, source, program);
+        }
+        let program: &'a Program<'a> = program;
         let built = SemanticBuilder::new()
             .with_build_nodes(true)
             .with_check_syntax_error(true)
@@ -762,15 +767,11 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
 
         // Pre-allocate node slot BEFORE recursing so CJS circular `require()` resolves to our id!
         let my_id = self.nodes.len();
-        self.id_map.insert(resolved.id.clone(), my_id);
+        self.id_map.insert(resolved.id.clone(), (my_id, resolved.format));
         self.nodes.push(Node {
             id: resolved.id.clone(),
             package_id: resolved.package_id.clone(),
-            format: if is_cjs {
-                ModuleFormat::Cjs
-            } else {
-                ModuleFormat::Esm
-            },
+            format: if is_cjs { ModuleFormat::Cjs } else { ModuleFormat::Esm },
             side_effects: resolved.side_effects,
             source,
             original,
@@ -1010,6 +1011,8 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
     ) -> Result<(Vec<u8>, crate::BoundaryReport)> {
         self.opts.check_import_hook()?;
         let registration = resolver.as_deref().and_then(ModuleResolver::source_loader);
+        let retain_text = registration.is_some()
+            || resolver.as_deref().is_some_and(ModuleResolver::retain_function_sources);
         let entry_global = resolver.as_deref().and_then(ModuleResolver::cjs_entry_global);
         let shared = self.opts.shared_module_registry;
         if shared && (registration.is_some() || self.opts.package_policy.is_some()
@@ -1125,6 +1128,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     &live_exports,
                 )?;
                 plan.source_loader = registration;
+                plan.retain_text = retain_text;
                 plan.cjs_wrapper = plan.is_cjs && registration.is_some()
                     && resolver.as_deref().unwrap().commonjs_wrapper(&live_nodes[id].id);
                 plan.packaged_location = resolver
@@ -1311,9 +1315,7 @@ impl<'a, 'o> ResolverGraph<'a, 'o> {
                     let mut line_index = LineIndex::with_source_map_and_offset(text, sm, line_offset);
                     line_index.original = node.original.as_ref();
                     let analysis = analyses[mod_idx].as_ref().unwrap();
-                    if registration.is_some()
-                        && let Some(host) = resolver.as_deref_mut()
-                    {
+                    if retain_text && let Some(host) = resolver.as_deref_mut() {
                         let mut ranges = crate::debug_info::function_ranges(analysis, node.source);
                         // Only actual comments can direct the loader to a map.
                         // Keep a byte range into the already retained source.

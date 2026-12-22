@@ -1305,7 +1305,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "jit", unix, target_arch = "x86_64"))]
+    #[cfg(all(feature = "jit", unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
     #[test]
     fn interleaved_numeric_fields_replay_the_left_receiver() {
         let source = r#"
@@ -1320,6 +1320,27 @@ mod tests {
             hir.insts.iter().filter(|i| !i.dead && matches!(
                 i.op, HirOp::LoadObjSlotF64 { .. }
             )).count() == 6
+        });
+    }
+
+    #[cfg(all(feature = "jit", unix, target_arch = "aarch64"))]
+    #[test]
+    fn numeric_field_miss_preserves_prior_effects_and_signed_zero() {
+        let source = r#"
+            function scale(p) { p.calls = p.calls + 1; return 3 * p.x - p.y; }
+            const p = {calls:0, x:1.5, y:0};
+            let total = 0, hits = 0;
+            for (let i=0; i<48; ++i) {
+                p.x = i%2 ? -2 : 1.5;
+                total += scale(p);
+            }
+            p.x = -0;
+            if (1 / scale(p) !== -Infinity) throw 1;
+            p.x = {valueOf(){ ++hits; p.y = 2; return 4; }};
+            globalThis.result = total + scale(p) + p.calls + hits;
+        "#;
+        crate::slots::check_storage_case(source, 25.0, |hir| {
+            hir.insts.iter().any(|i| !i.dead && matches!(i.op, HirOp::LoadObjSlotF64 { .. }))
         });
     }
 

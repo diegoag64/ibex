@@ -74,7 +74,7 @@ pub(crate) fn collect_inline_leaves<'a>(
             continue;
         };
         if analysis.resumable.contains_key(&owner)
-            || analysis.tdz.contains(&sym)
+            || (analysis.tdz.contains(&sym) && !analysis.uses_initialization_marker(sym))
             || analysis.resumable_boxed_lets.contains(&sym)
             || analysis.module_imports.contains_key(&sym)
             || exported_syms.contains(&sym)

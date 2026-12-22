@@ -235,6 +235,64 @@ fn typed_array_array_buffer_and_iterator_es2024_edge_cases() {
 }
 
 #[test]
+fn enumerable_queries_read_the_live_descriptor_after_key_coercion() {
+    let out = eval_str(r#"
+        const enumerable = (o, k) => Object.prototype.propertyIsEnumerable.call(o, k);
+        const o = Object.create({inherited: 1});
+        const sym = Symbol();
+        o[sym] = 1;
+        let gets = 0;
+        Object.defineProperty(o, "x", {
+            get() { ++gets; return 42; }, configurable: true, enumerable: true
+        });
+        if (!enumerable(o, "x") || !enumerable(o, sym) || enumerable(o, "inherited"))
+            throw "own";
+        const key = { [Symbol.toPrimitive](hint) {
+            if (hint !== "string") throw "hint";
+            Object.defineProperty(o, "x", {enumerable: false});
+            return "x";
+        }};
+        if (enumerable(o, key) || gets !== 0) throw "coercion";
+        delete o.x;
+        if (enumerable(o, "x")) throw "deleted";
+        o.x = 3;
+        Object.freeze(o);
+        if (!enumerable(o, "x") || !enumerable(o, sym)) throw "frozen";
+        const d = {};
+        for (let i = 0; i < 272; ++i) d["k" + i] = i;
+        if (!enumerable(d, "k200")) throw "dictionary";
+        delete d.k200;
+        if (enumerable(d, "k200")) throw "deleted dictionary entry";
+        Object.defineProperty(d, "k200", {value: 7});
+        if (enumerable(d, "k200")) throw "added dictionary entry";
+        return "ok";
+    "#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn enumerable_queries_preserve_exotic_keys_traps_and_throw_order() {
+    let out = eval_str(r#"
+        const enumerable = (o, k) => Object.prototype.propertyIsEnumerable.call(o, k);
+        const boxed = new String("abc");
+        if (!enumerable(boxed, 2) || enumerable(boxed, "length") || enumerable(boxed, "3"))
+            throw "boxed";
+        if (!enumerable([1], 0) || enumerable([], "length")) throw "array";
+        let calls = 0;
+        const proxy = new Proxy({}, { getOwnPropertyDescriptor(target, key) {
+            ++calls;
+            if (key === "x") return {configurable: true, enumerable: true, value: 5};
+        }});
+        if (!enumerable(proxy, "x") || enumerable(proxy, "z") || calls !== 2) throw "proxy";
+        const badKey = { toString() { throw 17; } };
+        try { enumerable(null, badKey); throw "accepted"; }
+        catch (e) { if (e !== 17) throw e; }
+        return "ok";
+    "#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
 fn object_proto_legacy_accessors_and_function_subclasses() {
     let out = eval_str(
         r#"
@@ -491,4 +549,329 @@ fn numeric_strings_trim_ecmascript_whitespace() {
         return "ok";
     "#;
     assert_eq!(eval_str(src), "ok");
+}
+
+#[test]
+fn string_numeric_operands_preserve_rounding_signs_and_ecmascript_grammar() {
+    let out = eval_str(r#"
+        function subtract(a, b) { return a - b; }
+        const cases = [
+            ["-0", -0], ["-000", -0], ["+000", 0], ["", 0], [" \t\n", 0],
+            ["+42", 42], ["999999999999999", 999999999999999],
+            ["-999999999999999", -999999999999999],
+            ["9007199254740993", 9007199254740992],
+            ["9007199254740995", 9007199254740996],
+            ["-1e-999", -0], ["0.125", 0.125], [".25e1", 2.5],
+            ["0x2a", 42], ["0b101", 5], ["0o10", 8], ["-0x1", NaN],
+            ["+Infinity", Infinity], ["-Infinity", -Infinity],
+            ["+", NaN], ["-", NaN], ["1,23", NaN], ["1_000", NaN],
+            ["\u00a0+17\u00a0", 17], ["\ufeff-4\u2028", -4], ["\u0085", NaN],
+            ["\ud800", NaN], ["\u0661", NaN], ["\u00c2\u00a01", NaN],
+            [("prefix".repeat(200) + "-023").slice(-4), -23]
+        ];
+        for (const [s, expected] of cases) {
+            if (!Object.is(subtract(s, 0), expected)) throw "left " + s;
+            if (!Object.is(subtract(3, s), 3 - expected)) throw "right " + s;
+        }
+        if (subtract("8", "2") !== 6 || "6" * "7" !== 42 || ("7" << "2") !== 28)
+            throw "numeric pair";
+        if ("6" + 7 !== "67" || 6 + "7" !== "67" || "6" + "7" !== "67")
+            throw "concatenation";
+        return "ok";
+    "#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn numeric_operand_coercion_still_observes_objects_symbols_and_bigints() {
+    let out = eval_str(r#"
+        function subtract(a, b) { return a - b; }
+        let seen = "";
+        const left = { [Symbol.toPrimitive](hint) { seen += hint; return "20"; } };
+        const right = { valueOf() { seen += "!"; return "3"; } };
+        if (subtract(left, right) !== 17 || seen !== "number!") throw "order";
+        if (subtract("8", right) !== 5 || seen !== "number!!") throw "mixed";
+        const bad = { valueOf() { throw 42; } };
+        try { subtract(bad, right); throw "accepted"; } catch (e) { if (e !== 42) throw e; }
+        if (seen !== "number!!") throw "right operand observed after throw";
+        for (const x of [Symbol("n"), 1n]) {
+            try { subtract("5", x); throw "accepted"; }
+            catch (e) { if (!(e instanceof TypeError)) throw e; }
+        }
+        if (subtract(5n, 2n) !== 3n) throw "bigint";
+        return "ok";
+    "#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn nan_payloads_stay_numbers_in_arithmetic_and_comparisons() {
+    let result = eval_str(r#"
+        const bytes = new ArrayBuffer(8);
+        const view = new DataView(bytes);
+        const words = new Float64Array(bytes);
+        function check(x, y) {
+            let n = x;
+            const values = [x, x + y, x - y, x * y, x / y, n++, n, ++n, x + 1];
+            for (const v of values) {
+                if (typeof v !== "number" || !Number.isNaN(v) || v || v === 0 ||
+                    v === -1 || v < y || v >= y || y <= v || y > v) throw "NaN";
+            }
+        }
+        // Quieting these signaling payloads sets the high bits used by value tags.
+        for (const hi of [0xfff10000, 0xfff60000, 0xfff70000, 0xfff98000, 0xfffe0000]) {
+            view.setUint32(0, 8, true);
+            view.setUint32(4, hi, true);
+            check(view.getFloat64(0, true), 3);
+            check(words[0], -1);
+        }
+        function negative(x) {
+            if (x || x !== 0 || !Object.is(x + x, -0) || !Object.is(x - 0, -0) ||
+                !Object.is(x * 1, -0) || !Object.is(x / 3, -0)) throw "zero";
+        }
+        negative(-0);
+        return "ok";
+    "#);
+    assert_eq!(result, "ok");
+}
+
+#[test]
+fn unordered_arithmetic_preserves_coercion_and_branch_effects() {
+    let result = eval_str(r#"
+        let hits = 0;
+        const value = {valueOf() { hits++; return 2; }};
+        const fail = {valueOf() { hits++; throw 42; }};
+        function run(x) {
+            if (x < value || value >= x || x <= value || value > x) throw "compare";
+            if (!Number.isNaN(x - value) || !Number.isNaN(x / value)) throw "math";
+            if (x + "!" !== "NaN!") throw "concat";
+            try { x * fail; throw "miss"; } catch (e) { if (e !== 42) throw e; }
+            try { x + 1n; throw "miss"; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+            try { x + Symbol(); throw "miss"; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+        }
+        run(0 / 0);
+        function flag(x) { if (x) return 1; return 0; }
+        return [hits, flag(0n), flag(-1n), flag(""), flag("x"), flag({}),
+                flag(Symbol()), flag(false), flag(true), flag(undefined), flag(null)].join("");
+    "#);
+    assert_eq!(result, "70101110100");
+}
+
+// @ref LLP 0001#3.1 — mixed capture groups, a mutable cell and both signed zeroes.
+#[test]
+fn dispatch_mixed_captures_keep_all_value_kinds() {
+    let result = eval_str(
+        r#"
+        "use strict";
+        function collect(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r) {
+            let cell = q, other = r;
+            return function(step) {
+                const copy = [a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,cell,other];
+                cell = step;
+                other = copy[0].key + 1;
+                return copy;
+            };
+        }
+        const root = {key:37};
+        const sym = Symbol("key");
+        const mixed = collect(root, "alpha", {key:2}, 1234567890123456n, root, [], sym, -0, 0/0,
+            268435455, -268435456, true, false, null, undefined, "omega", 0, Infinity);
+        const numbers = [0, -0, 17, -34, 268435455, -268435456, 268435456, -268435457, 0/0,
+            Infinity, -Infinity, 1.125, null, undefined, sym, root, 999n, "", "한글", 0];
+        let prev = 0;
+        let ok = 0;
+        for (let n = 0; n < numbers.length; n++) {
+            const values = mixed(numbers[n]);
+            if (values[0] !== root || values[1] !== "alpha" || values[2].key !== 2 ||
+                values[3] !== 1234567890123456n || values[4] !== root || !Array.isArray(values[5]) ||
+                values[6] !== sym || !Object.is(values[7], -0) || !Number.isNaN(values[8]) ||
+                values[9] !== 268435455 || values[10] !== -268435456 || values[11] !== true ||
+                values[12] !== false || values[13] !== null || values[14] !== undefined ||
+                values[15] !== "omega" || !Object.is(values[16], prev) ||
+                values[17] !== (n === 0 ? Infinity : 38)) throw "wrong capture " + n;
+            prev = numbers[n];
+            ok++;
+        }
+        return ok;
+    "#,
+    );
+    assert_eq!(result, "20");
+}
+
+#[test]
+fn dispatch_integer_conversion_checks_range_and_coercion_order() {
+    let result = eval_str(
+        r#"
+        "use strict";
+        let hash = 17, casts = 0;
+        function mix(x, n) {
+            hash = Math.imul(16777619, hash ^ (x >>> n) ^ (x >> n) ^ (x << n));
+            hash = Math.imul(16777619, hash ^ (x & 65521) ^ (~x) ^ (x | n) ^ (x & n));
+        }
+        for (const value of [-0, -31.75, 7.5, 4294967295, -4294967297,
+                            2**63-1024, -(2**63), 2**64, Infinity, -Infinity, NaN, "27",
+                            { valueOf() { casts++; return 37; } }]) {
+            for (const amount of [-1,0,1,31,32,33,65]) mix(value,amount);
+        }
+        return [hash, casts].join(",");
+    "#,
+    );
+    assert_eq!(result, "-1023474033,49");
+}
+
+// @ref LLP 0032.002#2.2 — exact argument copies and frame publication at each tick.
+#[test]
+fn dispatch_calls_preserve_arguments_lookup_and_resume_fuel() {
+    let source = r#"
+        "use strict";
+        function inspect(a,b,c,d,e,f,g,h,i,j) {
+            const original = [a,b,c,d,e,f,g,h,i,j];
+            const count = arguments.length;
+            for (let k=0;k<10;k++) {
+                if (k < count && original[k] !== arguments[k]) throw "copy";
+                if (k >= count && original[k] !== undefined) throw "fill";
+            }
+            a = 99;
+            return count*1000+(arguments[0] || 0)*100+(arguments[count-1] || 0);
+        }
+        function dispatch(target) {
+            return [target(), target(1), target(1,2), target(1,2,3), target(1,2,3,4),
+              target(1,2,3,4,5), target(1,2,3,4,5,6), target(1,2,3,4,5,6,7),
+              target(1,2,3,4,5,6,7,8), target(1,2,3,4,5,6,7,8,9), target(1,2,3,4,5,6,7,8,9,10,11)].join(",");
+        }
+        class NeedsNew { constructor(x) { this.x=x; } }
+        function recurse(a, b, depth) {
+            if (depth === 0) return a.x+b.x;
+            const out = recurse(b, {x:a.x+depth}, depth-1);
+            return out + a.x - b.x;
+        }
+        function small() { return arguments.length; }
+        function sum(o) { return o.f() + o.f(4) + o.f(3,6); }
+        function read(o) { return o.value; }
+        const base = { f(a,b){return this.n+(a||0)+(b||0);}, value: 7 };
+        const o = Object.create(base); o.n=8;
+        let result=0, failures=0;
+        for(let n=0;n<18;n++) {
+            result+=sum(o)+read(o)+recurse({x:2},{x:n},18);
+            if(n===3) base.f = function(a,b){return this.n*(a||2)-(b||0);};
+            if(n===7) {
+                Object.defineProperty(base,'value',{get(){return this.n+2;}});
+                o.f=function(a,b){return (a||0)+3*(b||0);};
+            }
+            if(n===12) delete o.f;
+            try { NeedsNew(n); } catch (e) { if(e instanceof TypeError)failures++; }
+            result+=small(2,3,4,5,6,7,8,9)+small(1,2,3);
+        }
+        if (dispatch(inspect) !== "0,1101,2102,3103,4104,5105,6106,7107,8108,9109,11111" ||
+            failures !== 18 || new NeedsNew(7).x !== 7) throw "frame";
+        globalThis.answer = result;
+    "#;
+    check_stepped_call(source, 2868.0);
+}
+
+// @ref LLP 0001#8 — live getters, argument projections and failed probes must charge once.
+#[test]
+fn dispatch_projection_preserves_getters_and_exceptions() {
+    let source = r#"
+        "use strict";
+        function lengthOf(a) { return a.length; }
+        function elementAt(a, i) { return a[i]; }
+        function ownField(a) { return a.value; }
+        function truth(a) { return true; }
+        function ordinary(a) { return a.value + 1; }
+        function run(length, element, read, constant) {
+            let total = 0, effects = 0, catches = 0;
+            const plain = [2, 4, 6];
+            const holes = [8,,12];
+            const record = {value: 1};
+            const getter = {
+                get value() { ++effects; return 7; },
+                get length() { ++effects; return 5; }
+            };
+            Object.defineProperty(holes, 1, {get() { ++effects; return 10; }});
+            for (let i = 0; i < 28; ++i) {
+                const a = (i & 1) ? plain : holes;
+                const o = (i & 2) ? record : getter;
+                record.value = i;
+                total += length(a) + length(getter) + element(a, i % 3);
+                total += read(o) + constant(a);
+                if (i === 8) read = ordinary;
+                if (i === 16) read = ownField;
+                if (i === 21) {
+                    delete record.value;
+                    Object.defineProperty(record, "value", {
+                        get() { ++effects; return 12; },
+                        set(n) { effects += n & 1; }
+                    });
+                }
+                try { read(null); } catch (err) { if (err instanceof TypeError) ++catches; }
+            }
+            return total * 10000 + effects * 100 + catches;
+        }
+        const score = run(lengthOf, elementAt, ownField, truth);
+        globalThis.answer = score;
+    "#;
+    check_stepped_call(source, 7055328.0);
+}
+
+// @ref LLP 0001#8 — cached misses must still see prototype changes before a default.
+#[test]
+fn dispatch_absence_rechecks_prototype_and_getters() {
+    let source = r#"
+        "use strict";
+        const parent = {};
+        const objects = [Object.create(parent), Object.create(parent)];
+        objects[1].other = true;
+        let effects = 0, total = 0;
+        function read(o, otherwise) { return o.label ?? otherwise; }
+        function choose() { ++effects; return 21; }
+        function lookup(o) { return o.label ?? choose(); }
+        for (let i = 0; i < 48; ++i) {
+            if (i === 8) parent.label = 3;
+            if (i === 15) delete parent.label;
+            if (i === 19) Object.defineProperty(parent, "label", {
+                configurable: true, get() { ++effects; return null; }
+            });
+            if (i === 22) Object.defineProperty(objects[1], "label", {
+                configurable: true, value: 13
+            });
+            if (i === 29) delete parent.label;
+            if (i === 32) delete objects[1].label;
+            if (i === 37) objects[0].label = 0;
+            if (i === 40) Object.setPrototypeOf(objects[1], {label: 9});
+            const o = objects[i & 1];
+            total += read(o, i) + lookup(o);
+        }
+        const score = total * 1000 + effects;
+        globalThis.answer = score;
+    "#;
+    check_stepped_call(source, 1341041.0);
+}
+
+fn check_stepped_call(source: &str, answer: f64) {
+    use ibex_vm::RunOutcome;
+    let code = compile_source(source, &CompileOptions::classic_script()).unwrap();
+    let mut total = None;
+    for stress in [false, true] {
+        for step in [1, 2, 7, 61, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                lockdown: false,
+                ..VmConfig::default()
+            })
+            .unwrap();
+            vm.heap.gc_stress = stress;
+            vm.state.gc_stress = u32::from(stress);
+            let mut outcome = vm.run_module_stepped(code.clone()).unwrap();
+            let mut resumes = 0;
+            while matches!(outcome, RunOutcome::OutOfFuel) {
+                resumes += 1;
+                assert!(resumes <= 4096, "call did not advance at budget {step}");
+                outcome = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(outcome, RunOutcome::Completed(_)));
+            assert_eq!(vm.get_global("answer").as_f64(), Some(answer));
+            assert_eq!(vm.fuel_spent(), *total.get_or_insert(vm.fuel_spent()));
+        }
+    }
 }

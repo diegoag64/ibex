@@ -3,6 +3,7 @@
 export function init(host, handle, web) {
   const ctx = handle._ctx;
   const {Buffer, proc, modules} = ctx;
+  ctx.readableStreamTee = web?.ReadableStreamTee;
   const {Blob} = modules["node:buffer"];
   if (web?.resolveObjectURL) modules["node:buffer"].resolveObjectURL = web.resolveObjectURL;
   // @ref LLP 0019.003#3-built-in-identity-and-discovery — let adapters
@@ -172,6 +173,22 @@ export function init(host, handle, web) {
     s instanceof Readable ? !!(s.readable && !s.destroyed && !s.errored) : null;
   stream.isWritable = s => web?.isWritableStream(s) ? web.state(s) === "writable" :
     s instanceof Writable ? !!s.writable : null;
+  // @ref LLP 0019.003#47-node-and-web-streams — emitClose:false hides
+  // the event, not the completion of an asynchronous destroy hook.
+  const silent = new WeakMap();
+  ctx.observeSilentClose = (s,fn) => {
+    if (s._emitClose !== false || s.closed) return;
+    let observers = silent.get(s);
+    if (!observers) silent.set(s,observers = new Set());
+    observers.add(fn);
+    return () => observers.delete(fn);
+  };
+  ctx.silentClose = s => {
+    const observers = silent.get(s);
+    if (!observers) return;
+    silent.delete(s);
+    for (const notify of observers) notify();
+  };
   stream.addAbortSignal = (signal,s) => {
     if (!signal || typeof signal.aborted !== "boolean") throw invalid("signal");
     if (!isNode(s) && !web?.state(s)) throw invalid("stream");
@@ -610,16 +627,20 @@ export function init(host, handle, web) {
     const highWaterMark = source.readableHighWaterMark;
     const strategy = opts.strategy ?? (raw || source.readableObjectMode ? {highWaterMark} :
       {highWaterMark,size:part => part.byteLength ?? part.length ?? 1});
-    let controller, ended = false;
+    let controller, ended = false, unwatch;
+    function detach() {
+      unwatch?.();
+      source.off("data",data).off("error",stop).off("end",end).off("close",close);
+    }
     function stop(err) {
       if (ended) return;
       ended = true;
-      source.off("data",data).off("error",stop).off("end",end).off("close",close);
+      detach();
       if (err) controller.error(err);
       else controller.close();
     }
     const end = () => stop();
-    const close = () => stop(source.errored || (!source.readableEnded && premature()));
+    const close = () => ended ? detach() : stop(source.errored || (!source.readableEnded && premature()));
     function data(chunk) {
       if (ended) return;
       // Byte controllers transfer storage. Never detach a Node Buffer or a
@@ -637,6 +658,7 @@ export function init(host, handle, web) {
         controller = c;
         if (source.readableEnded || source.closed) return stop(source.errored);
         source.pause();
+        unwatch = ctx.observeSilentClose(source,close);
         source.on("error",stop).on("end",end).on("close",close).on("data",data);
       },
       pull() { if (!ended) source.resume(); },
@@ -644,7 +666,7 @@ export function init(host, handle, web) {
         if (ended) return;
         ended = true;
         source.off("data",data).off("end",end);
-        source.once("close",() => source.off("error",stop).off("close",close));
+        // Keep the error listener through _destroy, even without a public close.
         source.destroy(reason);
       }
     },strategy);
@@ -652,10 +674,11 @@ export function init(host, handle, web) {
 
   Writable.toWeb = sink => {
     check(sink,Writable,"streamWritable");
-    let controller, ended = false, closing = false, pending;
+    let controller, ended = false, closing = false, pending, unwatch;
     const stop = err => {
       if (ended) return;
       ended = true;
+      unwatch?.();
       sink.off("finish",finish).off("error",stop).off("close",close);
       if (err) {
         pending?.reject(err);
@@ -668,6 +691,7 @@ export function init(host, handle, web) {
       start(c) {
         controller = c;
         if (sink.closed || sink.writableFinished) return stop(sink.errored || premature());
+        unwatch = ctx.observeSilentClose(sink,close);
         sink.on("error",stop).on("close",close).on("finish",finish);
       },
       write(chunk) {

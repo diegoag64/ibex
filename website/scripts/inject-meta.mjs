@@ -1,10 +1,6 @@
 #!/usr/bin/env bun
-// Post-build step for `website/dist/`:
-// Exact3's static web emitter currently writes `<title>` and `<meta name="description">`
-// but does not yet emit OpenGraph, Twitter Card, JSON-LD, or top-level crawl files.
-// This script copies `assets/og-image.png`, `assets/ibex-small.svg`, and `static/{robots.txt,sitemap.xml,llms.txt}`
-// into `dist/` and injects canonical, OG, Twitter, favicon, and JSON-LD tags into `dist/{index,404}.html`.
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+// Both the animated landing page and Exact3 output use the metadata below.
+import { mkdirSync, copyFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const ROOT = resolve(import.meta.dir, '..');
@@ -15,12 +11,100 @@ const DESCRIPTION =
   'Ibex is an open source, embeddable, JIT-less TypeScript and JavaScript VM written in Rust by Expo — #1 JIT-less VM on v8-v7 with zero-copy Rust ↔ TS data sharing.';
 const OG_IMAGE_URL = `${SITE_URL}/og-image.png`;
 
+const read = (file) => readFileSync(join(ROOT, file), 'utf8');
+const escape = Bun.escapeHTML;
+
+function benchmarkMarkup(assets) {
+  const metrics = JSON.parse(read('boundary-benchmarks.json'));
+  const icons = { 'v8-jitless': 'nodejs', node: 'nodejs', 'jsc-jitless': 'jsc', quickjs: 'javascript' };
+  function row({ id, name, label, barPath, isIbex }, chart, index) {
+    const icon = isIbex ? 'ibex-head' : (icons[id] ?? id);
+    assets.add(icon + '.svg');
+    const image = `<img class="engine-icon" src="assets/${escape(icon)}.svg" alt="">`;
+    if (chart === 'jit') {
+      return `<div class="jit-engine">${image}<div>${escape(name)}</div><strong>${escape(label)}</strong></div>`;
+    }
+    return `<div style="--row-delay:${index * 75}ms" data-testid="${chart}-row-${escape(id)}" class="${chart === 'v8' ? 'v8-row' : 'boundary-row'} ${isIbex ? 'boundary-ibex' : ''}">
+      <div class="engine-name">${image}<span>${escape(name)}</span></div>
+      <svg aria-hidden="true" viewBox="0 0 1000 12" preserveAspectRatio="none" class="score-bar">
+        <path d="M0 0H1000V12H0Z" fill="var(--track)"/>
+        <path d="${escape(barPath)}" fill="var(--${isIbex ? 'green' : 'bar'})"/>
+      </svg><span class="score">${escape(label)}</span></div>`;
+  }
+  const rows = (metric) => metric.rows.map((r, i) => row(r, 'boundary', i)).join('');
+  return {
+    v8: JSON.parse(read('v8-v7-jitless.json'))
+      .map((r, i) => row(r, 'v8', i))
+      .join(''),
+    jit: JSON.parse(read('v8-v7-jit.json'))
+      .map((r) => row(r, 'jit'))
+      .join(''),
+    tabs: metrics
+      .map(
+        ({ key, title }, i) =>
+          `<button type="button" class="metric-tab" role="tab" id="btab-${escape(key)}" data-testid="btab-${escape(key)}" aria-selected="${i === 0}" tabindex="${i ? -1 : 0}" aria-controls="boundary-results">${escape(title)}</button>`,
+      )
+      .join(''),
+    panel: `<div id="boundary-results" data-testid="boundary-results" class="boundary-results" role="tabpanel" tabindex="0" aria-labelledby="btab-${escape(metrics[0].key)}">
+      ${metrics.map((m, i) => `<div data-tab="btab-${escape(m.key)}" data-detail="${escape(m.detail)}" ${i ? 'hidden' : ''}>${rows(m)}</div>`).join('')}
+    </div>`,
+    detail: escape(metrics[0].detail),
+  };
+}
+function renderContract(parts) {
+  // Match literal content in Contract order. Dynamic chart fields come from JSON above.
+  const contract = read('app.contract').split(/^[ \t]*head\(/m)[1];
+  if (!contract) throw new Error('Missing head() in app.contract');
+  const fields = [
+    ...contract.matchAll(
+      /\b(?:(text|h2|h3)\(\s*|(href|title|description)=)("(?:[^"\\]|\\.)+")(, markup="markdown")?/g,
+    ),
+  ];
+  const html = read('landing/index.html').replace(/{{(\w+)}}/g, (_, key) => {
+    if (Object.hasOwn(parts, key)) return parts[key];
+    const [, tag, attr, raw, markdown] = fields.shift() ?? [];
+    const kind = markdown ? 'markdown' : (tag ?? attr);
+    if (kind !== key)
+      throw new Error(`Expected {{${kind}}} for ${raw}, found {{${key}}} in landing/index.html`);
+    const value = JSON.parse(raw);
+    if (!markdown) return escape(value);
+    return Bun.markdown
+      .html(value, { noHtml: true })
+      .trim()
+      .replace(/^<p>|<\/p>$/g, '')
+      .replaceAll('<a href=', '<a target="_blank" rel="external noopener" href=');
+  });
+  if (fields.length) throw new Error('Missing landing slots for ' + fields[0][0]);
+  return html;
+}
+function buildLanding() {
+  const assets = new Set(['ATTRIBUTION.txt', 'EXPO-ICONS-LICENSE.txt']);
+  const html = renderContract({
+    hero: read('landing/hero.svg'),
+    footer: read('landing/footer.svg'),
+    ...benchmarkMarkup(assets),
+  });
+  mkdirSync(join(DIST, 'assets'), { recursive: true });
+  for (const file of assets) copyFileSync(join(ROOT, 'assets', file), join(DIST, 'assets', file));
+  for (const file of ['app.js', 'style.css'])
+    copyFileSync(join(ROOT, 'landing', file), join(DIST, file));
+  writeFileSync(join(DIST, 'index.html'), html);
+  writeFileSync(join(DIST, '404.html'), html.replace('<head>', '<head><base href="/">'));
+}
+
+if (process.argv.includes('--landing')) buildLanding();
+
 if (!existsSync(join(DIST, 'index.html'))) {
   throw new Error(`Missing ${join(DIST, 'index.html')}; run exact --static-web build first`);
 }
 
 copyFileSync(join(ROOT, 'assets', 'og-image.png'), join(DIST, 'og-image.png'));
-copyFileSync(join(ROOT, 'assets', 'ibex-small.svg'), join(DIST, 'favicon.svg'));
+const head = readFileSync(join(ROOT, 'assets', 'ibex-head.svg'), 'utf8');
+writeFileSync(join(DIST, 'favicon.svg'), head);
+writeFileSync(
+  join(DIST, 'favicon-dark.svg'),
+  head.replace(/"(black|white)"/g, (_, color) => (color === 'black' ? '"white"' : '"black"')),
+);
 for (const file of ['robots.txt', 'sitemap.xml', 'llms.txt']) {
   copyFileSync(join(ROOT, 'static', file), join(DIST, file));
 }
@@ -118,7 +202,8 @@ const safeJsonLd = (obj) => JSON.stringify(obj).replaceAll('<', '\\u003c');
 
 const socialTags = [
   `<link rel="canonical" href="${SITE_URL}/">`,
-  `<link rel="icon" type="image/svg+xml" href="/favicon.svg">`,
+  `<link rel="icon" type="image/svg+xml" href="favicon.svg" media="(prefers-color-scheme: light)">`,
+  `<link rel="icon" type="image/svg+xml" href="favicon-dark.svg" media="(prefers-color-scheme: dark)">`,
   `<meta property="og:type" content="website">`,
   `<meta property="og:site_name" content="Ibex by Expo">`,
   `<meta property="og:url" content="${SITE_URL}/">`,
@@ -150,4 +235,6 @@ for (const file of ['index.html', '404.html']) {
   writeFileSync(path, html);
 }
 
-console.log('Injected OpenGraph, Twitter Card, JSON-LD, favicon, and copied robots.txt, sitemap.xml, llms.txt into dist/');
+console.log(
+  'Injected OpenGraph, Twitter Card, JSON-LD, favicon, and copied robots.txt, sitemap.xml, llms.txt into dist/',
+);

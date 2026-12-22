@@ -1286,20 +1286,20 @@ pub(crate) fn try_fast_array_write(
     Ok(true)
 }
 
-/// Pre-verify a non-constructor `Closure` callback once before an Array iteration loop.
+/// Pre-verify a non-constructor `Closure` callback once before an iteration loop.
 #[inline]
 pub(crate) fn resolve_fast_closure(vm: &mut Vm, cb: Value) -> Option<(u32, u32, *const u8)> {
     if !cb.is_object() {
         return None;
     }
     let ptr = cb.as_ptr().unwrap();
-    let (hdr, mod_id) = unsafe {
-        let cl = &*(vm.heap.ptr_to_raw(ptr) as *const ibex_heap::ClosureCell);
-        (cl.header, cl.module_id)
-    };
+    let raw = vm.heap.ptr_to_raw(ptr);
+    // Only the header is common to closures and the other callable cells.
+    let hdr = unsafe { *raw.cast::<ibex_heap::CellHeader>() };
     if hdr.kind() != Some(CellKind::Closure) {
         return None;
     }
+    let mod_id = unsafe { (*raw.cast::<ibex_heap::ClosureCell>()).module_id };
     let fn_id = hdr.extra;
     let fn_flags = vm
         .modules
@@ -1408,7 +1408,7 @@ pub(crate) fn try_array_from_collection_iter(
     if !iter_clean {
         return None;
     }
-    let (target_sv, idx_sv, kind_sv, epoch_sv) = unsafe {
+    let (target_sv, idx_sv, kind_sv, slot3_sv) = unsafe {
         let slots = crate::object::object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
         (slots[0], slots[1], slots[2], slots[3])
     };
@@ -1421,19 +1421,21 @@ pub(crate) fn try_array_from_collection_iter(
     }
     let target = vm.unpack_small_value(target_sv);
     let col_ptr = target.as_ptr().filter(|_| target.is_object())?;
-    let (entries, live, cur_epoch) = unsafe {
-        let c = &*(vm.heap.ptr_to_raw(col_ptr) as *const ibex_heap::CollectionCell);
-        (c.entries, c.header.extra as usize, c.clear_epoch & 0x0fff_ffff)
+    let live = unsafe {
+        (*(vm.heap.ptr_to_raw(col_ptr) as *const ibex_heap::CollectionCell)).header.extra as usize
     };
-    let mut idx = idx_sv.as_smi().unwrap_or(0).max(0) as usize;
-    let iter_epoch = epoch_sv.as_smi().unwrap_or(0) as u32;
-    if cur_epoch != iter_epoch {
-        idx = 0;
-    }
+    // @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — remap the cursor onto the live entries cell before copying
+    let cur_ent = slot3_sv.as_ptr().filter(|_| slot3_sv.tag() == ibex_value::STAG_CELL);
+    let raw_idx = idx_sv.as_smi().unwrap_or(0).max(0) as u32;
+    let (entries, idx) =
+        crate::collections::resolve_entries_cursor(vm, col_ptr, cur_ent.unwrap_or(HeapPtr32::NULL), raw_idx);
+    let idx = idx as usize;
     // Mark iterator exhausted immediately (matches running to completion).
     unsafe {
         let slots = crate::object::object_inline_slots_mut(vm.heap.cage_base(), iter_ptr);
+        slots[0] = ibex_value::SmallValue::UNDEFINED;
         slots[2] = ibex_value::SmallValue::from_smi(kind_raw | 0x100).unwrap();
+        slots[3] = ibex_value::SmallValue::UNDEFINED;
     }
     if live == 0 || entries.is_null() {
         return Some(

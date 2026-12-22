@@ -903,7 +903,11 @@ pub(super) fn emit_rows(ctx: &Context<'_>, top: usize) -> Option<String> {
         // pointer between chunks invalidates the whole previous range.
         out.push_str(
             // @ref LLP 0031.020#revised-ownership-boundary — compiled caches rely on immutable box payloads.
-            "        const int _keep_boxes = !vm->jit_stubs;
+            "#ifdef AOT_SHARES_SLOTS
+        const int _keep_boxes = 0;
+#else
+        const int _keep_boxes = !vm->jit_stubs;
+#endif
         uint32_t _box_floor = _keep_boxes ? vm->record_box_floor : 0u;
         if (!_box_floor || _box_floor < vm->nursery_start || _box_floor > vm->nursery_ptr ||
             vm->record_box_end != vm->nursery_ptr) _box_floor = vm->nursery_ptr;

@@ -244,7 +244,7 @@ export function main() {
         ("linux-x64", "a/b|a/b|/|:|/|\\"),
         ("windows-x64", "a\\b|a\\b|\\|;|/|\\"),
     ] {
-        let build = crate::compat::trusted(Command::new(env!("CARGO_BIN_EXE_ibex")))
+        let build = crate::compat::snapshot()
             .current_dir(&dir)
             .arg("build")
             .arg(&entry)
@@ -369,6 +369,13 @@ function checkPaths(platform, cwd) {
   eq(path.win32, win);
   eq(path.posix, posix);
   eq(posix.join("a", "b"), "a/b");
+  eq(posix.join("", "a", "", "b/", ""), "a/b/");
+  eq(posix.join("a", "/b", "..", ".d"), "a/.d");
+  eq(posix.normalize("a/b.js/"), "a/b.js/");
+  eq(posix.normalize("//a/./b/../"), "/a/");
+  eq(posix.resolve("x", "/abc/", "sub/"), "/abc/sub");
+  eq(posix.resolve("x", "/abc", "../"), "/");
+  eq(posix.resolve("/abc", ".hidden", "b"), "/abc/.hidden/b");
   eq(posix.basename("a\\b"), "a\\b");
   eq(win.sep, "\\");
   eq(win.delimiter, ";");
@@ -510,6 +517,11 @@ const inf = zlib.inflateSync(def).toString("utf8");
 
 // 5. node:crypto SHA-256, HMAC, PBKDF2, HKDF, randomUUID, timingSafeEqual
 const sha = crypto.createHash("sha256").update("abc").digest("hex");
+const hashInput = Buffer.from("xabc!").subarray(1,4);
+const incremental = crypto.createHash("sha256").update(hashInput);
+assert.strictEqual(crypto.hash("sha256", hashInput), sha);
+hashInput.fill(0);
+assert.strictEqual(incremental.digest("hex"), sha);
 const hmac = crypto.createHmac("sha256", "key").update("msg").digest("hex");
 const uuid = crypto.randomUUID();
 const eq = crypto.timingSafeEqual(Buffer.from("same"), Buffer.from("same"));
@@ -866,6 +878,35 @@ setTimeout(() => {
 }
 
 #[test]
+fn restricted_embedded_host_can_redraw_without_process_control() {
+    use ibex_standalone::cli_host::{EmbeddedHostConfig, install_cli_host_embedded};
+    use std::sync::{Arc, Mutex};
+
+    let redraws = Arc::new(Mutex::new(Vec::new()));
+    let sink = redraws.clone();
+    let cfg = EmbeddedHostConfig {
+        on_invalidate: Some(Arc::new(move |src| {
+            sink.lock().unwrap().push(src.map(str::to_owned));
+        })),
+        ..EmbeddedHostConfig::default()
+    };
+    let js = r#"
+        tui.invalidate("view");
+        tui.invalidate();
+        let denied = false;
+        try { process.chdir("."); }
+        catch (e) { denied = String(e).includes("ERR_ACCESS_DENIED: process.control"); }
+        if (!denied) throw Error("expected process.control denial");
+    "#;
+    let ibc = compile_source(js, &CompileOptions::default()).unwrap();
+    let mut vm = Vm::new(VmConfig::default()).unwrap();
+    let _handle = install_cli_host_embedded(&mut vm, vec![], false, false, false, cfg).unwrap();
+    assert!(ibex_standalone::capabilities::restricted());
+    vm.run_module(ibc).unwrap();
+    assert_eq!(*redraws.lock().unwrap(), [Some("view".to_owned()), None]);
+}
+
+#[test]
 fn embedded_host_mode_routes_output_and_tui_invalidate_and_soft_exit() {
     use ibex_standalone::cli_host::{EmbeddedHostConfig, install_cli_host_embedded};
     use std::sync::{Arc, Mutex};
@@ -1215,6 +1256,32 @@ function expectEq(label, actual, expected) {{
   const e = JSON.stringify(expected);
   if (a !== e) failures.push(label + ": got " + a + " expected " + e);
 }}
+
+// @ref LLP 0019.003#32-binary-data — preserve Node's permissive decoders,
+// relative offsets and unsigned ordering on nonzero-offset byte views.
+const encoded = Buffer.from([1,0xfb,0xff,2]).subarray(1);
+expectEq("bounded hex", encoded.toString("hex",0,2), "fbff");
+expectEq("bounded base64", encoded.toString("base64",0,2), "+/8=");
+expectEq("bounded url", encoded.toString("base64url",0,2), "-_8");
+const malformed = Buffer.from([0xef,0xbb,0xbf,0xf0,0x9f,0x92,0xa1,0xc0,0xe2,0x82]);
+expectEq("BOM, surrogate pair, overlong, short", malformed.toString(), "\ufeff💡\ufffd\ufffd");
+expectEq("truncated", malformed.toString("utf8",3,6), "\ufffd");
+expectEq("latin length", Buffer.byteLength(String.fromCharCode(200,231)), 4);
+expectEq("wide length", Buffer.byteLength("😃\ud800x\udc00"), 11);
+expectEq("hex partial", Buffer.from("01fae","hex").toString("hex"), "01fa");
+expectEq("hex stop", Buffer.from("ab0zff","hex").toString("hex"), "ab");
+expectEq("base64 stop", Buffer.from("YQ==YQ==","base64").toString(), "a");
+expectEq("base64 mixed", Buffer.from(" -! /8=AA","base64").toString("hex"), "fbff");
+const range = Buffer.alloc(180,65).subarray(10,170);
+range[70] = range[159] = 255;
+const same = Buffer.from(range.toString("base64url"),"base64url");
+expectEq("bulk equality", range.equals(same), true);
+const pat = same.subarray(32,71);
+expectEq("find", range.indexOf(pat,33), 121);
+expectEq("rfind", range.lastIndexOf(pat,120), 32);
+same[159] = 127;
+expectEq("bulk compare", Buffer.compare(range,same), 1);
+expectEq("range compare", same.compare(range,1,159,1,159), 0);
 
 // 1. Buffer base64 vs base64url (both directions + byteLength/write/alloc/indexOf/isEncoding)
 expectEq("b64Std", Buffer.from([0xfb, 0xff]).toString("base64"), "+/8=");

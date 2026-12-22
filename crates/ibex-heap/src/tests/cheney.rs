@@ -8,6 +8,8 @@ use super::*;
 fn adjacent_number_preserves_aliases_and_partial_minor_recovery() {
     struct Roots(Vec<HeapPtr32>);
     impl RootVisitor for Roots {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
             for ptr in &mut self.0 {
                 v.visit_ptr(ptr);
@@ -214,6 +216,8 @@ fn llp0028_001_cheney_scan_dedups_shapes_forwards_shared_cells_and_clears_rememb
         seen: Vec<u32>,
     }
     impl RootVisitor for ShapeCounter {
+        fn visit_native_cursors(&mut self, _f: &mut dyn FnMut(&mut HeapPtr32, &mut u32)) {}
+        fn for_each_active_cursor_col(&self, _f: &mut dyn FnMut(HeapPtr32)) {}
         fn visit_roots(&mut self, v: &mut dyn SlotVisitor) {
             for r in &mut self.roots {
                 v.visit_value(r);
@@ -430,4 +434,67 @@ fn llp0028_001_corrupt_forwarding_unaligned_to_space_poisons_heap() {
 #[cfg_attr(debug_assertions, should_panic(expected = "self-forwarding cycle"))]
 fn llp0028_001_corrupt_forwarding_self_cycle_poisons_heap() {
     run_corrupt_forwarding_case(|_, old_obj| old_obj.raw());
+}
+
+// @ref LLP 0004#adaptive-nursery — grow on low survival, shrink on high survival and after a major
+#[test]
+fn adaptive_nursery_follows_survival_within_its_reserve() {
+    for cap in [8 << 20, 32 << 20, 2040 << 20] {
+        assert_eq!(Heap::adaptive_layout(cap), Heap::compute_layout(cap));
+    }
+    let mut heap = Heap::new_with_adaptive_nursery(128 << 20).unwrap();
+    heap.gc_stress = false;
+    const MB: u32 = 1 << 20;
+    let size = |heap: &Heap| heap.nursery_end - heap.nursery_start;
+    let reserve = heap.old_start_for(false) - heap.nursery_start;
+    assert_eq!((size(&heap), reserve), (4 * MB, 16 * MB));
+    assert_eq!(heap.old_start_for(true) - heap.old_start_for(false), 128 * MB);
+
+    // Allocate up to `count` arrays of 64 KiB, as many as fit, and keep the first `live` of them.
+    fn cycle(heap: &mut Heap, count: u32, live: u32) {
+        let capacity = ((64 << 10) - size_of::<DoubleArrayCell>() as u32) / 8;
+        let bytes = double_array_size(capacity);
+        let mut roots = VecRoots(vec![]);
+        for _ in 0..count {
+            let Some(ptr) = heap.try_alloc_nursery(bytes) else { break };
+            // SAFETY: this new cell has room for the header and the full backing.
+            unsafe {
+                heap.ptr_to_raw(ptr).cast::<DoubleArrayCell>().write(DoubleArrayCell {
+                    header: CellHeader::new(CellKind::DoubleArray, 0, 0, capacity),
+                    len: 0,
+                    pad: 0,
+                });
+            }
+            if (roots.0.len() as u32) < live {
+                roots.0.push(Value::from_cell(ptr));
+            }
+        }
+        heap.collect_minor(&mut roots).unwrap();
+    }
+
+    for _ in 0..4 {
+        cycle(&mut heap, u32::MAX, 0);
+    }
+    assert_eq!(size(&heap), 4 * MB, "minors that copy nothing need no larger nursery");
+    for _ in 0..4 {
+        cycle(&mut heap, 1, 1);
+    }
+    assert_eq!(size(&heap), 4 * MB, "minors of a nearly empty nursery say nothing");
+    for expected in [4, 4, 8, 8, 8, 16, 16, 16, 16] {
+        cycle(&mut heap, u32::MAX, 1);
+        assert_eq!(size(&heap), expected * MB);
+    }
+    assert_eq!(heap.nursery_cell_limit(), MB as usize);
+    cycle(&mut heap, u32::MAX, 64);
+    assert_eq!(size(&heap), 16 * MB, "a quarter of the nursery survived");
+    cycle(&mut heap, u32::MAX, 130);
+    assert_eq!(size(&heap), 4 * MB);
+    assert_eq!(heap.nursery_dirty_bytes(), 4 * MB as usize);
+
+    for _ in 0..3 {
+        cycle(&mut heap, u32::MAX, 1);
+    }
+    assert_eq!(size(&heap), 8 * MB);
+    heap.collect_major(&mut VecRoots(vec![])).unwrap();
+    assert_eq!((size(&heap), heap.nursery_dirty_bytes()), (4 * MB, 0));
 }

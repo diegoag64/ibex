@@ -378,6 +378,38 @@ pub fn emit_pure_int_leaf(
     let _ = writeln!(out, "}}\n");
 }
 
+/// The straight-line path after proving two invariant objects are distinct.
+/// Keep the original instruction PCs, including the call site used for the PIC.
+/// @ref LLP 0021.000#22-counted-loop-call03--callprop0-pure-leaf-inlining-cratesibex-aotsrcloop_opt_callrs — guard private lexical reads at chunk entry
+struct LeafGuard {
+    target: u8,
+    marker: u8,
+    ready: usize,
+    body: Vec<Inst>,
+}
+
+fn leaf_guard(body: &[Inst]) -> Option<LeafGuard> {
+    // A compound assignment can save its left operand before the lexical read.
+    let prefix = usize::from(matches!(body.first()?.op, DecodedOp::Mov { .. }));
+    let [test, fail, ready, ..] = &body[prefix..] else {
+        return None;
+    };
+    let DecodedOp::JStrictNeq { a, b, target } = test.op else {
+        return None;
+    };
+    if target != ready.pc || a == b
+        || !matches!(fail.op, DecodedOp::ThrowError { kind: ibex_bc::spec::ERROR_KIND_REFERENCE, .. })
+    {
+        return None;
+    }
+    Some(LeafGuard {
+        target: a,
+        marker: b,
+        ready: target,
+        body: [&body[..prefix], &body[prefix + 2..]].concat(),
+    })
+}
+
 /// Detect single-block `IncAndJLessN` counted loops containing 1 invariant `Call0..3` or
 /// `CallProp0` call site plus pure numeric/bitwise ops (`m-call0`, `m-call1`, `m-call3`,
 /// `m-call-method`).
@@ -387,10 +419,16 @@ pub(crate) fn analyze_call_leaf_loop(
     inc_idx: usize,
     ra: u8,
     rb: u8,
+    interior_label: Option<usize>,
 ) -> Option<CountedLoop> {
     if body.len() > 24 {
         return None;
     }
+    let guard = leaf_guard(body);
+    if guard.as_ref().map(|g| g.ready) != interior_label {
+        return None;
+    }
+    let body = guard.as_ref().map_or(body, |g| g.body.as_slice());
     let mut call_site: Option<LoopLeafCallSite> = None;
     let mut target_load: Option<LoopTargetSource> = None;
     let mut written_nums = BTreeSet::new();
@@ -617,6 +655,14 @@ pub(crate) fn analyze_call_leaf_loop(
     live_in_nums.insert(rb);
     all_num_regs.insert(ra);
     all_num_regs.insert(rb);
+    // Reg targets already exclude every numeric source and destination. Require
+    // the same for the marker, including the saved operand and loop counter.
+    if let Some(g) = &guard
+        && (!matches!(target, LoopTargetSource::Reg(r) if r == g.target)
+            || all_num_regs.contains(&g.marker))
+    {
+        return None;
+    }
     let carried_nums: Vec<u8> = written_nums
         .iter()
         .copied()
@@ -906,6 +952,8 @@ pub(crate) fn emit_call_leaf_loop(
         LoopTargetSource::Reg(_) => {}
     }
     let body = &insts[top_idx..inc_idx];
+    let guard = leaf_guard(body);
+    let body = guard.as_ref().map_or(body, |g| g.body.as_slice());
     let call_argc: u16 = match call {
         LoopLeafCallSite::Direct { argc, .. } => argc as u16,
         LoopLeafCallSite::Prop0 { .. } => 0,
@@ -924,11 +972,18 @@ pub(crate) fn emit_call_leaf_loop(
         .map(|r| format!("(r{r} < FIRST_TAG_BITS)"))
         .collect::<Vec<_>>()
         .join(" & ");
-    let target_check = match target {
+    let mut target_check = match target {
         LoopTargetSource::Reg(r) => format!(" & ((r{r} & PTAG_MASK) == PTAG_OBJECT)"),
         LoopTargetSource::Cell { cell_reg, .. } => format!(" & ((r{cell_reg} & PTAG_MASK) == PTAG_CELL)"),
         LoopTargetSource::Global { .. } => String::new(),
     };
+    if let Some(g) = &guard {
+        let (r, m) = (g.target, g.marker);
+        let _ = write!(
+            target_check,
+            " & ((r{m} & PTAG_MASK) == PTAG_OBJECT) & ((uint32_t)r{r} != (uint32_t)r{m})"
+        );
+    }
     let _ = writeln!(
         out,
         "    if (__builtin_expect(({num_checks}){target_check} & (budget > 2u) & (vm->aot_depth < IBEX_AOT_MAX_DEPTH) & (fp + 1 < vm->frames_end) & ((size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) >= 24u), 1)) {{"

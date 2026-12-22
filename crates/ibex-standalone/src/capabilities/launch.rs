@@ -21,6 +21,8 @@ enum Grant {
         file: Option<String>,
         tree: Option<String>,
     },
+    #[serde(rename = "fs.lockDir")]
+    LockDir { path: String },
     #[serde(rename = "module.load")]
     Import { tree: String },
     #[serde(rename = "env.read")]
@@ -33,6 +35,10 @@ enum Grant {
     Listen { address: String },
     #[serde(rename = "stdin")]
     Stdin {},
+    #[serde(rename = "signal.watch")]
+    SignalWatch {},
+    #[serde(rename = "os.query")]
+    OsQuery { name: String },
     #[serde(rename = "worker")]
     Worker {},
 }
@@ -60,6 +66,13 @@ impl Policy {
         use files::Right;
         match grant {
             Grant::Stdin {} => self.stdin = true,
+            Grant::SignalWatch {} => self.signal_watch = true,
+            Grant::OsQuery { name }
+                if cfg!(any(target_os = "linux", target_os = "macos"))
+                    && matches!(name.as_str(), "release" | "hostname") =>
+            {
+                self.os_queries.insert(name);
+            }
             Grant::Worker {} if cfg!(feature = "workers") => self.worker = true,
             Grant::Env { name } if !name.is_empty() && !name.contains(['=', '\0', '*']) => {
                 self.env.insert(name);
@@ -71,6 +84,9 @@ impl Policy {
             Grant::Write { file, tree } => {
                 let (p, t) = path(file, tree)?;
                 self.grant(&p, t, Right::Write, ceiling)?;
+            }
+            Grant::LockDir { path } if !path.ends_with('/') => {
+                self.grant(&path, false, Right::LockDir, ceiling)?;
             }
             Grant::Import { tree } => self.grant(&tree, true, Right::Import, ceiling)?,
             Grant::Listen { address } if cfg!(feature = "net") => {
@@ -109,6 +125,9 @@ fn narrow(s: &str) -> Result<Grant, String> {
     if s == "--allow-stdin" {
         return Ok(Grant::Stdin {});
     }
+    if s == "--allow-signal-watch" {
+        return Ok(Grant::SignalWatch {});
+    }
     if s == "--allow-worker" {
         return Ok(Grant::Worker {});
     }
@@ -123,6 +142,8 @@ fn narrow(s: &str) -> Result<Grant, String> {
         }
     };
     Ok(match name {
+        "--allow-lock-dir" => Grant::LockDir { path: v.into() },
+        "--allow-os" => Grant::OsQuery { name: v.into() },
         "--allow-import" => Grant::Import { tree: v.into() },
         "--allow-read" => {
             let (file, tree) = pair();
@@ -175,8 +196,13 @@ impl Launch {
                     break;
                 }
                 s if s.starts_with("--grants=") && file.is_none() => file = Some(&s[9..]),
-                s if s.starts_with("--grant-report-fd=") && report.is_none() => {
-                    report = Some(&s[18..])
+                s if s.starts_with("--grant-report-fd=")
+                    || s.starts_with("--grant-report-distinct-fd=") =>
+                {
+                    if report.is_some() {
+                        return Err("choose one grant report descriptor".into());
+                    }
+                    report = s.split_once('=');
                 }
                 s if s.starts_with("--allow-") => flags.push(narrow(s)?),
                 _ => break,
@@ -187,7 +213,7 @@ impl Launch {
         if full && restricted || file.is_some() && !flags.is_empty() {
             return Err("conflicting authority options".into());
         }
-        if let Some(s) = report {
+        if let Some((option, s)) = report {
             #[cfg(unix)]
             {
                 use std::os::fd::FromRawFd;
@@ -205,10 +231,13 @@ impl Launch {
                 if unsafe { libc::fcntl(copy, libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDONLY {
                     return Err("report fd is read-only".into());
                 }
-                policy.report = Some(Arc::new(Mutex::new((f, 0))));
+                policy.report = Some(Arc::new(Report::new(
+                    f,
+                    option == "--grant-report-distinct-fd",
+                )));
             }
             #[cfg(not(unix))]
-            return Err(format!("unsupported report fd {s}"));
+            return Err(format!("unsupported report fd {option}={s}"));
         }
         if let Some(p) = file {
             flags = document(&std::fs::read(p).map_err(|e| e.to_string())?)?;
@@ -239,6 +268,8 @@ impl Launch {
             child.add(grant, Some(bound))?;
         }
         if child.stdin && !bound.stdin
+            || child.signal_watch && !bound.signal_watch
+            || !child.os_queries.is_subset(&bound.os_queries)
             || child.worker && !bound.worker
             || !child.env.is_subset(&bound.env)
             || !child.listen.is_subset(&bound.listen)
@@ -257,6 +288,8 @@ impl Launch {
             p.paths.is_empty()
                 && p.env.is_empty()
                 && !p.stdin
+                && !p.signal_watch
+                && p.os_queries.is_empty()
                 && !p.worker
                 && p.listen.is_empty()
                 && p.connect.is_empty()
@@ -325,6 +358,32 @@ fn supervisor_selects_only_requested_rights_on_the_original_directory() {
             .open(root.to_str().unwrap(), libc::O_RDONLY, 0)
             .is_err()
     );
+    for (flag, grant) in [
+        (
+            "--allow-signal-watch",
+            serde_json::json!({"op":"signal.watch"}),
+        ),
+        (
+            "--allow-os=release",
+            serde_json::json!({"op":"os.query","name":"release"}),
+        ),
+    ] {
+        let req = serde_json::to_vec(&serde_json::json!({"version":1, "grants":[grant]})).unwrap();
+        assert!(ceiling.delegate(&req).is_err());
+        let granted = Launch::parse(&mut vec![flag.into()]).unwrap();
+        assert!(
+            granted
+                .delegate(br#"{"version":1,"grants":[{"op":"os.query","name":"hostname"}]}"#)
+                .is_err()
+        );
+        assert!(!granted.delegate(&req).unwrap().empty());
+        assert!(
+            granted
+                .delegate(br#"{"version":1,"grants":[]}"#)
+                .unwrap()
+                .empty()
+        );
+    }
     assert!(ceiling.delegate(&request("fs.write", "input")).is_err());
     assert!(ceiling.delegate(&request("fs.read", "../other")).is_err());
     assert!(
@@ -332,4 +391,29 @@ fn supervisor_selects_only_requested_rights_on_the_original_directory() {
             .delegate(br#"{"version":1,"grants":[{"op":"env.read","name":"HOME"}]}"#)
             .is_err()
     );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn delegated_lock_slot_stays_with_its_original_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("home");
+    std::fs::create_dir(&root).unwrap();
+    let name = root.join("state.lock");
+    let grant = |path: &Path| {
+        serde_json::to_vec(&serde_json::json!({
+            "version":1, "grants":[{"op":"fs.lockDir", "path":path}]
+        }))
+        .unwrap()
+    };
+    let ceiling = Launch::parse(&mut vec![format!("--allow-lock-dir={}", name.display())]).unwrap();
+    std::fs::rename(&root, dir.path().join("saved")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    assert!(ceiling.delegate(&grant(&root.join("other.lock"))).is_err());
+    let child = ceiling.delegate(&grant(&name)).unwrap().policy.unwrap();
+    let path = name.to_str().unwrap();
+    child.create_lock_dir(path, 0o777).unwrap();
+    assert!(dir.path().join("saved/state.lock").is_dir());
+    assert!(!name.exists());
+    child.remove_lock_dir(path).unwrap();
 }

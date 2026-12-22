@@ -283,20 +283,29 @@ impl CharClass {
     }
 
     #[inline]
+    fn ascii_member(&self, b: u8) -> bool {
+        ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0
+    }
+
+    #[inline]
     pub(crate) fn matches_mode(&self, u: u16, icase: bool, unicode: bool) -> bool {
-        let mut hit = if u < 128 {
-            let b = u as u8;
-            ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0
-        } else {
+        // @ref LLP 0003#2 — keep the common bitmap probe inside the matcher.
+        if u < 128 {
+            let hit = self.ascii_member(u as u8);
+            if hit || (self.specials == 0 && self.unicode_props.is_empty()) {
+                return hit != self.negated;
+            }
+        }
+        self.matches_extended(u, icase, unicode)
+    }
+
+    #[inline(never)]
+    fn matches_extended(&self, u: u16, icase: bool, unicode: bool) -> bool {
+        let mut hit = u >= 128 && {
             let direct = self.matches_non_ascii_mode(u, icase, unicode);
             if !direct && unicode && icase {
                 let fu = crate::regexp_canon::canonicalize_cp(u as u32, true);
-                if fu < 128 {
-                    let b = fu as u8;
-                    ((self.ascii_bits[(b >> 6) as usize] >> (b & 63)) & 1) != 0
-                } else {
-                    false
-                }
+                fu < 128 && self.ascii_member(fu as u8)
             } else {
                 direct
             }
@@ -348,6 +357,18 @@ impl CharClass {
     }
 }
 
+// Sorted by code point so a prefix narrows to a contiguous slice without allocations.
+pub(crate) type StringSet = Arc<[Box<[u32]>]>;
+
+fn set_bytes(ops: &[Op]) -> usize {
+    ops.iter().fold(0usize, |n, op| match op {
+        Op::Strings(words) => words.iter().fold(n, |bytes, word| {
+            bytes.saturating_add(size_of_val(word)).saturating_add(size_of_val(&**word))
+        }),
+        _ => n,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
     Match,
@@ -355,6 +376,7 @@ pub(crate) enum Op {
     LitBytes(Vec<u8>), // fast multi-byte ASCII literal run
     Dot,
     Class(u16),
+    Strings(StringSet),
     Digit(bool),
     Word(bool),
     Space(bool),
@@ -533,6 +555,8 @@ pub struct CompiledRegExp {
     pub(crate) fast_matcher: crate::regexp_fast::FastMatcher,
     pub(crate) required_ascii_byte: Option<u8>,
     pub(crate) dfa: Option<crate::regexp_dfa::AsciiDfa>,
+    #[cfg(not(feature = "jit"))]
+    pub(crate) alphabet: Option<alphabet::Alphabet>,
 }
 
 impl CompiledRegExp {
@@ -742,12 +766,19 @@ impl RegExpCache {
                     .capacity()
                     .saturating_mul(core::mem::size_of::<Op>()),
             )
+            .saturating_add(set_bytes(&compiled.ops))
+            .saturating_add(compiled.sub_progs.iter().fold(0usize, |n, p| n.saturating_add(set_bytes(&p.ops))))
             .saturating_add(compiled.classes.capacity().saturating_mul(64))
             .saturating_add(compiled.sub_progs.capacity().saturating_mul(48))
             .saturating_add(compiled.named_groups.capacity().saturating_mul(32))
             .saturating_add(compiled.literal_prefix.capacity())
             .saturating_add(compiled.dfa.as_ref().map_or(0, |d| d.tracked_bytes()))
             .saturating_add(128);
+        // @ref LLP 0003#2 — reconcile the optional alphabet with the program cache.
+        #[cfg(not(feature = "jit"))]
+        let prog_bytes = prog_bytes
+            .saturating_add(size_of_val(&compiled.alphabet))
+            .saturating_add(compiled.alphabet.as_ref().map_or(0, alphabet::Alphabet::bytes));
         let id = self.programs.len() as u32;
         self.fast_table
             .push(crate::fast_paths_w21::build_regexp_fast_entry_w21(&compiled, &mut self.packed_lits));
@@ -856,6 +887,17 @@ impl Compiler {
             Ast::Empty => {}
             Ast::Lit(u) => ops.push(Op::Lit(*u)),
             Ast::Dot => ops.push(Op::Dot),
+            Ast::Strings(words) => {
+                let mut ordered = words.clone();
+                if reverse {
+                    let data = Arc::make_mut(&mut ordered);
+                    for word in data.iter_mut() {
+                        word.reverse();
+                    }
+                    data.sort_unstable();
+                }
+                ops.push(Op::Strings(ordered));
+            }
             Ast::Class(cc) => {
                 let id = self.classes.len() as u16;
                 self.classes.push(cc.clone());
@@ -1340,8 +1382,14 @@ pub fn compile_regexp(source: &str, flags: u32) -> Result<CompiledRegExp, String
         fast_matcher,
         required_ascii_byte,
         dfa: None,
+        #[cfg(not(feature = "jit"))]
+        alphabet: None,
     };
     compiled.dfa = crate::regexp_dfa::build_ascii_dfa(&compiled);
+    #[cfg(not(feature = "jit"))]
+    {
+        compiled.alphabet = alphabet::Alphabet::build(&compiled);
+    }
     Ok(compiled)
 }
 
@@ -1387,6 +1435,10 @@ fn optimize_possessive(ops: &mut [Op], classes: &[CharClass], flags: u32) {
         }
     }
 }
+
+#[cfg(not(feature = "jit"))]
+#[path = "regexp_alphabet.rs"]
+mod alphabet;
 
 #[cfg(test)]
 #[path = "regexp_tests.rs"]

@@ -533,10 +533,45 @@ impl Drop for JsStructSer<'_> {
     }
 }
 
+impl JsStructSer<'_> {
+    // @ref LLP 0007.008#3-single-pass-nursery-ascii-string-alloc--inline-write_inline_slot_rooted-cratesibex-seam — one uncached property writer
+    // A skipped field or colliding struct name needs the shape of just
+    // the slots written so far. Learning and subsequent writes share the
+    // same uncached path. Keep it out of each field type's instantiation.
+    #[inline(never)]
+    fn uncached_field(&mut self, key: &'static str, v: Value) -> Result<(), SerdeSeamError> {
+        if let StructSerMode::Fast {
+            cache_idx,
+            field_idx,
+        } = self.mode
+        {
+            transition_prefix_in_place(
+                self.vm,
+                self.root_idx,
+                &self.cache.entries[cache_idx].key_atoms[..field_idx],
+            );
+            self.mode = StructSerMode::Slow;
+        }
+        let obj = self.vm.root_at(self.root_idx);
+        set_plain_prop(self.vm, obj, key, v).map_err(|e| SerdeSeamError(e.to_string()))?;
+        if let StructSerMode::Learning { keys, eligible, .. } = &mut self.mode
+            && *eligible
+        {
+            if keys.len() < 64 {
+                keys.push(key);
+            } else {
+                *eligible = false;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl SerializeStruct for JsStructSer<'_> {
     type Ok = Value;
     type Error = SerdeSeamError;
 
+    #[inline(always)]
     fn serialize_field<T: serde::Serialize + ?Sized>(
         &mut self,
         key: &'static str,
@@ -547,51 +582,19 @@ impl SerializeStruct for JsStructSer<'_> {
             depth: self.depth,
             cache: self.cache,
         })?;
-        match &mut self.mode {
-            StructSerMode::Fast {
-                cache_idx,
-                field_idx,
-            } => {
-                let ci = *cache_idx;
-                let fi = *field_idx;
-                let matches = {
-                    let keys = &self.cache.entries[ci].keys;
-                    fi < keys.len() && static_key_eq(key, keys[fi])
-                };
-                if matches {
-                    write_inline_slot_rooted(self.vm, self.root_idx, fi, v)
-                        .map_err(|e| SerdeSeamError(e.to_string()))?;
-                    *field_idx = fi + 1;
-                    return Ok(());
-                }
-                // Key mismatch (unqualified struct-name collision or skipped field): materialize
-                // the intermediate shape for slots `0..fi` in place and finish via set_plain_prop.
-                transition_prefix_in_place(
-                    self.vm,
-                    self.root_idx,
-                    &self.cache.entries[ci].key_atoms[..fi],
-                );
-                self.mode = StructSerMode::Slow;
-                let obj = self.vm.root_at(self.root_idx);
-                set_plain_prop(self.vm, obj, key, v).map_err(|e| SerdeSeamError(e.to_string()))
-            }
-            StructSerMode::Learning { keys, eligible, .. } => {
-                let obj = self.vm.root_at(self.root_idx);
-                set_plain_prop(self.vm, obj, key, v).map_err(|e| SerdeSeamError(e.to_string()))?;
-                if *eligible {
-                    if keys.len() < 64 {
-                        keys.push(key);
-                    } else {
-                        *eligible = false;
-                    }
-                }
-                Ok(())
-            }
-            StructSerMode::Slow => {
-                let obj = self.vm.root_at(self.root_idx);
-                set_plain_prop(self.vm, obj, key, v).map_err(|e| SerdeSeamError(e.to_string()))
-            }
+        if let StructSerMode::Fast {
+            cache_idx,
+            field_idx,
+        } = &mut self.mode
+            && let Some(&cached) = self.cache.entries[*cache_idx].keys.get(*field_idx)
+            && static_key_eq(key, cached)
+        {
+            write_inline_slot_rooted(self.vm, self.root_idx, *field_idx, v)
+                .map_err(|e| SerdeSeamError(e.to_string()))?;
+            *field_idx += 1;
+            return Ok(());
         }
+        self.uncached_field(key, v)
     }
 
     fn end(mut self) -> Result<Value, Self::Error> {
@@ -1197,6 +1200,12 @@ struct JsSeqDe<'de, 'a> {
 impl<'de> SeqAccess<'de> for JsSeqDe<'de, '_> {
     type Error = SerdeSeamError;
 
+    // Keep Serde's typed-to-seeded forwarding call inline across crates.
+    #[inline(always)]
+    fn next_element<T: de::Deserialize<'de>>(&mut self) -> Result<Option<T>, Self::Error> {
+        self.next_element_seed(core::marker::PhantomData::<T>)
+    }
+
     #[inline(always)]
     fn next_element_seed<T: DeserializeSeed<'de>>(
         &mut self,
@@ -1241,6 +1250,12 @@ struct JsStructSeqDe<'de, 'a> {
 
 impl<'de> SeqAccess<'de> for JsStructSeqDe<'de, '_> {
     type Error = SerdeSeamError;
+
+    // Keep Serde's typed-to-seeded forwarding call inline across crates.
+    #[inline(always)]
+    fn next_element<T: de::Deserialize<'de>>(&mut self) -> Result<Option<T>, Self::Error> {
+        self.next_element_seed(core::marker::PhantomData::<T>)
+    }
 
     #[inline(always)]
     fn next_element_seed<T: DeserializeSeed<'de>>(

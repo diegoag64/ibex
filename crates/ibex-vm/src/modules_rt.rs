@@ -5,12 +5,14 @@
 //! (sequentially, after snapshot restore, or via opt-in `eval`/`Function`) never
 //! overwrites or aliases existing closures' function or constant tables.
 
-#[cfg(feature = "jit")]
 mod await_executor;
 mod collect;
+mod constructor;
 #[cfg(feature = "jit")]
 mod initializer;
-#[cfg(feature = "jit")]
+#[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+mod interpreter;
 mod unread;
 
 use crate::abi::{ArrTmplEntry, FuncExecMeta, ObjTmplEntry, Pic4};
@@ -142,6 +144,8 @@ pub struct FunctionSourceFile {
 
 /// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.
 pub struct LoadedModule {
+    #[cfg(ibex_direct_dispatch)]
+    pub(crate) dispatch_map: crate::dispatch_map::DispatchMap,
     #[cfg(feature = "host-source-text")]
     pub(crate) source_files: Vec<FunctionSourceFile>,
     pub bytes: Arc<[u8]>,
@@ -188,8 +192,7 @@ pub struct LoadedModule {
     /// `(fn_id, osr_pc, Option<IbexAotFn>)` where `None` means permanently retired (declined or deopted once!).
     #[cfg(feature = "jit")]
     pub jit_osr_fns: Vec<(u32, u32, Option<crate::abi::IbexAotFn>)>,
-    #[cfg(feature = "jit")]
-    pub(crate) jit_reads: Option<Box<unread::ReadCache>>,
+    pub(crate) native_reads: Option<Box<unread::ReadCache>>,
     #[cfg(feature = "jit")]
     pub(crate) batch_sample: crate::jit_rt::BatchSample,
 }
@@ -208,18 +211,14 @@ impl LoadedModule {
 mod execution;
 
 impl Vm {
-    #[inline]
-    pub fn current_module(&self) -> Option<&LoadedModule> {
-        self.modules.get(self.active_module as usize)
-    }
-
-    #[inline]
-    pub fn current_module_mut(&mut self) -> Option<&mut LoadedModule> {
-        self.modules.get_mut(self.active_module as usize)
-    }
-
     /// Bind `VmState` execution pointers to module `mod_id`.
     pub fn activate_module(&mut self, mod_id: u32) {
+        // @ref LLP 0001#3.4 — rebind after any module change, including
+        // suffix collection, even if the numeric ID is reused.
+        #[cfg(ibex_direct_dispatch)]
+        {
+            self.state.dispatch_window = [0; 3];
+        }
         self.active_module = mod_id;
         self.state.cur_module_id = mod_id;
         let idx = mod_id as usize;
@@ -357,25 +356,18 @@ impl Vm {
     /// Build fresh per-VM `FuncExecMeta` and empty lazy-PIC storage for a module's functions.
     pub(crate) fn build_func_exec_metas(
         func_metas: &[FunctionMeta],
-        consts_ptr: *const f64,
     ) -> (Box<[FuncExecMeta]>, Vec<Box<[Pic4]>>) {
         let nf = func_metas.len();
         let mut funcs = Vec::with_capacity(nf);
         let mut ics_storage = Vec::with_capacity(nf);
         for meta in func_metas {
             funcs.push(FuncExecMeta {
-                code: core::ptr::null(),
-                ics: core::ptr::null_mut(),
-                consts: consts_ptr,
-                aot_fn: None,
                 num_regs: meta.num_regs,
                 num_params: meta.num_params,
                 num_upvalues: meta.num_upvalues,
                 num_ics: meta.num_ics,
                 flags: meta.flags,
-                pad0: 0,
-                ctor_inline_cap: 0,
-                pad1: 0,
+                ..FuncExecMeta::default()
             });
             ics_storage.push(Box::default());
         }
@@ -446,12 +438,14 @@ impl Vm {
             consts.push(view.const_f64(i as u16).unwrap_or(f64::NAN));
         }
         let consts: Arc<[f64]> = Arc::from(consts.into_boxed_slice());
-        let (funcs, ics_storage) = Self::build_func_exec_metas(&func_metas, consts.as_ptr());
+        let (funcs, ics_storage) = Self::build_func_exec_metas(&func_metas);
         let func_metas: Arc<[FunctionMeta]> = Arc::from(func_metas.into_boxed_slice());
         let empty_doubles: Arc<[f64]> = Arc::from([]);
         let header = view.header;
         let mod_id = self.install_loaded_module(
             LoadedModule {
+                #[cfg(ibex_direct_dispatch)]
+                dispatch_map: Default::default(),
                 #[cfg(feature = "host-source-text")]
                 source_files: Vec::new(),
                 bytes,
@@ -481,8 +475,7 @@ impl Vm {
                 jit_param_poly2: vec![Vec::new(); nf].into_boxed_slice(),
                 #[cfg(feature = "jit")]
                 jit_osr_fns: Vec::new(),
-                #[cfg(feature = "jit")]
-                jit_reads: None,
+                native_reads: None,
                 #[cfg(feature = "jit")]
                 batch_sample: Default::default(),
                 #[cfg(feature = "jit")]
@@ -497,10 +490,8 @@ impl Vm {
     /// Eagerly verify all functions across every currently loaded module (useful before
     /// capturing a module-warmed `RealmTemplate` so subsequent resets skip verification).
     pub fn verify_all_modules(&mut self) -> Result<(), VmError> {
-        let num_mods = self.modules.len();
-        for mid in 0..num_mods {
-            let nf = self.modules[mid].funcs.len();
-            for fn_id in 0..nf {
+        for mid in 0..self.modules.len() {
+            for fn_id in 0..self.modules[mid].funcs.len() {
                 self.ensure_verified_in(mid as u32, fn_id as u32)?;
             }
         }
@@ -525,17 +516,14 @@ impl Vm {
         if m.verified[idx] {
             return Ok(m.funcs[idx].code);
         }
-        let view = ModuleView {
-            bytes: &m.bytes,
-            header: m.header,
-        };
+        let view = ModuleView { bytes: &m.bytes, header: m.header };
         // @ref LLP 0007.012#2.3 — reuse the complete child proof in this
-        // module only. First entry still installs caches and classifies code.
+        // module only. First entry still installs caches and publishes code.
+        let checked = m.verify_cache.verified_child(fn_id);
         #[cfg(feature = "jit")]
-        let checked = self.jit_compile_hook.is_some() && m.verify_cache.verified_child(fn_id)
-            && std::env::var_os("IBEX_JIT_NO_CHILD_VERIFY").is_none();
-        #[cfg(not(feature = "jit"))]
-        let checked = false;
+        let checked = checked
+            && (self.jit_compile_hook.is_none()
+                || std::env::var_os("IBEX_JIT_NO_CHILD_VERIFY").is_none());
         if !m.preverified && !checked {
             verify_function_cached(&view, fn_id, &mut m.verify_cache)
                 .map_err(|e| VmError::Verify(e.to_string()))?;
@@ -549,12 +537,27 @@ impl Vm {
             m.funcs[idx].ics = ics.as_mut_ptr();
             m.ics_storage[idx] = ics;
         }
+        let classify = m.func_metas[idx].exc_count == 0;
         #[cfg(feature = "jit")]
-        if self.jit_compile_hook.is_some() && m.func_metas[idx].exc_count == 0 {
-            if m.funcs[idx].num_ics == 0 {
-                await_executor::classify(&mut m.funcs[idx], code);
-            } else {
-                initializer::classify(&mut m.funcs[idx], code, self.heap.max_heap_bytes);
+        let classify = classify && self.jit_compile_hook.is_some();
+        if classify && m.funcs[idx].num_ics == 0 {
+            await_executor::classify(&mut m.funcs[idx], code);
+        }
+        #[cfg(feature = "jit")]
+        if classify && m.funcs[idx].num_ics != 0 {
+            initializer::classify(&mut m.funcs[idx], code, self.heap.max_heap_bytes);
+        }
+        #[cfg(all(not(feature = "jit"), target_arch = "aarch64"))]
+        {
+            let f = &mut m.funcs[idx];
+            let handlers = m.func_metas[idx].exc_count;
+            if f.pad0 == 0 {
+                crate::rest_index::classify(f, code, handlers);
+            }
+            crate::record_diff::classify(f, code, handlers);
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+            if f.pad0 == 0 {
+                interpreter::classify(f, code, &view, classify, fn_id);
             }
         }
         m.funcs[idx].code = ptr;
@@ -576,10 +579,7 @@ impl Vm {
         if idx >= m.funcs.len() {
             return Err(format!("fn_id {fn_id} out of bounds"));
         }
-        let view = ModuleView {
-            bytes: &m.bytes,
-            header: m.header,
-        };
+        let view = ModuleView { bytes: &m.bytes, header: m.header };
         let code = view
             .function_code(&m.func_metas[idx])
             .ok_or_else(|| format!("fn#{fn_id} code out of bounds"))?;
@@ -1302,7 +1302,7 @@ fn extract_exact_i16(key: Value) -> Option<i16> {
 }
 
 /// Fast zero-String-alloc integer-key `GetByVal` for `ObjectCell` (any `i16`) and `ArrayCell`
-/// (negative `i16`), populating `vm.by_val_get` with sentinel raw key `0x8000_0000 | (i as u16)`.
+/// (negative `i16`), populating `vm.by_val_get` with the signed key from `by_val_i16_key`.
 pub(crate) fn fast_get_by_val_i16(
     vm: &mut Vm,
     obj: Value,
@@ -1321,7 +1321,7 @@ pub(crate) fn fast_get_by_val_i16(
         vm.state.status = crate::abi::DISPATCH_OOM;
         return Some(Value::UNDEFINED.raw());
     }
-    let raw_key = if i >= 0 { 0x8000_0000u32 | (i as u32) } else { 0xFFFF_0000u32 | (i as u16 as u32) };
+    let raw_key = crate::fast_paths::by_val_i16_key(i);
     if kind == CellKind::Object {
         let (sh, epoch_before) = (hdr.extra, vm.shapes.proto_epoch);
         let mut tmp = crate::abi::Pic4::default();
@@ -1378,8 +1378,7 @@ pub(crate) fn fast_get_by_val_i16(
 }
 
 /// Fast zero-String-alloc integer-key `PutByVal` for `ObjectCell` (any `i16`) and `ArrayCell`
-/// (negative `i16`), populating `vm.by_val_put` with disjoint sentinel raw keys
-/// (`0x8000_0000 | i` for `i >= 0`, `0xFFFF_0000 | (i as u16)` for `i < 0`).
+/// (negative `i16`), populating `vm.by_val_put` with the signed key from `by_val_i16_key`.
 pub(crate) fn fast_put_by_val_i16(
     vm: &mut Vm,
     obj: Value,
@@ -1398,7 +1397,7 @@ pub(crate) fn fast_put_by_val_i16(
         vm.state.status = crate::abi::DISPATCH_OOM;
         return Some(1);
     }
-    let raw_key = if i >= 0 { 0x8000_0000u32 | (i as u32) } else { 0xFFFF_0000u32 | (i as u16 as u32) };
+    let raw_key = crate::fast_paths::by_val_i16_key(i);
     let epoch_before = vm.shapes.proto_epoch;
     if kind == CellKind::Object {
         let sh = hdr.extra;

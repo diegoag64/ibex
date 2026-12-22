@@ -16,6 +16,9 @@
 #include "dispatch_abi.h"
 #include "dispatch_fast_inline.h"
 #include <string.h>
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+#include "ibex_isa_gen.h"
+#endif
 
 extern int ibex_try_apply_from_char_code_fast(VmState *vm, uint8_t *cage, uint64_t target, uint64_t arr_v, uint64_t *out_res);
 extern int ibex_try_call_coll_obj_fast(VmState *vm, uint8_t *cage, uint32_t bid, uint64_t slow_this, const uint64_t *slow_args, uint32_t slow_argc, uint64_t *out_res);
@@ -40,24 +43,27 @@ int ibex_try_coll_iter_create_fast(
         || (vm->nursery_end - vm->nursery_ptr) < 32u, 0)) {
         return 0;
     }
-    const uint8_t *tgt = cage + (uint32_t)slow_this;
+    uint32_t toff = (uint32_t)slow_this;
+    uint8_t *tgt = cage + toff;
     uint32_t tmeta; memcpy(&tmeta, tgt, 4);
     uint32_t tk = tmeta & 0xffu;
-    uint32_t ikind = 255u, ep = 0u, iproto = 0u;
-    if (bid == BID_MAP_KEYS && tk == CELL_MAP) {
-        ikind = 4u; iproto = vm->iter_protos[1];
-        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
-    } else if (bid == BID_MAP_VALUES && tk == CELL_MAP) {
-        ikind = 5u; iproto = vm->iter_protos[1];
-        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
-    } else if (bid == BID_MAP_ENTRIES && tk == CELL_MAP) {
-        ikind = 6u; iproto = vm->iter_protos[1];
-        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
-    } else if (bid == BID_SET_VALUES && tk == CELL_SET) {
-        ikind = 7u; iproto = vm->iter_protos[2];
-        memcpy(&ep, tgt + 20, 4); ep &= 0x0fffffffu;
-    } else if (bid == BID_ARRAY_VALUES && tk == CELL_ARRAY) {
+    uint32_t ikind = 255u, iproto = 0u, s3 = STAG_SMI;
+    if (bid == BID_ARRAY_VALUES && tk == CELL_ARRAY) {
         ikind = 0u; iproto = vm->iter_protos[0];
+    } else if (toff >= 65536u
+        && ((tk == CELL_MAP && (bid == BID_MAP_KEYS || bid == BID_MAP_VALUES || bid == BID_MAP_ENTRIES))
+            || (tk == CELL_SET && bid == BID_SET_VALUES))) {
+        /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — slot 3 pins the entries cell the cursor indexes */
+        uint32_t ent_off; memcpy(&ent_off, tgt + OFF_COLL_ENTRIES, 4);
+        if (ent_off == 0u) return 0;
+        if (bid == BID_MAP_KEYS) { ikind = 4u; iproto = vm->iter_protos[1]; }
+        else if (bid == BID_MAP_VALUES) { ikind = 5u; iproto = vm->iter_protos[1]; }
+        else if (bid == BID_MAP_ENTRIES) { ikind = 6u; iproto = vm->iter_protos[1]; }
+        else { ikind = 7u; iproto = vm->iter_protos[2]; }
+        if (iproto == 0u) return 0;
+        s3 = ent_off | STAG_CELL;
+        tmeta |= FLAG_COLL_HAS_ITER;
+        memcpy(tgt, &tmeta, 4);
     }
     if (__builtin_expect(ikind == 255u || iproto == 0u, 0)) return 0;
     uint32_t off = vm->nursery_ptr;
@@ -65,8 +71,8 @@ int ibex_try_coll_iter_create_fast(
     uint8_t *io = cage + off;
     uint64_t w0 = (uint64_t)(CELL_OBJECT | (4u << 16)) | ((uint64_t)vm->iter_obj_shape << 32);
     uint64_t w1 = ((uint64_t)iproto) << 32;
-    uint32_t s0 = (uint32_t)slow_this, s1 = STAG_SMI;
-    uint32_t s2 = (ikind << 3) | STAG_SMI, s3 = (ep << 3) | STAG_SMI;
+    uint32_t s0 = toff, s1 = STAG_SMI;
+    uint32_t s2 = (ikind << 3) | STAG_SMI;
     uint64_t w2 = (uint64_t)s0 | ((uint64_t)s1 << 32);
     uint64_t w3 = (uint64_t)s2 | ((uint64_t)s3 << 32);
     memcpy(io, &w0, 8);
@@ -76,6 +82,45 @@ int ibex_try_coll_iter_create_fast(
     *out_res = PTAG_OBJECT | (uint64_t)off;
     return 1;
 }
+
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+/* @ref LLP 0032.004#2.2 — NULL retries the call. After allocation,
+ * resume at the first unhandled instruction so keys() runs only once.
+ * The fresh object fails IsFastArray. A clean epoch proves that opening
+ * it returns the same object. */
+const uint8_t *ibex_open_map_keys(
+    VmState *vm, uint8_t *cage, const Pic4 *ics, uint64_t *regs, const uint8_t *ip, uint64_t map
+) {
+    uint8_t dst = ip[1];
+    if (!ibex_try_coll_iter_create_fast(vm, cage, BID_MAP_KEYS, map, regs + dst)) return NULL;
+    const uint8_t *test = ip + OP_LENGTHS[*ip];
+    if (*test != OP_CALL_BUILTIN || rd_u16(test + 2) != BID_IS_FAST_ARRAY ||
+        test[4] != dst || test[5] != 1u || test[1] == dst) return test;
+    const uint8_t *branch = test + OP_LEN_CALL_BUILTIN;
+    if (*branch != OP_JFALSE8 || branch[1] != test[1] || (int8_t)branch[2] <= 0) return test;
+    const uint8_t *open = branch + branch[2];
+    if (*open != OP_ITER_OPEN || open[2] != dst ||
+        vm->iter_proto_clean_epoch != vm->proto_epoch || !vm->proto_epoch) return test;
+    regs[test[1]] = ETAG_FALSE;
+    regs[open[1]] = regs[dst];
+
+    /* The next property read may have its own getter, independent of
+     * Symbol.iterator. Only consume a live data slot on this prototype. */
+    const uint8_t *get = open + OP_LEN_ITER_OPEN;
+    if (*get != OP_GET_BY_ID8 || get[2] != open[1]) return get;
+    const PicEntry *entry = ics[get[4]].entries;
+    if (entry->shape_id != vm->iter_obj_shape || entry->aux_u32 != vm->iter_protos[1] ||
+        entry->kind_epoch != ((vm->proto_epoch << 8) | PIC_PROTO_INLINE)) return get;
+    const uint8_t *proto = cage + entry->aux_u32;
+    uint32_t meta, sv;
+    memcpy(&meta, proto, 4);
+    if (entry->slot >= (meta >> 16)) return get;
+    memcpy(&sv, proto + OFF_OBJ_SLOTS + entry->slot * 4u, 4);
+    if ((sv & STAG_MASK) != STAG_OBJECT || !sv) return get;
+    regs[get[1]] = PTAG_OBJECT | (uint64_t)sv;
+    return get + OP_LEN_GET_BY_ID8;
+}
+#endif
 
 int ibex_try_string_at_fast(
     VmState *vm,
@@ -201,12 +246,10 @@ static __attribute__((noinline)) int ibex_fn_call_native_target(
                 new_args = apply_buf;
                 new_argc = alen;
             }
-        } else if ((ameta & 0xffu) == CELL_OBJECT && (ameta & FLAG_OBJ_NON_CONFIG) != 0u) {
-            uint32_t aicap = ameta >> 16;
-            if (alen == 0u || aicap < 4u || aicap > 20u || vm->args_shapes[aicap - 4u] != alen) return 0;
-            uint32_t ak_found = aicap - 4u;
+        } else if ((ameta & 0xffu) == CELL_OBJECT) {
+            uint32_t ak_found;
+            if (!argument_span(vm, arr, ameta, alen, &ak_found)) return 0;
             const uint32_t *sp = (const uint32_t *)(arr + 16);
-            if (sp[ak_found] != ((ak_found << 3) | STAG_SMI)) return 0;
             for (uint32_t _i = 0u; _i < ak_found; _i++) apply_buf[_i] = unpack_sv(cage, sp[_i]);
             new_args = apply_buf;
             new_argc = ak_found;
@@ -315,12 +358,10 @@ __attribute__((noinline)) int ibex_try_fn_call_fast(
                 }
             }
             new_argc = alen;
-        } else if ((ameta & 0xffu) == CELL_OBJECT && (ameta & FLAG_OBJ_NON_CONFIG) != 0u) {
-            uint32_t aicap = ameta >> 16;
-            if (alen == 0u || aicap < 4u || aicap > 20u || vm->args_shapes[aicap - 4u] != alen) return 0;
-            uint32_t ak_found = aicap - 4u;
+        } else if ((ameta & 0xffu) == CELL_OBJECT) {
+            uint32_t ak_found;
+            if (!argument_span(vm, arr, ameta, alen, &ak_found)) return 0;
             const uint32_t *sp = (const uint32_t *)(arr + 16);
-            if (sp[ak_found] != ((ak_found << 3) | STAG_SMI)) return 0;
             if (ak_found > (uint32_t)nregs) fregs = (uint16_t)ak_found;
             if (nxt >= vm->frames_end || (size_t)(vm->reg_stack_end - new_regs) < (size_t)fregs) return 0;
             for (uint32_t _i = 0u; _i < ak_found; _i++) new_regs[_i] = unpack_sv(cage, sp[_i]);
@@ -347,6 +388,50 @@ IBEX_ALWAYS_INLINE int coll_number_eq(const uint8_t *cage, uint32_t sv, double k
     if ((sv & STAG_MASK) != STAG_BOXED_DOUBLE) return 0;
     double d = u64_to_f64(unpack_sv(cage, sv));
     return key == d || (key != key && d != d);
+}
+
+/* @ref LLP 0032.004#2.2 — both callers already checked the backing store
+ * and tried the dense ordinal. Continue with the same SameValueZero search. */
+IBEX_ALWAYS_INLINE int coll_probe_number(
+    const uint8_t *cage, uint64_t kv, uint32_t bid, uint32_t ht_off,
+    const uint32_t *eslots, uint32_t elen, uint32_t stride, uint64_t *out_res
+) {
+    double kd = u64_to_f64(kv);
+    if (ht_off != 0u) {
+        uint64_t bits = kd == 0.0 ? 0ull : (kd != kd ? CANONICAL_NAN_BITS : kv);
+        uint32_t kh = (uint32_t)(bits ^ (bits >> 32));
+        kh ^= kh >> 16; kh *= 0x7feb352du; kh ^= kh >> 15; kh *= 0x846ca68bu; kh ^= kh >> 16;
+        const uint8_t *ht = cage + ht_off;
+        uint32_t ht_cap, hcap;
+        memcpy(&ht_cap, ht + OFF_HDR_EXTRA, 4);
+        memcpy(&hcap, ht + OFF_SVA_LEN, 4);
+        if (!hcap || (hcap & (hcap - 1u)) || hcap > ht_cap) return 0;
+        const uint32_t *buckets = (const uint32_t *)(ht + OFF_SVA_SLOTS);
+        uint32_t mask = hcap - 1u, pos = kh & mask;
+        for (uint32_t probe = 0u; probe < hcap; probe++) {
+            uint32_t b = buckets[pos];
+            if (b == SV_EMPTY) break;
+            if (b != 0xfffffffcu) {
+                uint32_t i = b >> 3;
+                if (i + stride <= elen && (stride == 1u || !(i & 1u)) &&
+                    coll_number_eq(cage, eslots[i], kd)) {
+                    *out_res = bid == BID_MAP_GET ? unpack_sv(cage, eslots[i + 1u]) : ETAG_TRUE;
+                    return 1;
+                }
+            }
+            pos = (pos + 1u) & mask;
+        }
+    } else {
+        if (elen > 16u) return 0;
+        for (uint32_t i = 0u; i + stride <= elen; i += stride) {
+            if (coll_number_eq(cage, eslots[i], kd)) {
+                *out_res = bid == BID_MAP_GET ? unpack_sv(cage, eslots[i + 1u]) : ETAG_TRUE;
+                return 1;
+            }
+        }
+    }
+    *out_res = bid == BID_MAP_GET ? ETAG_UNDEFINED : ETAG_FALSE;
+    return 1;
 }
 
 /* Lean 6-arg fast-path lookup for `Map.get(211)` / `Map.has(213)` / `Set.has(222)`.
@@ -459,7 +544,6 @@ int ibex_try_coll_lookup_fast(
     }
     if (kv < FIRST_TAG_BITS) {
         double kd = u64_to_f64(kv);
-        int k_nan = (kd != kd);
         /* @ref LLP 0032.004#2.2 — dense integer IDs often match insertion order. Verify the actual key
          * before trusting the index, including after deletion and reinsertion. */
         if (kd >= 0.0 && kd < 268435456.0) {
@@ -471,55 +555,25 @@ int ibex_try_coll_lookup_fast(
                 return 1;
             }
         }
-        if (ht_off != 0u) {
-            uint64_t bits = (kd == 0.0) ? 0ull : (k_nan ? CANONICAL_NAN_BITS : kv);
-            uint32_t kh = (uint32_t)(bits ^ (bits >> 32));
-            kh ^= kh >> 16; kh *= 0x7feb352du; kh ^= kh >> 15; kh *= 0x846ca68bu; kh ^= kh >> 16;
-            const uint8_t *ht = cage + ht_off;
-            uint32_t ht_cap, hcap; memcpy(&ht_cap, ht + OFF_HDR_EXTRA, 4); memcpy(&hcap, ht + OFF_SVA_LEN, 4);
-            if (__builtin_expect(hcap > 0u && (hcap & (hcap - 1u)) == 0u && hcap <= ht_cap, 1)) {
-                const uint32_t *buckets = (const uint32_t *)(ht + OFF_SVA_SLOTS);
-                uint32_t mask = hcap - 1u, pos = kh & mask;
-                for (uint32_t _p = 0u; _p < hcap; _p++) {
-                    uint32_t b = buckets[pos];
-                    if (b == SV_EMPTY) {
-                        *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
-                        return 1;
-                    }
-                    if (b != 0xfffffffcu) {
-                        uint32_t eidx = (uint32_t)((int32_t)b >> 3);
-                        uint32_t e_ok = (bid == BID_MAP_GET) ? (eidx + 1u < elen) : (eidx < elen);
-                        if (e_ok) {
-                            if (coll_number_eq(cage, eslots[eidx], kd)) {
-                                *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[eidx + 1u]) : ETAG_TRUE;
-                                return 1;
-                            }
-                        }
-                    }
-                    pos = (pos + 1u) & mask;
-                }
-                *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
-                return 1;
-            }
-        } else if (elen <= 16u) {
-            for (uint32_t _i = 0u; _i + stride <= elen; _i += stride) {
-                if (coll_number_eq(cage, eslots[_i], kd)) {
-                    *out_res = (bid == BID_MAP_GET) ? unpack_sv(cage, eslots[_i + 1u]) : ETAG_TRUE;
-                    return 1;
-                }
-            }
-            *out_res = (bid == BID_MAP_GET) ? ETAG_UNDEFINED : ETAG_FALSE;
-            return 1;
-        }
+        return coll_probe_number(cage, kv, bid, ht_off, eslots, elen, stride, out_res);
     }
     return 0;
 }
 
+#if defined(IBEX_JIT) || defined(__aarch64__)
+#include "dispatch_map_lookup.h"
+
+int ibex_probe_map_number(
+    uint8_t *cage, uint64_t key, uint32_t bid, const uint8_t *map,
+    const uint32_t *sl, uint32_t len, uint64_t *out_res
+) {
+    uint32_t ht;
+    memcpy(&ht, map + OFF_COLL_HT, 4);
+    return coll_probe_number(cage, key, bid, ht, sl, len, 2u, out_res);
+}
+#endif
+
 #ifdef IBEX_JIT
-/* @ref LLP 0032.003#2.3 — try the common single-argument Map calls in a
- * small leaf. A miss tail-calls the complete lookup with its original args.
- * The hinted slot can be from any map, before a clear, rehash or collection.
- * Re-read the current entries, require a complete pair and compare the key. */
 int ibex_jit_coll_lookup(
     VmState *vm,
     uint8_t *cage,
@@ -531,32 +585,7 @@ int ibex_jit_coll_lookup(
     if (bid_argc != ((BID_MAP_GET << 16) | 1u) &&
         bid_argc != ((BID_MAP_HAS << 16) | 1u)) goto slow;
     if ((slow_this & PTAG_MASK) != PTAG_OBJECT) goto slow;
-    const uint8_t *map = cage + (uint32_t)slow_this;
-    uint32_t meta, epoch, entries, cap, len;
-    memcpy(&meta, map, 4);
-    if ((meta & 0xffff00ffu) != CELL_MAP) goto slow;
-    memcpy(&entries, map + OFF_COLL_ENTRIES, 4);
-    memcpy(&epoch, map + OFF_COLL_PAD, 4);
-    if ((epoch && epoch != vm->obj_hash_epoch) || !entries) goto slow;
-    memcpy(&cap, cage + entries + OFF_HDR_EXTRA, 4);
-    memcpy(&len, cage + entries + OFF_SVA_LEN, 4);
-    if (len > cap) goto slow;
-    const uint32_t *sl = (const uint32_t *)(cage + entries + OFF_SVA_SLOTS);
-    uint32_t pos = vm->map_key_slot & ~1u;
-    uint64_t key = slow_args[0];
-    /* Unsigned bit order admits only nonnegative numbers below 2^28.
-     * Negative zero goes through SameValueZero in the general path. */
-    if (key < f64_to_u64(268435456.0)) {
-        double d = u64_to_f64(key);
-        uint32_t id = (uint32_t)d;
-        if ((double)id != d) goto slow;
-        uint32_t sv = (id << 3) | STAG_SMI;
-        if (id * 2u + 1u < len && sl[id * 2u] == sv) pos = id * 2u;
-        else if (pos + 1u >= len || sl[pos] != sv) goto slow;
-    } else if ((key & PTAG_MASK) != PTAG_STRING || pos + 1u >= len ||
-               sl[pos] != ((uint32_t)key | STAG_STRING)) goto slow;
-    *out_res = (bid_argc >> 16) == BID_MAP_GET ? unpack_sv(cage, sl[pos + 1u]) : ETAG_TRUE;
-    return 1;
+    if (try_map_key(vm, cage, slow_this, slow_args[0], bid_argc >> 16, out_res)) return 1;
 slow:
     return ibex_try_coll_lookup_fast(vm, cage, slow_this, slow_args, bid_argc, out_res);
 }
@@ -677,13 +706,13 @@ int ibex_try_str_starts_ends_with_fast(
     return 1;
 }
 
-#ifdef IBEX_JIT
+#if defined(IBEX_JIT) || defined(__aarch64__)
 /* @ref LLP 0032.003#2.3 — batch the string rejects of a Map.keys() filter.
  * Entry and fallback are at IterNext with the done flag set. A hit advances
  * to the matching arm, all other exits stop before advancing the next key.
  * Cached characters are all strings. Compare their cage offsets during the
  * scan and add the common tag only when publishing the final registers. */
-IBEX_ALWAYS_INLINE int jit_cached_offset(const VmState *vm, const uint8_t *cage,
+IBEX_ALWAYS_INLINE int cached_ascii_offset(const VmState *vm, const uint8_t *cage,
                                          uint32_t off, uint32_t index, uint32_t *out) {
     const uint8_t *s = cage + off;
     uint64_t header;
@@ -695,7 +724,57 @@ IBEX_ALWAYS_INLINE int jit_cached_offset(const VmState *vm, const uint8_t *cage,
     return 1;
 }
 
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+/* @ref LLP 0032.003#2.3 — immediately after a character match, both
+ * strings are inline, the key is nonempty and the offset is in range.
+ * The scan stops at the last committed key on any failed guard. */
+static inline int try_prefix_lookup(
+    VmState *vm, uint64_t *regs, const Pic4 *ics, const PrefixLookup *p,
+    uint32_t map, uint32_t packed
+) {
+    const uint8_t src = p->args, key = p->args >> 8, offset = p->args >> 16;
+    const uint8_t i = p->args >> 24, limit = p->args >> 32;
+    const uint8_t sum = p->args >> 40, x = p->args >> 48, y = p->args >> 56;
+    uint8_t *cage = vm->cage_base;
+    const uint8_t *s = cage + (uint32_t)regs[src], *k = cage + (uint32_t)regs[key];
+    const uint32_t n = rd_u32(s + OFF_HDR_EXTRA), m = rd_u32(k + OFF_HDR_EXTRA);
+    uint32_t base = (uint32_t)u64_to_f64(regs[offset]);
+    if (regs[p->length] != f64_to_u64((double)n) || regs[offset] >> 63 ||
+        n > INT32_MAX || m > n - base || m > vm->fuel_budget_left) return 0;
+    uint64_t owner, min;
+    if (!inline_pic_get_own_props(cage, vm->global_obj, ics + p->binding, &owner) ||
+        (owner & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)owner] != CELL_OBJECT ||
+        !inline_pic_get_own_props(cage, (uint32_t)owner, ics + p->member, &min) ||
+        (min & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *fn = cage + (uint32_t)min;
+    if (*fn != CELL_NATIVE_FN || rd_u32(fn + OFF_HDR_EXTRA) != BID_MATH_MIN ||
+        rd_u32(fn + OFF_NF_BOUND_CAP)) return 0;
+    const uint32_t epoch = rd_u32(cage + map + OFF_COLL_PAD);
+    if (regs[p->map] != (PTAG_OBJECT | map) || (epoch && epoch != vm->obj_hash_epoch) ||
+        cached_map_method(vm, cage, ics[p->get].entries, regs[p->map]) != BID_MAP_GET) return 0;
+
+    uint32_t last = 0;
+    for (uint32_t j = 1; j < m; ++j) {
+        uint8_t c = k[OFF_STR_INLINE_DATA + j];
+        if (c >= 128u || c != s[OFF_STR_INLINE_DATA + base + j] || !vm->ascii_chars[c]) return 0;
+        last = vm->ascii_chars[c];
+    }
+    /* A one-character key executes no comparisons. Preserve the global
+     * owner and subtraction in that case. The length read overwrites y. */
+    regs[x] = last ? PTAG_STRING | last : owner;
+    regs[sum] = f64_to_u64((double)(last ? base + m - 1u : n - base));
+    regs[y] = regs[p->size] = regs[limit] = regs[i] = f64_to_u64((double)m);
+    regs[p->dst] = regs[p->map] = unpack_sv(cage, packed);
+    regs[offset] = f64_to_u64((double)(base + m));
+    vm->fuel_budget_left -= m - 1u;
+    return 1;
+}
+
+int ibex_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outputs,
+                     const Pic4 *ics, const PrefixLookup *lookup) {
+#else
 int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outputs) {
+#endif
     /* Each byte identifies a verified register. The top two input bytes
      * encode the fixed index, output byte five enables the empty-key test. */
     const uint8_t ri = inputs, rn = inputs >> 8, rs = inputs >> 16, rx = inputs >> 24;
@@ -719,13 +798,17 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
     double d = u64_to_f64(key);
     uint32_t wanted;
     if (!(d >= 0.0 && d <= 2147483647.0) || (double)(uint32_t)d != d ||
-        !jit_cached_offset(vm, cage, (uint32_t)str, (uint32_t)d, &wanted)) return 0;
+        !cached_ascii_offset(vm, cage, (uint32_t)str, (uint32_t)d, &wanted)) return 0;
     uint64_t nhdr, ihdr;
     uint8_t *it = cage + (uint32_t)iv;
     memcpy(&nhdr, cage + (uint32_t)nv, 8);
     memcpy(&ihdr, it, 8);
     if ((uint8_t)nhdr != CELL_NATIVE_FN || (nhdr >> 32) != BID_ITERATOR_NEXT ||
         (uint8_t)ihdr != CELL_OBJECT || (ihdr >> 32) != vm->iter_obj_shape) return 0;
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+    if (rd_u32(cage + (uint32_t)nv + OFF_NF_BOUND_CAP) ||
+        (uint16_t)(ihdr >> 16) < 4u || rd_u32(it + 12) != vm->iter_protos[1]) return 0;
+#endif
     /* @ref LLP 0032.004#2.2 — hand clear, exhaustion and long tombstone
      * runs to ibex_try_iter_next_raw with the original cursor intact. */
     uint32_t *sl = (uint32_t *)(it + OFF_OBJ_SLOTS);
@@ -733,10 +816,10 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
         sl[2] != ((4u << 3) | STAG_SMI)) return 0;
     const uint8_t *map = cage + sl[0];
     if (*map != CELL_MAP) return 0;
-    uint32_t entries, epoch;
+    /* @ref LLP 0036#21-zero-bloat-slot-forwarded-tombstones--pre-evacuation-major-gc-chain-collapse — a replaced or cleared entries cell is resolved in Rust */
+    uint32_t entries;
     memcpy(&entries, map + OFF_COLL_ENTRIES, 4);
-    memcpy(&epoch, map + OFF_COLL_CLEAR_EPOCH, 4);
-    if (!entries || sl[3] != (((epoch & 0x0fffffffu) << 3) | STAG_SMI)) return 0;
+    if (!entries || sl[3] != (entries | STAG_CELL)) return 0;
     const uint8_t *ent = cage + entries;
     uint32_t cap;
     memcpy(&cap, ent + OFF_HDR_EXTRA, 4);
@@ -758,7 +841,7 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
             continue;
         }
         uint32_t candidate;
-        if (!jit_cached_offset(vm, cage, sv & ~STAG_MASK, inputs >> 48, &candidate)) break;
+        if (!cached_ascii_offset(vm, cage, sv & ~STAG_MASK, inputs >> 48, &candidate)) break;
         cursor = p + 2;
         value = candidate;
         if (candidate == wanted) break;
@@ -777,12 +860,28 @@ int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t 
     if (value != wanted) return 0;
     regs[done] = ETAG_FALSE;
     vm->map_key_slot = slot;
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+    /* The current pair is still live. The comparison and both method
+     * checks cannot invoke guest code, mutate the map or collect. */
+    if (lookup && lookup->exit && try_prefix_lookup(vm, regs, ics, lookup, sl[0], slots[slot + 1u]))
+        return 2;
+#endif
     return 1;
 }
 
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+int ibex_jit_filter_keys(VmState *vm, uint64_t *regs, uint64_t inputs, uint64_t outputs) {
+    return ibex_filter_keys(vm, regs, inputs, outputs, NULL, NULL);
+}
+#endif
+
 /* @ref LLP 0032.003#2.3 — compare contiguous indexed characters until
  * mismatch or exhaustion. Defer the whole loop on fuel or guard failure. */
+#ifdef IBEX_JIT
 int ibex_jit_compare_prefix(VmState *vm, uint64_t *regs, uint64_t args) {
+#else
+int ibex_compare_prefix(VmState *vm, uint64_t *regs, uint64_t args) {
+#endif
     const uint8_t src = args, key = args >> 8, offset = args >> 16;
     const uint8_t index = args >> 24, limit = args >> 32;
     const uint8_t sum = args >> 40, left = args >> 48, right = args >> 56;
@@ -823,10 +922,18 @@ int ibex_jit_compare_prefix(VmState *vm, uint64_t *regs, uint64_t args) {
     return 1;
 }
 
+#endif
+
+#if defined(IBEX_JIT) || defined(__aarch64__)
 /* @ref LLP 0032.003#2.3 — the caller guards the array, the closure and the
  * first argument. Only append inline strings, which cannot alias the tip.
  * No VM call, collector or fuel stop can observe the intermediate values. */
-uint32_t ibex_jit_append_strings(VmState *vm, uint8_t *cage, uint64_t acc,
+#ifdef IBEX_JIT
+uint32_t ibex_jit_append_strings(
+#else
+static uint32_t append_strings(
+#endif
+                                 VmState *vm, uint8_t *cage, uint64_t acc,
                                  const uint32_t *slots, uint64_t *out, uint32_t count) {
     const uint8_t *a = cage + (uint32_t)acc;
     uint32_t am, ext, handle, used, units, bytes;
@@ -886,5 +993,408 @@ uint32_t ibex_jit_append_strings(VmState *vm, uint8_t *cage, uint64_t acc,
     return n;
 scalar:
     return ibex_try_add_str_fast(vm, cage, acc, unpack_sv(cage, slots[0]), out);
+}
+#endif
+
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+/* @ref LLP 0032.003#2.3 — check both lengths before borrowing a
+ * packed or holey value array. Each scan still checks individual tags. */
+static const uint32_t *scan_value_slots(const uint8_t *cage, uint64_t value, uint32_t limit) {
+    if ((value & PTAG_MASK) != PTAG_OBJECT) return NULL;
+    const uint8_t *a = cage + (uint32_t)value;
+    uint32_t meta = rd_u32(a);
+    if ((meta & (0xffu | FLAG_ARRAY_HAS_INDEX_PROPS)) != CELL_ARRAY ||
+        ((meta >> 16) != 1u && (meta >> 16) != 2u) || rd_u32(a + OFF_HDR_EXTRA) < limit) return NULL;
+    uint32_t storage = rd_u32(a + OFF_ARR_STORAGE);
+    if (!storage || rd_u32(cage + storage + OFF_SVA_LEN) < limit) return NULL;
+    return (const uint32_t *)(cage + storage + OFF_SVA_SLOTS);
+}
+
+#ifndef IBEX_JIT
+/* @ref LLP 0001#3.4 — entering a taken forward JLess8, skip the read-only path
+ * through a null flag and a nullish optional call. The skipped call could have
+ * arbitrary effects, so stop before either read of the first mismatching row. */
+uint32_t ibex_skip_nullish_rows(
+    const uint8_t *cage, uint64_t *regs, const uint8_t *test, uint32_t budget
+) {
+    if (budget <= 1u) return budget;
+    uint8_t index = test[1];
+    /* The caller checked the forward target, GetByVal and LoadNull. */
+    const uint8_t *first = test + test[3];
+    const uint8_t *null = first + OP_LEN_GET_BY_VAL;
+    const uint8_t *check = null + OP_LEN_LOAD_NULL;
+    if (first[3] != index || first[1] == null[1] || *check != OP_JSTRICT_NEQ8 ||
+        check[1] != first[1] || check[2] != null[1]) return budget;
+    const uint8_t *second = check + OP_LEN_JSTRICT_NEQ8;
+    if (*second != OP_GET_BY_VAL || second[3] != index) return budget;
+    const uint8_t *skip = second + OP_LEN_GET_BY_VAL;
+    if (*skip != OP_JNULLISH8 || skip[1] != second[1] || (int8_t)skip[2] <= 0) return budget;
+    const uint8_t *result = skip + skip[2];
+    if (*result != OP_LOAD_UNDEF) return budget;
+    const uint8_t *compare = result + OP_LEN_LOAD_UNDEF;
+    if (*compare != OP_JSTRICT_NEQ8 || compare[1] != result[1] ||
+        (int8_t)compare[3] <= 0 || regs[compare[2]] == ETAG_UNDEFINED) return budget;
+    const uint8_t *step = compare + compare[3];
+    if (*step != OP_ADD_I8_N || step[1] != index || step[2] != index || step[3] != 1) return budget;
+    const uint8_t *jump = step + OP_LEN_ADD_I8_N;
+    if (*jump != OP_JMP8 || (int8_t)jump[1] >= 0) return budget;
+    const uint8_t *length = jump + (int8_t)jump[1];
+    if (*length != OP_GET_LENGTH || length + OP_LEN_GET_LENGTH != test ||
+        length[1] != test[2]) return budget;
+
+    /* Only temporaries may overlap. The counter, bases and sentinel stay live. */
+    uint8_t writes[] = { index, length[1], first[1], null[1], second[1], result[1] };
+    for (unsigned j = 0; j < sizeof(writes); ++j) {
+        uint8_t r = writes[j];
+        if ((j && r == index) || r == first[2] || r == second[2] ||
+            r == length[2] || r == compare[2]) return budget;
+    }
+    uint64_t base = regs[length[2]];
+    if ((base & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)base] != CELL_ARRAY) return budget;
+    uint32_t limit = rd_u32(cage + (uint32_t)base + OFF_HDR_EXTRA);
+    uint32_t i;
+    if (limit > INT32_MAX || regs[length[1]] != f64_to_u64((double)limit) ||
+        regs[index] >= UINT64_C(0x41e0000000000000) ||
+        !decode_nonnegative_index(u64_to_f64(regs[index]), &i) || i >= limit) return budget;
+    const uint32_t *flags = scan_value_slots(cage, regs[first[2]], limit);
+    const uint32_t *items = scan_value_slots(cage, regs[second[2]], limit);
+    if (!flags || !items) return budget;
+
+    /* Leave the last paid backedge to dispatch, which can suspend there. */
+    uint32_t start = i, stop = limit - i >= budget ? i + budget - 1u : limit;
+    while (i < stop && flags[i] == SV_NULL &&
+           (items[i] == SV_NULL || items[i] == SV_UNDEFINED)) ++i;
+    if (i == start) return budget;
+    regs[first[1]] = ETAG_NULL;
+    regs[null[1]] = ETAG_NULL;
+    regs[second[1]] = items[i - 1u] == SV_NULL ? ETAG_NULL : ETAG_UNDEFINED;
+    regs[result[1]] = ETAG_UNDEFINED;
+    regs[index] = f64_to_u64((double)i);
+    regs[length[1]] = f64_to_u64((double)limit);
+    return budget - (i - start);
+}
+#endif
+#endif
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+/* @ref LLP 0032.003#2.3 — the region resumes at the final unpaid backedge.
+ * Before appending anything, prove that all skipped reads are data reads
+ * and that the ordinary method call would have enough stack and fuel. */
+uint32_t ibex_jit_append_method(VmState *vm, CallFrame *fp, uint64_t layout,
+                                uint64_t target, uint64_t result, uint32_t postfix) {
+    uint8_t array = layout, index = layout >> 8, len = layout >> 16, skip = layout >> 24;
+    uint8_t recv = layout >> 32, callee = layout >> 40, arg = layout >> 48, out = layout >> 56;
+    uint32_t child = target;
+    uint16_t atom = target >> 32;
+    uint8_t ic = target >> 48, capture = target >> 56;
+    uint64_t *regs = fp->regs;
+    uint8_t *cage = vm->cage_base;
+    if (vm->fuel_budget_left <= 2u || vm->gc_stress || fp + 1 >= vm->frames_end ||
+        child >= vm->num_funcs || !vm->funcs[child].code ||
+        vm->reg_stack_end - regs < fp->num_regs + vm->funcs[child].num_regs ||
+        (regs[array] & PTAG_MASK) != PTAG_OBJECT || regs[index] >= UINT64_C(0x41e0000000000000)) return 0;
+    uint32_t i;
+    if (!decode_nonnegative_index(u64_to_f64(regs[index]), &i)) return 0;
+    const uint8_t *arr = cage + (uint32_t)regs[array];
+    uint32_t length = rd_u32(arr + OFF_HDR_EXTRA);
+    if (length > INT32_MAX || length <= i + skip) return 0;
+    const uint32_t *slots = scan_value_slots(cage, regs[array], length);
+    if (!slots || (slots[i] & STAG_MASK) != STAG_STRING) return 0;
+    uint64_t method;
+    const Pic4 *pic = vm->funcs[fp->fn_id].ics + ic;
+    if (ibex_aot_compact_get_by_id(vm, cage, regs[recv], atom, pic, &method) != 1 ||
+        (method & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *cl = cage + (uint32_t)method;
+    if (*cl != CELL_CLOSURE || rd_u32(cl + OFF_HDR_EXTRA) != child ||
+        rd_u32(cl + OFF_CL_MOD_ID) != vm->cur_module_id || (rd_u32(cl) >> 16) <= capture) return 0;
+    uint32_t cell = rd_u32(cl + OFF_CL_UPVALS + capture * 4u);
+    if ((cell & STAG_MASK) != STAG_CELL) return 0;
+    cell &= ~STAG_MASK;
+    if (!cell || cage[cell] != CELL_UPVAL_CELL) return 0;
+    uint32_t sv = rd_u32(cage + cell + OFF_UPVAL_VALUE);
+    if ((sv & STAG_MASK) != STAG_STRING) return 0;
+
+    uint64_t value;
+    uint32_t limit = length - skip;
+    uint32_t n = ibex_jit_append_strings(vm, cage, unpack_sv(cage, sv), slots + i, &value, limit - i);
+    if (!n) return 0;
+    /* No collection or guest code can observe the omitted calls. Commit
+     * only the last string, including the barrier, and replay register
+     * writes in bytecode order since the temporary registers may alias. */
+    sv = (uint32_t)value | STAG_STRING;
+    memcpy(cage + cell + OFF_UPVAL_VALUE, &sv, 4);
+    check_write_barrier(vm, cage, cell, sv);
+    vm->fuel_budget_left--;
+    if (vm->status != DISPATCH_OK) return 0;
+    i += n;
+    regs[len] = f64_to_u64((double)limit);
+    regs[callee] = method;
+    regs[arg] = unpack_sv(cage, slots[i - 1u]);
+    regs[out] = result;
+    if (postfix) {
+        regs[postfix - 1u] = f64_to_u64((double)(i - 1u));
+        regs[postfix] = f64_to_u64(1.0);
+    }
+    regs[index] = f64_to_u64((double)i);
+    return 1;
+}
+
+/* @ref LLP 0032.003#2.3 — a hole is a miss even in a clean array.
+ * Layout holds the bound array, index and length registers, padding,
+ * then two register / SmallValue pairs. Zero omits the second read. */
+uint32_t ibex_jit_nullish_scan(VmState *vm, uint64_t *regs, uint64_t layout,
+                               uint64_t guards, uint64_t writes) {
+    static const uint64_t literals[] = {0, ETAG_UNDEFINED, ETAG_NULL, ETAG_FALSE, ETAG_TRUE};
+    const uint8_t *cage = vm->cage_base;
+    uint64_t a = regs[(uint8_t)layout];
+    uint8_t index = layout >> 8, length = layout >> 16;
+    uint32_t start;
+    if (vm->fuel_budget_left <= 1u || (a & PTAG_MASK) != PTAG_OBJECT ||
+        cage[(uint32_t)a] != CELL_ARRAY || regs[index] >= UINT64_C(0x41e0000000000000) ||
+        !decode_nonnegative_index(u64_to_f64(regs[index]), &start)) return 0;
+    uint32_t limit = rd_u32(cage + (uint32_t)a + OFF_HDR_EXTRA);
+    if (limit > INT32_MAX || start >= limit) return 0;
+    for (; guards; guards >>= 16) {
+        if (regs[(uint8_t)guards] == literals[(uint8_t)(guards >> 8)]) return 0;
+    }
+    const uint32_t *left = scan_value_slots(cage, regs[(uint8_t)(layout >> 32)], limit);
+    if (!left) return 0;
+    uint8_t x = layout >> 40, y = layout >> 56;
+    uint32_t stop = limit;
+    if (stop - start >= vm->fuel_budget_left) stop = start + vm->fuel_budget_left - 1u;
+    uint32_t i = start;
+    if (y) {
+        const uint32_t *right = scan_value_slots(cage, regs[(uint8_t)(layout >> 48)], limit);
+        if (!right) return 0;
+        while (i < stop && left[i] == x && right[i] == y) ++i;
+    } else {
+        while (i < stop && left[i] == x) ++i;
+    }
+    if (i == start) return 0;
+    /* Publish the last completed row, including any overwrite of length.
+     * The dispatcher charges its jump and rechecks the next row. */
+    vm->fuel_budget_left -= i - start - 1u;
+    regs[length] = f64_to_u64((double)limit);
+    for (; writes; writes >>= 16) {
+        regs[(uint8_t)writes] = literals[(uint8_t)(writes >> 8)];
+    }
+    regs[index] = f64_to_u64((double)i);
+    return 1;
+}
+
+#endif
+
+#if defined(__aarch64__) && (!defined(IBEX_JIT) || defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
+/* @ref LLP 0032.002#2.4 — a cache hit must still name the original
+ * intrinsic. A changed binding or an accessor takes ordinary dispatch. */
+IBEX_ALWAYS_INLINE int index_native(const uint8_t *cage, uint64_t value, uint32_t bid) {
+    if ((value & PTAG_MASK) != PTAG_OBJECT) return 0;
+    const uint8_t *native = cage + (uint32_t)value;
+    return *native == CELL_NATIVE_FN && rd_u32(native + OFF_HDR_EXTRA) == bid &&
+        !rd_u32(native + OFF_NF_BOUND_CAP);
+}
+
+IBEX_ALWAYS_INLINE uint32_t index_capture(
+    VmState *vm, uint8_t *cage, uint32_t parent, uint8_t slot, uint32_t expected,
+    const Pic4 *ic, uint32_t bid, size_t space
+) {
+    const uint8_t *cl = cage + parent;
+    if (slot >= (rd_u32(cl) >> 16)) return 0;
+    uint32_t sv = rd_u32(cl + OFF_CL_UPVALS + slot * 4u);
+    if ((sv & STAG_MASK) != STAG_OBJECT || !sv) return 0;
+    const uint8_t *target = cage + sv;
+    if (*target != CELL_CLOSURE || rd_u32(target + OFF_CL_MOD_ID) != vm->cur_module_id) return 0;
+    uint32_t id = rd_u32(target + OFF_HDR_EXTRA);
+    if (id >= vm->num_funcs) return 0;
+    const FuncExecMeta *child = vm->funcs + id;
+#ifdef IBEX_JIT
+    if (id != expected) return 0;
+#else
+    /* Every closure can have different captures, even for the same wrapper. */
+    if (child->init_kind != expected) return 0;
+#endif
+    uint64_t method;
+    if (!child->code || child->aot_fn || child->num_regs > space ||
+        rd_u32(target + OFF_CL_PROTO) != vm->function_proto || rd_u32(target + OFF_CL_PROPS) ||
+        !inline_pic_get_proto_synth(vm, cage, SYNTH_SHAPE_FUNCTION, ic, &method) ||
+        !index_native(cage, method, bid)) return 0;
+    return sv;
+}
+
+/* The calls are sequential and share a single spare frame. No guest
+ * effects or stack writes until every guard and the rest allocation pass. */
+#ifdef IBEX_JIT
+int32_t ibex_jit_rest_index(VmState *vm, CallFrame *fp, uint64_t *out, uint64_t ids, uint32_t slots) {
+    uint32_t budget = vm->fuel_budget_left;
+    if (vm->jit_depth >= IBEX_AOT_MAX_DEPTH) goto miss;
+    uint32_t test_target = (uint32_t)ids, item_target = ids >> 32;
+#else
+int ibex_rest_index(VmState *vm, CallFrame *fp, uint64_t *out, uint8_t slots, uint32_t budget) {
+    uint32_t test_target = REST_SELECTOR, item_target = REST_RELATIVE;
+#endif
+    uint8_t *cage = vm->cage_base;
+    if (fp->argc != 3 || budget <= 2u || vm->gc_stress ||
+        fp->mod_id != vm->cur_module_id || fp + 1 >= vm->frames_end ||
+        vm->aot_depth >= IBEX_AOT_MAX_DEPTH ||
+        (fp->closure & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)fp->closure] != CELL_CLOSURE) goto miss;
+    const uint8_t *wrapper = cage + (uint32_t)fp->closure;
+    if (rd_u32(wrapper + OFF_CL_MOD_ID) != vm->cur_module_id ||
+        rd_u32(wrapper + OFF_HDR_EXTRA) != fp->fn_id) goto miss;
+    uint64_t array = fp->regs[1], arg = fp->regs[2];
+    uint32_t packed;
+    if (fp->regs[0] >= FIRST_TAG_BITS || arg >= FIRST_TAG_BITS || !pack_sv_noalloc(arg, &packed) ||
+        (array & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)array] != CELL_ARRAY) goto miss;
+    uint32_t len = rd_u32(cage + (uint32_t)array + OFF_HDR_EXTRA);
+    double index = u64_to_f64(arg);
+    if (index < 0) index += (double)len;
+    if (!(index >= 0 && index < (double)len) || index != (double)(uint32_t)index) goto miss;
+    uint32_t i = (uint32_t)index;
+    const uint32_t *values = scan_value_slots(cage, array, i + 1u);
+    if (!values || values[i] == SV_EMPTY) goto miss;
+
+    size_t space = vm->reg_stack_end - (fp->regs + fp->num_regs);
+    const Pic4 *calls = vm->funcs[fp->fn_id].ics;
+    uint32_t selector = index_capture(vm, cage, (uint32_t)fp->closure, slots, test_target,
+        calls, BID_FUNCTION_CALL, space);
+    if (!selector) goto miss;
+#ifdef IBEX_JIT
+    const Pic4 *test = vm->funcs[test_target].ics;
+    uint8_t method_slot = slots >> 8;
+#else
+    const FuncExecMeta *select = vm->funcs + rd_u32(cage + selector + OFF_HDR_EXTRA);
+    const Pic4 *test = select->ics;
+    uint8_t method_slot = (uint8_t)select->init_data;
+#endif
+    uint64_t owner, check, rest;
+    if (!inline_pic_get_own_props(cage, vm->global_obj, test, &owner) ||
+        (owner & PTAG_MASK) != PTAG_OBJECT || !inline_pic_get_obj(vm, cage, owner, test + 1, &check) ||
+        !index_native(cage, check, BID_ARRAY_IS_ARRAY) ||
+        !index_capture(vm, cage, selector, method_slot, item_target, calls + 1, BID_FUNCTION_APPLY, space) ||
+        !ibex_try_new_rest_array_fast(vm, cage, fp, 2, &rest)) goto miss;
+    *out = unpack_sv(cage, values[i]);
+#ifdef IBEX_JIT
+    vm->fuel_budget_left -= 2u;
+    return DISPATCH_OK;
+miss:
+    return ibex_aot_dispatch_interpreted(vm, fp, fp->fn_id, out);
+#else
+    return 1;
+miss:
+    return 0;
+#endif
+}
+#endif
+
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+
+/* @ref LLP 0032.003#2.3 — decode the two proved field sources and
+ * the accumulator, then check every live value in the shared scan. */
+#include "dispatch_record_diff.h"
+uint32_t ibex_jit_record_compare(VmState *vm, CallFrame *fp, uint64_t layout, uint64_t extra) {
+    uint8_t global = layout, method = layout >> 8, a = layout >> 16, left = layout >> 24;
+    uint8_t b = layout >> 32, right = layout >> 40, acc = layout >> 48, fused = layout >> 56;
+    const Pic4 *ics = vm->funcs[fp->fn_id].ics;
+    uint64_t *regs = fp->regs;
+    uint64_t skip = extra >> 16;
+    return ibex_aot_record_differences(vm, vm->cage_base, &ics[global], &ics[method], (uint16_t)extra,
+        regs[a], &ics[left], regs[b], &ics[right], skip ? vm->mod_strings[skip - 1] : 0u,
+        skip != 0, fused, &regs[acc], &vm->fuel_budget_left, NULL);
+}
+#endif
+
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+/* @ref LLP 0032.003#2.3 — the caller checked a taken JLess8 to the lookup. */
+uint32_t ibex_write_rows(VmState *vm, CallFrame *fp, const uint8_t *test, uint32_t budget) {
+    if (budget <= 2u || vm->gc_stress || fp + 1 >= vm->frames_end || fp->mod_id != vm->cur_module_id) return budget;
+    enum { APPEND_STRING = 55, /* rest_index.rs */
+           BACK = OP_LEN_GET_LENGTH + OP_LEN_ADD_I8_N + OP_LEN_JLESS8 +
+                  OP_LEN_JMP8 + OP_LEN_GET_BY_ID8 + OP_LEN_GET_BY_VAL +
+                  OP_LEN_CALL_THIS1 + OP_LEN_INC_DEC };
+    const uint8_t *get = test + OP_LEN_JLESS8 + OP_LEN_JMP8;
+    const uint8_t *item = get + OP_LEN_GET_BY_ID8;
+    if (*item != OP_GET_BY_VAL || item[3] != test[1]) return budget;
+    const uint8_t *call = item + OP_LEN_GET_BY_VAL;
+    if (*call != OP_CALL_THIS1 || call[2] != get[1] || call[3] != get[2] || call[4] != item[1]) return budget;
+    const uint8_t *inc = call + OP_LEN_CALL_THIS1;
+    if (*inc != OP_INC_DEC || inc[1] != test[1] || inc[2] != test[1] || inc[3] != 1) return budget;
+    const uint8_t *back = inc + OP_LEN_INC_DEC;
+    if (*back != OP_JMP8 || (int8_t)back[1] != -BACK) return budget;
+    const uint8_t *len = back - BACK;
+    if (*len != OP_GET_LENGTH || len[1] != test[2] || len[2] != item[2]) return budget;
+    const uint8_t *sub = len + OP_LEN_GET_LENGTH;
+    if (*sub != OP_ADD_I8_N || sub[1] != len[1] || sub[2] != len[1] || sub[3] != 255u) return budget;
+    uint8_t bound = test[2], array = len[2], index = test[1];
+    const uint8_t live[7] = {bound, array, index, call[1], call[2], call[3], call[4]};
+    uint64_t used = 0;
+    for (unsigned j = 0; j < 7; ++j) {
+        if (live[j] >= 64u || (used & (UINT64_C(1) << live[j]))) return budget;
+        used |= UINT64_C(1) << live[j];
+    }
+    uint8_t *cage = vm->cage_base;
+    uint64_t *regs = fp->regs;
+    uint64_t ary = regs[array], obj = regs[call[3]], method;
+    if ((ary & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)ary] != CELL_ARRAY ||
+        (obj & PTAG_MASK) != PTAG_OBJECT || cage[(uint32_t)obj] != CELL_OBJECT ||
+        !inline_pic_get_obj(vm, cage, obj, vm->funcs[fp->fn_id].ics + get[4], &method) ||
+        (method & PTAG_MASK) != PTAG_OBJECT) return budget;
+    uint32_t length = rd_u32(cage + (uint32_t)ary + OFF_HDR_EXTRA);
+    double d = u64_to_f64(regs[index]);
+    if (length < 2 || !(d >= 0 && d < (double)(length - 1)) || (double)(uint32_t)d != d ||
+        regs[bound] != f64_to_u64((double)(length - 1))) return budget;
+    uint32_t i = (uint32_t)d;
+    const uint32_t *items = scan_value_slots(cage, ary, length);
+    if (!items || (items[i] & STAG_MASK) != STAG_STRING) return budget;
+    const uint8_t *cl = cage + (uint32_t)method;
+    if (*cl != CELL_CLOSURE || rd_u32(cl + OFF_CL_MOD_ID) != vm->cur_module_id) return budget;
+    uint32_t id = rd_u32(cl + OFF_HDR_EXTRA);
+    if (id >= vm->num_funcs) return budget;
+    const FuncExecMeta *f = &vm->funcs[id];
+    if (f->init_kind != APPEND_STRING || !f->code || f->aot_fn || (rd_u32(cl) >> 16) <= f->init_data ||
+        vm->reg_stack_end - regs < fp->num_regs + f->num_regs) return budget;
+    uint32_t cap = rd_u32(cl + OFF_CL_UPVALS + 4u * f->init_data);
+    if ((cap & STAG_MASK) != STAG_CELL) return budget;
+    uint32_t cell = cap & ~STAG_MASK;
+    if (!cell || cage[cell] != CELL_UPVAL_CELL) return budget;
+    uint32_t sv = rd_u32(cage + cell + OFF_UPVAL_VALUE);
+    if ((sv & STAG_MASK) != STAG_STRING) return budget;
+    /* The helper pays for all but the last call and backedge. A miss
+     * leaves the local budget intact. The exit jump bounds the body,
+     * and the verified backedge bounds the header before test. */
+    vm->fuel_budget_left = budget;
+    uint64_t result;
+    uint32_t n = append_strings(vm, cage, unpack_sv(cage, sv), items + i, &result, length - 1 - i);
+    if (!n) return budget;
+    sv = (uint32_t)result | STAG_STRING;
+    memcpy(cage + cell + OFF_UPVAL_VALUE, &sv, 4);
+    check_write_barrier(vm, cage, cell, sv);
+    regs[index] = f64_to_u64((double)(i + n));
+    regs[call[2]] = method;
+    regs[call[4]] = unpack_sv(cage, items[i + n - 1]);
+    regs[call[1]] = ETAG_TRUE;
+    return vm->fuel_budget_left - 2u;
+}
+#endif
+
+#if defined(__aarch64__) && !defined(IBEX_JIT)
+#include "dispatch_record_diff.h"
+/* @ref LLP 0004#enumerable-record-comparisons — read only the two verified
+ * compact calls. A miss leaves all guest registers and fuel unchanged. */
+const uint8_t *ibex_compare_records(VmState *vm, CallFrame *fp, const uint8_t *ip, uint32_t *budget) {
+    enum { COMPARE_RECORDS = 56 }; /* record_diff.rs */
+    if (fp->mod_id != vm->cur_module_id || fp->fn_id >= vm->num_funcs) return NULL;
+    const FuncExecMeta *f = &vm->funcs[fp->fn_id];
+    uint32_t data = f->init_data;
+    uint32_t fused = (uint32_t)f->init_kind - COMPARE_RECORDS;
+    if (fused > 2u || ip != f->code + (uint8_t)data) return NULL;
+    const uint8_t *method = ip + OP_LEN_GET_GLOBAL_BY_ID8;
+    const uint8_t *left = method + OP_LEN_GET_BY_ID8;
+    const uint8_t *right = left + OP_LEN_GET_BY_ID8 + OP_LEN_CALL_THIS1 + OP_LEN_GET_GLOBAL_BY_ID8 + OP_LEN_GET_BY_ID8;
+    const Pic4 *ics = f->ics;
+    uint64_t *regs = fp->regs;
+    uint32_t skip = data >> 24;
+    if (!ibex_aot_record_differences(vm, vm->cage_base, &ics[ip[3]], &ics[method[4]], method[3],
+            regs[left[2]], &ics[left[4]], regs[right[2]], &ics[right[4]], skip ? vm->mod_strings[skip - 1] : 0u,
+            skip != 0, fused, &regs[(uint8_t)(data >> 16)], budget, NULL)) return NULL;
+    return ip + (uint8_t)(data >> 8);
 }
 #endif

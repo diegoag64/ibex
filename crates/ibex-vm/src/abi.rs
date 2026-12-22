@@ -51,6 +51,8 @@ pub struct PicEntry {
     /// Expected receiver `shape_id` (`0` = empty slot).
     pub shape_id: u32,
     /// For `PIC_ADD_INLINE`: target `shape_id`. For `PIC_PROTO_INLINE`: holder `HeapPtr32`.
+    /// For `PIC_OWN_INLINE` on an ordinary object: [`PicEntry::own_key`], so that the first 8 bytes are
+    /// the receiver's header words, swapped, and one compare checks kind, shape and inline capacity.
     pub aux_u32: u32,
     /// Slot index (inline or overflow).
     pub slot: u32,
@@ -59,6 +61,12 @@ pub struct PicEntry {
 }
 
 impl PicEntry {
+    /// Header bits 0..32, with the flag byte all ones, of an ordinary object with `inline_cap` inline slots.
+    #[inline(always)]
+    pub const fn own_key(inline_cap: u32) -> u32 {
+        (inline_cap << 16) | 0xff00 | ibex_heap::CellKind::Object as u32
+    }
+
     #[inline(always)]
     pub const fn pack_kind_epoch(kind: u32, epoch: u32) -> u32 {
         (kind & 0xff) | (epoch << 8)
@@ -284,7 +292,7 @@ pub struct JitLoop {
 }
 
 /// Current AOT ABI version verified at module registration time.
-pub const IBEX_AOT_ABI_VERSION: u32 = 9;
+pub const IBEX_AOT_ABI_VERSION: u32 = 10;
 
 /// Maximum native C-stack recursion depth for AOT functions (protects 512 KiB iOS stacks).
 pub const AOT_MAX_DEPTH: u32 = 256;
@@ -297,8 +305,9 @@ pub struct FuncExecMeta {
     pub code: *const u8,
     /// Pointer to this function's mutable `Pic4` side table.
     pub ics: *mut Pic4,
-    /// Pointer to this function's f64 constant pool (module-wide).
-    pub consts: *const f64,
+    /// Verified register indices or the low 64 bits of a predicate mask.
+    /// The active module supplies its constant pool through VmState::consts.
+    pub loop_operands: [u8; size_of::<usize>()],
     /// Optional ahead-of-time compiled native entry point (`None` = interpreted `.ibc`).
     pub aot_fn: Option<IbexAotFn>,
     pub num_regs: u16,
@@ -313,11 +322,17 @@ pub struct FuncExecMeta {
     /// one or two calls forwarding an object to a method (11),
     /// a parent call (12), return append (13), a unary test (14), a JIT
     /// writer specialized for a primitive first argument (15), or a verified
-    /// tail await executor (16).
+    /// tail await executor (16). Without the JIT, ARM64 uses 27..=32
+    /// for read-only methods, 33..=35 for loops, 36..=44 for callbacks
+    /// and tests, 45..=51 for record, array and return plans, 52..=54 for
+    /// rest forwarding, 55 for a captured append and 56..=58 for a pair
+    /// of field-backed key loops with zero to two fused backedges.
     pub pad0: u8,
     /// Pre-sized inline slot capacity for constructor allocations (`0` = uncomputed, else even in `2..=32`).
     pub ctor_inline_cap: u8,
-    /// Two lookup atoms, a zero-default mask, one nibble per nested argument,
+    /// Tags 43 and 44 store bits 64..96 of the predicate mask here.
+    /// Tag 46 stores two sentinels, an addend register and a bound register.
+    /// Other tags store two lookup atoms, a zero-default mask, one nibble per nested argument,
     /// a return or resume PC, or four bytes for the update PC, field count,
     /// arithmetic flags and optional factory lookup depth. Bit 16 selects
     /// a second record, bit 17 groups three factory results, and bit 18
@@ -328,6 +343,8 @@ pub struct FuncExecMeta {
     /// Tail await executors store the fulfillment callback function index.
     /// Mixed constructors encode one nibble per field.
     /// Direct constructors use bit 31 for four-slot allocation of pairs.
+    /// Edit rows store the header PC and two byte-sized property cache sites.
+    /// A record comparison stores the first return PC, remaining span and counter register.
     pub pad1: u32,
 }
 
@@ -336,7 +353,7 @@ impl Default for FuncExecMeta {
         Self {
             code: core::ptr::null(),
             ics: core::ptr::null_mut(),
-            consts: core::ptr::null(),
+            loop_operands: [0; size_of::<usize>()],
             aot_fn: None,
             num_regs: 0,
             num_params: 0,
@@ -792,6 +809,44 @@ impl MixedRecipe {
     }
 }
 
+/// @ref LLP 0032.003#2.3 — only the backing store is a weak heap offset.
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+#[repr(C)]
+pub(crate) struct LiteralCache {
+    module: u32,
+    backing: u32,
+    template: u16,
+    arrays: u8,
+    pairs: u8,
+    concat: u8,
+}
+
+#[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+impl LiteralCache {
+    pub(crate) fn new(limit: usize) -> Self {
+        let enabled = limit >= ibex_heap::DEFAULT_MAX_HEAP_BYTES
+            && std::env::var_os("IBEX_JIT_NO_ARM_LITERALS").is_none();
+        let allow = |key| u8::from(enabled && std::env::var_os(key).is_none());
+        Self {
+            module: u32::MAX,
+            backing: 0,
+            template: 0,
+            arrays: allow("IBEX_JIT_NO_SHARED_LITERALS"),
+            pairs: allow("IBEX_JIT_NO_TEMPLATE_TWO"),
+            concat: allow("IBEX_JIT_NO_REPEAT_CONCAT"),
+        }
+    }
+}
+
+/// @ref LLP 0007.019#2.5 — two recent canonical decimal inputs, weak until heap sync.
+#[cfg(any(feature = "jit", target_arch = "aarch64"))]
+#[derive(Default)]
+#[repr(C)]
+pub(crate) struct DecimalInputs {
+    numbers: [u64; 2],
+    strings: [u32; 2],
+}
+
 #[repr(C)]
 pub struct VmState {
     /// Opaque pointer back to Rust `Vm`.
@@ -1009,7 +1064,7 @@ pub struct VmState {
     pub jit_hotness: *mut u16,
     #[cfg(feature = "jit")]
     pub jit_depth: u32,
-    #[cfg(feature = "jit")]
+    #[cfg(any(feature = "jit", target_arch = "aarch64"))]
     /// Last Map.keys entry index, a hint only. The packed key is rechecked on every lookup.
     pub map_key_slot: u32,
     /// @ref LLP 0032.003#2.3 — null until first publication, then num_funcs
@@ -1032,6 +1087,14 @@ pub struct VmState {
     pub wide_captures: u32,
     #[cfg(feature = "jit")]
     pub no_regexp_route: u32,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) literals: LiteralCache,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) forward_index: u8,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) direct_view: u8,
+    #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) compiled_fields: u8,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub numeric_powers: NumericPowers,
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
@@ -1075,8 +1138,13 @@ pub struct VmState {
     /// @ref LLP 0032.002#2.4 — width key and three weak ordinary object offsets.
     #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
     pub factory_owners: [[u32; 4]; 4],
+    #[cfg(any(feature = "jit", target_arch = "aarch64"))]
+    pub(crate) decimals: DecimalInputs,
     #[cfg(feature = "host-async-context")]
     pub async_context_atom: u32,
+    /// @ref LLP 0001#3.4 — active code range and interpreter table bias.
+    #[cfg(ibex_direct_dispatch)]
+    pub(crate) dispatch_window: [usize; 3],
 }
 
 impl VmState {
@@ -1113,6 +1181,14 @@ impl VmState {
         #[cfg(all(unix, feature = "jit", target_arch = "x86_64"))]
         self.invalidate_forward_proofs();
         self.concat_keys = [0; 2];
+        #[cfg(any(feature = "jit", target_arch = "aarch64"))]
+        {
+            self.decimals.strings = [0; 2];
+        }
+        #[cfg(all(feature = "jit", target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.literals.backing = 0;
+        }
         #[cfg(feature = "jit")]
         {
             self.forward_cache.valid = 0;
@@ -1192,6 +1268,24 @@ pub struct VmCaches {
     // @ref LLP 0007.011#2.1 — only the numeric bits and compact JSON,
     // never the array or its backing storage. A zero length is empty.
     pub(crate) json_pairs: [core::cell::Cell<JsonPair>; 1024],
+    // @ref LLP 0007.011#2.1 — cleared together with json_pred.
+    pub(crate) json_layout: JsonLayout,
+    // @ref LLP 0007.003#2.3 — numeric positions only. Shape zero means vacant.
+    #[cfg(not(feature = "jit"))]
+    pub(crate) byte_slots: [core::cell::Cell<ByteSlot>; 128],
+}
+
+#[cfg(not(feature = "jit"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ByteSlot {
+    pub epoch: u64,
+    pub shape: u32,
+    pub slot: u32,
+}
+
+#[cfg(not(feature = "jit"))]
+impl ByteSlot {
+    pub const DIRTY: u16 = 16384;
 }
 
 #[repr(C)]
@@ -1217,6 +1311,21 @@ pub struct JsonKeyPredEntry {
     pub raw_len: u8,
     pub pad: u8,
     pub raw_bytes: [u8; 28],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JsonLayout {
+    pub shape: u32,
+    pub count: u8,
+    pub heads: [JsonHead; 8],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct JsonHead {
+    pub first: u64,
+    pub last: u64,
+    pub length: u8,
+    pub quoted: u8,
 }
 
 impl VmCaches {

@@ -495,6 +495,10 @@ mod tests {
         for tail in [
             "if (row(a, 'xxx', 'y', 8, 1, 0, 3) !== 1 || a[9] !== 0 || a[10] !== 1 || a[11] !== 2) throw 4",
             "a.fill(255); row(a, 'xxxé', 'y', 8, 1, 1, 4)",
+            "a.fill(255); if (row(a, 'xxyé', 'q', 8, 1, 1, 4) !== 1 || a[10] !== 0 || a[11] !== 1 || a[12] !== 2) throw 5",
+            "a.fill(255); if (row(a, 'xxx', 'q', 0, 1, 0, 3) !== 1 || a[1] !== 0 || a[2] !== 1 || a[3] !== 2) throw 6",
+            "a.fill(255); row(a, 'éabc', 'a', 8, 2, 0, 4)",
+            "a.fill(255); row(a, 'xyzy', 'y', 1, 2, 1, 4)",
             "a.fill(255); row(a, 'tttt', 'e', 0, 1, 0, 4)",
             "row(a, 'texétxt', 'x', 8, 1, 1, 7)",
             "row(a, 'testing', 'ee', 8, 1, 1, 5)",
@@ -504,6 +508,11 @@ mod tests {
             "row(a, 'test', 'e', 8, 1, 0, 7)",
             "row(a, 'testing', 'e', 8, 1, 0.5, 6)",
             "row(a, 'testing', 'e', 11, 2, 0, 5)",
+            "row(a, 'testing', 'e', -0, 1, 0, 5)",
+            "row(a, 'testing', 'e', 4.5, 2, 0, 5)",
+            "row(a, 'testing', 'e', 8, 1, 0, NaN)",
+            "row(a, 'testing', 'e', 8, 1, 4294967296, 6)",
+            "row(a, 'testing', 'e', 8, 1, Number.MIN_VALUE, 6)",
             "let calls = 0; Math.min = () => ++calls; row(a, 'xx', 'e', 8, 1, 0, 2); if (calls !== 2) throw 3",
         ] {
             for step in [3, 8, 13, u64::MAX] {

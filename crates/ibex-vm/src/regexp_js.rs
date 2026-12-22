@@ -16,7 +16,6 @@ use crate::string::{heap_string_to_rust, string_parts};
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, ElementsKind, OutOfMemory, RegExpCell};
 use ibex_value::{HeapPtr32, SmallValue, Value};
-use std::sync::Arc;
 
 /// Allocate a `RegExpCell` for `(source, flags)` using the realm's compiled RegExp cache.
 pub fn alloc_regexp(vm: &mut Vm, source: &str, flags_str: &str) -> Result<Value, Value> {
@@ -92,12 +91,8 @@ pub fn set_regexp_last_index(vm: &mut Vm, re_ptr: HeapPtr32, val: Value) -> Resu
     Ok(())
 }
 
-fn get_compiled(vm: &Vm, re_ptr: HeapPtr32) -> Arc<CompiledRegExp> {
-    let id = unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).header.extra };
-    vm.regexps
-        .get(id)
-        .expect("compiled RegExp must exist in cache")
-        .clone()
+fn program_id(vm: &Vm, re_ptr: HeapPtr32) -> u32 {
+    unsafe { (*(vm.heap.ptr_to_raw(re_ptr) as *const RegExpCell)).header.extra }
 }
 
 pub(crate) fn slice_heap_string(vm: &mut Vm, str_ptr: HeapPtr32, start: usize, end: usize) -> Result<Value, Value> {
@@ -172,9 +167,19 @@ fn finish_regexp_builtin(vm: &Vm, res: Result<Value, Value>) -> Result<Value, Va
 
 fn exec_compiled_on_str(
     vm: &mut Vm,
-    compiled: &CompiledRegExp,
+    compiled_id: u32,
     str_ptr: HeapPtr32,
     start_index: usize,
+) -> Result<Option<RegExpMatch>, Value> {
+    exec_with_grant(vm, compiled_id, str_ptr, start_index, false)
+}
+
+fn exec_with_grant(
+    vm: &mut Vm,
+    compiled_id: u32,
+    str_ptr: HeapPtr32,
+    start_index: usize,
+    single: bool,
 ) -> Result<Option<RegExpMatch>, Value> {
     let avail = vm.available_fuel();
     let host_bounded = avail != u64::MAX && avail <= MAX_BACKTRACK_STEPS as u64;
@@ -184,7 +189,7 @@ fn exec_compiled_on_str(
         avail.min(MAX_BACKTRACK_STEPS as u64) as usize
     };
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
-    let (res, steps_used) = {
+    let (res, steps_used, synchronous) = {
         let (raw, is_two_byte) = unsafe {
             let (r, tb, _, _) = string_parts(&vm.heap, str_ptr);
             (r, tb)
@@ -194,7 +199,30 @@ fn exec_compiled_on_str(
         } else {
             RegExpInput::Latin1(raw)
         };
-        compiled.exec_at_budgeted_with_scratch(input, start_index, step_budget, &mut scratch)
+        // @ref LLP 0003#2 — reserve the entire scan before starting. A class
+        // that cannot bail on a high byte never enters the backtracker.
+        let re = vm.regexps.get(compiled_id).unwrap();
+        let limit = raw.len().div_ceil(32);
+        let synchronous = single
+            && !is_two_byte
+            && step_budget > 0
+            && limit > step_budget
+            && limit <= crate::regexp_es2024::TRIAL_STEPS
+            && vm.allow_pause_active
+            && vm.state.fuel_slice_granted != 0
+            && !vm.overdraw_slice_active
+            && vm.runtime_charge == crate::fuel::RuntimeCharge::Ordinary
+            && vm.nested_rust_depth == 0
+            && vm.deadline.is_none()
+            && vm.preempt_check.is_none()
+            && vm.interrupt_handle().is_none()
+            && limit as u64 - avail < vm.nested_overdraw_cap.saturating_sub(vm.nested_overdraw_used)
+            && matches!(re.fast_matcher, crate::regexp_fast::FastMatcher::SingleClass {
+                non_ascii_bail: false, ..
+            });
+        let budget = if synchronous { limit } else { step_budget };
+        let (result, steps) = re.short_exec(input, start_index, budget, &mut scratch);
+        (result, steps, synchronous)
     };
     vm.regexp_scratch = Some(scratch);
     let host_exhausted = matches!(res, Err(RegExpError::BudgetExceeded)) && host_bounded;
@@ -203,7 +231,12 @@ fn exec_compiled_on_str(
     } else {
         steps_used as u64
     };
-    if vm.charge_runtime_fuel(charge).is_err() || host_exhausted {
+    let charged = if synchronous {
+        vm.charge_synchronous_fuel(charge)
+    } else {
+        vm.charge_runtime_fuel(charge)
+    };
+    if charged.is_err() || host_exhausted {
         if host_exhausted && vm.nested_rust_depth > 0 {
             vm.overdraw_exceeded = true;
         }
@@ -233,7 +266,7 @@ fn exec_all_flat_on_str(
         avail.min(MAX_BACKTRACK_STEPS as u64) as usize
     };
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
-    let (res, steps_used) = {
+    let (res, steps_used, synchronous) = {
         let (raw, is_two_byte) = unsafe {
             let (r, tb, _, _) = string_parts(&vm.heap, str_ptr);
             (r, tb)
@@ -243,7 +276,26 @@ fn exec_all_flat_on_str(
         } else {
             RegExpInput::Latin1(raw)
         };
-        compiled.exec_all_flat_budgeted_with_scratch(input, global, step_budget, &mut scratch)
+        // @ref LLP 0003#2 — these flat scans always charge one step per byte.
+        // A stepped caller with less than one scan can finish it and repay
+        // the difference before resuming. Do not lend to the backtracker.
+        let cost = input.len().max(1);
+        let synchronous = cost > step_budget
+            && avail != 0
+            && cost <= MAX_BACKTRACK_STEPS
+            && vm.allow_pause_active
+            && vm.state.fuel_slice_granted != 0
+            && vm.runtime_charge == crate::fuel::RuntimeCharge::Ordinary
+            && vm.nested_rust_depth == 0
+            // Keep room to enter a nested replacer after charging the scan.
+            && cost as u64 - avail < vm.nested_overdraw_cap.saturating_sub(vm.nested_overdraw_used)
+            && compiled.flags & FLAG_Y == 0
+            && matches!(input, RegExpInput::Latin1(_))
+            && compiled.fast_matcher.fixed_flat_cost();
+        let limit = if synchronous { cost } else { step_budget };
+        let (result, steps) =
+            compiled.exec_all_flat_budgeted_with_scratch(input, global, limit, &mut scratch);
+        (result, steps, synchronous)
     };
     vm.regexp_scratch = Some(scratch);
     let host_exhausted = matches!(res, Err(RegExpError::BudgetExceeded)) && host_bounded;
@@ -252,7 +304,12 @@ fn exec_all_flat_on_str(
     } else {
         steps_used as u64
     };
-    if vm.charge_runtime_fuel(charge).is_err() || host_exhausted {
+    let charged = if synchronous {
+        vm.charge_synchronous_fuel(charge)
+    } else {
+        vm.charge_runtime_fuel(charge)
+    };
+    if charged.is_err() || host_exhausted {
         if host_exhausted && vm.nested_rust_depth > 0 {
             vm.overdraw_exceeded = true;
         }
@@ -514,8 +571,8 @@ pub fn regexp_builtin_exec(
     };
 
     let s_live = vm.root_at(saved + 1).as_ptr().unwrap();
-    let compiled_ptr = Arc::as_ptr(vm.regexps.get(compiled_id).unwrap());
-    let res = exec_compiled_on_str(vm, unsafe { &*compiled_ptr }, s_live, last_idx)
+    let single = !global_or_sticky && props_null && sv.as_smi().is_some();
+    let res = exec_with_grant(vm, compiled_id, s_live, last_idx, single)
         .inspect_err(|_| vm.pop_roots(saved))?;
     let re_live = vm.root_at(saved).as_ptr().unwrap();
     let write_li = |vm: &mut Vm, re_p: HeapPtr32, new_li: f64| -> Result<(), Value> {
@@ -582,7 +639,7 @@ pub fn builtin_regexp_exec(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
     finish_regexp_builtin(vm, result)
 }
 
-/// `RegExp.prototype.test(str)` — zero-allocation path reusing `vm.regexp_scratch` (zero `Arc::clone`).
+/// `RegExp.prototype.test(str)` — reuse `vm.regexp_scratch` without cloning the program.
 pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<Value, Value> {
     if !this.is_object() {
         return Err(vm.make_type_error("RegExp.prototype.test called on non-object"));
@@ -639,7 +696,6 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
     } else {
         avail.min(MAX_BACKTRACK_STEPS as u64) as usize
     };
-    let compiled_ptr = Arc::as_ptr(vm.regexps.get(compiled_id).unwrap());
     let mut scratch = vm.regexp_scratch.take().unwrap_or_default();
     let (res, steps_used) = {
         let (raw, is_two_byte) = unsafe {
@@ -651,7 +707,7 @@ pub fn builtin_regexp_test(vm: &mut Vm, this: Value, args: &[Value]) -> Result<V
         } else {
             RegExpInput::Latin1(raw)
         };
-        unsafe { (*compiled_ptr).test_at_budgeted_with_scratch(input, last_idx, step_budget, &mut scratch) }
+        vm.regexps.get(compiled_id).unwrap().short_test(input, last_idx, step_budget, &mut scratch)
     };
     vm.regexp_scratch = Some(scratch);
     let host_exhausted = matches!(res, Err(RegExpError::BudgetExceeded)) && host_bounded;
@@ -766,7 +822,7 @@ pub fn string_match_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value
         vm.pop_roots(saved);
         return finish_regexp_builtin(vm, res);
     }
-    let compiled = get_compiled(vm, re_ptr);
+    let compiled = vm.regexps.get(program_id(vm, re_ptr)).unwrap().clone();
 
     // Global match: collect all match spans in one zero-alloc pass under VM fuel.
     let s_live = vm.root_at(saved).as_ptr().unwrap();
@@ -787,6 +843,12 @@ pub fn string_match_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Value
     if flat.is_empty() {
         vm.pop_roots(saved);
         return Ok(Value::NULL);
+    }
+    use crate::regexp_es2024::arrays::{Fields, materialize};
+    let source = vm.root_at(saved).as_ptr().unwrap();
+    if let Some(out) = materialize(vm, source, Fields::Global(&flat)) {
+        vm.pop_roots(saved);
+        return Ok(out);
     }
     let arr = alloc_array(vm, flat.len(), ElementsKind::PackedValues)
         .map_err(|_| vm.make_range_error("Out of memory"))?;
@@ -829,9 +891,9 @@ pub fn string_search_regexp(vm: &mut Vm, this: Value, arg: Value) -> Result<Valu
     vm.push_root(re_val);
 
     let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
-    let compiled = get_compiled(vm, re_ptr);
+    let compiled_id = program_id(vm, re_ptr);
     let s_live = vm.root_at(saved).as_ptr().unwrap();
-    let res = exec_compiled_on_str(vm, &compiled, s_live, 0).map(|opt| {
+    let res = exec_compiled_on_str(vm, compiled_id, s_live, 0).map(|opt| {
         Value::from_f64(match opt {
             Some(m) => m.start as f64,
             None => -1.0,
@@ -857,7 +919,8 @@ pub fn string_replace_regexp(
     let str_ptr = ensure_str_ptr(scope.vm(), this)?;
     let subject = scope.root(Value::from_string(str_ptr));
     let re_ptr = scope.get_ptr(regex);
-    let compiled = get_compiled(scope.vm_ref(), re_ptr);
+    let compiled_id = program_id(scope.vm_ref(), re_ptr);
+    let compiled = scope.vm_ref().regexps.get(compiled_id).unwrap().clone();
     let global = (compiled.flags & FLAG_G) != 0;
     if require_global && !global {
         return Err(scope.vm().make_type_error("String.prototype.replaceAll called with a non-global RegExp"));
@@ -881,7 +944,7 @@ pub fn string_replace_regexp(
         let start = scope.vm_ref().unpack_small_value(start_sv);
         let start_pos = to_length(scope.vm(), start);
         let s_live = scope.get_ptr(subject);
-        let m_opt = match exec_compiled_on_str(scope.vm(), &compiled, s_live, start_pos) {
+        let m_opt = match exec_compiled_on_str(scope.vm(), compiled_id, s_live, start_pos) {
             Ok(v) => v,
             Err(e) => {
                 return finish_regexp_builtin(scope.vm_ref(), Err(e));
@@ -1004,30 +1067,71 @@ pub fn string_replace_regexp(
     }
 
     // @ref LLP 0003#7 — replacer offsets and untouched spans address UTF-16 code units.
-    let text = scope.get(subject);
-    let units = crate::string_es2024::value_to_utf16_units(scope.vm(), text)?;
-    let mut out = Vec::with_capacity(units.len());
+    // Reacquire the source after each callback, which may have moved it.
+    fn append_span(vm: &Vm, src: HeapPtr32, start: usize, end: usize, out: &mut Vec<u16>) {
+        if start == end {
+            return;
+        }
+        let (raw, wide, _, _) = unsafe { string_parts(&vm.heap, src) };
+        let width = 1 + usize::from(wide);
+        crate::string_es2024::append_raw_units(out, &raw[start * width..end * width], wide);
+    }
+    let len = unsafe { string_parts(&scope.vm_ref().heap, scope.get_ptr(subject)).2 } as usize;
+    let mut out = Vec::with_capacity(len);
+    // More than eight arguments (groups, offset, subject) use call_value's
+    // metered scratch allocation. Keep that path for larger capture lists.
+    let fast = if flat.num_captures <= 6 {
+        crate::array::resolve_fast_closure(scope.vm(), repl)
+    } else {
+        None
+    };
     let mut last_end = 0;
     for mi in 0..flat.len() {
         let (start, end) = flat.match_span(mi);
-        out.extend_from_slice(&units[last_end..start]);
-        let text = scope.get(subject);
-        let callback = scope.get(replacement);
-        let result = call_flat_replacer(scope.vm(), callback, text, &flat, mi)
+        append_span(
+            scope.vm_ref(),
+            scope.get_ptr(subject),
+            last_end,
+            start,
+            &mut out,
+        );
+        let result = call_flat_replacer(scope.vm(), replacement, subject, &flat, mi, fast)
             .or_else(|e| finish_regexp_builtin(scope.vm_ref(), Err(e)))?;
         crate::string_es2024::append_utf16_units(scope.vm(), result, &mut out)?;
         last_end = end;
     }
-    out.extend_from_slice(&units[last_end..]);
+    append_span(
+        scope.vm_ref(),
+        scope.get_ptr(subject),
+        last_end,
+        len,
+        &mut out,
+    );
     crate::string_es2024::alloc_utf16_units(scope.vm(), &out).map(Value::from_string)
 }
 
-fn call_flat_replacer(
-    vm: &mut Vm, callback: Value, text: Value, flat: &FlatMatches, mi: usize,
+fn call_flat_replacer<'a>(
+    vm: &'a mut Vm,
+    callback: crate::Handle<'a>,
+    subject: crate::Handle<'a>,
+    flat: &FlatMatches,
+    mi: usize,
+    fast: Option<(u32, u32, *const u8)>,
 ) -> Result<Value, Value> {
     let mut scope = vm.root_scope();
-    let callback = scope.root(callback);
-    let subject = scope.root(text);
+    if flat.num_captures == 1 {
+        let (start, end) = flat.match_span(mi);
+        let src = scope.get_ptr(subject);
+        let matched = slice_heap_string(scope.vm(), src, start, end)?;
+        let span = scope.root(matched);
+        let args = [
+            scope.get(span),
+            Value::from_f64(start as f64),
+            scope.get(subject),
+        ];
+        let callback = scope.get(callback);
+        return crate::array::call_iter_cb(scope.vm(), fast, callback, Value::UNDEFINED, &args);
+    }
     let first = scope.vm_ref().roots.handles.len();
     for group in 0..flat.num_captures {
         let value = match flat.capture(mi, group) {
@@ -1048,7 +1152,7 @@ fn call_flat_replacer(
         let mut stack = [Value::UNDEFINED; 16];
         let len = args.len();
         stack[..len].copy_from_slice(args);
-        scope.vm().call_value(callback, Value::UNDEFINED, &stack[..len])
+        crate::array::call_iter_cb(scope.vm(), fast, callback, Value::UNDEFINED, &stack[..len])
     } else {
         let args = args.to_vec();
         scope.vm().call_value(callback, Value::UNDEFINED, &args)
@@ -1273,12 +1377,13 @@ pub fn string_split_regexp(
     }
 
     let re_ptr = vm.root_at(saved + 1).as_ptr().unwrap();
-    let compiled = get_compiled(vm, re_ptr);
+    let compiled_id = program_id(vm, re_ptr);
+    let compiled = vm.regexps.get(compiled_id).unwrap().clone();
     let unicode = (compiled.flags & FLAG_U) != 0;
     let str_len = unsafe { string_parts(&vm.heap, vm.root_at(saved).as_ptr().unwrap()).2 as usize };
     if str_len == 0 {
         let s_live = vm.root_at(saved).as_ptr().unwrap();
-        let hit = match exec_compiled_on_str(vm, &compiled, s_live, 0) {
+        let hit = match exec_compiled_on_str(vm, compiled_id, s_live, 0) {
             Ok(v) => v,
             Err(e) => {
                 vm.pop_roots(saved);
@@ -1306,7 +1411,7 @@ pub fn string_split_regexp(
     let mut pos = 0usize;
     while pos < str_len && count < limit {
         let s_live = vm.root_at(saved).as_ptr().unwrap();
-        let Some(m) = (match exec_compiled_on_str(vm, &compiled, s_live, pos) {
+        let Some(m) = (match exec_compiled_on_str(vm, compiled_id, s_live, pos) {
             Ok(v) => v,
             Err(e) => {
                 vm.pop_roots(saved);

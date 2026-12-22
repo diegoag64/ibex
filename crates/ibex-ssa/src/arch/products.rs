@@ -11,6 +11,9 @@ use crate::hir::{
 };
 use crate::lir::Loc;
 
+#[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
+pub(super) mod entry;
+
 pub(super) struct Product {
     pub(super) src: ValId,
     pub(super) dst: ValId,
@@ -451,6 +454,9 @@ pub(super) mod tests {
             "x=[1,2.75,3,4,-2.5,6,7,8,9];",
             "x[5]=-1;",
             "y[5]=-1;",
+            "x[7]=-268435456; y[8]=-268435456;",
+            "x[7]=undefined; y[8]=null;",
+            "y=x; j=1; delete x[7];",
             "y[5]=268435456;",
             "delete x[4];",
             "delete y[6];",

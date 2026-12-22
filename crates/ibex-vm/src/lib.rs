@@ -7,6 +7,7 @@
 
 pub mod abi;
 pub mod aot_rt;
+pub mod aot_typed_rt;
 pub mod array;
 pub mod array_generic;
 pub mod aux_budget;
@@ -26,6 +27,8 @@ pub mod dataview;
 pub mod date;
 pub mod descriptor;
 pub mod diagnostics;
+#[cfg(ibex_direct_dispatch)]
+mod dispatch_map;
 pub mod es2024_ops;
 pub mod es2024_wave;
 mod es2024_wave2;
@@ -63,6 +66,11 @@ pub mod json_stringify;
 pub mod lockdown;
 pub(crate) mod pic_cache;
 pub mod modules_rt;
+#[cfg(all(target_arch = "aarch64", any(not(feature = "jit"), target_os = "macos")))]
+#[doc(hidden)]
+pub mod rest_index;
+#[cfg(all(target_arch = "aarch64", not(feature = "jit")))]
+mod record_diff;
 pub mod object;
 pub mod object_es2024;
 mod object_fast;
@@ -79,6 +87,7 @@ mod regexp_exec_fast;
 mod regexp_fast;
 pub mod regexp_js;
 pub mod regexp_parse;
+mod regexp_trial;
 pub mod regexp_unicode;
 pub mod root;
 pub mod set_es2025;

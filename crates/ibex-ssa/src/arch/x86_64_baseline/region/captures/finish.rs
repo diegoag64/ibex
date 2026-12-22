@@ -108,6 +108,7 @@ pub(super) fn emit(
         a.mov32_rr(SCR0, SCR0);
         search.emit(a, a0, miss, miss);
         charge_backedge(a, miss);
+        ascii::no_match::charge_miss(a, a0);
         a.mov_rm64(SCR0, REGS, offset(a0));
         a.mov_mr64(REGS, offset(dst), SCR0);
         let miss = resume_at(a, done, push.pc);

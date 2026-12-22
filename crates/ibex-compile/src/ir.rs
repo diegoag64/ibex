@@ -2,8 +2,11 @@
 //!
 //! @ref LLP 0001#34-bytecode-isa-and-musttail-dispatch — instruction-relative branches
 
+mod capture_entry;
 mod compact;
 mod literal_edges;
+mod materialize;
+mod predicates;
 
 use ibex_bc::{ExceptionHandler, LineEntry, Opcode};
 
@@ -194,6 +197,7 @@ impl Ir {
             crate::opt::property_cse(&mut self, max_regs);
         }
         self.promote_step_cells();
+        self.materialize_cells(num_params, temp_start);
         let private_cells = self.private_cells;
         crate::peephole::optimize_cells(&mut self, private_cells, max_regs);
         let hoisted_this = self.hoist_load_this(temp_start, max_regs);
@@ -206,6 +210,7 @@ impl Ir {
             crate::opt::scalar_replace_dead_literals(&mut self, module, max_regs);
             self.forward_moves(temp_start);
         }
+        self.predicates();
         crate::opt::fuse(&mut self);
         if let Some(module) = module
             && crate::peephole::forward_fresh_literals(&mut self, module, max_regs)
@@ -221,9 +226,11 @@ impl Ir {
             self.remove_fallthrough_jumps();
         }
         self.thread_literal_edges();
+        self.remove_dead_cells(temp_start);
         self.compact_locals(temp_start, num_params);
         *max_regs = self.compute_max_regs(num_params);
         crate::opt::fuse_upval_runs(&mut self);
+        capture_entry::split(&mut self);
         loop {
             let (positions, labels) = self.positions();
             let mut changed = false;

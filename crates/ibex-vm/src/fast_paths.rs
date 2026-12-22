@@ -42,6 +42,17 @@ pub(crate) fn record_mega_put_key(vm: &mut Vm, mkey: u32, e: PicEntry) {
     }
 }
 
+/// @ref LLP 0007.017#2.3 — keep signed numeric names disjoint from raw protocol keys.
+/// Mirror dispatch_fast_extra.c. Negative i16 names occupy 0xffff_0000..=0xffff_7fff.
+#[inline]
+pub(crate) fn by_val_i16_key(i: i16) -> u32 {
+    if i >= 0 {
+        0x8000_0000 | i as u32
+    } else {
+        0xffff_0000 | (i as u32 & 0x7fff)
+    }
+}
+
 /// Insert a raw key into the two-way `by_val_put` cache.
 /// @ref LLP 0007.023#2.2 — all integer-key writes share the dispatcher's 4K mask
 #[inline]
@@ -187,8 +198,8 @@ pub(crate) fn record_dict_put_by_id(
     }
 }
 
-/// Fast `OP_GET_BY_VAL` for `CELL_OBJECT` + non-negative integer index (`idx < 0x7fff_fff0`),
-/// caching into 2-way `by_val_get` with raw sentinel key `0x8000_0000 | idx`.
+/// Fast `OP_GET_BY_VAL` for `CELL_OBJECT` + non-negative integer index (`idx < 0x7fff_0000`),
+/// caching into split-bank 4-way `by_val_get` with raw sentinel key `0x8000_0000 | idx`.
 ///
 /// @ref LLP 0007.017#23-dict-shape-getbyidputbyid-numeric-objnum-by_val--symbol-op_put_by_val-shapers-slowrs-pic_cachers-dispatch_objincc-dispatchc-emit_icrs — numeric obj[idx] by_val_get
 #[inline]
@@ -244,7 +255,7 @@ pub(crate) fn fast_get_by_val_obj_num(
     Some(res.raw())
 }
 
-/// Fast `OP_PUT_BY_VAL` for `CELL_OBJECT` + non-negative integer index (`idx < 0x7fff_fff0`),
+/// Fast `OP_PUT_BY_VAL` for `CELL_OBJECT` + non-negative integer index (`idx < 0x7fff_0000`),
 /// caching into 2-way `by_val_put` with raw sentinel key `0x8000_0000 | idx`.
 #[inline]
 pub(crate) fn fast_put_by_val_obj_num(

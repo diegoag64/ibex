@@ -17,194 +17,27 @@ pub(super) fn select(
     stores: &[(Field, Write)],
     regs: u16,
 ) -> Option<Chain> {
-    let m = vm.modules.get(p.module as usize)?;
-    let v = m.view();
-    let meta = v.function_meta(p.wrapper)?;
-    let body = decode_all(v.function_code(&meta)?).ok()?;
-    let Op::LoadThis(this) = body[0].op else {
-        return None;
+    use crate::arch::forward::indexed::{Nonempty, chain};
+    let edge = Nonempty {
+        module: p.module,
+        wrapper: p.wrapper,
+        input: p.input,
+        peer: p.peer,
+        shape: p.shape,
+        test: p.test,
+        epoch: p.update.epoch,
     };
-    let Op::JNotNullish { target, .. } = body[2].op else {
-        return None;
-    };
-    let [get, read, invoke, save, ret, ..] = &body[body.iter().position(|i| i.pc == target)?..]
-    else {
-        return None;
-    };
-    let Op::GetById {
-        obj,
-        dst: method,
-        ic,
-        ..
-    } = get.op
-    else {
-        return None;
-    };
-    let Op::GetById {
-        obj: base,
-        dst: head,
-        ic: load,
-        ..
-    } = read.op
-    else {
-        return None;
-    };
-    let Op::CallThis1 {
-        dst: result,
-        callee,
-        this_r,
-        a0,
-    } = invoke.op
-    else {
-        return None;
-    };
-    let Op::PutById {
-        obj: receiver,
-        val,
-        ic: write,
-        ..
-    } = save.op
-    else {
-        return None;
-    };
-    if (obj, base, this_r, callee, a0, receiver, val)
-        != (p.input, this, p.input, method, head, this, result)
-        || target <= body[2].pc
-        || p.input == p.peer
-        || [method, head, result].iter().any(|&r| r < 2 || r == this)
-        || method == head
-        || returns(&body, ret.pc)? != p.peer
-    {
-        return None;
-    }
-    let lookup = |ic: u8| {
-        classify_live_pic(
-            vm,
-            m.ics_storage.get(p.wrapper as usize)?.get(ic as usize)?,
-            vm.shapes.proto_epoch & 0x00ff_ffff,
-            vm.shapes.proto_mutation_epoch,
-        )
-    };
-    for ic in [load, write] {
-        if !matches!(lookup(ic)?, IcHint::MonoOwnInline { shape_id, slot }
-            if shape_id == p.shape && slot == p.test)
-        {
-            return None;
-        }
-    }
-    let IcHint::ProtoJsMethod {
-        recv_shape_id,
-        fn_id,
-        proto_mutation_epoch,
-        proto_hops: 1,
-        holder_slot,
-        holder_is_overflow,
-    } = lookup(ic)?
-    else {
-        return None;
-    };
-    let child = v.function_meta(fn_id)?;
-    if recv_shape_id != shape
-        || proto_mutation_epoch != p.update.epoch
-        || m.funcs.get(fn_id as usize)?.code.is_null()
-        || !m.jit_despec_pcs[fn_id as usize].is_empty()
-        || child.flags != 0
-        || child.num_upvalues != 0
-        || child.exc_count != 0
-        || child.num_params != 1
-        || child.code_len > 96
-    {
-        return None;
-    }
-    let bytes = v.function_code(&child)?;
-    let code = decode_all(bytes).ok()?;
-    if !distinct_inline_caches(bytes, &code) {
-        return None;
-    }
-    let feedback = FeedbackSnapshot::capture_with_body(vm, p.module, fn_id, None, &code);
-    let link = walk(&code, &feedback, shape, 1)?;
-    // The parent has already proved that it clears this same field.
-    if !stores.iter().any(|&(f, w)| {
-        f == Field(ARG, link) && matches!(w, Write::Literal(n) if n == SmallValue::NULL.0)
-    }) {
-        return None;
-    }
+    let c = chain(vm, edge, shape, regs, |link| {
+        stores.iter().any(|&(f, w)| {
+            f == Field(ARG, link) && matches!(w, Write::Literal(n) if n == SmallValue::NULL.0)
+        })
+    })?;
     Some(Chain {
-        regs: regs
-            .checked_add(meta.num_regs)?
-            .checked_add(child.num_regs)?,
-        link,
-        method: Method(fn_id, p.module, holder_slot, holder_is_overflow),
-        pair: walk(&code, &feedback, shape, 2) == Some(link),
+        regs: c.regs,
+        link: c.link,
+        pair: c.pair,
+        method: Method(c.fn_id, p.module, c.holder_slot, c.holder_is_overflow),
     })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Sym {
-    Other,
-    This,
-    Null,
-    Node(u8),
-}
-
-// Follow the actual register flow for exactly one or two nodes, accounting
-// for every taken backedge. Require a single write to the last node.
-fn walk(body: &[DecodedInst], feedback: &FeedbackSnapshot, shape: u32, count: u8) -> Option<u16> {
-    use Sym::*;
-    let mut regs = [Other; 256];
-    regs[0] = Node(0);
-    let mut pos = 0;
-    let mut edges = 0;
-    let mut link = None;
-    let mut wrote = false;
-    let slot = |ic| match *feedback.ic_hints.get(&ic)? {
-        IcHint::MonoOwnInline { shape_id, slot } if shape_id == shape && slot < u16::MAX => {
-            Some(slot)
-        }
-        _ => None,
-    };
-    for _ in 0..32 {
-        let i = body.get(pos)?;
-        pos += 1;
-        let r = |n: u8| regs[n as usize];
-        let (dst, src) = match i.op {
-            Op::LoadThis(d) => (d, This),
-            Op::LoadNull(d) => (d, Null),
-            Op::Mov { dst, src } => (dst, r(src)),
-            Op::GetById { obj, dst, ic, .. } if !wrote && link == Some(slot(ic)?) => {
-                let Node(n) = r(obj) else { return None };
-                if n >= count {
-                    return None;
-                }
-                (dst, Node(n + 1))
-            }
-            Op::PutById { obj, val, ic, .. } if !wrote => {
-                match (r(obj), r(val)) {
-                    (This, Null) if link.is_none() => link = Some(slot(ic)?),
-                    (Node(n), This) if n + 1 == count && link == Some(slot(ic)?) => wrote = true,
-                    _ => return None,
-                }
-                continue;
-            }
-            Op::Jmp { target } | Op::JNotNullish { target, .. } => {
-                if let Op::JNotNullish { cond, .. } = i.op {
-                    let Node(n) = r(cond) else { return None };
-                    if n == count {
-                        continue;
-                    }
-                }
-                if target <= i.pc {
-                    edges += 1;
-                }
-                pos = body.iter().position(|op| op.pc == target)?;
-                continue;
-            }
-            Op::Ret(d) if wrote && edges + 1 == count && r(d) == Node(0) => return link,
-            _ => return None,
-        };
-        regs[dst as usize] = src;
-    }
-    None
 }
 
 impl Chain {

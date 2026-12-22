@@ -47,7 +47,7 @@ pub struct JitEngine {
     // @ref LLP 0032.003#21-audited-method-accessor-getter--2-way-callback-inlining-build_inline_cfgrs-build_inline_helpersrs-build_inline_extrars-new-split-module — remember the first callback across one eviction
     #[cfg(all(unix, target_arch = "x86_64"))]
     callbacks: std::collections::HashMap<(u32, u32), u32>,
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
     deferred_feedback: Vec<(u32, u32)>,
     #[cfg(all(unix, target_arch = "x86_64"))]
     method_chain: method_chain::Plans,
@@ -107,7 +107,7 @@ impl JitEngine {
             paired: Default::default(),
             #[cfg(all(unix, target_arch = "x86_64"))]
             callbacks: std::collections::HashMap::new(),
-            #[cfg(all(unix, target_arch = "x86_64"))]
+            #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
             deferred_feedback: Vec::new(),
             #[cfg(all(unix, target_arch = "x86_64"))]
             method_chain: Default::default(),
@@ -124,7 +124,7 @@ impl JitEngine {
     }
 
     // @ref LLP 0032.003#2.3 — share bounded feedback delays across compilation tiers.
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
     fn defer_once(&mut self, key: (u32, u32)) -> bool {
         let cap = if std::env::var_os("IBEX_JIT_NO_MORE_FEEDBACK").is_none() { 16 } else { 8 };
         if self.deferred_feedback.len() >= cap || self.deferred(key) {
@@ -134,7 +134,7 @@ impl JitEngine {
         true
     }
 
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
     pub(crate) fn deferred(&self, key: (u32, u32)) -> bool {
         self.deferred_feedback.contains(&key)
     }
@@ -154,9 +154,10 @@ impl JitEngine {
         {
             self.paired = Default::default();
             self.callbacks.clear();
-            self.deferred_feedback.clear();
             self.method_chain.clear();
         }
+        #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
+        self.deferred_feedback.clear();
     }
 
     /// Free all retired slabs strictly when `vm.state.jit_depth == 0 && vm.roots.active_frames == 0`.
@@ -295,18 +296,17 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         vm.state.jit_hotness = m.jit_hotness.as_mut_ptr();
     }
 
-    // Cache env filters ONCE at install time (NOT via `std::env::var` mutex+linear-scan on every
-    // hotness trigger across 2,500+ functions in Prettier/GraphQL!).
-    let env_max_fn: Option<u32> = std::env::var("IBEX_JIT_MAX_FN")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok());
-    let env_only_fn: Option<u32> = std::env::var("IBEX_JIT_ONLY_FN")
-        .ok()
-        .and_then(|s| s.parse::<u32>().ok());
+    // Cache filters at install time to avoid environment lookups on every hotness trigger.
+    let env_fn = |name| std::env::var(name).ok()?.parse::<u32>().ok();
+    let env_max_fn = env_fn("IBEX_JIT_MAX_FN");
+    let env_only_fn = env_fn("IBEX_JIT_ONLY_FN");
     let env_trace = std::env::var_os("IBEX_JIT_TRACE").is_some();
     let filter = std::env::var_os("IBEX_JIT_NO_CALL_FILTER").is_none();
     let state_filter = threshold.is_none() && env_max_fn.is_none()
         && std::env::var_os("IBEX_JIT_NO_STATE_FILTER").is_none();
+    #[cfg(all(unix, target_arch = "aarch64"))]
+    let filter_retries = threshold.is_none() && env_max_fn.is_none() && env_only_fn.is_none()
+        && std::env::var_os("IBEX_JIT_NO_ARM_RETRY_FILTER").is_none();
     let length_feedback = std::env::var_os("IBEX_JIT_NO_LEN_GET").is_none();
     #[cfg(all(unix, target_arch = "x86_64"))]
     let profile_layout = std::env::var_os("IBEX_JIT_NO_PROFILE_LAYOUT").is_none();
@@ -314,8 +314,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
     let env_dump_hir = std::env::var_os("IBEX_JIT_DUMP_HIR").is_some();
     let env_dump_bin: Option<String> = std::env::var("IBEX_JIT_DUMP_BIN").ok();
     #[cfg(all(unix, target_arch = "x86_64"))]
-    let warmup = threshold.is_none()
-        && env_max_fn.is_none()
+    let warmup = threshold.is_none() && env_max_fn.is_none()
         && std::env::var_os("IBEX_JIT_NO_KEY_COPY").is_none()
         && std::env::var_os("IBEX_JIT_NO_COPY_WARMUP").is_none();
     let compile_entry = move |vm: &mut Vm, mod_id: u32, fn_id: u32, _sampling: &mut bool| {
@@ -328,7 +327,9 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
         let mut length = None;
         let mut static_leaves = None;
         let mut recompile_body = Vec::new();
-        #[cfg(all(unix, target_arch = "x86_64"))]
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mut members = Vec::new();
+        #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
         let mut method_loop = false;
         #[cfg(all(unix, target_arch = "x86_64"))]
         let mut table_candidate = false;
@@ -344,7 +345,46 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             }
             let code = view.function_code(&meta)?;
             let insts = ibex_bc::decode::decode_all(code).ok()?;
-            let recompiling = !m.jit_despec_pcs.get(fn_id as usize)?.is_empty();
+            let failed = m.jit_despec_pcs.get(fn_id as usize)?;
+            let recompiling = !failed.is_empty();
+            // @ref LLP 0032.003#2.3 — check complete entry paths before building SSA.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if !recompiling && (matches!(insts.first()?.op, ibex_bc::decode::DecodedOp::LoadZero(_)
+                | ibex_bc::decode::DecodedOp::NewRestArray { start: 2, .. })
+                || crate::arch::ascii::candidate(&insts) || crate::arch::code_units::candidate(&insts)
+                || crate::arch::byte_reader::candidate(&insts)
+                || baseline_enabled && crate::arch::aarch64_baseline::candidate(&insts))
+            {
+                let started = env_stats.then(std::time::Instant::now);
+                let (kind, entry) = if matches!(insts[0].op, ibex_bc::decode::DecodedOp::LoadZero(_)) {
+                    ("record tree", crate::arch::record::arm::emit(vm, mod_id, fn_id, &insts))
+                } else if matches!(insts[0].op, ibex_bc::decode::DecodedOp::NewRestArray { .. }) {
+                    ("rest index", crate::arch::rest::emit(vm, mod_id, fn_id, &insts))
+                } else if crate::arch::byte_reader::candidate(&insts) {
+                    ("byte reader", crate::arch::byte_reader::emit(vm, mod_id, fn_id, &insts))
+                } else if crate::arch::code_units::candidate(&insts) {
+                    ("byte string", crate::arch::code_units::emit(&view, &meta, &insts))
+                } else if crate::arch::ascii::candidate(&insts) {
+                    ("ASCII scan", crate::arch::ascii::emit(&view, &meta, &insts))
+                } else {
+                    ("ARM baseline", crate::arch::aarch64_baseline::emit(fn_id, &view, &insts))
+                };
+                if let Some(bytes) = entry {
+                    let eng = vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?;
+                    let entry = eng.publish_with_heap(&mut vm.heap, &bytes)?;
+                    if let Some(t) = started {
+                        eprintln!("[ibex-jit-stats] compiled mod={mod_id} fn#{fn_id} us={} hot={}B far=0B roots=0 despec=[]", t.elapsed().as_micros(), bytes.len());
+                    }
+                    if env_trace {
+                        eprintln!("[ibex-jit] {kind} mod={mod_id} fn#{fn_id} bytes={}", bytes.len());
+                    }
+                    return Some(entry);
+                }
+            }
+            #[cfg(all(unix, target_arch = "aarch64"))]
+            if filter_retries && recompiling && crate::build_cfg::skip_arm_retry(&insts, failed) {
+                return None;
+            }
             if length_feedback && !recompiling {
                 length = crate::snapshot::length_hint(vm, &insts, m.ics_storage.get(fn_id as usize)?);
             }
@@ -371,11 +411,23 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 || crate::arch::x86_64_baseline::access::forwards_append(vm, mod_id, fn_id, &insts)
                 || crate::arch::x86_64_baseline::access::loop_methods::indexed_call(vm, mod_id, fn_id, &insts); }
             finalized_record = cfg!(all(unix, target_arch = "x86_64")) && meta.exc_count == 0 && crate::build_cfg::rebuild::finalized_record(m, fn_id, &insts);
-            let probe = if state_filter && meta.exc_count != 0 {
-                CallProbe::ProtectedEntry
-            } else {
-                CallProbe::Entry
-            };
+            let probe = if state_filter && meta.exc_count != 0 { CallProbe::ProtectedEntry } else { CallProbe::Entry };
+            // @ref LLP 0032.003#2.1 — sample readers and repeated updates before fixing slot guards.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let eligible = !force_ssa && meta.exc_count == 0;
+                let readers = eligible && crate::arch::aarch64::call::readers::candidate(vm, mod_id, fn_id, code, &insts);
+                method_loop = eligible && crate::arch::aarch64::call::readers::updates(code, &insts);
+                if !recompiling && threshold.is_none() && env_max_fn.is_none() && env_only_fn.is_none()
+                    && (method_loop || readers || eligible && crate::arch::aarch64::call::readers::partly_sampled_loop(vm, mod_id, fn_id, &insts)
+                        || meta.exc_count == 0 && meta.num_ics > 32 && meta.code_len <= 1280 && crate::build_calls::factory_loop(&insts))
+                    && vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?.defer_once((mod_id, fn_id))
+                {
+                    vm.modules[mod_id as usize].jit_hotness[fn_id as usize] = if method_loop { 6144 } else if readers { 384 } else { 768 };
+                    return None;
+                }
+                force_ssa |= readers || method_loop || eligible && crate::arch::aarch64::forward::repeat::candidate(&insts, &mut members);
+            }
             let mut try_ssa = finalized_record || force_ssa || (crate::build_cfg::quick_profitability_precheck(&insts)
                 && !(filter && call_heavy(&insts, probe)));
             // @ref LLP 0032.003#2.1 — two field selectors followed by an argument choice.
@@ -391,7 +443,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             if !try_ssa && meta.exc_count == 0 && m.jit_despec_pcs.get(fn_id as usize)?.is_empty()
                 && let Some(hints) = crate::snapshot::static_leaves(vm, mod_id, &insts)
             {
-                #[cfg(all(unix, target_arch = "x86_64"))]
+                #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
                 if threshold.is_none() && env_max_fn.is_none()
                     && vm.jit_engine_state.as_mut()?.downcast_mut::<JitEngine>()?.defer_once((mod_id, fn_id))
                 {
@@ -545,17 +597,20 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
                 }
                 return None;
             }
-            if recompiling {
-                recompile_body = insts;
+            // @ref LLP 0032.003#2.1 — only sample callers already selected for SSA.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if !recompiling && meta.exc_count == 0 && static_leaves.is_none() {
+                static_leaves = Some(crate::build_inline::type_predicates(vm, mod_id, &insts));
             }
+            if recompiling { recompile_body = insts; }
         }
         ibex_vm::jit_rt::ensure_jit_root_stack(vm);
         let mut snap = crate::snapshot::FeedbackSnapshot::capture_with_sites(
             vm, mod_id, fn_id, length, &[], static_leaves.unwrap_or_default(),
         );
-        if !recompile_body.is_empty() {
-            snap.discard_stale_global_reads(vm, &recompile_body);
-        }
+        if !recompile_body.is_empty() { snap.discard_stale_global_reads(vm, &recompile_body); }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        for ic in members { snap.ic_hints.remove(&ic); }
         // @ref LLP 0032.001#2.1 — sample more cases before pruning unexplored arms.
         #[cfg(all(unix, target_arch = "x86_64"))]
         if scanner && crate::build_cfg::cold_scanner_feedback(&snap)
@@ -573,7 +628,7 @@ fn install_engine(vm: &mut Vm, mut engine: JitEngine, threshold: Option<u16>) {
             compile_cfg.build.despec_pcs = pcs.clone();
         }
         compile_cfg.build.guard_bit_calls = force_ssa && length.is_none() && env_only_fn.is_none();
-        #[cfg(all(unix, target_arch = "x86_64"))]
+        #[cfg(all(unix, any(target_arch = "x86_64", all(target_os = "macos", target_arch = "aarch64"))))]
         { compile_cfg.build.method_loop = method_loop; force_ssa |= method_loop; }
         let require_factory = finalized_record && !compile_cfg.build.skip_profitability
             && !force_ssa && snap.mono_callees.is_empty();

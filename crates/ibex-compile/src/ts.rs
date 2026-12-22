@@ -1349,7 +1349,7 @@ impl<'a> Lower<'_, '_, 'a> {
         match name {
             JSXElementName::Identifier(id) => self.string(dst, id.name.as_str()),
             JSXElementName::IdentifierReference(id) => {
-                self.load_binding(dst, self.analysis.symbol(id), id.name.as_str())?;
+                self.read_name_value(id, dst)?;
             }
             JSXElementName::NamespacedName(n) => {
                 self.string(dst, &format!("{}:{}", n.namespace.name, n.name.name));
@@ -1367,7 +1367,7 @@ impl<'a> Lower<'_, '_, 'a> {
     fn jsx_member_object(&mut self, obj: &JSXMemberExpressionObject<'a>, dst: u8) -> Result<()> {
         match obj {
             JSXMemberExpressionObject::IdentifierReference(id) => {
-                self.load_binding(dst, self.analysis.symbol(id), id.name.as_str())?;
+                self.read_name_value(id, dst)?;
             }
             JSXMemberExpressionObject::MemberExpression(m) => {
                 let inner = self.alloc()?;

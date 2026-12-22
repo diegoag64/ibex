@@ -4,6 +4,7 @@
 use super::{alloc_str_val, alloc_u8_array, extract_bytes, set_prop, throw_io};
 use ibex_value::Value;
 use ibex_vm::{Vm, object::alloc_object_with_proto};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 mod frames;
@@ -16,6 +17,7 @@ pub const WRITE: u16 = 51;
 pub const CLOSE: u16 = 52;
 pub const PARAMS: u16 = 53;
 pub const CRC32: u16 = 54;
+pub const SYNC: u16 = 55;
 const MAX_ZLIB_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 
 thread_local! {
@@ -222,8 +224,12 @@ impl Stream {
         })
     }
 
-    fn step(&mut self, out: &mut [u8], flush: i32) -> Result<(usize, usize, Status), Failure> {
-        let input = &self.input[self.offset..];
+    fn step(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+        flush: i32,
+    ) -> Result<(usize, usize, Status), Failure> {
         match &mut self.codec {
             Codec::Framed(codec) => codec.step(input, out, flush),
             Codec::Encoder(codec) => {
@@ -276,15 +282,17 @@ impl Stream {
         }
     }
 
-    // One streaming write fills at most one output window. JS requests the next
-    // window only after the readable side has room for it.
+    // Stream one window under readable backpressure, or grow one contiguous
+    // result when the caller supplied a limit. Only streaming retains input.
     fn write(
         &mut self,
-        input: Option<Vec<u8>>,
+        input: Option<Cow<'_, [u8]>>,
         flush: i32,
         size: usize,
+        limit: Option<usize>,
     ) -> Result<Output, Failure> {
-        if let Some(input) = input {
+        const LIMIT: Failure = Failure("ERR_ZLIB_OUTPUT_LIMIT", 0, "Output limit exceeded");
+        let input = if let Some(input) = input {
             if !self.input.is_empty() {
                 return Err(INVALID);
             }
@@ -292,9 +300,12 @@ impl Stream {
                 self.gzip = input[0] == 0x1f;
                 self.detect = false;
             }
-            self.input = input;
-        }
-        let mut data = vec![0; size.clamp(64, 256 * 1024)];
+            input
+        } else {
+            Cow::Owned(std::mem::take(&mut self.input))
+        };
+        let size = size.clamp(64, 256 * 1024);
+        let mut data = vec![0; size];
         let mut len = 0;
         let mut trailing = false;
         let finishing = flush
@@ -305,7 +316,7 @@ impl Stream {
             };
         let more = loop {
             if self.ended {
-                let Some(&first) = self.input.get(self.offset) else {
+                let Some(&first) = input.get(self.offset) else {
                     break false;
                 };
                 if self.reject_junk {
@@ -321,9 +332,14 @@ impl Stream {
                 self.ended = false;
             }
             if len == data.len() {
-                break true;
+                if limit.is_none() {
+                    break true;
+                }
+                data.try_reserve(size).map_err(|_| LIMIT)?;
+                data.resize(len + size, 0);
             }
-            let (read, wrote, status) = self.step(&mut data[len..], flush)?;
+            let (read, wrote, status) =
+                self.step(&input[self.offset..], &mut data[len..], flush)?;
             self.offset += read;
             self.written += read;
             self.produced += wrote;
@@ -335,6 +351,9 @@ impl Stream {
                     "Decompressed output exceeds 128 MiB",
                 ));
             }
+            if limit.is_some_and(|max| len > max) {
+                return Err(LIMIT);
+            }
             if status == Status::StreamEnd {
                 self.ended = true;
                 continue;
@@ -343,17 +362,18 @@ impl Stream {
                 if finishing {
                     return Err(TRUNCATED);
                 }
-                if self.offset != self.input.len() {
+                if self.offset != input.len() {
                     return Err(INVALID);
                 }
                 break false;
             }
-            if self.offset == self.input.len() && len < data.len() && !finishing {
+            if self.offset == input.len() && len < data.len() && !finishing {
                 break false;
             }
         };
-        if !more {
-            self.input = Vec::new();
+        if more {
+            self.input = input.into_owned();
+        } else {
             self.offset = 0;
         }
         data.truncate(len);
@@ -363,34 +383,6 @@ impl Stream {
             more,
             trailing,
         })
-    }
-
-    // Convenience methods need one contiguous result. Keep the intermediate
-    // windows off the JS heap, including when the caller asks for tiny chunks.
-    fn collect(
-        &mut self,
-        input: Option<Vec<u8>>,
-        flush: i32,
-        size: usize,
-        limit: usize,
-    ) -> Result<Output, Failure> {
-        const LIMIT: Failure = Failure("ERR_ZLIB_OUTPUT_LIMIT", 0, "Output limit exceeded");
-        let mut out = self.write(input, flush, size)?;
-        if out.data.len() > limit {
-            return Err(LIMIT);
-        }
-        while out.more {
-            let part = self.write(None, flush, size)?;
-            if part.data.len() > limit - out.data.len() {
-                return Err(LIMIT);
-            }
-            out.data.try_reserve(part.data.len()).map_err(|_| LIMIT)?;
-            out.data.extend_from_slice(&part.data);
-            out.more = part.more;
-            out.trailing = part.trailing;
-            out.written = part.written;
-        }
-        Ok(out)
     }
 }
 
@@ -402,6 +394,17 @@ fn optional_bytes(vm: &mut Vm, arg: Option<&Value>) -> Result<Option<Vec<u8>>, V
     arg.filter(|v| !v.is_undefined())
         .map(|v| extract_bytes(vm, *v))
         .transpose()
+}
+
+fn with_input<T>(
+    vm: &mut Vm,
+    input: Value,
+    use_bytes: impl FnOnce(&[u8]) -> T,
+) -> Result<T, Value> {
+    if let Some(bytes) = super::bytes::bytes(vm, input) {
+        return Ok(use_bytes(bytes));
+    }
+    Ok(use_bytes(&super::bytes::copy_input(vm, input)?))
 }
 
 pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Value> {
@@ -420,11 +423,8 @@ pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 let stream = map.get_mut(&id).ok_or(INVALID)?;
                 let flush = num(args, 2) as i32;
                 let size = num(args, 3) as usize;
-                if let Some(max) = args.get(4).and_then(|v| v.as_f64()) {
-                    stream.collect(input, flush, size, max as usize)
-                } else {
-                    stream.write(input, flush, size)
-                }
+                let limit = args.get(4).and_then(|v| v.as_f64()).map(|n| n as usize);
+                stream.write(input.map(Cow::Owned), flush, size, limit)
             });
             let out = result.map_err(|e| e.error(vm))?;
             let obj = alloc_object_with_proto(vm, vm.roots.intrinsics.object_proto, 4)
@@ -462,11 +462,31 @@ pub fn dispatch_zlib(vm: &mut Vm, args: &[Value], op: u16) -> Result<Value, Valu
                 })
                 .map_err(|e| e.error(vm))
         }
+        // @ref LLP 0019.003#52-http-client — no handle escapes a default
+        // synchronous call. Use the streaming collector and all its limits.
+        SYNC => {
+            let Some((config, &[input, finish, size, limit])) = args.split_last_chunk::<4>() else {
+                return Err(INVALID.error(vm));
+            };
+            let mut stream = Stream::new(config, None).map_err(|e| e.error(vm))?;
+            let out = with_input(vm, input, |data| {
+                stream.write(
+                    Some(Cow::Borrowed(data)),
+                    finish.as_f64().unwrap_or_default() as i32,
+                    size.as_f64().unwrap_or_default() as usize,
+                    Some(limit.as_f64().unwrap_or_default() as usize),
+                )
+            })?
+            .map_err(|e| e.error(vm))?;
+            alloc_u8_array(vm, out.data)
+        }
         CRC32 => {
-            let data = optional_bytes(vm, args.get(1))?.ok_or_else(|| INVALID.error(vm))?;
-            Ok(Value::from_f64(
-                zlib_rs::crc32::crc32(id as u32, &data) as f64
-            ))
+            let Some(&input) = args.get(1) else {
+                return Err(INVALID.error(vm));
+            };
+            with_input(vm, input, |data| {
+                Value::from_f64(zlib_rs::crc32::crc32(id as u32, data) as f64)
+            })
         }
         _ => Err(INVALID.error(vm)),
     }
@@ -484,19 +504,19 @@ mod tests {
     #[test]
     fn gzip_members_share_the_decoder_output_limit() {
         let member = codec(3)
-            .collect(Some(vec![42; 64]), 4, 64, 128)
+            .write(Some(Cow::Borrowed(&[42; 64])), 4, 64, Some(128))
             .ok()
             .unwrap()
             .data;
         let mut decoder = codec(7);
         decoder.produced = MAX_ZLIB_DECOMPRESSED_BYTES - 64;
         let first = decoder
-            .collect(Some(member.clone()), 0, 64, 64)
+            .write(Some(Cow::Borrowed(&member)), 0, 64, Some(64))
             .ok()
             .unwrap();
         assert_eq!(first.data, [42; 64]);
         assert!(matches!(
-            decoder.write(Some(member), 4, 64),
+            decoder.write(Some(Cow::Owned(member)), 4, 64, None),
             Err(Failure("ERR_BUFFER_TOO_LARGE", 0, _))
         ));
     }

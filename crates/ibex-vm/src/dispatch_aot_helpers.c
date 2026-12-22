@@ -253,6 +253,12 @@ static __attribute__((always_inline)) inline void aot_fill_undef_fast(uint64_t *
     uint32_t n = to - from;
     uint64_t *p = dst + from;
     uint64_t u = ETAG_UNDEFINED;
+#if defined(IBEX_JIT) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__)
+    if (n <= 8u) {
+        fill_undef_regs(dst, from, to);
+        return;
+    }
+#endif
     while (n >= 8u) {
         p[0] = u; p[1] = u; p[2] = u; p[3] = u;
         p[4] = u; p[5] = u; p[6] = u; p[7] = u;
@@ -645,6 +651,30 @@ int ibex_aot_try_put_arr_len(
     return 1;
 }
 
+static int has_cached_setter(const uint8_t *cage, uint64_t obj, const Pic4 *pic) {
+    if ((obj & PTAG_MASK) != PTAG_OBJECT) return 0;
+    uint64_t header;
+    memcpy(&header, cage + (uint32_t)obj, sizeof(header));
+    if ((uint8_t)header != CELL_OBJECT) return 0;
+    uint32_t shape = (uint32_t)(header >> 32);
+    for (unsigned i = 0; i < 4; ++i) {
+        const PicEntry *entry = &pic->entries[i];
+        if (entry->shape_id == shape) {
+            unsigned kind = entry->kind_epoch & 0xffu;
+            return kind == PIC_OWN_SETTER || kind == PIC_PROTO_SETTER;
+        }
+    }
+    return 0;
+}
+
+/* @ref LLP 0004#cached-setter-calls — only replay a store before any effect. */
+int ibex_aot_put_by_id_or_defer(VmState *vm, uint64_t obj, uint64_t val, uint32_t atom, Pic4 *pic) {
+    if (has_cached_setter(vm->cage_base, obj, pic)) return 1;
+    uint64_t setter = 0;
+    int32_t err = ibex_slow_put_by_id_dispatch(vm, obj, val, atom, pic, &setter);
+    return err == 0 && vm->status == DISPATCH_OK && setter != 0;
+}
+
 int ibex_aot_compact_put_by_id(
     VmState *vm,
     uint8_t *cage,
@@ -947,6 +977,18 @@ extern int32_t ibex_dispatch_enter(
     uint32_t budget
 );
 
+/* @ref LLP 0004#super-constructor-calls — this frame already paid its entry charge. */
+int32_t ibex_aot_finish_interpreted(VmState *vm, uint64_t *out_ret) {
+    CallFrame *fp = vm->fp;
+    CallFrame *previous_entry = vm->entry_fp;
+    vm->entry_fp = fp;
+    int32_t status = ibex_dispatch_enter(vm, vm->cur_ip, fp->regs, vm->cage_base,
+                                         vm->funcs[fp->fn_id].ics, vm->fuel_budget_left);
+    vm->entry_fp = previous_entry;
+    if (status == DISPATCH_OK) *out_ret = vm->return_val;
+    return status;
+}
+
 #if defined(IBEX_JIT) && defined(__x86_64__) && (defined(__unix__) || defined(__APPLE__))
 #include "ibex_isa_gen.h"
 
@@ -1162,6 +1204,12 @@ int32_t ibex_aot_enter_interp_prepared(VmState *vm, CallFrame *nxt, FuncExecMeta
 }
 
 extern int ibex_begin_proxy_call(VmState *vm, CallFrame *fp, uint64_t *regs, Pic4 *ics, const uint8_t *ret_ip, uint8_t dst, uint64_t proxy_v, uint64_t this_v, const uint64_t *call_args, uint32_t call_argc, CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_res);
+extern int ibex_try_fn_call_fast(
+    VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
+    const uint8_t *ret_ip, uint8_t dst, uint64_t target,
+    const uint64_t *call_args, uint32_t call_argc, int is_apply,
+    CallFrame **out_nxt, const uint8_t **out_code, uint64_t *out_native_res
+);
 extern int ibex_try_bound_fn_fast(
     VmState *vm, uint8_t *cage, CallFrame *fp, uint64_t *regs, Pic4 *ics,
     const uint8_t *ret_ip, uint8_t dst, const uint8_t *nf,

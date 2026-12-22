@@ -22,15 +22,16 @@ pub(crate) fn try_record_setter_pic(
     slot: u32,
     slot_val: Value,
     pic: Option<&mut Pic4>,
-) {
-    let Some(p) = pic else { return };
+    deferred: Option<&mut u64>,
+) -> bool {
+    let Some(p) = pic else { return false };
     if receiver_shape == 0
         || !vm.shapes.is_valid_id(receiver_shape)
         || vm.shapes.is_dict(receiver_shape)
         || vm.shapes.is_immutable_proto(receiver_shape)
         || !slot_val.is_cell()
     {
-        return;
+        return false;
     }
     let (_, setter) = crate::descriptor::read_accessor_pair(vm, slot_val);
     let is_closure_setter = setter.is_object()
@@ -39,7 +40,7 @@ pub(crate) fn try_record_setter_pic(
                 == Some(CellKind::Closure)
         };
     if !is_closure_setter {
-        return;
+        return false;
     }
     let (kind, aux_u32, epoch) = match holder_opt {
         Some(h) => {
@@ -57,6 +58,13 @@ pub(crate) fn try_record_setter_pic(
     };
     note_pic_entry(vm, entry);
     crate::object::insert_pic(p, entry);
+    // @ref LLP 0001#8 — the accessor pair keeps the closure live. Cache
+    // maintenance cannot collect before dispatch receives the setter.
+    if let Some(out) = deferred {
+        *out = setter.raw();
+        return true;
+    }
+    false
 }
 
 /// Single-bump nursery allocation of `(PromiseCell, resolveFn, rejectFn)` for `new Promise(exec)`.
@@ -338,7 +346,7 @@ pub(crate) fn record_gen_proto_cache(
 #[inline]
 pub(crate) fn note_pic_entry(vm: &Vm, e: PicEntry) {
     let ns = vm.heap.nursery_start;
-    let ne = vm.heap.nursery_end;
+    let ne = vm.heap.old_start_for(false);
     let is_n = |off: u32| off >= ns && off < ne;
     let k = e.kind_epoch & 0xff;
     let holder_n = matches!(
@@ -362,7 +370,7 @@ pub(crate) fn note_pic_entry(vm: &Vm, e: PicEntry) {
 /// @ref LLP 0007.024#21-minor-gc-tenured-cache--pic-survival — selective minor-GC cache sweep
 pub(crate) fn sweep_nursery_caches_after_minor_gc(vm: &mut Vm) {
     let ns = vm.heap.nursery_start;
-    let ne = vm.heap.nursery_end;
+    let ne = vm.heap.old_start_for(false);
     let is_n = |off: u32| off >= ns && off < ne;
     let dirty = vm.caches_dirty;
     if (dirty & 1) != 0 {
@@ -619,6 +627,75 @@ mod wave18_tests {
         let g = Value::from_object(vm.roots.intrinsics.global_obj);
         let res = crate::object::get_prop_by_atom(&mut vm, g, a);
         (vm, res)
+    }
+
+    #[test]
+    fn named_setter_pauses_before_effects_on_fills_and_hits() {
+        use crate::RunOutcome;
+        // @ref LLP 0001#8 — four calls to put, six setter entries and one catch.
+        let code = compile_source(
+            r#"
+            globalThis.trace = 0;
+            const own = { set value(v) { globalThis.trace = 10 * globalThis.trace + v; } };
+            const parent = { set value(v) { this.sink.value = v; if (v === 3) throw v; } };
+            const child = Object.create(parent);
+            child.sink = own;
+            function put(target, v) {
+                try { target.value = v; }
+                catch (e) { if (e !== 3) throw e; }
+            }
+            put(own, 1);
+            put(child, 2);
+            put(child, 3);
+            put(own, 4);
+            "#,
+            &CompileOptions::default(),
+        ).unwrap();
+        let prefixes = [0, 0, 1, 1, 1, 12, 12, 12, 123, 123, 123];
+        let ticks = prefixes.len() as u64;
+        for step in [1, 2, ticks, u64::MAX] {
+            let mut vm = Vm::new(VmConfig {
+                fuel_budget: step,
+                ..VmConfig::default()
+            }).unwrap();
+            let mut result = vm.run_module_stepped(code.clone()).unwrap();
+            let mut pauses = 0;
+            while matches!(result, RunOutcome::OutOfFuel) {
+                pauses += 1;
+                assert!(pauses <= ticks / step);
+                assert_eq!(vm.fuel_spent(), pauses * step);
+                let trace = prefixes[(pauses * step - 1) as usize];
+                assert_eq!(vm.get_global("trace").as_f64(), Some(f64::from(trace)));
+                result = vm.resume_with_fuel(step).unwrap();
+            }
+            assert!(matches!(result, RunOutcome::Completed(_)));
+            assert_eq!(pauses, ticks / step);
+            assert_eq!(vm.fuel_spent(), ticks);
+            assert_eq!(vm.get_global("trace").as_f64(), Some(1234.0));
+        }
+    }
+
+    #[test]
+    fn named_setter_keeps_its_charge_beyond_four_receiver_shapes() {
+        let src = r#"
+            const parent = { set value(v) { this.total += v.n; } };
+            const list = [];
+            for (let i = 0; i < 6; ++i) {
+                const o = Object.create(parent);
+                o["k" + i] = 0;
+                o.total = 0;
+                list.push(o);
+            }
+            for (let i = 0; i < 18; ++i) list[i % 6].value = {n:i};
+            globalThis.__out = list[0].total + list[1].total + list[2].total
+                             + list[3].total + list[4].total + list[5].total;
+        "#;
+        for stress in [false, true] {
+            let (vm, total) = run_vm(src, stress);
+            assert_eq!(total.as_f64(), Some(153.0));
+            // Five and seventeen taken backedges, plus all eighteen setter calls.
+            assert_eq!(vm.fuel_spent(), 40);
+        }
     }
 
     #[test]

@@ -18,17 +18,13 @@ impl Arm64Emitter<'_> {
             self.load_gp(reg as u32, v);
         }
         let mut a = Arm64Asm::new(&mut self.buf);
-        a.mov_imm64(9, VAL_PTAG_MASK);
-        a.and_x(10, 3, 9);
-        a.mov_imm64(9, VAL_PTAG_STRING);
-        a.cmp_x(10, 9);
+        a.cmp_pointer_tag(3, 9, VAL_PTAG_STRING);
         a.b_cond(ArmCond::Ne, scalar);
         // The text guard also accepts external strings. Only read an
         // inline payload after checking the representation of both strings.
         a.mov_imm64(10, (0xff | C_FLAG_TWO_BYTE) as u64);
         for reg in [2, 3] {
-            a.mov_w(reg, reg);
-            a.add_x(reg, X_CAGE, reg);
+            a.add_x_uxtw(reg, X_CAGE, reg);
             a.ldr_w(9, reg, 0);
             a.and_w(9, 9, 10);
             a.cmp_w_imm(9, CELL_STRING_INLINE as u32);
@@ -40,6 +36,9 @@ impl Arm64Emitter<'_> {
         a.ldrb_w(3, 3, STR_INLINE_OFF_DATA as u32);
         // These exact signed integers exclude negative zero. Taking the
         // scalar edge before the first cell must preserve every seed bit.
+        if self.use_jscvt {
+            a.mov_imm64(11, i32::MAX as u64);
+        }
         for (reg, v) in [
             (4, r.index),
             (5, r.limit),
@@ -47,6 +46,17 @@ impl Arm64Emitter<'_> {
             (7, r.curr),
             (12, r.best),
         ] {
+            if self.use_jscvt {
+                // Z requires an exact signed i32, excluding -0. One unsigned
+                // comparison rejects negatives and exact_seed's reserved MAX.
+                self.load_fp(D_SCR0, v);
+                let mut a = Arm64Asm::new(&mut self.buf);
+                a.fjcvtzs_w_d(reg, D_SCR0);
+                a.b_cond(ArmCond::Ne, scalar);
+                a.cmp_w(reg, 11);
+                a.b_cond(ArmCond::Cs, scalar);
+                continue;
+            }
             self.exact_seed(v, scalar);
             let mut a = Arm64Asm::new(&mut self.buf);
             a.cmp_w_imm(9, 0);
@@ -80,18 +90,19 @@ impl Arm64Emitter<'_> {
         a.b_cond(ArmCond::Ls, scalar);
         a.add_w(0, 0, 4);
         a.ldr_x(1, X_VM, VM_OFF_ASCII_CHARS as u32);
+        // @ref LLP 0032.003#2.2 — the previous store supplies the next
+        // insertion byte. The full row minimum stays in W12.
+        a.ldrb_w(13, 7, 0);
+        a.mov_imm64(14, 255);
         a.buf.bind(top);
         a.ldrb_w(9, 2, STR_INLINE_OFF_DATA as u32);
         a.cmp_w_imm(9, 128);
         a.b_cond(ArmCond::Cs, finish);
-        a.add_x_lsl(10, 1, 9, 2);
-        a.ldr_w(10, 10, 0);
+        a.ldr_w_scaled(10, 1, 9);
         a.cbz_w(10, finish);
-        // The rows may overlap. Read each of the three costs anew and
-        // issue the store only after all of them are available.
-        a.ldrb_w(10, 6, 0);
+        // Reload both previous-row bytes because the rows may overlap.
         a.ldrb_w(11, 6, 1);
-        a.ldrb_w(13, 7, 0);
+        a.ldrb_w(10, 6, 0);
         a.cmp_w(9, 3);
         a.cset_w(9, ArmCond::Ne);
         a.add_w(10, 10, 9);
@@ -102,6 +113,7 @@ impl Arm64Emitter<'_> {
         a.csel_w(10, 10, 11, ArmCond::Cc);
         // A cost of 256 stores zero, but still compares as 256.
         a.strb_w(10, 7, 1);
+        a.and_w(13, 10, 14);
         a.cmp_w(12, 10);
         a.csel_w(12, 12, 10, ArmCond::Cc);
         for reg in [2, 4, 6, 7] {

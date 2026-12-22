@@ -308,13 +308,6 @@ pub fn restore_snapshot_with_caps(
                 }
             }
             5 => BoundCallback::ProxyRevoke { proxy: r.ptr()? },
-            6 => BoundCallback::IteratorNext {
-                kind: iter_kind_from_u8(r.u8()?)?,
-                target: Value(r.u64()?),
-                index: r.u32()?,
-                clear_epoch: r.u32()?,
-                exhausted: r.bool_u8()?,
-            },
             _ => {
                 return Err(VmError::Verify(format!(
                     "invalid IBS0 BoundCallback tag {tag}"
@@ -1093,56 +1086,6 @@ fn validate_snapshot_roots(
                     |k| k == CellKind::Proxy,
                     "BoundCallback.proxy",
                 )?;
-            }
-            BoundCallback::IteratorNext {
-                kind,
-                target,
-                exhausted,
-                ..
-            } => {
-                validate_value(cells, symbols, host_slots, *target)?;
-                if !exhausted {
-                    match kind {
-                        IterKind::StringChars => {
-                            if !target.is_string() {
-                                return Err(verr(
-                                    "IBS0 IteratorNext(StringChars) target is not a String",
-                                ));
-                            }
-                        }
-                        IterKind::MapEntries | IterKind::MapKeys | IterKind::MapValues => {
-                            let Some(p) = target.as_ptr().filter(|_| target.is_object()) else {
-                                return Err(verr("IBS0 IteratorNext(Map) target is not an Object"));
-                            };
-                            validate_ptr_kind(
-                                cells,
-                                p,
-                                false,
-                                |k| k == CellKind::Map,
-                                "IteratorNext.Map",
-                            )?;
-                        }
-                        IterKind::SetEntries | IterKind::SetValues => {
-                            let Some(p) = target.as_ptr().filter(|_| target.is_object()) else {
-                                return Err(verr("IBS0 IteratorNext(Set) target is not an Object"));
-                            };
-                            validate_ptr_kind(
-                                cells,
-                                p,
-                                false,
-                                |k| k == CellKind::Set,
-                                "IteratorNext.Set",
-                            )?;
-                        }
-                        IterKind::ArrayEntries | IterKind::ArrayKeys | IterKind::ArrayValues => {
-                            if !target.is_object() {
-                                return Err(verr(
-                                    "IBS0 IteratorNext(Array) target is not an Object",
-                                ));
-                            }
-                        }
-                    }
-                }
             }
         }
     }

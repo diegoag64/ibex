@@ -104,58 +104,74 @@ function installSuppressedError() {
 // independently. No JS callback runs inside the collector.
 function installFinalizers(handle, schedule) {
   const active = new Set();
-  const states = new WeakMap();
-  const Ref = WeakRef;
-  function stateOf(value) {
-    const state = states.get(value);
-    if (!state) throw new TypeError("Incompatible FinalizationRegistry receiver");
-    return state;
-  }
+  const Ref = WeakRef, Group = Set, Index = WeakMap;
   function disarm(state) {
     if (!state.cells.size) active.delete(state.owner);
     if (!active.size) handle.onFinalize = undefined;
   }
-  function sweep() {
-    for (const owner of active) {
-      const registry = owner.deref();
-      if (!registry) { active.delete(owner); continue; }
-      const state = stateOf(registry);
-      for (const cell of state.cells) {
-        if (cell.target.deref() !== undefined) continue;
-        schedule(() => {
-          // An earlier cleanup may have unregistered this same token.
-          if (!state.cells.delete(cell)) return;
-          disarm(state);
-          Reflect.apply(state.cleanup,undefined,[cell.value]);
-        });
-      }
-    }
-    if (!active.size) handle.onFinalize = undefined;
-  }
   class FinalizationRegistry {
-    constructor(cleanup) {
-      if (typeof cleanup !== "function") throw new TypeError("Expected a cleanup callback");
-      states.set(this,{owner:new Ref(this),cleanup,cells:new Set()});
-    }
-    register(target,value,token = undefined) {
-      const state = stateOf(this);
-      if (target === value) throw new TypeError("Target and holdings must differ");
-      state.cells.add({target:new Ref(target),value,token:token === undefined ? undefined : new Ref(token)});
-      active.add(state.owner);
-      handle.onFinalize = sweep;
-    }
-    unregister(token) {
-      const state = stateOf(this);
-      new Ref(token); // Same validity rules as a registration token.
-      let removed = false;
-      for (const cell of state.cells) {
-        if (cell.token?.deref() === token) {
-          state.cells.delete(cell);
-          removed = true;
+    #state;
+    static #sweep() {
+      for (const owner of active) {
+        const registry = owner.deref();
+        if (!registry) { active.delete(owner); continue; }
+        const state = registry.#state;
+        for (const cell of state.cells) {
+          if (cell.target.deref() !== undefined) continue;
+          schedule(() => {
+            // An earlier cleanup may have unregistered this same token.
+            if (!state.cells.delete(cell)) return;
+            // If target and token were identical the weak key died with it.
+            const token = cell.token?.deref();
+            if (token !== undefined) {
+              const group = state.tokens.get(token);
+              if (group === cell) state.tokens.delete(token);
+              else group?.delete(cell);
+            }
+            disarm(state);
+            Reflect.apply(state.cleanup,undefined,[cell.value]);
+          });
         }
       }
+      if (!active.size) handle.onFinalize = undefined;
+    }
+    constructor(cleanup) {
+      if (typeof cleanup !== "function") throw new TypeError("Expected a cleanup callback");
+      this.#state = {owner:new Ref(this),cleanup,cells:new Group(),tokens:new Index()};
+    }
+    register(target,value,token = undefined) {
+      const state = this.#state;
+      if (target === value) throw new TypeError("Target and holdings must differ");
+      // @ref LLP 0019.003#48-standalone-finalizers — index by weak token,
+      // promoting to a group only when several cells share the same token.
+      const cell = {target:new Ref(target),value,token:undefined};
+      if (token !== undefined) {
+        if (token !== target) cell.token = new Ref(token);
+        const group = state.tokens.get(token);
+        if (!group) state.tokens.set(token,cell);
+        else if (group instanceof Group) group.add(cell);
+        else state.tokens.set(token,new Group([group,cell]));
+      }
+      state.cells.add(cell);
+      if (state.cells.size === 1) {
+        active.add(state.owner);
+        handle.onFinalize = FinalizationRegistry.#sweep;
+      }
+    }
+    unregister(token) {
+      const state = this.#state;
+      const group = state.tokens.get(token);
+      if (!group) {
+        new Ref(token); // Validate even when there is no registration.
+        return false;
+      }
+      state.tokens.delete(token);
+      if (group instanceof Group) {
+        if (!group.size) return false;
+        for (const cell of group) state.cells.delete(cell);
+      } else state.cells.delete(group);
       disarm(state);
-      return removed;
+      return true;
     }
   }
   Object.defineProperty(FinalizationRegistry.prototype, Symbol.toStringTag,

@@ -11,8 +11,8 @@ use aws_lc_rs::{
 };
 use ibex_value::Value;
 use ibex_vm::Vm;
-use p256::pkcs8::{PrivateKeyInfo, SubjectPublicKeyInfoRef};
 use pkcs1::{RsaPrivateKey, RsaPublicKey, UintRef};
+use pkcs8::{PrivateKeyInfo, SubjectPublicKeyInfoRef};
 use x509_cert::der::{Decode, Encode};
 
 fn public(key: &rsa::PublicKey) -> Option<Key> {

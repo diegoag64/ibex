@@ -137,7 +137,40 @@ pub unsafe extern "C" fn ibex_slow_write_barrier(state: *mut VmState, container_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibex_slow_budget(state: *mut VmState) -> u32 {
     let mut vm_guard = unsafe { vm_from_state(state) };
-    let vm: &mut Vm = &mut vm_guard;
+    refill_budget(&mut vm_guard)
+}
+
+#[cfg(all(unix, feature = "jit", target_arch = "aarch64"))]
+pub(crate) unsafe extern "C" fn try_inline_charge(state: *mut VmState, count: u32) -> u32 {
+    let mut vm = unsafe { vm_from_state(state) };
+    inline_charge(&mut vm, count)
+}
+
+// @ref LLP 0032.000#2.3 — only cross a slice if the refill cannot pause or
+// observe an inlined frame. Otherwise dispatch must see the entire unpaid call.
+#[cfg(all(feature = "jit", any(test, all(unix, target_arch = "aarch64"))))]
+pub(crate) fn inline_charge(vm: &mut Vm, count: u32) -> u32 {
+    let left = vm.state.fuel_budget_left;
+    if left == 0
+        || left > count
+        || count > u32::from(u8::MAX)
+        || vm.state.fuel_remaining_u64 != u64::MAX
+        || vm.overdraw_slice_active
+        || vm.timed_out
+        || vm.deadline.is_some()
+        || vm.preempt_check.is_some()
+        || vm.interrupt_handle.is_some()
+        || vm.profiler.is_some()
+    {
+        return 0;
+    }
+    // Settling the old grant pays the first `left` ticks of this call.
+    const { assert!(DEFAULT_FUEL_SLICE > u8::MAX as u32) }
+    refill_budget(vm) - (count - left)
+}
+
+#[inline]
+fn refill_budget(vm: &mut Vm) -> u32 {
     vm.slow_budget_cnt += 1;
     // The previous slice just reached zero — record exact spent fuel!
     vm.state.fuel_spent = vm
@@ -467,12 +500,12 @@ pub unsafe extern "C" fn ibex_slow_in(state: *mut VmState, key_raw: u64, obj_raw
                             (crate::abi::PIC_OWN_INLINE << 24) | desc.slot,
                             0,
                         );
-                    } else if !is_dict {
+                    } else if !is_dict && desc.slot <= 0x00ff_ffff {
                         crate::pic_cache::record_by_val_get(
                             vm,
                             sh,
                             cache_k,
-                            crate::abi::PIC_OWN_GETTER << 24,
+                            (crate::abi::PIC_OWN_GETTER << 24) | desc.slot,
                             0,
                         );
                     }
@@ -801,7 +834,13 @@ pub unsafe extern "C" fn ibex_slow_get_length_dispatch(
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     vm.slow_stats.get_length += 1;
-    crate::pic_cache::slow_get_length_impl(vm, Value(obj_raw), unsafe { getter.as_mut() })
+    let recv = Value(obj_raw);
+    if recv.is_null() || recv.is_undefined() {
+        let err = vm.make_type_error("Cannot read properties of null or undefined");
+        set_throw(vm, err);
+        return Value::UNDEFINED.raw();
+    }
+    crate::pic_cache::slow_get_length_impl(vm, recv, unsafe { getter.as_mut() })
 }
 
 #[unsafe(no_mangle)]
@@ -959,6 +998,19 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
     mod_str_id: u32,
     pic: *mut Pic4,
 ) -> i32 {
+    unsafe { ibex_slow_put_by_id_dispatch(state, obj_raw, val_raw, mod_str_id, pic, core::ptr::null_mut()) }
+}
+
+// @ref LLP 0001#8 — a non-null output lets the caller enter a selected setter itself.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibex_slow_put_by_id_dispatch(
+    state: *mut VmState,
+    obj_raw: u64,
+    val_raw: u64,
+    mod_str_id: u32,
+    pic: *mut Pic4,
+    setter: *mut u64,
+) -> i32 {
     let mut vm_guard = unsafe { vm_from_state(state) };
     let vm: &mut Vm = &mut vm_guard;
     vm.slow_put_by_id_cnt += 1;
@@ -981,7 +1033,10 @@ pub unsafe extern "C" fn ibex_slow_put_by_id(
     let was_proxy = Value(obj_raw).as_ptr().filter(|_| Value(obj_raw).is_object()).is_some_and(|p| {
         unsafe { (*(vm.heap.ptr_to_raw(p) as *const CellHeader)).kind() == Some(CellKind::Proxy) }
     });
-    let res = put_prop_with_ic(vm, Value(obj_raw), atom, Value(val_raw), if is_full { Some(&mut tmp_pic) } else { pic_ref });
+    let res = crate::object::set_property_for_dispatch(
+        vm, Value(obj_raw), atom, Value(val_raw), if is_full { Some(&mut tmp_pic) } else { pic_ref },
+        true, unsafe { setter.as_mut() },
+    );
     let live_obj = vm.root_at(saved).raw();
     vm.pop_roots(saved);
     match res {

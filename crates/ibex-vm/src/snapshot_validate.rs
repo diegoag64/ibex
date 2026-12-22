@@ -899,15 +899,36 @@ fn validate_snapshot_image(
                     };
                     validate_accessor_pair_sv(&cells, tpl, old_bytes, symbols, host_slots, sv)?;
                 }
+                let is_iter_shape = (obj_shape_flags & crate::shape::SHAPE_FLAG_ITERATOR) != 0;
                 for i in 0..inline_cap {
                     if inline_acc.contains(&i) {
+                        continue;
+                    }
+                    let sv = SmallValue(rd_u32_le(buf, off + 16 + i * 4));
+                    if is_iter_shape && i == 3 && sv.tag() == STAG_CELL {
+                        // @ref LLP 0036#23-snapshot-format — a saved cursor names its marked collection's live entries
+                        let target = SmallValue(rd_u32_le(buf, off + 16));
+                        let tc = match target.as_ptr().filter(|_| target.tag() == STAG_OBJECT) {
+                            Some(tp) => cells.try_get(tp.raw(), "Iterator.target")?,
+                            None => return Err(verr("IBS0 Iterator slot 3 cell without a target")),
+                        };
+                        let tbuf = if tc.in_old { old_bytes } else { tpl };
+                        if !matches!(tc.kind, CellKind::Map | CellKind::Set)
+                            || (tc.flags & ibex_heap::FLAG_COLL_HAS_ITER) == 0
+                            || (sv.0 & !7) == 0
+                            || rd_u32_le(tbuf, tc.slice_off + 12) != (sv.0 & !7)
+                        {
+                            return Err(verr(
+                                "IBS0 Iterator slot 3 is not its marked Map/Set target's entries",
+                            ));
+                        }
                         continue;
                     }
                     validate_small_value_with(
                         &cells,
                         symbols,
                         host_slots,
-                        SmallValue(rd_u32_le(buf, off + 16 + i * 4)),
+                        sv,
                         SvCellPolicy::ForbidCell,
                     )?;
                 }
@@ -1060,6 +1081,12 @@ fn validate_snapshot_image(
             CellKind::SmallValueArray | CellKind::DictStorage => {
                 let len = rd_u32_le(buf, off + 8) as usize;
                 let cap = cell.extra as usize;
+                if cell.kind == CellKind::SmallValueArray
+                    && (cell.flags & ibex_heap::FLAG_ENTRIES_TOMBSTONE) != 0
+                {
+                    // @ref LLP 0036#23-snapshot-format — saving collapses every cursor, so no retired array is live
+                    return Err(verr("IBS0 snapshot holds a retired Map/Set entries array"));
+                }
                 let acc_slots = overflow_accessor_slots.get(&addr);
                 for i in 0..len {
                     if acc_slots.is_some_and(|s| s.contains(&i)) {

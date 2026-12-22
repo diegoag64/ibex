@@ -544,7 +544,7 @@ if (!globalThis.__ibex_snapshotting) main();
     )
     .unwrap();
     let guard = PTY_SETUP.lock().unwrap();
-    let build = crate::compat::trusted(Command::new(binary))
+    let build = crate::compat::snapshot()
         .args([
             "build",
             "--snapshot",
@@ -1441,3 +1441,32 @@ console.log('ok');
 mod terminal;
 
 mod compat;
+
+// @ref LLP 0019.003#31-paths — terminal editors move by grapheme and by word.
+#[cfg(feature = "intl")]
+#[test]
+fn intl_segmenter_preserves_editor_offsets_and_word_kinds() {
+    assert_eq!(
+        run_cli_js(r#"
+            const input = "a\u0301👩‍💻🇫🇷\ud800";
+            const s = new Intl.Segmenter("en");
+            const parts = s.segment(input);
+            const words = new Intl.Segmenter("en", {granularity:"word"}).segment("hi, 42");
+            const sentences = new Intl.Segmenter("en", {granularity:"sentence"});
+            const a = parts.containing(4);
+            let invalid = false;
+            try { new Intl.Segmenter("en", {granularity:"line"}) }
+            catch (err) { invalid = err instanceof RangeError }
+            globalThis.__p6_out = [
+                Array.from(parts, p => p.index).join(),
+                Array.from(parts, p => p.segment).join("") === input,
+                a.input === input && !("isWordLike" in a) && a.segment === "👩‍💻",
+                parts.containing(-1) === undefined && parts.containing(input.length) === undefined,
+                Array.from(words, p => p.index + ":" + Number(p.isWordLike)).join(),
+                Array.from(sentences.segment("Hi! Go."), p => p.index).join(),
+                Array.from(s.segment("")).length, s.resolvedOptions().granularity, invalid,
+            ].join("/");
+        "#),
+        "0,2,7,11/true/true/true/0:1,2:0,3:0,4:1/0,4/0/grapheme/true"
+    );
+}

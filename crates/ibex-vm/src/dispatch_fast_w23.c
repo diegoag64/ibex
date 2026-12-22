@@ -5,11 +5,9 @@
  *      - Kind 17: PapaParse float regex (`/^\s*-?(\d+\.?|\.\d+|\d+\.\d+)([eE][-+]?\d+)?\s*$/`)
  *      - Kind 18: fast-xml-parser `numRegex` (`/^([\-\+])?(0*)([0-9]*(\.[0-9]*)?)$/`)
  *      - Kind 19: fast-xml-parser global `attrsRegx` (`/([^\s=]+)\s*(=\s*(?:"([^"]*)"|'([^']*)'))?/gm`)
- *   2. `ibex_try_str_split_capture_w23` — Kind 20 capturing-group `String.prototype.split`
- *      (`/`[^`]+`|#INC-\d+/g` in React SSR `RichText`).
- *   3. `ibex_try_coll_foreach_fast` — `Set.prototype.forEach(225)` / `Map.prototype.forEach(216)`.
- *   4. `ibex_try_array_splice_fast` — dense 2-arg `Array.prototype.splice(start, deleteCount)`.
- *   5. `ibex_try_f64_to_str_fast` / `ibex_try_add_str_prim_fast` — clean 1..6 decimal float &
+ *   2. `ibex_try_coll_foreach_fast` — `Set.prototype.forEach(225)` / `Map.prototype.forEach(216)`.
+ *   3. `ibex_try_array_splice_fast` — dense 2-arg `Array.prototype.splice(start, deleteCount)`.
+ *   4. `ibex_try_f64_to_str_fast` / `ibex_try_add_str_prim_fast` — clean 1..6 decimal float &
  *      bool formatting for `String(x)` and `str + x` / `x + str`.
  */
 #include "dispatch_abi.h"
@@ -346,112 +344,16 @@ int ibex_try_regexp_attrs_exec_fast(
     return 1;
 }
 
-/*
- * Pure-C capturing `String.prototype.split` for Kind 20 (`/`[^`]+`|#INC-\d+/g` in React SSR `RichText`).
- */
-int ibex_try_str_split_capture_w23(
-    VmState *vm,
-    uint8_t *cage,
-    const uint8_t *sd,
-    uint32_t sb,
-    uint64_t *out_res
-) {
-    if (__builtin_expect(vm->gc_stress != 0u || sb > 2048u || vm->empty_str == 0u, 0)) return 0;
-    /* Leave non-ASCII and failed DFA prefix probes to Rust for exact fuel. */
-    for (uint32_t i = 0; i < sb; i++) if (sd[i] >= 128u) return 0;
-    uint32_t starts[64], lens[64], count = 0u, str_bytes = 0u;
-    uint32_t cur = 0u, pos = 0u;
-    while (pos < sb) {
-        uint8_t ch = sd[pos];
-        uint32_t m_end = 0u;
-        if (ch == '`') {
-            if (pos + 2u <= sb && sd[pos + 1u] != '`') {
-                const uint8_t *cl = (const uint8_t *)memchr(sd + pos + 1u, '`', (size_t)(sb - pos - 1u));
-                if (cl != NULL) m_end = (uint32_t)(cl - sd) + 1u;
-            }
-        } else if (ch == '#' && pos + 6u <= sb
-            && sd[pos + 1u] == 'I' && sd[pos + 2u] == 'N' && sd[pos + 3u] == 'C' && sd[pos + 4u] == '-'
-            && sd[pos + 5u] >= '0' && sd[pos + 5u] <= '9') {
-            uint32_t q = pos + 6u;
-            while (q < sb && sd[q] >= '0' && sd[q] <= '9') q++;
-            m_end = q;
-        }
-        if (m_end != 0u) {
-            if (count + 2u >= 64u) return 0;
-            uint32_t plen = pos - cur;
-            starts[count] = cur; lens[count] = plen;
-            if (plen > 1u || (plen == 1u && (sd[cur] >= 128u || vm->ascii_chars[sd[cur]] == 0u))) {
-                str_bytes += (16u + plen + 7u) & ~7u;
-            }
-            count++;
-            uint32_t mlen = m_end - pos;
-            starts[count] = pos; lens[count] = mlen;
-            str_bytes += (16u + mlen + 7u) & ~7u;
-            count++;
-            pos = m_end;
-            cur = m_end;
-        } else {
-            if (ch == '`' || ch == '#') return 0;
-            pos++;
-        }
-    }
-    if (count >= 64u) return 0;
-    uint32_t tlen = sb - cur;
-    starts[count] = cur; lens[count] = tlen;
-    if (tlen > 1u || (tlen == 1u && (sd[cur] >= 128u || vm->ascii_chars[sd[cur]] == 0u))) {
-        str_bytes += (16u + tlen + 7u) & ~7u;
-    }
-    count++;
-
-    uint32_t cap = (count < 4u) ? 4u : count;
-    uint32_t sva_sz = (16u + cap * 4u + 7u) & ~7u;
-    uint32_t total = str_bytes + sva_sz + 24u;
-    if (__builtin_expect(vm->nursery_end < vm->nursery_ptr || vm->nursery_end - vm->nursery_ptr < total, 0)) return 0;
-
-    uint32_t p_offs[64];
-    for (uint32_t k = 0u; k < count; k++) {
-        uint32_t plen = lens[k], pst = starts[k];
-        if (plen == 0u) {
-            p_offs[k] = vm->empty_str;
-        } else if (plen == 1u && sd[pst] < 128u && vm->ascii_chars[sd[pst]] != 0u) {
-            p_offs[k] = vm->ascii_chars[sd[pst]];
-        } else {
-            uint32_t sz = (16u + plen + 7u) & ~7u;
-            uint32_t off = vm->nursery_ptr; vm->nursery_ptr = off + sz;
-            uint8_t *dst = cage + off;
-            uint64_t h0 = (uint64_t)CELL_STRING_INLINE | ((uint64_t)plen << 32);
-            uint64_t h1 = (uint64_t)plen << 32;
-            uint64_t z = 0ull;
-            memcpy(dst + sz - 8u, &z, 8);
-            memcpy(dst, &h0, 8); memcpy(dst + 8, &h1, 8);
-            memcpy(dst + 16, sd + pst, plen);
-            p_offs[k] = off;
-        }
-    }
-    uint32_t sva_off = vm->nursery_ptr;
-    uint32_t arr_off = sva_off + sva_sz;
-    vm->nursery_ptr = arr_off + 24u;
-    uint8_t *sva = cage + sva_off;
-    uint64_t sw0 = (uint64_t)CELL_SV_ARRAY | ((uint64_t)cap << 32), sw1 = (uint64_t)count;
-    memcpy(sva, &sw0, 8); memcpy(sva + 8, &sw1, 8);
-    uint32_t *slots = (uint32_t *)(sva + 16);
-    for (uint32_t k = 0u; k < count; k++) slots[k] = p_offs[k] | STAG_STRING;
-    for (uint32_t k = count; k < cap; k++) slots[k] = SV_EMPTY;
-    uint8_t *ar = cage + arr_off;
-    uint64_t aw0 = (uint64_t)(CELL_ARRAY | (1u << 16)) | ((uint64_t)count << 32);
-    uint64_t aw1 = (uint64_t)vm->array_proto | ((uint64_t)sva_off << 32);
-    uint64_t aw2 = ((uint64_t)vm->empty_shape_id) << 32;
-    memcpy(ar, &aw0, 8); memcpy(ar + 8, &aw1, 8); memcpy(ar + 16, &aw2, 8);
-    *out_res = PTAG_OBJECT | (uint64_t)arr_off;
-    charge_regexp_split(vm, sb);
-    return 1;
-}
+/* Remaps a Map/Set iterator cursor after its entries cell was replaced. Never allocates. */
+extern void ibex_slow_coll_cursor_resync(VmState *vm, uint64_t iter);
 
 /*
  * Pure-C `Set.prototype.forEach(225)` / `Map.prototype.forEach(216)` trampoline.
  * Handles empty collections in O(1) without touching callback frames, and dispatches
- * verified same-module `CELL_CLOSURE` callbacks directly (JIT/AOT/interp) with live
- * `clear_epoch` & GC-safe rooting via holder frame `hfp = fp + 1`.
+ * verified same-module `CELL_CLOSURE` callbacks directly (JIT/AOT/interp), GC-safe rooting
+ * via holder frame `hfp = fp + 1`. The cursor is a private built-in iterator object in the
+ * holder frame, so the collector keeps `FLAG_COLL_HAS_ITER` set and collapses its chain.
+ * @ref LLP 0036#22-native-cursors — the pure-C forEach cursor is a rooted iterator object
  * Returns: 0 = bail before running callback, 1 = completed, 2 = threw/OOM/budget.
  */
 int ibex_try_coll_foreach_fast(
@@ -501,12 +403,33 @@ int ibex_try_coll_foreach_fast(
 
     uint32_t cb_nregs = (cfm->num_regs > 3u) ? (uint32_t)cfm->num_regs : 3u;
     if (__builtin_expect(fp + 2 >= vm->frames_end
-        || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 3u + (size_t)cb_nregs, 0)) return 0;
+        || (size_t)(vm->reg_stack_end - (fp->regs + fp->num_regs)) < 4u + (size_t)cb_nregs, 0)) return 0;
+
+    uint32_t is_map = (nbid == BID_MAP_FOR_EACH);
+    uint32_t col_off = (uint32_t)col_v;
+    uint32_t ent0; memcpy(&ent0, col + OFF_COLL_ENTRIES, 4);
+    /* The cursor object never reaches JS, so a prototype that does not exist yet stays null. */
+    uint32_t iproto = vm->iter_protos[is_map ? 1u : 2u];
+    if (__builtin_expect(ent0 == 0u || vm->iter_obj_shape == 0u || col_off < 65536u
+        || vm->nursery_ptr > vm->nursery_end || vm->nursery_end - vm->nursery_ptr < 32u, 0)) return 0;
+    uint32_t it_off = vm->nursery_ptr;
+    vm->nursery_ptr = it_off + 32u;
+    {
+        uint8_t *io = cage + it_off;
+        uint64_t iw0 = (uint64_t)(CELL_OBJECT | (4u << 16)) | ((uint64_t)vm->iter_obj_shape << 32);
+        uint64_t iw1 = ((uint64_t)iproto) << 32;
+        uint64_t iw2 = (uint64_t)col_off | ((uint64_t)STAG_SMI << 32);
+        uint64_t iw3 = (uint64_t)(((is_map ? 6u : 7u) << 3) | STAG_SMI) | ((uint64_t)(ent0 | STAG_CELL) << 32);
+        memcpy(io, &iw0, 8); memcpy(io + 8, &iw1, 8); memcpy(io + 16, &iw2, 8); memcpy(io + 24, &iw3, 8);
+        uint32_t marked = cmeta | FLAG_COLL_HAS_ITER;
+        memcpy(cage + col_off, &marked, 4);
+    }
 
     uint64_t *hregs = fp->regs + fp->num_regs;
     hregs[0] = col_v;
     hregs[1] = cb_v;
     hregs[2] = (argc >= 2u) ? args[1] : ETAG_UNDEFINED;
+    hregs[3] = PTAG_OBJECT | (uint64_t)it_off;
 
     CallFrame *hfp = fp + 1;
     hfp->saved_ip = ret_ip;
@@ -515,7 +438,7 @@ int ibex_try_coll_foreach_fast(
     hfp->regs = hregs;
     hfp->closure = fp->closure;
     hfp->this_val = fp->this_val;
-    uint64_t hfmeta = (uint64_t)fp->fn_id | ((uint64_t)3u << 32);
+    uint64_t hfmeta = (uint64_t)fp->fn_id | ((uint64_t)4u << 32);
     memcpy(&hfp->fn_id, &hfmeta, 8);
     hfp->argc = 0u;
     hfp->mod_id = fp->mod_id;
@@ -523,33 +446,31 @@ int ibex_try_coll_foreach_fast(
     CallFrame *prev_entry_fp = vm->entry_fp;
     const uint8_t *prev_cur_ip = vm->cur_ip;
     uint32_t budget = *io_budget;
-    uint32_t is_map = (nbid == BID_MAP_FOR_EACH);
     uint32_t stride = is_map ? 2u : 1u;
-    uint32_t idx = 0u;
-    uint32_t last_epoch;
-    memcpy(&last_epoch, col + OFF_COLL_CLEAR_EPOCH, 4);
 
     CallFrame *cb_fp = hfp + 1;
-    uint64_t *cb_regs = hregs + 3;
+    uint64_t *cb_regs = hregs + 4;
 
     for (;;) {
         cage = vm->cage_base;
         const uint8_t *c_live = cage + (uint32_t)hregs[0];
-        uint32_t ent_off, cur_epoch;
+        uint32_t *isl = (uint32_t *)(cage + (uint32_t)hregs[3] + 16);
+        uint32_t ent_off;
         memcpy(&ent_off, c_live + OFF_COLL_ENTRIES, 4);
-        memcpy(&cur_epoch, c_live + OFF_COLL_CLEAR_EPOCH, 4);
-        if (cur_epoch != last_epoch) {
-            idx = 0u;
-            last_epoch = cur_epoch;
-        }
         if (ent_off == 0u) break;
+        if (__builtin_expect(isl[3] != (ent_off | STAG_CELL), 0)) {
+            /* The callback grew, compacted or cleared the collection: remap the cursor. */
+            ibex_slow_coll_cursor_resync(vm, hregs[3]);
+            if (isl[3] != (ent_off | STAG_CELL)) break;
+        }
+        uint32_t idx = (isl[1] >> 3) * stride;
         const uint8_t *ent = cage + ent_off;
         uint32_t elen; memcpy(&elen, ent + OFF_SVA_LEN, 4);
         if (idx + stride > elen) break;
         const uint32_t *esl = (const uint32_t *)(ent + OFF_SVA_SLOTS);
         uint32_t sk = esl[idx];
         uint32_t sv = is_map ? esl[idx + 1u] : sk;
-        idx += stride;
+        isl[1] = ((idx / stride + 1u) << 3) | STAG_SMI;
         if (sk == SV_EMPTY) continue;
 
         uint64_t kv = unpack_sv(cage, sk);
