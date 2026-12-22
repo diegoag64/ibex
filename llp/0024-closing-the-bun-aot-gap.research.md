@@ -233,3 +233,104 @@ A register qualifies if its only definition is a capture load in the entry block
 The first cache entry of a read or a write of an own inline slot is checked with one 64-bit comparison of the shape, the entry kind and the cell kind. Large functions now have this check inline, with the store and the other cases in shared helpers. On Apple ARM64 those helpers preserve most registers, so a rare call does not make its caller save every live value. Other targets use the normal convention, because the runtime library may come from another compiler there.
 
 A read such as `exports[key]` that finds a getter in the cache calls the getter directly instead of entering the runtime. Such a getter call is free of fuel, as in the interpreter. With limited fuel the read stays in the runtime, so a fuel slice never ends inside the getter. Without a limit an interrupt can still pause the program there, as it can in a getter behind `o.x`.
+
+## 13. Where specialization paid off in five application studies (2026-12-22)
+
+The strongest result came from keeping a group of typed-array operations
+and calls together while preserving a way to resume the original code.
+The [addition-order fix](0004-aot-native-compilation.rfc.md#ordered-typed-reductions)
+is implemented. The timing results below describe isolated experiments
+on an Ibex3 C11 development build. They measure opportunities for code
+generation. No benchmark-specific fast paths ship with these results.
+
+### 13.1. Edge legalization in Spatial
+
+Delaunator inserts a point and flips nearby edges until the triangles
+satisfy the Delaunay condition. A hand-lowered insertion loop ran in
+0.83 ms versus 1.31 ms for compiled Bun 1.5.0. The full application
+still took 3.37 times as long as Bun. The smaller `_legalize` helper
+accounts for about 61% of the larger region's instruction savings.
+
+A second experiment kept the guest unchanged and checked callee and
+property identities, frame capacity and all 15 pairs of effective byte
+ranges for the six typed views. Before each write it logged the previous
+word and address, including changes to the edge stack. If a guard failed
+or a guest charge would trigger a poll, it reversed the writes and let the
+original body execute. A successful shortcut never crossed a poll.
+
+**Check a field only on the path that needs it.** Requiring a warm
+`_hullStart` cache entry on entry rejected every call on two alternate
+inputs. The hull repair that reads it was rare enough to leave the
+cache cold. Deferring that check restored the gain on both inputs.
+
+| Whole application vs stock Ibex3 | Original | Alternate | Third |
+|---|---:|---:|---:|
+| Guarded legalization, fewer retired instructions | 27.80% | 26.94% | 26.49% |
+| Guarded legalization, less warm time | 21.92% | 20.55% | 20.34% |
+| Also specialize each RBush comparison, less warm time | 23.05% | 20.46% | 21.54% |
+
+The last row comes from a separate paired comparison. Forcing rollback
+after tentative writes in 163,726 calls preserved output and fuel.
+The complete topology transcript matched Node on 20 cases. All 978
+observed poll events on the original agreed with the control. The
+experiment relies on verified guest code, coherent caches and exclusive
+access between polls. A compiler still has to establish those conditions.
+
+### 13.2. Call targets and the work behind a call
+
+In a synthetic Float64Array sum, one callback was loaded before each
+traversal. Adding an unused fifth function to the table while keeping
+the index in 0–3 made the loop 4.72 times slower on Bun AOT canary
+a4f705de7. Repeating the first function in that slot kept it fast.
+A separate function with an identical body triggered the slowdown.
+Testing the captured callee outside the loop and cloning the loop into
+each known arm recovered the speed. The generic fallback still matters
+when an entry is replaced.
+
+The real RBush workload made 88,561 comparisons in 417 calls to
+`quickselect` per batch. Checking the target at each comparison and
+exposing the guarded property reads and subtraction saved about 1% of
+warm time. Selecting the target just once used 0.24% fewer instructions
+than checking each time but spent 1.31% more cycles on the original.
+The incremental warm saving from the per-use version on top of edge
+legalization was 1.03%, 0.56% and 0.77%. The middle interval included zero.
+
+A separate MessagePack source experiment expanded direct numeric view
+reads inside the decoder. It saved 0.52% of process instructions.
+Expanding header handling alone saved 5.87%. Together they also exposed
+the nested byte read, saving 10.62% on isolated decoding, 10.04% on
+changed records and 4.97% on the full Protocols application in two runs.
+Keep the original method lookup, exception order and position at a
+failed read unless proofs allow removing them.
+
+### 13.3. Allocation and string lifetime
+
+- Passing the captured cell directly into a rooted child frame removed
+  19,210 immediate async closures across 3,600 Hono requests, about
+  171 bytes per request. Two runs saved 0.24–0.25% of instructions
+  without a consistent warm-time gain.
+- Returning parent-backed Latin-1 views starting at nine bytes had no
+  clear timing benefit on Hono, PostCSS, Protocols or MiniSearch.
+  Retaining 15 bytes from each of 200 distinct 49,152-byte strings
+  raised peak footprint from 4.60 to 11.81 MB and exhausted an 8 MiB
+  heap that handled copies. Populating cold ASCII cache entries
+  independently saved 0.92–0.95% of instructions on PostCSS.
+
+### 13.4. Measurement and numerical controls
+
+Fresh processes ran in randomized paired blocks on a shared M1 Max with
+Apple Clang 21 and Node 26.15. The first block was discarded. Guarded
+legalization used ten retained blocks, the combined application twelve,
+and the other primary comparisons twenty. Application warm times use
+medians of the final ten of thirty batches. The separate decoder study
+uses batches 2–30. Instruction counts cover the process. Small timing
+effects on a shared machine warrant replication.
+
+Floating-point cancellation invalidated an apparent 0.026 ms reduction.
+Strict compiler flags alone did not prevent a forced vectorization or
+interleaving hint from changing addition order. Omitting both hints for
+loop-carried arithmetic allowed Clang to vectorize independent operations
+while preserving the sequence of additions. On three programs across 28
+fuel settings, the fix reduced mismatches against Node from 37 to zero
+with all 84 fuel totals unchanged. The regression test is
+`typed_reductions_keep_javascript_addition_order_across_chunks`.
